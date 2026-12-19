@@ -199,7 +199,9 @@ public final class Mistral5NanoModel {
         return streams
     }
 
-    private func prefillStreams(tokens: [Int]) throws -> Data {
+    private func prefillStreams(
+        tokens: [Int], onToken: ((Int) -> Void)? = nil
+    ) throws -> Data {
         let batchTokens = embeddingBatchTokens
         guard tokens.count
             <= contextLimit - processedTokens
@@ -230,6 +232,7 @@ public final class Mistral5NanoModel {
                 let embedding = Array(
                     embeddings[base..<(base + Mistral5NanoModelGeometry.hiddenSize)])
                 streams = try advanceStreams(embedding: embedding)
+                onToken?(start + offset + 1)
             }
             start = end
         }
@@ -362,11 +365,13 @@ public final class Mistral5NanoModel {
         return try collectives.globalArgmax(localLogits: local)
     }
 
-    public func prefill(tokens: [Int]) throws -> [Float] {
+    public func prefill(
+        tokens: [Int], onToken: ((Int) -> Void)? = nil
+    ) throws -> [Float] {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
-        let streams = try prefillStreams(tokens: tokens)
+        let streams = try prefillStreams(tokens: tokens, onToken: onToken)
         let logits = try outputLogits(streams: streams)
         return logits
     }

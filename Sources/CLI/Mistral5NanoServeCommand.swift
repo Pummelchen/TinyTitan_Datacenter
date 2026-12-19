@@ -227,14 +227,27 @@ public enum Mistral5NanoServeCommand {
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
-        let sequenceCount = servingPath == .parallelEight ? 8 : 1
-        let model = try Mistral5NanoBatch64Model(
-            blocks: geometry.blocks, weights: blockWeights,
-            topLevel: topLevel, collectives: collectives,
-            sequenceCount: sequenceCount, context: context,
-            expertRecordAt: { block, expert in
-                try cache.record(block: block, expert: expert)
-            }, resetExpertCache: { cache.clear() })
+        let batchModel: Mistral5NanoBatch64Model? = servingPath == .parallelEight
+            ? try Mistral5NanoBatch64Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                sequenceCount: 8, context: context,
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                }, resetExpertCache: { cache.clear() })
+            : nil
+        let singleModel: Mistral5NanoModel? = servingPath == .singleStream
+            ? try Mistral5NanoModel(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                contextLimit: min(
+                    Mistral5NanoModelGeometry.contextLength,
+                    options.maxContextLength),
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                })
+            : nil
         let control = Mistral5NanoServeControl(
             transport: ring, rank: Int(options.rank.rawValue))
         _ = try collectives.allReduce([0], layer: 0, phase: .attention)
@@ -256,14 +269,13 @@ public enum Mistral5NanoServeCommand {
                 do {
                     if servingPath == .parallelEight {
                         _ = try generateBatch(
-                            request: request, model: model,
+                            request: request, model: batchModel!,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics)
                     } else {
                         _ = try generateSingle(
-                            request: request, model: model,
-                            collectives: collectives, cache: cache,
-                            liveMetrics: liveMetrics)
+                            request: request, model: singleModel!,
+                            cache: cache, liveMetrics: liveMetrics)
                     }
                 } catch {
                     FileHandle.standardError.write(Data(
@@ -276,7 +288,7 @@ public enum Mistral5NanoServeCommand {
         var scheduler: MistralServeScheduler?
         if servingPath == .parallelEight {
             let parallelScheduler = MistralServeScheduler(
-                model: model, collectives: collectives, cache: cache,
+                model: batchModel!, collectives: collectives, cache: cache,
                 control: control, liveMetrics: liveMetrics)
             parallelScheduler.start()
             scheduler = parallelScheduler
@@ -307,6 +319,10 @@ public enum Mistral5NanoServeCommand {
                 if cancellation?.isCancelled == true {
                     throw OpenAIServerError.cancelled
                 }
+                cancellation?.setCancelHandler {
+                    try? ring.abort()
+                }
+                defer { cancellation?.clearCancelHandler() }
                 guard attachments.isEmpty else {
                     throw OpenAIServerError.invalidRequest(
                         "Mistral 5 Nano text serving does not support media")
@@ -370,9 +386,8 @@ public enum Mistral5NanoServeCommand {
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
                     output = try generateSingle(
-                        request: request, model: model,
-                        collectives: collectives, cache: cache,
-                        liveMetrics: liveMetrics,
+                        request: request, model: singleModel!,
+                        cache: cache, liveMetrics: liveMetrics,
                         onToken: { tokens in
                             try streamEmitter.accept(
                                 tokens: tokens, emit: emit)
@@ -483,8 +498,7 @@ public enum Mistral5NanoServeCommand {
     /// from the eight-parallel scheduler path.
     static func generateSingle(
         request: Mistral5NanoServeRequest,
-        model: Mistral5NanoBatch64Model,
-        collectives: Mistral5NanoCollectives,
+        model: Mistral5NanoModel,
         cache: Mistral5NanoExpertRecordCache,
         liveMetrics: TTDDLiveMetrics,
         onToken: (([Int]) throws -> Void)? = nil
@@ -508,11 +522,8 @@ public enum Mistral5NanoServeCommand {
             promptTokens: prompt.count, maxTokens: maximum,
             attempt: 1, maxAttempts: 1)
         defer { liveMetrics.finish(error: nil) }
-        var logits: [Float] = []
-        for (index, token) in prompt.enumerated() {
-            logits = try model.forwardSingleTokenWithHidden(
-                token: token, sequence: 0).logits
-            liveMetrics.prefillProgress(completed: index + 1)
+        var logits = try model.prefill(tokens: prompt) { completed in
+            liveMetrics.prefillProgress(completed: completed)
         }
         var generated: [Int] = []
         var stopped = false
@@ -520,11 +531,10 @@ public enum Mistral5NanoServeCommand {
         for step in 0..<maximum {
             let token: Int
             if sampling.temperature == 0 {
-                token = try collectives.globalArgmax(localLogits: logits)
+                token = try Mistral5NanoSampler.greedy(logits: logits)
             } else {
-                let all = try collectives.allGatherLogits(logits)
                 token = try Mistral5NanoSampler.sample(
-                    logits: all, temperature: sampling.temperature,
+                    logits: logits, temperature: sampling.temperature,
                     topK: sampling.topK, topP: sampling.topP,
                     minP: sampling.minP,
                     seed: sampling.seed &+ UInt64(step))
@@ -537,8 +547,7 @@ public enum Mistral5NanoServeCommand {
             liveMetrics.decodeProgress(generated: generated.count)
             if let onToken { try onToken(generated) }
             if step + 1 < maximum {
-                logits = try model.forwardSingleTokenWithHidden(
-                    token: token, sequence: 0).logits
+                logits = try model.forward(token: token)
             }
         }
         return (generated, stopped)
