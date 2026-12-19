@@ -126,7 +126,11 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
             if skip {
                 return [.floats(a), .floats(b)]
             }
-            if BidirectionalRingTransport.supportsPairedAllReduce(count: a.count) {
+            let pairDisabled = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_DISABLE_PAIR"] == "1"
+            if !pairDisabled,
+                BidirectionalRingTransport.supportsPairedAllReduce(count: a.count)
+            {
                 var first = a
                 var second = b
                 let flags = phaseA == .ffn
