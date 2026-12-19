@@ -3,6 +3,11 @@ import Foundation
 import Core
 import Runtime
 
+public enum ServeEngine: String, Equatable, Sendable {
+    case qwen
+    case mistral
+}
+
 public enum ANEPrefillBatchMode: String, Equatable, Sendable {
     case off
     case shared
@@ -10,6 +15,7 @@ public enum ANEPrefillBatchMode: String, Equatable, Sendable {
 }
 
 public struct ServeOptions: Equatable, Sendable {
+    public let engine: ServeEngine
     public let rank: Rank
     public let packagesDirectory: URL
     public let tokenizerPath: URL
@@ -33,6 +39,7 @@ public struct ServeOptions: Equatable, Sendable {
     public static let defaultRequestTimeoutSeconds: Double = 0
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
+        var engine: ServeEngine = .qwen
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
@@ -55,6 +62,13 @@ public struct ServeOptions: Equatable, Sendable {
                 return args[index]
             }
             switch arg {
+            case "--engine":
+                let v = try nextValue()
+                guard let parsed = ServeEngine(rawValue: v.lowercased()) else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        arg, "expected qwen or mistral")
+                }
+                engine = parsed
             case "--rank":
                 let v = try nextValue()
                 guard let raw = UInt8(v), let r = Rank(rawValue: raw) else {
@@ -127,6 +141,7 @@ public struct ServeOptions: Equatable, Sendable {
             tokenizer.map(URL.init(fileURLWithPath:))
             ?? pkgURL.appendingPathComponent("tokenizer", isDirectory: true)
         return ServeOptions(
+            engine: engine,
             rank: rank,
             packagesDirectory: pkgURL,
             tokenizerPath: tokURL,
@@ -1227,6 +1242,10 @@ public enum ServeCommand {
     }
 
     public static func run(options: ServeOptions) async throws {
+        if options.engine == .mistral {
+            try await Mistral5NanoServeCommand.run(options: options)
+            return
+        }
         if options.anePrefillBatchMode != .off {
             setenv("TTDD_ANE_PREFILL_BATCH", "1", 1)
             setenv(
