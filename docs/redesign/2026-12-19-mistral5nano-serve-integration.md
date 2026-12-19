@@ -364,3 +364,23 @@ Verified end to end:
 
 `r` clears the shared rolling usage ledger, so both Qwen 3.8 and Mistral Nano
 lines reset together.
+
+## Live monitor metrics
+
+Mistral serving now creates `TTDDLiveMetrics` on every rank and updates it with
+request begin, per-token prefill progress, decode progress, and finish. The
+monitor no longer reads a stale Qwen metrics file during Mistral work.
+
+Verified with a 26-token prompt, 64 output tokens: rank-0 metrics moved from
+idle to `prefill 0/26`, progressed through the prompt tokens, then reported
+`decode` as tokens were emitted; the completed request wrote usage sequence
+206. A subsequent long UI prompt reported `prefill 55/11191`, proving the
+prefill state is visible for large prompts too.
+
+Notes:
+
+- SSD utilization can remain low because the Mellanox-less CPU weight set is
+  mmap-backed and cached; expert reads are not a reliable proxy for prefill
+  activity.
+- Tokens/cost update only when a request finishes and writes the usage ledger;
+  they remain zero during an in-flight long prefill.
