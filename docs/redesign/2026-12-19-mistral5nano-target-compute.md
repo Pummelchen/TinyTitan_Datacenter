@@ -86,3 +86,21 @@ The remaining target-side options are:
   amortize expert reads; batch8 overlap is only ~7%; or
 - a target execution model that raises I/O throughput toward the single-token
   path (~2.14 GB/s) and/or removes MTP-model memory pressure from the target.
+
+## Direct target reads and memory pressure
+
+A direct-read target mode (`MISTRAL5NANO_TARGET_DIRECT_READ=1`) bypassed the
+capacity-1 LRU cache for target expert records. K=7 with streaming union and
+32 workers:
+
+- target forward: 32.45 s
+- rollback: 25.12 s
+- decode: 60.04 s
+- throughput: **1.066 tok/s**
+
+No gain. The cache record path is not the limiting factor.
+
+Swap usage during a default K=7 run rose from 562.38 MB to 763.12 MB (total
+swap 2048 MB). This is consistent with some memory pressure from loading the
+batch8 target and MTP model together, but it is not yet isolated as the cause
+of the ~1.3 GB/s target I/O throughput.
