@@ -201,7 +201,7 @@ public final class Mistral5NanoSparseMQADCP {
                 "replicated sparse KV is not ready for all-visible attention")
         }
         if ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_ALLVISIBLE_FAST"] != "0"
+            "MISTRAL5NANO_ALLVISIBLE_FAST"] == "1"
         {
             return try replicatedAttention.partialAttentionAll(
                 query: stage.attentionQuery, headCount: 4)
