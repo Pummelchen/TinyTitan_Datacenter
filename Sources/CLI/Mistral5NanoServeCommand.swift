@@ -281,7 +281,7 @@ public enum Mistral5NanoServeCommand {
             throw MistralServeError.unsupported("empty Mistral prompt")
         }
         let maximum = min(
-            request.maxTokens,
+            request.maxTokens[0],
             max(0, Mistral5NanoModelGeometry.contextLength - prompt.count))
         guard maximum > 0 else {
             throw MistralServeError.unsupported("Mistral context exceeded")
@@ -292,14 +292,15 @@ public enum Mistral5NanoServeCommand {
         var stopped = false
         for step in 0..<maximum {
             let token: Int
-            if request.temperature == 0 {
+            let sampling = request.samplings[0]
+            if sampling.temperature == 0 {
                 token = try collectives.globalArgmax(localLogits: logits)
             } else {
                 let all = try collectives.allGatherLogits(logits)
                 token = try Mistral5NanoSampler.sample(
-                    logits: all, temperature: request.temperature,
-                    topK: request.topK,
-                    seed: request.seed &+ UInt64(step))
+                    logits: all, temperature: sampling.temperature,
+                    topK: sampling.topK,
+                    seed: sampling.seed &+ UInt64(step))
             }
             if token == request.eosID {
                 stopped = true
