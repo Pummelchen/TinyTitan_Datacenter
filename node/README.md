@@ -189,3 +189,18 @@ these files to an untrusted public mirror without sanitizing them.
 
 - [Node boot/TB4Net script design record](../docs/redesign/2026-12-15-node-boot-scripts.md)
 - TB4Net bulk copy tool: [`ttdd-tb4-copy`](../docs/redesign/2026-12-15-ttdd-tb4-copy.md)
+
+## Cluster watchdog (2026-12-20)
+
+- `ttdd-watchdog.sh` (installed at `~/Downloads/TTDD/ttdd-watchdog.sh`) runs on
+  node1 as the `com.pummelchen.tinytitan-watchdog` LaunchDaemon. It monitors all
+  four rank processes, rank-0 `/v1/models` health, and live prefill/decode
+  progress from `ttdd-rank0.metrics.json`; it restarts all four ranks on
+  crashes, worker timeouts, health failures, or stalled active generation.
+- `node/install_watchdog.sh` installs/copies the script and the node1 plist, and
+  loads the daemon through root.
+- The plist deliberately launches the script through loopback SSH (`ssh
+  node1@127.0.0.1`) because direct launchd execution from the Downloads tree
+  is blocked by macOS TCC.
+- Mode is auto-detected: `mistral-run/ttdd serve` → Mistral on port 8089,
+  `bin/ttdd serve` → Qwen on port 8080. `TTDD_WATCHDOG_SERVICE` overrides it.
