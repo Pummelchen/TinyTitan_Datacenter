@@ -93,6 +93,7 @@ public final class Mistral5NanoBatch2Model {
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
+        print("MISTRAL_BATCH2_PREFIX_DEBUG streams=\(streams.count) hidden=\(hidden.count)")
         return try lmHead.localLogits(
             hidden: hidden, weights: topLevel.lmHead)
     }
