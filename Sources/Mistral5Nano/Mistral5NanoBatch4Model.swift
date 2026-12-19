@@ -189,8 +189,9 @@ public final class Mistral5NanoBatch4Model {
         let hiddenStates = (0..<4).map {
             Array(hidden[($0 * width)..<(($0 + 1) * width)])
         }
-        let logits = try lmHead.localLogitsBatch4(
-            hidden: hiddenStates, weights: topLevel.lmHead)
+        let logits = try hiddenStates.map {
+            try lmHead.localLogits(hidden: $0, weights: topLevel.lmHead)
+        }
         return (logits, hiddenStates)
     }
 }
