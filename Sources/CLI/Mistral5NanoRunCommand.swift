@@ -14,6 +14,8 @@ public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
     public let logitsPerToken: Int
     public let maxDiffA: Float
     public let maxDiffB: Float
+    public let singleSeconds: Double
+    public let batchSeconds: Double
 }
 
 public struct Mistral5NanoMTPEvalReport: Codable, Sendable {
@@ -343,16 +345,21 @@ public enum Mistral5NanoRunCommand {
                 })
             let tokenA = 34
             let tokenB = 1073
+            let singleStart = Date()
             let singleA = try model.forwardLocalLogits(token: tokenA)
             let singleB = try model.forwardLocalLogits(token: tokenB)
+            let singleSeconds = Date().timeIntervalSince(singleStart)
+            let batchStart = Date()
             let pair = try batchModel.forwardTwoTokens(
                 tokenA: tokenA, tokenB: tokenB)
+            let batchSeconds = Date().timeIntervalSince(batchStart)
             let diffA = zip(singleA, pair.a).map { abs($0 - $1) }.max() ?? 0
             let diffB = zip(singleB, pair.b).map { abs($0 - $1) }.max() ?? 0
             let report = Mistral5NanoBatch2CheckReport(
                 rank: Int(rank.rawValue), tokenA: tokenA, tokenB: tokenB,
                 logitsPerToken: singleA.count, maxDiffA: diffA,
-                maxDiffB: diffB)
+                maxDiffB: diffB, singleSeconds: singleSeconds,
+                batchSeconds: batchSeconds)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
