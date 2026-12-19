@@ -1,7 +1,10 @@
 import Core
 import Foundation
+import MetalBackend
 import Mistral5Nano
+import Package
 import Runtime
+import TB4Net
 import Transport
 
 private struct MistralServeChatMessage: Codable {
@@ -47,7 +50,7 @@ public enum Mistral5NanoServeCommand {
             clusterDigest: digest,
             maxPayloadBytes: 4 * 1024 * 1024,
             timeoutSeconds: options.timeoutSeconds > 0
-                ? options.timeoutSeconds : 300.0,
+                ? Int(options.timeoutSeconds.rounded(.up)) : 300,
             forceFP32Wire: false)
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
@@ -75,7 +78,6 @@ public enum Mistral5NanoServeCommand {
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         let samplingBox = ServeSamplingBox()
-        let samplingState = MistralServeSamplingLock()
         let router = OpenAIClusterRouter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
@@ -89,7 +91,6 @@ public enum Mistral5NanoServeCommand {
                 try encodeChatPrompt(messages: messages)
             },
             applySampling: { configuration in
-                samplingState.set(configuration)
                 samplingBox.set(configuration)
             },
             generateTextWithEvents: { prompt, attachments, maxTokens, emit in
@@ -278,20 +279,5 @@ public enum Mistral5NanoServeCommand {
             }
         }
         return (generated, stopped)
-    }
-}
-
-private final class MistralServeSamplingLock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = SamplingConfiguration.greedy
-    func set(_ configuration: SamplingConfiguration) {
-        lock.lock()
-        value = configuration
-        lock.unlock()
-    }
-    var current: SamplingConfiguration {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
     }
 }
