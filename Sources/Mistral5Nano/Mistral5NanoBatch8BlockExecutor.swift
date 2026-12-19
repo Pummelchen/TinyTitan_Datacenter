@@ -80,8 +80,9 @@ public final class Mistral5NanoBatch8BlockExecutor {
     public let worldSize: Int
 
     private let decoder: Mistral5NanoDecoderBlock
-    private let gdpAttention: Mistral5NanoGDPAttention?
-    private let sparseAttention: Mistral5NanoSparseMQADCP?
+    private let gdpAttentions: [Mistral5NanoGDPAttention]?
+    private let sparseAttentions: [Mistral5NanoSparseMQADCP]?
+    private let sequenceCount: Int
     private let denseFFN: Mistral5NanoClampedFFNBatch8?
     private let denseFFNSingle: Mistral5NanoClampedFFN?
     private let moeFFN: Mistral5NanoMoEFFN?
@@ -90,29 +91,41 @@ public final class Mistral5NanoBatch8BlockExecutor {
     public init(
         block: Mistral5NanoModelGeometry.Block,
         rank: Int, worldSize: Int = Mistral5NanoModelGeometry.ranks,
+        sequenceCount: Int = 1,
         context: MetalContext? = nil, kvCacheDirectory: URL? = nil
     ) throws {
+        guard sequenceCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block sequenceCount must be positive")
+        }
         self.block = block
         self.rank = rank
         self.worldSize = worldSize
+        self.sequenceCount = sequenceCount
         let resolved = try context ?? MetalContext()
         self.decoder = try Mistral5NanoDecoderBlock(context: resolved)
         if case .gdp = block.mixer {
-            self.gdpAttention = try Mistral5NanoGDPAttention(context: resolved)
-            self.sparseAttention = nil
-        } else {
-            self.gdpAttention = nil
-            var storage: (any Mistral5NanoKVCacheStorage)?
-            if let kvCacheDirectory {
-                storage = try Mistral5NanoFileKVCacheStorage(
-                    url: kvCacheDirectory.appendingPathComponent(
-                        "block-\(block.block).kv"),
-                    maximumRows:
-                        Mistral5NanoModelGeometry.contextLength / worldSize)
+            self.gdpAttentions = try (0..<sequenceCount).map { _ in
+                try Mistral5NanoGDPAttention(context: resolved)
             }
-            self.sparseAttention = try Mistral5NanoSparseMQADCP(
-                rank: rank, worldSize: worldSize, context: resolved,
-                kvStorage: storage)
+            self.sparseAttentions = nil
+        } else {
+            self.gdpAttentions = nil
+            self.sparseAttentions = try (0..<sequenceCount).map { sequence in
+                var storage: (any Mistral5NanoKVCacheStorage)?
+                if let kvCacheDirectory {
+                    let name = sequenceCount == 1
+                        ? "block-\(block.block).kv"
+                        : "block-\(block.block)-seq\(sequence).kv"
+                    storage = try Mistral5NanoFileKVCacheStorage(
+                        url: kvCacheDirectory.appendingPathComponent(name),
+                        maximumRows:
+                            Mistral5NanoModelGeometry.contextLength / worldSize)
+                }
+                return try Mistral5NanoSparseMQADCP(
+                    rank: rank, worldSize: worldSize, context: resolved,
+                    kvStorage: storage)
+            }
         }
         switch block.ffn {
         case .dense:
@@ -134,24 +147,34 @@ public final class Mistral5NanoBatch8BlockExecutor {
     }
 
     public func reset() {
-        gdpAttention?.resetState()
-        sparseAttention?.reset()
+        gdpAttentions?.forEach { $0.resetState() }
+        sparseAttentions?.forEach { $0.reset() }
     }
 
-    public func snapshotState() throws -> Mistral5NanoBatch8BlockSnapshot {
-        Mistral5NanoBatch8BlockSnapshot(
-            gdp: gdpAttention?.snapshotState(),
-            sparse: try sparseAttention?.snapshotAllVisibleState())
+    public func snapshotState(
+        sequence: Int = 0
+    ) throws -> Mistral5NanoBatch8BlockSnapshot {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block snapshot sequence out of range")
+        }
+        return Mistral5NanoBatch8BlockSnapshot(
+            gdp: gdpAttentions?[sequence].snapshotState(),
+            sparse: try sparseAttentions?[sequence].snapshotAllVisibleState())
     }
 
     public func restoreState(
-        _ snapshot: Mistral5NanoBatch8BlockSnapshot
+        _ snapshot: Mistral5NanoBatch8BlockSnapshot, sequence: Int = 0
     ) throws {
-        if let gdp = snapshot.gdp, let gdpAttention {
-            try gdpAttention.restoreState(gdp)
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block restore sequence out of range")
         }
-        if let sparse = snapshot.sparse, let sparseAttention {
-            try sparseAttention.restoreAllVisibleState(sparse)
+        if let gdp = snapshot.gdp, let gdpAttentions {
+            try gdpAttentions[sequence].restoreState(gdp)
+        }
+        if let sparse = snapshot.sparse, let sparseAttentions {
+            try sparseAttentions[sequence].restoreAllVisibleState(sparse)
         }
     }
 
@@ -172,11 +195,15 @@ public final class Mistral5NanoBatch8BlockExecutor {
     }
 
     public func forward(
-        streams: Data, position: Int,
+        streams: Data, position: Int, sequence: Int = 0,
         weights: Mistral5NanoLoadedBlockWeights,
         collectives: Mistral5NanoCollectives,
         records: [Mistral5NanoExpertRecordProvider]
     ) throws -> Data {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block sequence out of range")
+        }
         guard weights.block == block.block,
             collectives.rank == rank, collectives.worldSize == worldSize
         else {
@@ -262,22 +289,23 @@ public final class Mistral5NanoBatch8BlockExecutor {
             let outputs: [[Float]]
             switch weights.attention {
             case .gdp(let attentionWeights):
-                guard let gdpAttention else {
+                guard let gdpAttentions else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "GDP weights loaded into a non-GDP block")
                 }
-                outputs = try gdpAttention.decodeBatch8(
+                outputs = try gdpAttentions[sequence].decodeBatch8(
                     inputs: inputs, weights: attentionWeights)
             case .sparse(let attentionWeights):
-                guard let sparseAttention else {
+                guard let sparseAttentions else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "sparse weights loaded into a non-sparse block")
                 }
-                let partials = try sparseAttention.forwardBatchAllVisible8(
-                    inputs: inputs, position: position,
-                    weights: attentionWeights)
+                let partials = try sparseAttentions[sequence]
+                    .forwardBatchAllVisible8(
+                        inputs: inputs, position: position,
+                        weights: attentionWeights)
                 outputs = try partials.map {
-                    try sparseAttention.applyLocalOutputProjection(
+                    try sparseAttentions[sequence].applyLocalOutputProjection(
                         attended: $0.attended, weights: attentionWeights)
                 }
             }
@@ -351,11 +379,15 @@ public final class Mistral5NanoBatch8BlockExecutor {
     }
 
     public func forwardSingle(
-        streams: Data, position: Int,
+        streams: Data, position: Int, sequence: Int = 0,
         weights: Mistral5NanoLoadedBlockWeights,
         collectives: Mistral5NanoCollectives,
         recordAt: @escaping Mistral5NanoExpertRecordProvider
     ) throws -> Data {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block single sequence out of range")
+        }
         guard weights.block == block.block,
             collectives.rank == rank, collectives.worldSize == worldSize
         else {
@@ -367,18 +399,18 @@ public final class Mistral5NanoBatch8BlockExecutor {
             let local: [Float]
             switch weights.attention {
             case .gdp(let attentionWeights):
-                guard let gdpAttention else {
+                guard let gdpAttentions else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "GDP weights loaded into a non-GDP block")
                 }
-                local = try gdpAttention.decode(
+                local = try gdpAttentions[sequence].decode(
                     input: input, weights: attentionWeights)
             case .sparse(let attentionWeights):
-                guard let sparseAttention else {
+                guard let sparseAttentions else {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "sparse weights loaded into a non-sparse block")
                 }
-                let stage = try sparseAttention.stage(
+                let stage = try sparseAttentions[sequence].stage(
                     input: input, position: position, topK: 2048,
                     weights: attentionWeights,
                     allVisible: position + 1 <= 2048)
@@ -386,9 +418,11 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "batch8 single prefix requires all-visible context")
                 }
-                let partial = try sparseAttention.finalizeAllVisible(stage: stage)
-                local = try sparseAttention.applyLocalOutputProjection(
-                    attended: partial.attended, weights: attentionWeights)
+                let partial = try sparseAttentions[sequence]
+                    .finalizeAllVisible(stage: stage)
+                local = try sparseAttentions[sequence]
+                    .applyLocalOutputProjection(
+                        attended: partial.attended, weights: attentionWeights)
             }
             return try collectives.allReduce(
                 local, layer: block.block, phase: .attention)
