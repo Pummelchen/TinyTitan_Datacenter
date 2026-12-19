@@ -45,13 +45,13 @@ final class Mistral5NanoBatch2BlockTests: XCTestCase {
         let loader = Mistral5NanoBlockLoader(reader: reader)
         let selected = geometry.blocks.filter { block in
             switch (block.mixer, block.ffn) {
-            case (.gdp, .dense?), (.sparseMQA, .moe?): return true
+            case (.gdp, .dense), (.sparseMQA, .moe): return true
             default: return false
             }
         }
         let collectives = Batch2BlockStubCollectives(rank: rank, worldSize: 4)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        func embedding(_ seed: Int) -> Data {
+        func embedding(_ seed: Int) throws -> Data {
             let values = (0..<hidden).map {
                 Float(($0 % 97 + seed) - 48) * 0.001
             }
@@ -59,8 +59,8 @@ final class Mistral5NanoBatch2BlockTests: XCTestCase {
                 embeddingBF16: values.map { BF16.fromFloat($0) }
                     .withUnsafeBytes { Data($0) })
         }
-        let streamsA = embedding(3)
-        let streamsB = embedding(7)
+        let streamsA = try embedding(3)
+        let streamsB = try embedding(7)
         let streamsAB = streamsA + streamsB
         for block in selected {
             let weights = try loader.load(block: block)
