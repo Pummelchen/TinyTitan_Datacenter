@@ -57,3 +57,15 @@ stream still requires either batched model kernels for a shared-sequence
 batch-2/speculative path or a draft/verification scheme. The prototype proves
 the paired protocol can be integrated and gives a measured batch-2 throughput
 baseline.
+
+## Worker P-core pinning A/B
+
+The two batch-2 request workers were optionally pinned to P-cores via
+`MISTRAL5NANO_PAIRED_PIN_WORKERS=1` (affinity tags 2 and 3).
+
+| Pin | Decode each | Aggregate |
+|---|---:|---:|
+| off | 6.729 / 6.766 | 13.458 / 13.533 |
+| on | 6.765 / 6.672 | 13.530 / 13.343 |
+
+Pinning is neutral; it remains opt-in and default-off.
