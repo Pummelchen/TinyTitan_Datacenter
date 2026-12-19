@@ -105,12 +105,15 @@ public final class Mistral5NanoBatch8BlockExecutor {
         let resolved = try context ?? MetalContext()
         self.decoder = try Mistral5NanoDecoderBlock(context: resolved)
         if case .gdp = block.mixer {
+            let weightCache = Mistral5NanoGDPWeightCache()
             self.gdpAttentions = try (0..<sequenceCount).map { _ in
-                try Mistral5NanoGDPAttention(context: resolved)
+                try Mistral5NanoGDPAttention(
+                    context: resolved, weightCache: weightCache)
             }
             self.sparseAttentions = nil
         } else {
             self.gdpAttentions = nil
+            let weightCache = Mistral5NanoSparseWeightCache()
             self.sparseAttentions = try (0..<sequenceCount).map { sequence in
                 var storage: (any Mistral5NanoKVCacheStorage)?
                 if let kvCacheDirectory {
@@ -124,7 +127,7 @@ public final class Mistral5NanoBatch8BlockExecutor {
                 }
                 return try Mistral5NanoSparseMQADCP(
                     rank: rank, worldSize: worldSize, context: resolved,
-                    kvStorage: storage)
+                    kvStorage: storage, weightCache: weightCache)
             }
         }
         switch block.ffn {

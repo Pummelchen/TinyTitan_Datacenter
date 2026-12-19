@@ -66,23 +66,31 @@ public struct Mistral5NanoGDPStateSnapshot: Sendable {
 
 /// One-rank GDP attention decode. The returned hidden vector is the local
 /// `o_proj` partial and must be summed across the four ranks.
+public final class Mistral5NanoGDPWeightCache {
+    fileprivate var batch2Weights: [String: MTLBuffer] = [:]
+    fileprivate var batch4Weights: [String: MTLBuffer] = [:]
+    fileprivate var batch8Weights: [String: MTLBuffer] = [:]
+    public init() {}
+}
+
 public final class Mistral5NanoGDPAttention {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let gdp: Mistral5NanoGDPKernel
     private let batch2GEMV: Mistral5NanoBatch2GEMV
-    private var batch2Weights: [String: MTLBuffer] = [:]
     private let batch4GEMV: Mistral5NanoBatch4GEMV
-    private var batch4Weights: [String: MTLBuffer] = [:]
     private let batch8GEMV: Mistral5NanoBatch8GEMV
-    private var batch8Weights: [String: MTLBuffer] = [:]
+    private let weightCache: Mistral5NanoGDPWeightCache
     private let qConvState: MTLBuffer
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
     private let recurrentState: MTLBuffer
     private var scratch: [String: MTLBuffer] = [:]
 
-    public init(context: MetalContext? = nil) throws {
+    public init(
+        context: MetalContext? = nil,
+        weightCache: Mistral5NanoGDPWeightCache? = nil
+    ) throws {
         let resolved: MetalContext
         if let context {
             resolved = context
@@ -95,6 +103,7 @@ public final class Mistral5NanoGDPAttention {
         self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
         self.batch4GEMV = try Mistral5NanoBatch4GEMV(context: resolved)
         self.batch8GEMV = try Mistral5NanoBatch8GEMV(context: resolved)
+        self.weightCache = weightCache ?? Mistral5NanoGDPWeightCache()
         let qChannels = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks * Mistral5NanoModelGeometry.gdpQKHeadDim
         let kChannels = Mistral5NanoModelGeometry.gdpQKHeads

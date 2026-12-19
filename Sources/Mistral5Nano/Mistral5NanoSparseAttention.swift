@@ -33,15 +33,20 @@ public struct Mistral5NanoSparsePartial: Sendable {
 /// Sparse MQA attention over selected cached rows. `appendAndAttend` appends
 /// the current BF16 K/V rows, attends the supplied selected positions, and
 /// returns the local `o_proj` hidden partial.
+public final class Mistral5NanoSparseWeightCache {
+    fileprivate var batch2WeightCache: [String: MTLBuffer] = [:]
+    fileprivate var batch4WeightCache: [String: MTLBuffer] = [:]
+    fileprivate var batch8WeightCache: [String: MTLBuffer] = [:]
+    public init() {}
+}
+
 public final class Mistral5NanoSparseAttention {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let batch2GEMV: Mistral5NanoBatch2GEMV
-    private var batch2WeightCache: [String: MTLBuffer] = [:]
     private let batch4GEMV: Mistral5NanoBatch4GEMV
-    private var batch4WeightCache: [String: MTLBuffer] = [:]
     private let batch8GEMV: Mistral5NanoBatch8GEMV
-    private var batch8WeightCache: [String: MTLBuffer] = [:]
+    private let weightCache: Mistral5NanoSparseWeightCache
     private let scorePipeline: MTLComputePipelineState
     private let allScorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
@@ -51,7 +56,8 @@ public final class Mistral5NanoSparseAttention {
 
     public init(
         context: MetalContext? = nil,
-        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil
+        kvStorage: (any Mistral5NanoKVCacheStorage)? = nil,
+        weightCache: Mistral5NanoSparseWeightCache? = nil
     ) throws {
         let resolved: MetalContext
         if let context {
@@ -71,6 +77,7 @@ public final class Mistral5NanoSparseAttention {
         self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
         self.batch4GEMV = try Mistral5NanoBatch4GEMV(context: resolved)
         self.batch8GEMV = try Mistral5NanoBatch8GEMV(context: resolved)
+        self.weightCache = weightCache ?? Mistral5NanoSparseWeightCache()
         self.scorePipeline = try Self.makePipeline(
             resolved.device, library, "sparse_scores")
         self.allScorePipeline = try Self.makePipeline(

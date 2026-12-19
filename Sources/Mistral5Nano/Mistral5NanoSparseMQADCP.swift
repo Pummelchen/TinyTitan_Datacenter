@@ -40,7 +40,8 @@ public final class Mistral5NanoSparseMQADCP {
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize,
         context: MetalContext? = nil,
         kvStorage: (any Mistral5NanoKVCacheStorage)? = nil,
-        maxIndexerRows: Int? = nil
+        maxIndexerRows: Int? = nil,
+        weightCache: Mistral5NanoSparseWeightCache? = nil
     ) throws {
         guard rank >= 0, rank < worldSize else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid DCP rank")
@@ -56,14 +57,16 @@ public final class Mistral5NanoSparseMQADCP {
         self.worldSize = worldSize
         self.indexer = try Mistral5NanoIndexer(context: resolved)
         self.attention = try Mistral5NanoSparseAttention(
-            context: resolved, kvStorage: kvStorage)
+            context: resolved, kvStorage: kvStorage,
+            weightCache: weightCache)
         self.indexerKeys = try Mistral5NanoIndexerKeyStorage(
             device: resolved.device,
             maximumRows: maxIndexerRows
                 ?? (Mistral5NanoModelGeometry.contextLength / worldSize),
             initialCapacity: 1024)
         self.replicatedAttention = try Mistral5NanoSparseAttention(
-            context: resolved, kvStorage: Mistral5NanoMemoryKVCacheStorage())
+            context: resolved, kvStorage: Mistral5NanoMemoryKVCacheStorage(),
+            weightCache: weightCache)
         self.commandQueue = resolved.commandQueue
         self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
     }
