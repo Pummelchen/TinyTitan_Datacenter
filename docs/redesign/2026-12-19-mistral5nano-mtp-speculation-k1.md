@@ -37,3 +37,31 @@ update work per step; batching two target tokens does not amortize it.
 K=1 cannot produce a single-stream gain. The next attempt must verify more than
 two target positions per step (K=2/K=3) or reduce MTP/target overhead; the batch
 kernel work is still useful but not sufficient by itself.
+
+## K=3 attempt and direct baseline
+
+The verification loop was extended to K=3 in `--mtp-speculate 3`:
+
+- Three MTP drafts are proposed; target verification uses two batch2 calls
+  (bonus+draft1, then draft2+draft3) with snapshots/rollback.
+- Canonical 16-token run, all four ranks:
+  - output exact
+    `[34, 1073, 2731, 14852, 1376, 3236, 1058, 1418, 186955, 80276, 13279, 1274, 1633, 1320, 20711, 1320]`
+  - accepted draft tokens: 12, rejected: 0
+  - **3.708 tok/s** (4.315 s)
+
+Direct baseline on the same build/prompt: ordinary single-token decode is
+**9.91 tok/s** (1.615 s for 16 tokens). K=1 was 3.703 tok/s.
+
+Why K=3 did not improve over K=1: for all-accepted steps, K=1 uses one
+two-token batch2 call per two tokens, while K=3 uses two batch2 calls per four
+tokens — the same target-pair count per token. The batch2 target is only
+~1.155× faster than two single forwards, while MTP proposal/prefix updates
+add overhead; neither K=1 nor K=3 pays for itself. A single-stream gain would
+require faster batched target work (larger than batch2 or lower per-token
+cost) or lower MTP/proposal overhead.
+
+Both authorized tracks are now implemented and measured: batch2 shared-sequence
+target, MTP head, and a token-exact verify/rollback loop. The measured
+single-stream outcome of the current implementation is negative (3.7 vs 9.9
+tok/s), not a speedup.
