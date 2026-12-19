@@ -393,3 +393,12 @@ from `ttdd-rank0.metrics.json` and renders `SERVING Mistral 5 Nano` (or
 `SERVING Qwen 3.8`) in the title plus `[served]` on the active cost row. This is
 local filesystem discovery from TTDD's own metrics, not a hardcoded model
 guess. Verified with `model: "mistral-5-nano"`.
+
+
+## Active-only monitor cost row
+
+`ttdd-monitor` v64 shows only the cost row for the active served model when the
+live metrics file reports one (for example `SERVING Mistral 5 Nano` with
+`COST MISTRAL NANO (USD)  [served]`). When the served model changes, the row is
+replaced automatically. The shared ledger still accumulates both models, and
+the monitor falls back to both rows only when no model ID is available.
