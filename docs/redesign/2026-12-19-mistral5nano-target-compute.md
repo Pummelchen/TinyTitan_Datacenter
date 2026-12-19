@@ -153,3 +153,27 @@ The target therefore cannot be fixed by cache bypass, read-ahead flags, or
 prefetch serialization. The remaining architecture lever is a larger
 cross-token target batch to increase union overlap (batch64 ~42%) or a
 different target execution model that amortizes expert reads per position.
+
+## Single-token target expert-cache/reader tests
+
+Normal 64-token single-stream decode, canonical prompt, current build:
+
+| Configuration | Tok/s | Decode | Cache hits/misses |
+|---|---:|---:|---:|
+| Default (cache 1, workers 4) | **8.994** | 7.116 s | 106 / 24,814 |
+| Sorted reads + 8 workers | 8.537 | 7.496 s | 142 / 24,778 |
+| Expert cache 4 slots | 8.065 | 7.936 s | 970 / 23,950 |
+| Expert cache 16 slots | 6.941 | 9.221 s | 9,557 / 15,363 |
+
+The 9.16 baseline remains the historical reference; the default in this session
+measured 8.994 tok/s. Deeper target expert caching increases hits but reduces
+throughput, and sorted/prefetch-worker tuning also hurts the single path. The
+target cache/reader path is not the route to reducing target cost.
+
+## Status
+
+Target-only batch8 remains the best isolated target measurement at
+~0.150 s/position; the single-token default is ~0.111 s/position in this
+session. Cache/reader tuning cannot close the gap. The remaining architecture
+lever is the larger cross-token target batch (batch64 ~42% union overlap) or a
+different target execution model that amortizes expert reads per position.
