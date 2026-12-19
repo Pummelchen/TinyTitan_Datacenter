@@ -21,6 +21,9 @@ public struct Mistral5NanoBatch64TargetBenchReport: Codable, Sendable {
     public let tokens: Int
     public let seconds: Double
     public let secondsPerPosition: Double
+    public let expertCacheHits: Int
+    public let expertCacheMisses: Int
+    public let maximumResidentBytes: UInt64?
 }
 
 public struct Mistral5NanoBatch8TargetBenchReport: Codable, Sendable {
@@ -477,8 +480,19 @@ public enum Mistral5NanoRunCommand {
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_BATCH64_CHECK"] == "1"
         {
-            let targetTokens = (0..<64).map {
+            var targetTokens = (0..<64).map {
                 promptTokens[$0 % promptTokens.count]
+            }
+            if let raw = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH64_TOKENS"]
+            {
+                let parsed = raw.split(separator: ",").compactMap { Int($0) }
+                guard parsed.count == 64 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        "MISTRAL5NANO_BATCH64_TOKENS",
+                        "expected 64 comma-separated token IDs")
+                }
+                targetTokens = parsed
             }
             var referenceLogits: [[Float]] = []
             var referenceHidden: [[Float]] = []
@@ -567,16 +581,32 @@ public enum Mistral5NanoRunCommand {
                 _ = try batchModel.forwardSingleTokenWithHidden(token: token)
             }
             cache.clear()
-            let targetTokens = (0..<64).map {
+            var targetTokens = (0..<64).map {
                 promptTokens[$0 % promptTokens.count]
+            }
+            if let raw = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH64_TOKENS"]
+            {
+                let parsed = raw.split(separator: ",").compactMap { Int($0) }
+                guard parsed.count == 64 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        "MISTRAL5NANO_BATCH64_TOKENS",
+                        "expected 64 comma-separated token IDs")
+                }
+                targetTokens = parsed
             }
             let start = Date()
             _ = try batchModel.forwardSixtyFourTokens(targetTokens)
             let seconds = Date().timeIntervalSince(start)
+            let memory = currentMemory()
+            let statistics = cache.statistics
             let report = Mistral5NanoBatch64TargetBenchReport(
                 rank: Int(rank.rawValue), promptTokens: promptTokens.count,
                 tokens: 64, seconds: seconds,
-                secondsPerPosition: seconds / 64)
+                secondsPerPosition: seconds / 64,
+                expertCacheHits: statistics.hits,
+                expertCacheMisses: statistics.misses,
+                maximumResidentBytes: memory.maximum)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
