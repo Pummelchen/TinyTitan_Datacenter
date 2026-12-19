@@ -49,6 +49,10 @@ public struct Mistral5NanoSpeculativeReport: Codable, Sendable {
     public let mtpPrefixUpdateSeconds: Double
     public let snapshotSeconds: Double
     public let rollbackReplaySeconds: Double
+    public let highConfidenceSteps: Int
+    public let lowConfidenceSteps: Int
+    public let highAcceptedDrafts: Int
+    public let highRejectedDrafts: Int
 }
 
 public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
@@ -120,6 +124,7 @@ public enum Mistral5NanoRunCommand {
         var mtpSpeculate3 = false
         var batch4Speculate = false
         var batch8Speculate = false
+        var batch8AdaptiveMargin: Float?
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -233,6 +238,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1 (batch8 K=7)")
                 }
                 batch8Speculate = true
+            case "--batch8-adaptive":
+                guard let parsed = Float(value), parsed > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected positive logit margin")
+                }
+                batch8AdaptiveMargin = parsed
             case "--mtp-speculate":
                 switch value {
                 case "1": mtpSpeculate = true
@@ -264,14 +275,16 @@ public enum Mistral5NanoRunCommand {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !batch2Check, !batch4Check, !batch8Check,
                 !batch2Bench, !mtpSpeculate, !mtpSpeculate3, !batch4Speculate,
-                !batch8Speculate
+                !batch8Speculate, batch8AdaptiveMargin == nil
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
                     "paired mode supports one greedy request only and no MTP eval")
             }
         }
-        if mtpSpeculate || mtpSpeculate3 || batch4Speculate || batch8Speculate {
+        if mtpSpeculate || mtpSpeculate3 || batch4Speculate || batch8Speculate
+            || batch8AdaptiveMargin != nil
+        {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
                 !batch4Check, !batch8Check, !batch2Bench
@@ -293,7 +306,8 @@ public enum Mistral5NanoRunCommand {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
                 mtpEvalDrafts == 0, !pairedRequests, !batch2Check,
                 !batch4Check, !batch8Check, !mtpSpeculate, !mtpSpeculate3,
-                !batch4Speculate, !batch8Speculate
+                !batch4Speculate, !batch8Speculate,
+                batch8AdaptiveMargin == nil
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--batch2-bench", "batch2 bench supports one greedy request only")
@@ -311,7 +325,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--batch8-check 1] [--mtp-speculate 1] [--batch4-speculate 1] [--batch8-speculate 1]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--batch4-check 1] [--batch8-check 1] [--mtp-speculate 1] [--batch4-speculate 1] [--batch8-speculate 1] [--batch8-adaptive margin]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -434,7 +448,7 @@ public enum Mistral5NanoRunCommand {
         let context = try MetalContext()
         var model: Mistral5NanoModel!
         if !mtpSpeculate && !mtpSpeculate3 && !batch4Speculate
-            && !batch8Speculate
+            && !batch8Speculate && batch8AdaptiveMargin == nil
         {
             model = try Mistral5NanoModel(
                 blocks: geometry.blocks,
@@ -596,7 +610,7 @@ public enum Mistral5NanoRunCommand {
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
             return
         }
-        if batch8Speculate {
+        if batch8Speculate || batch8AdaptiveMargin != nil {
             let batchModel = try Mistral5NanoBatch8Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -640,6 +654,10 @@ public enum Mistral5NanoRunCommand {
             var prefixSeconds = 0.0
             var snapshotSeconds = 0.0
             var rollbackSeconds = 0.0
+            var highSteps = 0
+            var lowSteps = 0
+            var highAccepted = 0
+            var highRejected = 0
             func draftToken(_ hidden: [Float]) throws -> Int {
                 try collectives.globalArgmax(
                     localLogits: try lmHead.localLogits(
@@ -649,25 +667,63 @@ public enum Mistral5NanoRunCommand {
             while generated.count < maxTokens {
                 let proposalStart = Date()
                 var drafts: [Int] = []
-                var mtpSnapshot: Mistral5NanoMTPBlockSnapshot?
-                var proposalHidden = lastHidden
-                for draftIndex in 0..<7 {
-                    let inputToken = draftIndex == 0 ? bonus : drafts[draftIndex - 1]
-                    let hidden = try mtpBlock.forward(
-                        embedding: try batchModel.fullEmbeddingForToken(inputToken),
-                        hidden: proposalHidden,
-                        position: position - 1 + draftIndex,
-                        weights: mtpWeights, collectives: collectives,
-                        expertRecordAt: { expert in
-                            try mtpCache.record(block: 0, expert: expert)
-                        })
-                    drafts.append(try draftToken(hidden))
-                    if draftIndex == 0 {
-                        mtpSnapshot = try mtpBlock.snapshotAllVisibleState()
+                let hidden1 = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(bonus),
+                    hidden: lastHidden, position: position - 1,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let logits1 = try lmHead.localLogits(
+                    hidden: hidden1, weights: topLevel.lmHead)
+                let draft1 = try collectives.globalArgmax(localLogits: logits1)
+                drafts.append(draft1)
+                let mtpSnapshot = try mtpBlock.snapshotAllVisibleState()
+                var useK7 = true
+                if let threshold = batch8AdaptiveMargin {
+                    let globalLogits = try collectives.allGatherLogits(logits1)
+                    var best = -Float.infinity
+                    var second = -Float.infinity
+                    for value in globalLogits {
+                        let finite = value.isNaN ? -Float.infinity : value
+                        if finite > best {
+                            second = best
+                            best = finite
+                        } else if finite > second {
+                            second = finite
+                        }
                     }
-                    proposalHidden = hidden
+                    useK7 = (best - second) >= threshold
+                }
+                if useK7 {
+                    var proposalHidden = hidden1
+                    for draftIndex in 1..<7 {
+                        let inputToken = drafts[draftIndex - 1]
+                        let hidden = try mtpBlock.forward(
+                            embedding: try batchModel.fullEmbeddingForToken(inputToken),
+                            hidden: proposalHidden,
+                            position: position - 1 + draftIndex,
+                            weights: mtpWeights, collectives: collectives,
+                            expertRecordAt: { expert in
+                                try mtpCache.record(block: 0, expert: expert)
+                            })
+                        drafts.append(try draftToken(hidden))
+                        proposalHidden = hidden
+                    }
                 }
                 proposalSeconds += Date().timeIntervalSince(proposalStart)
+                if !useK7 {
+                    lowSteps += 1
+                    let single = try batchModel.forwardSingleTokenWithHidden(
+                        token: bonus)
+                    if generated.count < maxTokens { generated.append(bonus) }
+                    lastLogits = single.logits
+                    lastHidden = single.hidden
+                    bonus = try collectives.globalArgmax(localLogits: single.logits)
+                    position += 1
+                    continue
+                }
+                highSteps += 1
                 let snapStart = Date()
                 let targetSnapshot = try batchModel.snapshotState()
                 snapshotSeconds += Date().timeIntervalSince(snapStart)
@@ -685,6 +741,8 @@ public enum Mistral5NanoRunCommand {
                 }
                 accepted += acceptedCount
                 rejected += (7 - acceptedCount)
+                highAccepted += acceptedCount
+                highRejected += (7 - acceptedCount)
                 let allTokens = [bonus] + drafts
                 for token in allTokens.prefix(acceptedCount + 1)
                     where generated.count < maxTokens
@@ -753,7 +811,10 @@ public enum Mistral5NanoRunCommand {
                 mtpProposalSeconds: proposalSeconds,
                 mtpPrefixUpdateSeconds: prefixSeconds,
                 snapshotSeconds: snapshotSeconds,
-                rollbackReplaySeconds: rollbackSeconds)
+                rollbackReplaySeconds: rollbackSeconds,
+                highConfidenceSteps: highSteps, lowConfidenceSteps: lowSteps,
+                highAcceptedDrafts: highAccepted,
+                highRejectedDrafts: highRejected)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -932,7 +993,9 @@ public enum Mistral5NanoRunCommand {
                 mtpProposalSeconds: proposalSeconds,
                 mtpPrefixUpdateSeconds: prefixSeconds,
                 snapshotSeconds: snapshotSeconds,
-                rollbackReplaySeconds: rollbackSeconds)
+                rollbackReplaySeconds: rollbackSeconds,
+                highConfidenceSteps: 0, lowConfidenceSteps: 0,
+                highAcceptedDrafts: 0, highRejectedDrafts: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -1235,7 +1298,9 @@ public enum Mistral5NanoRunCommand {
                 mtpProposalSeconds: mtpProposalSeconds,
                 mtpPrefixUpdateSeconds: mtpPrefixUpdateSeconds,
                 snapshotSeconds: snapshotSeconds,
-                rollbackReplaySeconds: rollbackReplaySeconds)
+                rollbackReplaySeconds: rollbackReplaySeconds,
+                highConfidenceSteps: 0, lowConfidenceSteps: 0,
+                highAcceptedDrafts: 0, highRejectedDrafts: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
