@@ -387,11 +387,15 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             vImageConvert_Planar16FtoPlanarF(&srcPrev2, &d2, vImage_Flags(kvImageNoFlags))
             vImageConvert_Planar16FtoPlanarF(&srcNext, &d3, vImage_Flags(kvImageNoFlags))
             let (p0, p1, p2, p3): (UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>, UnsafePointer<Float>)
+            let q0 = UnsafePointer(bAcc0)
+            let q1 = UnsafePointer(bAcc1)
+            let q2 = UnsafePointer(bAcc2)
+            let q3 = UnsafePointer(bAcc3)
             switch rank.rawValue {
-            case 0: (p0, p1, p2, p3) = (bAcc0, bAcc3, bAcc2, bAcc1)
-            case 1: (p0, p1, p2, p3) = (bAcc1, bAcc0, bAcc3, bAcc2)
-            case 2: (p0, p1, p2, p3) = (bAcc2, bAcc1, bAcc0, bAcc3)
-            default: (p0, p1, p2, p3) = (bAcc3, bAcc2, bAcc1, bAcc0)
+            case 0: (p0, p1, p2, p3) = (q0, q3, q2, q1)
+            case 1: (p0, p1, p2, p3) = (q1, q0, q3, q2)
+            case 2: (p0, p1, p2, p3) = (q2, q1, q0, q3)
+            default: (p0, p1, p2, p3) = (q3, q2, q1, q0)
             }
             var nonFinite = false
             for i in 0..<count {
