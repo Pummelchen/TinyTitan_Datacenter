@@ -280,3 +280,21 @@ throughput is below the single-stream decode rate once prefill is included;
 zero-swap is not achieved on 8 GB nodes; Mistral serving supports greedy /
 temperature / top-k / seed sampling only, no tools or media; there is no
 graceful cancel/shutdown protocol yet.
+
+## Default serving path and explicit parallel opt-in
+
+The two Mistral serving paths are now separate and labeled:
+
+- **default**: `--engine mistral` runs the previous **single-stream peak**
+  path (`sequenceCount=1`, single-token decode, one active request at a time).
+  Startup prints `single-stream peak (default; previous path)`.
+- **opt-in**: `--engine mistral --mistral-serving parallel-eight` runs the new
+  **eight-parallel sessions** scheduler. Startup prints
+  `eight-parallel sessions (new batch scheduler)`.
+
+`--mistral-serving single-stream` is the explicit default spelling. Qwen
+serving remains unchanged and does not use this switch.
+
+Physical verification: the default path served the canonical prompt
+(8 tokens, exact content, 26 prompt tokens) with the single-stream label; the
+parallel path served the same request with the eight-parallel label.
