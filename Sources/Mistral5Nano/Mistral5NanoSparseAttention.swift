@@ -37,8 +37,10 @@ public final class Mistral5NanoSparseAttention {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let scorePipeline: MTLComputePipelineState
+    private let allScorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
     private let outputPipeline: MTLComputePipelineState
+    private let allOutputPipeline: MTLComputePipelineState
     private let storage: any Mistral5NanoKVCacheStorage
 
     public init(
@@ -62,10 +64,14 @@ public final class Mistral5NanoSparseAttention {
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
         self.scorePipeline = try Self.makePipeline(
             resolved.device, library, "sparse_scores")
+        self.allScorePipeline = try Self.makePipeline(
+            resolved.device, library, "sparse_scores_all")
         self.softmaxPipeline = try Self.makePipeline(
             resolved.device, library, "sparse_softmax")
         self.outputPipeline = try Self.makePipeline(
             resolved.device, library, "sparse_output")
+        self.allOutputPipeline = try Self.makePipeline(
+            resolved.device, library, "sparse_output_all")
         self.storage = kvStorage ?? Mistral5NanoMemoryKVCacheStorage()
     }
 
@@ -262,6 +268,88 @@ public final class Mistral5NanoSparseAttention {
             lse: Array(UnsafeBufferPointer(start: lsePointer, count: headCount)))
     }
 
+    public func partialAttentionAll(
+        query: [Float], headCount: Int
+    ) throws -> Mistral5NanoSparsePartial {
+        guard headCount > 0, query.count == headCount * 256 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "all-visible sparse query must have headCount * 256 values")
+        }
+        let count = storage.count
+        guard count > 0, count <= 2048 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "all-visible sparse attention row count is invalid")
+        }
+        let rows = try storage.snapshotAllRows()
+        guard rows.keys.count == count * 256 * 2,
+            rows.values.count == count * 256 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "all-visible sparse KV snapshot size mismatch")
+        }
+        let qBuffer = makeBuffer(query)
+        let keyBuffer = makeBuffer(rows.keys)
+        let valueBuffer = makeBuffer(rows.values)
+        guard let scoresBuffer = context.device.makeBuffer(
+                length: headCount * count * 4, options: .storageModeShared),
+            let lseBuffer = context.device.makeBuffer(
+                length: headCount * 4, options: .storageModeShared),
+            let outputBuffer = context.device.makeBuffer(
+                length: headCount * 256 * 4, options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate all-visible sparse attention buffers")
+        }
+        var countValue = UInt32(count)
+        var headCountValue = UInt32(headCount)
+        var scale = Float(1.0 / 256.0).squareRoot()
+        encoder.setComputePipelineState(allScorePipeline)
+        encoder.setBuffer(qBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keyBuffer, offset: 0, index: 1)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 2)
+        encoder.setBytes(&countValue, length: 4, index: 3)
+        encoder.setBytes(&scale, length: 4, index: 4)
+        encoder.setBytes(&headCountValue, length: 4, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: headCount * count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.setComputePipelineState(softmaxPipeline)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBytes(&countValue, length: 4, index: 1)
+        encoder.setBuffer(lseBuffer, offset: 0, index: 2)
+        encoder.setBytes(&headCountValue, length: 4, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: headCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: headCount, height: 1, depth: 1))
+        encoder.setComputePipelineState(allOutputPipeline)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBuffer(valueBuffer, offset: 0, index: 1)
+        encoder.setBuffer(outputBuffer, offset: 0, index: 2)
+        encoder.setBytes(&countValue, length: 4, index: 3)
+        encoder.setBytes(&headCountValue, length: 4, index: 4)
+        encoder.dispatchThreads(
+            MTLSize(width: 256, height: headCount, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription
+                    ?? "all-visible sparse attention command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: headCount * 256)
+        let lsePointer = lseBuffer.contents().bindMemory(
+            to: Float.self, capacity: headCount)
+        return Mistral5NanoSparsePartial(
+            attended: Array(UnsafeBufferPointer(
+                start: pointer, count: headCount * 256)),
+            lse: Array(UnsafeBufferPointer(start: lsePointer, count: headCount)))
+    }
+
     public func applyOutputProjection(
         attended: [Float], weights: Mistral5NanoSparseAttentionWeights
     ) throws -> [Float] {
@@ -353,6 +441,47 @@ public final class Mistral5NanoSparseAttention {
                 dot = fma(q[qBase + d], bf16_value(keys[kBase + d]), dot);
             }
             scores[gid] = dot * scale;
+        }
+
+        kernel void sparse_scores_all(
+            device const float* q [[buffer(0)]],
+            device const ushort* keys [[buffer(1)]],
+            device float* scores [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            constant float& scale [[buffer(4)]],
+            constant uint& heads [[buffer(5)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid >= heads * count) return;
+            const uint head = gid / count;
+            const uint pos = gid % count;
+            const uint qBase = head * 256u;
+            const uint kBase = pos * 256u;
+            float dot = 0.0f;
+            for (uint d = 0u; d < 256u; ++d) {
+                dot = fma(q[qBase + d], bf16_value(keys[kBase + d]), dot);
+            }
+            scores[gid] = dot * scale;
+        }
+
+        kernel void sparse_output_all(
+            device const float* weights [[buffer(0)]],
+            device const ushort* values [[buffer(1)]],
+            device float* output [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            constant uint& heads [[buffer(4)]],
+            uint2 gid [[thread_position_in_grid]])
+        {
+            const uint head = gid.y;
+            const uint d = gid.x;
+            if (head >= heads || d >= 256u) return;
+            float acc = 0.0f;
+            for (uint pos = 0u; pos < count; ++pos) {
+                acc = fma(
+                    weights[head * count + pos],
+                    bf16_value(values[pos * 256u + d]), acc);
+            }
+            output[head * 256u + d] = acc;
         }
 
         kernel void sparse_softmax(

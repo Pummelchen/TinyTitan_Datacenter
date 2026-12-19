@@ -200,6 +200,12 @@ public final class Mistral5NanoSparseMQADCP {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "replicated sparse KV is not ready for all-visible attention")
         }
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_ALLVISIBLE_FAST"] != "0"
+        {
+            return try replicatedAttention.partialAttentionAll(
+                query: stage.attentionQuery, headCount: 4)
+        }
         return try replicatedAttention.partialAttention(
             query: stage.attentionQuery,
             localIndices: Array(0..<rows), headCount: 4)

@@ -5,6 +5,13 @@ public protocol Mistral5NanoKVCacheStorage: AnyObject {
     func append(keyBF16: Data, valueBF16: Data) throws
     func readRows(_ indices: [Int]) throws -> (keys: Data, values: Data)
     func reset()
+    func snapshotAllRows() throws -> (keys: Data, values: Data)
+}
+
+public extension Mistral5NanoKVCacheStorage {
+    func snapshotAllRows() throws -> (keys: Data, values: Data) {
+        try readRows(Array(0..<count))
+    }
 }
 
 /// In-memory sparse KV rows. Rows are 256 BF16 key values then 256 BF16 value
@@ -45,6 +52,10 @@ public final class Mistral5NanoMemoryKVCacheStorage: Mistral5NanoKVCacheStorage 
             outValues.append(values.subdata(in: offset..<(offset + 256 * 2)))
         }
         return (outKeys, outValues)
+    }
+
+    public func snapshotAllRows() throws -> (keys: Data, values: Data) {
+        (keys, values)
     }
 
     public func reset() {
