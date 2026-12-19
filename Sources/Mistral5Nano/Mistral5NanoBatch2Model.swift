@@ -91,6 +91,12 @@ public final class Mistral5NanoBatch2Model {
     /// local LM-head logits. It lets the model build the prefix before pair
     /// verification.
     public func forwardSingleToken(token: Int) throws -> [Float] {
+        try forwardSingleTokenWithHidden(token: token).logits
+    }
+
+    public func forwardSingleTokenWithHidden(
+        token: Int
+    ) throws -> (logits: [Float], hidden: [Float]) {
         guard processedTokens + 1 <= Mistral5NanoModelGeometry.contextLength else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "batch-2 model context length exceeded")
@@ -117,8 +123,16 @@ public final class Mistral5NanoBatch2Model {
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
-        return try lmHead.localLogits(
+        let logits = try lmHead.localLogits(
             hidden: hidden, weights: topLevel.lmHead)
+        return (logits, hidden)
+    }
+
+    public func fullEmbeddingForToken(_ token: Int) throws -> [Float] {
+        let local = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        return try collectives.allReduce(
+            local, layer: 252, phase: .attention)
     }
 
     /// Two-token forward starting at `processedTokens`; returns local LM-head
@@ -126,6 +140,14 @@ public final class Mistral5NanoBatch2Model {
     public func forwardTwoTokens(
         tokenA: Int, tokenB: Int
     ) throws -> (a: [Float], b: [Float]) {
+        let result = try forwardTwoTokensWithHidden(
+            tokenA: tokenA, tokenB: tokenB)
+        return (result.a, result.b)
+    }
+
+    public func forwardTwoTokensWithHidden(
+        tokenA: Int, tokenB: Int
+    ) throws -> (a: [Float], b: [Float], hiddenA: [Float], hiddenB: [Float]) {
         guard processedTokens + 2 <= Mistral5NanoModelGeometry.contextLength else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "batch-2 model context length exceeded")
@@ -168,6 +190,6 @@ public final class Mistral5NanoBatch2Model {
             hidden: hiddenA, weights: topLevel.lmHead)
         let logitsB = try lmHead.localLogits(
             hidden: hiddenB, weights: topLevel.lmHead)
-        return (logitsA, logitsB)
+        return (logitsA, logitsB, hiddenA, hiddenB)
     }
 }
