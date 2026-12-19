@@ -85,3 +85,21 @@ Real sparse block 3, four positions from position 0:
 With the batch4 sparse stage, all individual batch4 primitives are present:
 GEMV, dense FFN, MoE local, GDP, and sparse MQA. The batch4 block executor and
 model forward are next.
+
+## Batch-4 block executor and all-block validation
+
+`Mistral5NanoBatch4BlockExecutor` composes the batch4 GDP/sparse-MQA,
+dense-FFN, and MoE stages. Each reduction uses two exact paired allreduces,
+then the four outputs are packed back into wide-residual streams.
+
+Validation used real weights for **all 40 blocks**, four sequential
+single-token `Mistral5NanoBlockExecutor` forwards versus one four-token
+`Mistral5NanoBatch4BlockExecutor` forward with identical initial wide-residual
+streams and stub collectives:
+
+- **All 40 blocks: exact equality**
+- Covered GDP+densely-FFN, GDP+MoE, GDP+no-FFN, and sparse-MQA+MoE blocks
+
+The stub collectives mean this validates block arithmetic and kernel
+composition, not the physical pair allreduce path. The batch4 model forward,
+target state/rollback, and physical K=3 verification remain.
