@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano K=1 MTP speculative loop (2026-12-19)](2026-12-19-mistral5nano-mtp-speculation-k1.md)** — complete token-exact verify/rollback loop, 8/8 drafts accepted, but only 3.70 tok/s vs ~9.5 single; K=1 does not amortize MTP overhead.
 - **[Mistral 5 Nano model-level batch-2 forward (2026-12-19)](2026-12-19-mistral5nano-batch2-model.md)** — all 40 blocks and 65,536 logits per position match two sequential single-token forwards exactly; pair allreduce wrapper tested over in-process ring; physical model run/MTP verification remain.
 - **[Mistral 5 Nano integrated batch-2 block executor (2026-12-19)](2026-12-19-mistral5nano-batch2-block-integration.md)** — all 40 blocks match two sequential single-token forwards exactly across GDP/sparse-MQA/dense/MoE/no-FFN; pair-allreduce protocol added; model-level batch forward and physical pair test remain.
 - **[Mistral 5 Nano shared-sequence batch-2 sparse MQA (2026-12-19)](2026-12-19-mistral5nano-batch2-sparse.md)** — q/k/v projections batched across two positions, KV appended causally; bit-exact, 1.13× faster (0.943 vs 1.062 ms); remaining forward/verification integration.
