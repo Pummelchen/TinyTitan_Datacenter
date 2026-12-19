@@ -259,6 +259,13 @@ public enum Mistral5NanoServeCommand {
             parallelScheduler.start()
             scheduler = parallelScheduler
         }
+        let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
+            !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
+        }
         let router = OpenAIClusterRouter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
@@ -391,6 +398,7 @@ public enum Mistral5NanoServeCommand {
                     completionTokens: output.tokens.count,
                     finishReason: output.stopped ? .stop : .length)
             })
+        router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
         router.serializeGeneration = servingPath != .parallelEight
         router.countPromptTokens = { prompt in
             (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
