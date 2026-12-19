@@ -135,3 +135,22 @@ ring and paired allreduces. Tokens
 
 This is a cold-run comparison. Batch8 target correctness and ring transport are
 validated; steady-state/batch8 verification and MTP acceptance remain.
+
+## Batch8 K=7 verification
+
+Added `--batch8-speculate 1`: one batch8 target call verifies bonus + seven
+MTP drafts, with accepted-prefix replay rollback.
+
+64-token clean result on all four ranks, token-exact:
+
+- accepted drafts: **41**; rejected: **127**
+- target forward: **30.94 s**
+- rollback replay: **26.10 s**
+- MTP proposal: **2.31 s**
+- MTP prefix: **0.75 s**
+- throughput: **1.076 tok/s**
+
+K=7 acceptance is far too low (24% of drafts) and the rejected-draft waste
+dominates. Batch8 target timing alone is not enough; larger K with this MTP
+head is worse than K=3. Adaptive/tree verification must reduce wasted target
+positions without lowering acceptance.
