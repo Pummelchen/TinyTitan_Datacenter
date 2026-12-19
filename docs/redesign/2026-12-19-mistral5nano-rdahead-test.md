@@ -19,3 +19,17 @@ left env-gated and default-off.
 
 Conclusion: the expert reader's existing pread/page-cache path is better than
 F_RDAHEAD; no I/O gain here.
+
+## Prefetch worker sweep (1/2/4)
+
+Physical 64-token runs with all TTDD ranks verified zero:
+
+| Workers | Decode |
+|---:|---:|
+| 1 | 8.2733 tok/s |
+| 2 | 9.5785 tok/s |
+| 4 (default) | **9.8317 tok/s** |
+| 2 | 9.1454 tok/s |
+
+Four workers remain the best setting; one worker is much slower and two is
+below the default. No change.
