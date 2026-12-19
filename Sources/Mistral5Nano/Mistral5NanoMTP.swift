@@ -181,6 +181,17 @@ public final class Mistral5NanoMTPBlock {
         nextPosition += 1
         let x = try projection.project(
             embedding: embedding, hidden: hidden, weights: weights)
+        let routedInput = try norm.norm(
+            input: x, weightBF16: weights.shortcutMoEPreNorm, eps: eps)
+        let down = try moeFFN.startDown(
+            weights: weights.moe, shortcut: routedInput)
+        let routing = try moeFFN.routing(
+            weights: weights.moe, shortcut: routedInput)
+        let prefetch = Mistral5NanoExpertPrefetch()
+        prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
+        let experts = moeFFN.startRoutedExperts(
+            weights: weights.moe, routing: routing,
+            records: { try prefetch.wait() }, down: down)
         let normedAttention = try norm.norm(
             input: x, weightBF16: weights.attentionNorm, eps: eps)
         let stage = try sparseAttention.stage(
@@ -220,11 +231,9 @@ public final class Mistral5NanoMTPBlock {
         let residualPost = zip(x, attentionOut).map { $0 + $1 }
         let normedFFN = try norm.norm(
             input: residualPost, weightBF16: weights.ffnNorm, eps: eps)
-        let routedInput = try norm.norm(
-            input: x, weightBF16: weights.shortcutMoEPreNorm, eps: eps)
         let moeOut = try moeFFN.forwardCombined(
             ffnInput: normedFFN, shortcut: routedInput,
-            weights: weights.moe, recordAt: expertRecordAt,
+            weights: weights.moe, routing: routing, experts: experts,
             allReduce: {
                 try collectives.allReduce($0, layer: 253, phase: .ffn)
             })
