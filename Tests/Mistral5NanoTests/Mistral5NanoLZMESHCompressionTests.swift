@@ -135,7 +135,7 @@ final class Mistral5NanoLZMESHCompressionTests: XCTestCase {
                         let src = source.bindMemory(to: UInt8.self)
                         let dst = raw.bindMemory(to: UInt8.self)
                         for i in 0..<planeSize {
-                            dst?[i] = src?[i * 17 + plane] ?? 0
+                            dst[i] = src[i * 17 + plane]
                         }
                     }
                 }
@@ -162,7 +162,7 @@ final class Mistral5NanoLZMESHCompressionTests: XCTestCase {
                 reconstructed.withUnsafeMutableBytes { raw in
                     let dst = raw.bindMemory(to: UInt8.self)
                     for i in 0..<data.count {
-                        dst?[i * 17 + plane] = decoded[i]
+                        dst[i * 17 + plane] = decoded[i]
                     }
                 }
             }
