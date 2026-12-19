@@ -493,8 +493,19 @@ public enum Mistral5NanoRunCommand {
             || ProcessInfo.processInfo.environment[
                 "MISTRAL5NANO_BATCH_SERVING_BENCH"] == "1"
         {
-            let servingTokens = (0..<64).map {
+            var servingTokens = (0..<64).map {
                 promptTokens[$0 % promptTokens.count]
+            }
+            if let raw = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH64_TOKENS"]
+            {
+                let parsed = raw.split(separator: ",").compactMap { Int($0) }
+                guard parsed.count == 64 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        "MISTRAL5NANO_BATCH64_TOKENS",
+                        "expected 64 comma-separated token IDs")
+                }
+                servingTokens = parsed
             }
             let sequences = (0..<8).map { index in
                 Array(servingTokens[(index * 8)..<(index * 8 + 8)])
