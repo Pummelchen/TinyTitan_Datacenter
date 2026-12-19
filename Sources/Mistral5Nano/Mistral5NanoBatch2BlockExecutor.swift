@@ -107,8 +107,7 @@ public final class Mistral5NanoBatch2BlockExecutor {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let blockStart = Date()
         let trace = Mistral5NanoDecodeTrace.shared
-        let prefetchA = Mistral5NanoExpertPrefetch()
-        let prefetchB = Mistral5NanoExpertPrefetch()
+        let prefetchUnion = Mistral5NanoExpertPrefetch()
         var preparedMoE: Mistral5NanoBatch2MoEPrepared?
         var pendingMoE: Mistral5NanoBatch2PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
@@ -130,17 +129,33 @@ public final class Mistral5NanoBatch2BlockExecutor {
                 let prepared = try moeFFNBatch.prepare(
                     weights: moeWeights, shortcutA: shortcutA,
                     shortcutB: shortcutB)
-                prefetchA.start(
-                    ids: prepared.routingA.expertIDs,
-                    recordAt: recordAtA)
-                prefetchB.start(
-                    ids: prepared.routingB.expertIDs,
-                    recordAt: recordAtB)
+                let idsA = prepared.routingA.expertIDs
+                let idsB = prepared.routingB.expertIDs
+                let unionIds = Array(Set(idsA + idsB))
+                prefetchUnion.start(ids: unionIds, recordAt: recordAtA)
                 preparedMoE = prepared
+                let unionWait: () throws -> [Data] = { [prefetchUnion] in
+                    try prefetchUnion.wait()
+                }
+                func records(for ids: [Int]) throws -> [Data] {
+                    let records = try unionWait()
+                    var map = [Int: Data]()
+                    map.reserveCapacity(unionIds.count)
+                    for (id, record) in zip(unionIds, records) {
+                        map[id] = record
+                    }
+                    return try ids.map { id in
+                        guard let record = map[id] else {
+                            throw Mistral5NanoMetalError.invalidBuffer(
+                                "union expert prefetch omitted expert \(id)")
+                        }
+                        return record
+                    }
+                }
                 pendingMoE = moeFFNBatch.startRoutedExperts(
                     prepared: prepared,
-                    recordsA: { [prefetchA] in try prefetchA.wait() },
-                    recordsB: { [prefetchB] in try prefetchB.wait() })
+                    recordsA: { try records(for: idsA) },
+                    recordsB: { try records(for: idsB) })
                 trace.record("batch2.moe_prepare", position: position, since: prepareStart)
             }
             let mixerStart = Date()
