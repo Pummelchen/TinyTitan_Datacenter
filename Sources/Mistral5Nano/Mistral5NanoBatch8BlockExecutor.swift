@@ -414,7 +414,7 @@ public final class Mistral5NanoBatch8BlockExecutor {
         var preparedMoE: Mistral5NanoBatch8MoEPrepared?
         var pendingMoE: Mistral5NanoBatch8PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
-            [self] input, _ in
+            [self] input, shortcut in
             guard input.count == 8 * hidden else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "batch8 independent attention input must contain eight tokens")
@@ -474,6 +474,8 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     }
                 }
                 pendingMoE = moeFFNBatch.startRoutedExperts(
+                    prepared: prepared, records: recordClosures)
+            }
             var outputs: [[Float]] = []
             outputs.reserveCapacity(8)
             for token in 0..<8 {
