@@ -69,3 +69,26 @@ broadcast two prompts `[[34,1073,2731],[14852,1376]]` with maxTokens 16,
 temperature 0, seed 42, EOS 2. All four ranks received identical prompts and
 parameters. This verifies the request broadcast/prompt-chunk path; the HTTP
 server loop and worker generate loop are still not wired.
+
+## Initial Mistral HTTP server (single request)
+
+Added `ttdd serve --engine mistral`:
+
+- Rank 0 hosts the OpenAI HTTP server and Mistral tokenizer.
+- Ranks 1-3 wait on `Mistral5NanoServeControl` and run the same generation.
+- Chat formatter carries messages through a private wire string into
+  `Mistral5NanoTokenizer.encodeChat`; raw completions use tokenizer.encode.
+- One active request at a time; batching/concurrency is not implemented yet.
+
+Real physical request:
+`POST /v1/chat/completions`, model `mistral-5-nano`, canonical prompt,
+`max_tokens: 8`, `temperature: 0` returned:
+
+- `prompt_tokens: 26`
+- `completion_tokens: 8`
+- finish_reason: `length`
+- response content starts `I need respond to user: "`
+
+The historical single-stream reference starts the same text. Server-vs-single
+token-exact comparison, streaming checks, concurrent requests, batched prefill
+through the batch64 target, and memory/swap qualification are still pending.
