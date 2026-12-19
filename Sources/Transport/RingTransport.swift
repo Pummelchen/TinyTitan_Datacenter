@@ -28,6 +28,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let sockPrev: any FrameChannel
     private let closed = Mutex(false)
 
+    private let phaseTimingEnabled =
+        ProcessInfo.processInfo.environment["TTDD_RING_PHASE_TIMING"] == "1"
+    private var phaseSamples: [String: [UInt64]] = [:]
     private let qSendNext: DispatchQueue
     private let qSendPrev: DispatchQueue
     private let qRecvNext: DispatchQueue
@@ -786,11 +789,13 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             sockNext.supportsNonBlockingInlineSend,
             sockPrev.supportsNonBlockingInlineSend
         {
+            let inlineStart = DispatchTime.now().uptimeNanoseconds
             if prof {
                 cp.record(op: .ringSendInit, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
             }
             try sockNext.sendFrame(header: hdr1, payload: local)
             try sockPrev.sendFrame(header: hdr1, payload: local)
+            let afterFirstSends = DispatchTime.now().uptimeNanoseconds
             if prof {
                 cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.start | causalPhaseFlags, layer: layer, auxID: seq32)
             }
@@ -804,6 +809,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bPrev,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
+            let afterRecvPrevHop0 = DispatchTime.now().uptimeNanoseconds
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
                 cp.record(
@@ -813,6 +819,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             }
             // Pipeline Hop 1 TX immediately once `bPrev` arrives (before waiting on `sockNext` Hop 0 RX)!
             try sockNext.sendFrame(header: hdr2, payload: bPrev)
+            let afterRelaySend = DispatchTime.now().uptimeNanoseconds
             _ = try sockNext.recvFrame(
                 expectedType: messageType,
                 expectedSequenceID: seq1,
@@ -823,6 +830,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bNext,
                 expectedSenderRank: (self.rank.rawValue + 1) & 3
             )
+            let afterRecvNextHop0 = DispatchTime.now().uptimeNanoseconds
             if prof {
                 cp.record(op: .ringHop1RecvNext, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
             }
@@ -836,6 +844,20 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 payloadBuffer: bOpp,
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
+            let afterRecvPrevHop1 = DispatchTime.now().uptimeNanoseconds
+            if phaseTimingEnabled {
+                let phases: [(String, UInt64)] = [
+                    ("send_initial", afterFirstSends - inlineStart),
+                    ("recv_prev_hop0", afterRecvPrevHop0 - afterFirstSends),
+                    ("relay_send", afterRelaySend - afterRecvPrevHop0),
+                    ("recv_next_hop0", afterRecvNextHop0 - afterRelaySend),
+                    ("recv_prev_hop1", afterRecvPrevHop1 - afterRecvNextHop0),
+                    ("total", afterRecvPrevHop1 - inlineStart),
+                ]
+                for (name, value) in phases {
+                    phaseSamples[name, default: []].append(value)
+                }
+            }
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
                 cp.record(
