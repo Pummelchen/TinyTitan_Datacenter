@@ -7,6 +7,19 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoMTPEvalReport: Codable, Sendable {
+    public struct Evaluation: Codable, Sendable {
+        public let position: Int
+        public let target: [Int]
+        public let drafts: [Int]
+        public let matches: [Bool]
+    }
+    public let rank: Int
+    public let promptTokens: Int
+    public let generatedTokenIDs: [Int]
+    public let evaluations: [Evaluation]
+}
+
 public struct Mistral5NanoRunReport: Codable, Sendable {
     public let rank: Int
     public let promptTokens: Int
@@ -42,6 +55,7 @@ public enum Mistral5NanoRunCommand {
         var auditSeedPosition: Int?
         var requestCount = 1
         var pairedRequests = false
+        var mtpEvalDrafts = 0
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -113,6 +127,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 2")
                 }
                 pairedRequests = true
+            case "--mtp-eval":
+                guard let parsed = Int(value), parsed > 0, parsed <= 3 else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1..3 draft tokens")
+                }
+                mtpEvalDrafts = parsed
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -133,10 +153,19 @@ public enum Mistral5NanoRunCommand {
             index += 2
         }
         if pairedRequests {
-            guard temperature == 0, auditSeedPosition == nil, requestCount == 1 else {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
+                mtpEvalDrafts == 0
+            else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
-                    "paired mode supports one greedy request only")
+                    "paired mode supports one greedy request only and no MTP eval")
+            }
+        }
+        if mtpEvalDrafts > 0 {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mtp-eval",
+                    "MTP evaluation supports one greedy request only")
             }
         }
         guard let rawRank = rankValue, let rank = Rank(rawValue: rawRank),
@@ -144,7 +173,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -279,6 +308,89 @@ public enum Mistral5NanoRunCommand {
                 try expertCache.record(block: block, expert: expert)
             })
 
+        if mtpEvalDrafts > 0 {
+            let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
+                _, expert in
+                try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
+            }
+            let targetPrefill = try model.prefillWithHiddens(tokens: promptTokens)
+            var targetHiddens = targetPrefill.hiddens
+            var generated = [targetPrefill.token]
+            for index in 0..<maxTokens {
+                guard index < generated.count else { break }
+                let token = generated[index]
+                if token == tokenizer.eosID || index + 1 == maxTokens { break }
+                let next = try model.forwardGreedyWithHidden(token: token)
+                generated.append(next.token)
+                targetHiddens.append(next.hidden)
+            }
+            let allTokens = promptTokens + generated
+            let promptCount = promptTokens.count
+            let positions: [Int] = {
+                var result: [Int] = []
+                for offset in [0, 8, 16] {
+                    let j = offset
+                    guard j + mtpEvalDrafts < generated.count else { continue }
+                    result.append(promptCount - 1 + j)
+                }
+                return result
+            }()
+            var evaluations: [Mistral5NanoMTPEvalReport.Evaluation] = []
+            for position in positions {
+                let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
+                for q in 0..<position {
+                    let embedding = try model.fullEmbeddingForToken(allTokens[q + 1])
+                    _ = try mtpBlock.forward(
+                        embedding: embedding, hidden: targetHiddens[q],
+                        position: q, weights: mtpWeights, collectives: collectives,
+                        expertRecordAt: { expert in
+                            try mtpCache.record(block: 0, expert: expert)
+                        })
+                }
+                var draftTokens: [Int] = []
+                var mtpHidden = try mtpBlock.forward(
+                    embedding: try model.fullEmbeddingForToken(
+                        allTokens[position + 1]),
+                    hidden: targetHiddens[position], position: position,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                for draftIndex in 0..<mtpEvalDrafts {
+                    let localLogits = try Mistral5NanoLMHead(
+                        context: context).localLogits(
+                            hidden: mtpHidden, weights: topLevel.lmHead)
+                    let draft = try collectives.globalArgmax(
+                        localLogits: localLogits)
+                    draftTokens.append(draft)
+                    if draftIndex + 1 < mtpEvalDrafts {
+                        mtpHidden = try mtpBlock.forward(
+                            embedding: try model.fullEmbeddingForToken(draft),
+                            hidden: mtpHidden, position: position + draftIndex + 1,
+                            weights: mtpWeights, collectives: collectives,
+                            expertRecordAt: { expert in
+                                try mtpCache.record(block: 0, expert: expert)
+                            })
+                    }
+                }
+                let target = (0..<mtpEvalDrafts).map {
+                    allTokens[position + 2 + $0]
+                }
+                evaluations.append(Mistral5NanoMTPEvalReport.Evaluation(
+                    position: position, target: target, drafts: draftTokens,
+                    matches: zip(target, draftTokens).map { $0 == $1 }))
+            }
+            let report = Mistral5NanoMTPEvalReport(
+                rank: Int(rank.rawValue), promptTokens: promptCount,
+                generatedTokenIDs: generated, evaluations: evaluations)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
+        var reports: [Mistral5NanoRunReport] = []
+        reports.reserveCapacity(requestCount)
         var reports: [Mistral5NanoRunReport] = []
         reports.reserveCapacity(requestCount)
         for requestIndex in 0..<requestCount {
