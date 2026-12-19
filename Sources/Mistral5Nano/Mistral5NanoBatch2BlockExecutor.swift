@@ -82,6 +82,7 @@ public final class Mistral5NanoBatch2BlockExecutor {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "batch2 block weights or collectives do not match")
         }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
             guard input.count == 2 * hidden else {
@@ -191,7 +192,6 @@ public final class Mistral5NanoBatch2BlockExecutor {
         collectives: Mistral5NanoCollectives,
         recordAt: @escaping Mistral5NanoExpertRecordProvider
     ) throws -> Data {
-        let hidden = Mistral5NanoModelGeometry.hiddenSize
         guard weights.block == block.block,
             collectives.rank == rank, collectives.worldSize == worldSize
         else {
