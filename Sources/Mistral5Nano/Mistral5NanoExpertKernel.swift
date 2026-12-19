@@ -767,9 +767,9 @@ public final class Mistral5NanoExpertKernel {
                 for (uint i = 0u; i < 32u; ++i) vals[i] = values[rowBase + i];
                 uint n = 32u;
                 while (n > 1u) {
-                    const uint half = n / 2u;
-                    for (uint i = 0u; i < half; ++i) vals[i] = vals[i * 2u] + vals[i * 2u + 1u];
-                    n = half;
+                    const uint halfN = n / 2u;
+                    for (uint i = 0u; i < halfN; ++i) vals[i] = vals[i * 2u] + vals[i * 2u + 1u];
+                    n = halfN;
                 }
                 const float clamped = 16.0f * tanh(vals[0] * (1.0f / 16.0f));
                 const float relu = max(0.0f, clamped);
