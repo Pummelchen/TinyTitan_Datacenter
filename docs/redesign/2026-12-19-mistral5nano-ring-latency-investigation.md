@@ -183,3 +183,25 @@ it is ~14–16% slower. Both are rejected and remain env-gated experiments.
 Conclusion: the current inline two-hop path remains the fastest measured
 protocol on this ring; the fixed frame/syscall latency is not removed by these
 scheduling alternatives.
+
+## Paired batched two-payload protocol (positive transport result)
+
+A paired mode (`TTDD_RING_PAIR=1`) interleaves two independent inline
+allreduces through one two-hop round. Unlike concatenating both payloads into
+one message (which crosses the 8,832-byte inline limit and uses bulk/FEC), each
+payload remains inline; the pair shares the same send/receive round structure.
+
+| Payload per token | Single allreduce p50 | Pair for two payloads p50 | Two single calls | Per-payload pair |
+|---:|---:|---:|---:|---:|
+| 12,288 B (attention) | 123.04 µs | **200.58 µs** | 246.08 µs | 100.29 µs |
+| 15,360 B (FFN) | 130.54 µs | **204.54 µs** | 261.08 µs | 102.27 µs |
+
+Per batched pair this is **~18–22% faster** than two sequential allreduces, while
+each payload stays on the inline path. Both outputs verified bit-exact.
+
+This is a viable ring component for a **batch-2 / speculative architecture**:
+at 72 collectives/token, the pair path could reduce ordinary ring exposure from
+~9.4 ms/token to ~7.3 ms/token (before skew), with potentially larger gains
+from batched GPU kernels. It is not integrated into the single-stream model
+because the current model is token-at-a-time; a batched forward path is the
+required next architecture.
