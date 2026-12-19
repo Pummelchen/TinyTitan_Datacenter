@@ -422,6 +422,58 @@ public final class Mistral5NanoBatch8BlockExecutor {
             let inputs = (0..<8).map {
                 Array(input[($0 * hidden)..<(($0 + 1) * hidden)])
             }
+            if let shortcut,
+                case .moe(let moeWeights) = weights.ffn,
+                let moeFFNBatch, shortcut.count == 8 * hidden
+            {
+                let shortcuts = (0..<8).map {
+                    Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
+                }
+                let prepared = try moeFFNBatch.prepare(
+                    shortcuts: shortcuts, weights: moeWeights)
+                preparedMoE = prepared
+                var recordClosures: [() throws -> [Data]] = []
+                if unionExperts {
+                    var uniqueIDs = Set<Int>()
+                    for routing in prepared.routing {
+                        uniqueIDs.formUnion(routing.expertIDs)
+                    }
+                    let orderedIDs = uniqueIDs.sorted()
+                    let unionWorkerLimit = Int(
+                        ProcessInfo.processInfo.environment[
+                            "MISTRAL5NANO_UNION_WORKERS"] ?? "32") ?? 32
+                    let unionPrefetch = Mistral5NanoUnionExpertPrefetch(
+                        ids: orderedIDs, recordAt: { try records[0]($0) },
+                        workerLimit: unionWorkerLimit)
+                    for token in 0..<8 {
+                        let tokenRouting = prepared.routing[token]
+                        recordClosures.append {
+                            try unionPrefetch.records(
+                                for: tokenRouting.expertIDs)
+                        }
+                    }
+                } else if serialExpertReads {
+                    for token in 0..<8 {
+                        let prefetch = prefetches[token]
+                        let provider = records[token]
+                        let ids = prepared.routing[token].expertIDs
+                        recordClosures.append {
+                            prefetch.start(ids: ids, recordAt: provider)
+                            return try prefetch.wait()
+                        }
+                    }
+                } else {
+                    for token in 0..<8 {
+                        prefetches[token].start(
+                            ids: prepared.routing[token].expertIDs,
+                            recordAt: records[token])
+                    }
+                    for token in 0..<8 {
+                        let prefetch = prefetches[token]
+                        recordClosures.append { try prefetch.wait() }
+                    }
+                }
+                pendingMoE = moeFFNBatch.startRoutedExperts(
             var outputs: [[Float]] = []
             outputs.reserveCapacity(8)
             for token in 0..<8 {
