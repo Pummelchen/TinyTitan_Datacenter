@@ -328,48 +328,50 @@ public enum Mistral5NanoRunCommand {
             }
             let allTokens = promptTokens + generated
             let promptCount = promptTokens.count
-            let positions: [Int] = {
-                var result: [Int] = []
-                for offset in [0, 4, 8, 16, 24, 32, 40, 48, 56] {
-                    let j = offset
-                    guard j + mtpEvalDrafts < generated.count else { continue }
-                    result.append(promptCount - 1 + j)
-                }
-                return result
-            }()
+            let mtpLMHead = try Mistral5NanoLMHead(context: context)
+            let firstPosition = promptCount - 1
+            let lastJ = generated.count - 1 - mtpEvalDrafts
+            guard lastJ >= 0 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mtp-eval", "not enough generated tokens for MTP evaluation")
+            }
+            let lastPosition = firstPosition + lastJ
+            let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
             var evaluations: [Mistral5NanoMTPEvalReport.Evaluation] = []
-            for position in positions {
-                let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
-                for q in 0..<position {
-                    let embedding = try model.fullEmbeddingForToken(allTokens[q + 1])
+            for position in 0...lastPosition {
+                let embedding = try model.fullEmbeddingForToken(
+                    allTokens[position + 1])
+                if position < firstPosition {
                     _ = try mtpBlock.forward(
-                        embedding: embedding, hidden: targetHiddens[q],
-                        position: q, weights: mtpWeights, collectives: collectives,
+                        embedding: embedding, hidden: targetHiddens[position],
+                        position: position, weights: mtpWeights,
+                        collectives: collectives,
                         expertRecordAt: { expert in
                             try mtpCache.record(block: 0, expert: expert)
                         })
+                    continue
                 }
                 let draftStart = Date()
-                var draftTokens: [Int] = []
                 var mtpHidden = try mtpBlock.forward(
-                    embedding: try model.fullEmbeddingForToken(
-                        allTokens[position + 1]),
-                    hidden: targetHiddens[position], position: position,
-                    weights: mtpWeights, collectives: collectives,
+                    embedding: embedding, hidden: targetHiddens[position],
+                    position: position, weights: mtpWeights,
+                    collectives: collectives,
                     expertRecordAt: { expert in
                         try mtpCache.record(block: 0, expert: expert)
                     })
+                let prefixSnapshot = try mtpBlock.snapshotAllVisibleState()
+                var draftTokens: [Int] = []
                 for draftIndex in 0..<mtpEvalDrafts {
-                    let localLogits = try Mistral5NanoLMHead(
-                        context: context).localLogits(
-                            hidden: mtpHidden, weights: topLevel.lmHead)
+                    let localLogits = try mtpLMHead.localLogits(
+                        hidden: mtpHidden, weights: topLevel.lmHead)
                     let draft = try collectives.globalArgmax(
                         localLogits: localLogits)
                     draftTokens.append(draft)
                     if draftIndex + 1 < mtpEvalDrafts {
                         mtpHidden = try mtpBlock.forward(
                             embedding: try model.fullEmbeddingForToken(draft),
-                            hidden: mtpHidden, position: position + draftIndex + 1,
+                            hidden: mtpHidden,
+                            position: position + draftIndex + 1,
                             weights: mtpWeights, collectives: collectives,
                             expertRecordAt: { expert in
                                 try mtpCache.record(block: 0, expert: expert)
@@ -384,6 +386,7 @@ public enum Mistral5NanoRunCommand {
                     position: position, target: target, drafts: draftTokens,
                     matches: zip(target, draftTokens).map { $0 == $1 },
                     draftSeconds: draftSeconds))
+                try mtpBlock.restoreAllVisibleState(prefixSnapshot)
             }
             let report = Mistral5NanoMTPEvalReport(
                 rank: Int(rank.rawValue), promptTokens: promptCount,
