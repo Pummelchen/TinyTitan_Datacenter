@@ -112,3 +112,27 @@ Single-request memory/swap on node1:
 
 These are single-request serving numbers. Concurrent/batched request scheduling
 and batch64-prefill integration are still pending.
+
+## Batched scheduler and concurrent HTTP requests
+
+Added a rank-0 scheduler that queues concurrent HTTP requests, coalesces up to
+8, and broadcasts per-sequence prompt/max-token/sampling fields through the
+control plane. `generateBatch` uses batch64 target prefill for full 8-token
+prompt chunks when all 8 sequences are active, then advances each sequence with
+the independent-token decode path.
+
+Real concurrent test: 8 simultaneous `/v1/chat/completions` requests, canonical
+prompt, max_tokens 8, temperature 0:
+
+- all 8 responses returned the same expected 8-token content
+  `I need respond to user: "`
+- wall time: **35.25 s**
+- aggregate generated throughput: ~**1.82 tok/s**
+- node1 swap usage after batch: **1.19 GB used** (from 521 MB); node1 rank-0
+  RSS ~317 MB, node2 RSS ~510 MB
+
+So the scheduler works and all concurrent responses are correct, but batched
+serving is currently much slower than the 9.16 tok/s single-stream decode
+reference and swap usage is not production-qualified. The dominant missing
+piece is a true batched independent-token attention/GDP/MoE decode kernel;
+current decode still uses the single-token attention path per sequence.
