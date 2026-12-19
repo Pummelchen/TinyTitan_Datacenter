@@ -118,3 +118,19 @@ single-token `Mistral5NanoModel.forwardLocalLogits` calls:
 
 This is a model-level exactness result with stub collectives; physical
 four-rank validation, prefix/state/rollback, and K=3 verification remain.
+
+## Physical four-rank batch4 model validation
+
+`--batch4-check 1` ran the real batch4 model on all four ranks with the real
+Thunderbolt ring and paired allreduces. Tokens `[34, 1073, 2731, 14852]` at
+positions 0-3:
+
+- **maxDiffs = [0, 0, 0, 0] on every rank** (65,536 logits per position)
+- Batch4 seconds: 0.550 s on all ranks
+- Four sequential single-token seconds: rank0 0.783 s; ranks1-3 0.892-0.908 s
+- Cold-run speedup: **1.42-1.65×**
+
+This validates batch4 model correctness and the physical paired-allreduce
+path. The timing is a cold-run comparison, not a steady-state decode number.
+Still to do: batch4 prefix/state snapshot and rollback, K=3 verification,
+steady-state decode measurement, and MTP integration.
