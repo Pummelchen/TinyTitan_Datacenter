@@ -14,6 +14,7 @@ public final class Mistral5NanoBatch2BlockExecutor {
     private let gdpAttention: Mistral5NanoGDPAttention?
     private let sparseAttention: Mistral5NanoSparseMQADCP?
     private let denseFFN: Mistral5NanoClampedFFNBatch2?
+    private let denseFFNSingle: Mistral5NanoClampedFFN?
     private let moeFFN: Mistral5NanoMoEFFN?
     private let moeFFNBatch: Mistral5NanoMoEFFNBatch2?
 
@@ -47,14 +48,17 @@ public final class Mistral5NanoBatch2BlockExecutor {
         switch block.ffn {
         case .dense:
             self.denseFFN = try Mistral5NanoClampedFFNBatch2(context: resolved)
+            self.denseFFNSingle = try Mistral5NanoClampedFFN(context: resolved)
             self.moeFFN = nil
             self.moeFFNBatch = nil
         case .moe:
             self.denseFFN = nil
+            self.denseFFNSingle = nil
             self.moeFFN = try Mistral5NanoMoEFFN(context: resolved)
             self.moeFFNBatch = try Mistral5NanoMoEFFNBatch2(context: resolved)
         case .none:
             self.denseFFN = nil
+            self.denseFFNSingle = nil
             self.moeFFN = nil
             self.moeFFNBatch = nil
         }
@@ -172,6 +176,95 @@ public final class Mistral5NanoBatch2BlockExecutor {
             ffnUpdate = nil
         }
         return try decoder.forwardBatch(
+            streams: streams,
+            attention: weights.wide.attention,
+            ffn: weights.wide.ffn,
+            shortcut: weights.wide.shortcut,
+            attentionUpdate: attentionUpdate,
+            ffnUpdate: ffnUpdate)
+    }
+
+    /// Single-token prefix step on the same stateful attention caches used by
+    /// the batch2 path. Used to build prefix state before verification.
+    public func forwardSingle(
+        streams: Data, position: Int,
+        weights: Mistral5NanoLoadedBlockWeights,
+        collectives: Mistral5NanoCollectives,
+        recordAt: @escaping Mistral5NanoExpertRecordProvider
+    ) throws -> Data {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard weights.block == block.block,
+            collectives.rank == rank, collectives.worldSize == worldSize
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "single batch2 block weights or collectives do not match")
+        }
+        let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
+            [self] input, _ in
+            let local: [Float]
+            switch weights.attention {
+            case .gdp(let attentionWeights):
+                guard let gdpAttention else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "GDP weights loaded into a non-GDP block")
+                }
+                local = try gdpAttention.decode(
+                    input: input, weights: attentionWeights)
+            case .sparse(let attentionWeights):
+                guard let sparseAttention else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "sparse weights loaded into a non-sparse block")
+                }
+                let stage = try sparseAttention.stage(
+                    input: input, position: position, topK: 2048,
+                    weights: attentionWeights,
+                    allVisible: position + 1 <= 2048)
+                guard position + 1 <= 2048 else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "batch2 single prefix requires all-visible context")
+                }
+                let partial = try sparseAttention.finalizeAllVisible(stage: stage)
+                local = try sparseAttention.applyLocalOutputProjection(
+                    attended: partial.attended, weights: attentionWeights)
+            }
+            return try collectives.allReduce(
+                local, layer: block.block, phase: .attention)
+        }
+        let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
+        if let ffnWeights = weights.ffn {
+            ffnUpdate = { [self] input, shortcut in
+                switch ffnWeights {
+                case .dense(let denseWeights):
+                    guard let denseFFNSingle else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "dense weights loaded into a non-dense batch2 block")
+                    }
+                    let local = try denseFFNSingle.forward(
+                        input: input, weights: denseWeights)
+                    return try collectives.allReduce(
+                        local, layer: block.block, phase: .ffn)
+                case .moe(let moeWeights):
+                    guard let moeFFN, let shortcut else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch2 single MoE requires a shortcut")
+                    }
+                    let local = try moeFFN.local(
+                        ffnInput: input, shortcut: shortcut,
+                        weights: moeWeights, recordAt: recordAt)
+                    let combined = local.routedLatent + local.sharedHidden
+                    let reduced = try collectives.allReduce(
+                        combined, layer: block.block, phase: .ffn)
+                    let latentCount = local.routedLatent.count
+                    return try moeFFN.finish(
+                        routedLatentReduced: Array(reduced[0..<latentCount]),
+                        sharedHidden: Array(reduced[latentCount...]),
+                        weights: moeWeights)
+                }
+            }
+        } else {
+            ffnUpdate = nil
+        }
+        return try decoder.forward(
             streams: streams,
             attention: weights.wide.attention,
             ffn: weights.wide.ffn,

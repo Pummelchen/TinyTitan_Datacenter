@@ -63,6 +63,40 @@ public final class Mistral5NanoBatch2Model {
         for executor in executors { executor.reset() }
     }
 
+    /// Single-token prefix step on the batch2 model's own state, producing
+    /// local LM-head logits. It lets the model build the prefix before pair
+    /// verification.
+    public func forwardSingleToken(token: Int) throws -> [Float] {
+        guard processedTokens + 1 <= Mistral5NanoModelGeometry.contextLength else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch-2 model context length exceeded")
+        }
+        let local = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        let embedding = try collectives.allReduce(
+            local, layer: 0xFF, phase: .attention)
+        let bf16 = embedding.map { BF16.fromFloat($0) }
+            .withUnsafeBytes { Data($0) }
+        var streams = try Mistral5NanoResidualInitialization.initialStreams(
+            embeddingBF16: bf16)
+        let position = processedTokens
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            streams = try executor.forwardSingle(
+                streams: streams, position: position,
+                weights: weights[index], collectives: collectives,
+                recordAt: { expert in
+                    try self.expertRecordAt(blockIndex, expert)
+                })
+        }
+        processedTokens += 1
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        return try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+    }
+
     /// Two-token forward starting at `processedTokens`; returns local LM-head
     /// logits for each position.
     public func forwardTwoTokens(
