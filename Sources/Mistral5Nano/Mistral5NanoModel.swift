@@ -168,8 +168,12 @@ public final class Mistral5NanoModel {
     private func advanceStreams(token: Int) throws -> Data {
         let localEmbedding = try Mistral5NanoEmbedding.localEmbedding(
             token: token, weights: topLevel.embedding)
-        let embedding = try collectives.allReduce(
-            localEmbedding, layer: 0xFF, phase: .attention)
+        let owner = token / topLevel.embedding.localRows
+        let traceStart = Date()
+        let embedding = try collectives.embeddingVector(
+            localEmbedding, token: token, owner: owner)
+        Mistral5NanoDecodeTrace.shared.record(
+            "embedding.reduce", position: processedTokens, since: traceStart)
         return try advanceStreams(embedding: embedding)
     }
 
