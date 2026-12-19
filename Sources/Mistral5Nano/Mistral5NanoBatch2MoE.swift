@@ -13,25 +13,14 @@ public final class Mistral5NanoBatch2PendingExperts: @unchecked Sendable {
     private var resultB: [Float]?
     private var failure: Error?
 
-    fileprivate init() {
-        group.enter()
-        group.enter()
-    }
+    fileprivate init() { group.enter() }
 
-    fileprivate func completeA(_ outcome: Result<[Float], Error>) {
+    fileprivate func complete(_ outcome: Result<([Float], [Float]), Error>) {
         lock.lock()
         switch outcome {
-        case .success(let value): resultA = value
-        case .failure(let error): failure = error
-        }
-        lock.unlock()
-        group.leave()
-    }
-
-    fileprivate func completeB(_ outcome: Result<[Float], Error>) {
-        lock.lock()
-        switch outcome {
-        case .success(let value): resultB = value
+        case .success(let value):
+            resultA = value.0
+            resultB = value.1
         case .failure(let error): failure = error
         }
         lock.unlock()
@@ -223,19 +212,12 @@ public final class Mistral5NanoMoEFFNBatch2 {
                 let a = try self.routed.routedExperts(
                     latent: prepared.latentA, routing: prepared.routingA,
                     records: try recordsA(), useEventWait: false)
-                pending.completeA(.success(a))
-            } catch {
-                pending.completeA(.failure(error))
-            }
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            do {
                 let b = try self.routed.routedExperts(
                     latent: prepared.latentB, routing: prepared.routingB,
                     records: try recordsB(), useEventWait: false)
-                pending.completeB(.success(b))
+                pending.complete(.success((a, b)))
             } catch {
-                pending.completeB(.failure(error))
+                pending.complete(.failure(error))
             }
         }
         return pending
