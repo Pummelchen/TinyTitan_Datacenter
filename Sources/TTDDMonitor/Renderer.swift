@@ -376,21 +376,24 @@ enum MonitorRenderer {
         usage: TTDDMonthlyUsage?, servedModel: String?, width: Int
     ) -> [String] {
         let tokenPrefix = "TOKENS (1 Month)"
-        let qwenPrefix = TTDDUsageModel.qwen38Flash.costPrefix
-        let nanoPrefix = TTDDUsageModel.mistral5Nano.costPrefix
+        let activeModel = servedModel.map { TTDDUsageModel.classify($0) }
+        let costModels: [TTDDUsageModel] = activeModel.map { [$0] }
+            ?? TTDDUsageModel.allCases
         guard let usage else {
-            return [
+            var lines = [
                 fit(
                     MonitorANSI.paint(
                         "\(tokenPrefix) unavailable", MonitorPalette.secondary),
-                    width: width),
-                fit(
-                    MonitorANSI.paint("\(qwenPrefix) unavailable", MonitorPalette.secondary),
-                    width: width),
-                fit(
-                    MonitorANSI.paint("\(nanoPrefix) unavailable", MonitorPalette.secondary),
-                    width: width),
+                    width: width)
             ]
+            for model in costModels {
+                lines.append(fit(
+                    MonitorANSI.paint(
+                        "\(model.costPrefix) unavailable",
+                        MonitorPalette.secondary),
+                    width: width))
+            }
+            return lines
         }
         let totalInput = max(0, usage.totalInputTokens)
         let cacheHitPercent =
@@ -410,8 +413,7 @@ enum MonitorRenderer {
             "\(label) \(value)"
         }
         let usageByModel = usage.modelUsageByModel()
-        let activeModel = servedModel.map { TTDDUsageModel.classify($0) }
-        let costRows = TTDDUsageModel.allCases.map { model in
+        let costRows = costModels.map { model in
             let modelUsage = usageByModel[model] ?? TTDDModelUsage(model: model)
             let cost = modelUsage.allocatedCostCents()
             let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
