@@ -154,3 +154,33 @@ K=7 acceptance is far too low (24% of drafts) and the rejected-draft waste
 dominates. Batch8 target timing alone is not enough; larger K with this MTP
 head is worse than K=3. Adaptive/tree verification must reduce wasted target
 positions without lowering acceptance.
+
+## Adaptive K0/K7 and batch8 prefetch tuning
+
+`--batch8-adaptive <margin>` computes the first MTP draft's top-1 minus top-2
+logit margin. If the margin is below threshold, it runs the target bonus-only
+(K=0) instead of a batch8 K=7 call; otherwise it uses K=7.
+
+64-token results on all four ranks:
+
+| Threshold | High K=7 steps | Low K=0 steps | High accepted/rejected | Tok/s |
+|---:|---:|---:|---:|---:|
+| 1.0 | 18 | 6 | 41 / 85 | 1.331 |
+| 4.0 | 10 | 24 | 30 / 40 | 1.979 |
+| 8.0 | 5 | 40 | 19 / 16 | 2.754 |
+
+Higher thresholds improve high-confidence acceptance but leave most steps as
+K=0; even with few high steps the result stays far below the 9.16 tok/s
+baseline. The first-draft margin is not a sufficient predictor of all-seven
+acceptance, and the proposal/confidence overhead is paid on every token.
+
+Batch8 prefetch tuning: eight prefetches at 4 workers each (32 threads) was
+slower than limiting each prefetch to 1-2 workers. A batch8 physical check
+measured:
+
+- default 4 workers: 0.765 s
+- 1 worker: 0.702 s
+- 2 workers: **0.698 s**
+
+The batch8 block now uses workerLimitOverride 2 while the single path keeps
+its environment-configured limit.
