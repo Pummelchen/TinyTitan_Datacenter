@@ -16,9 +16,16 @@ final class Mistral5NanoPrivateWeightTests: XCTestCase {
         }
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: URL(fileURLWithPath: root), rank: rank)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoModelLoader(reader: reader)
         let top = try loader.loadTopLevel(rank: rank)
         let data = top.lmHead.weightBF16
+        let gdpBlock = try XCTUnwrap(geometry.blocks.first { $0.mixer == .gdp })
+        let gdpWeights = try loader.loadAllBlocks(geometry: geometry)[gdpBlock.block]
+        guard case .gdp(let gdpAttention) = gdpWeights.attention else {
+            throw NSError(domain: "gdp", code: 1)
+        }
+        let gdpData = gdpAttention.projection
         let context = try MetalContext()
         let device = context.device
         let pageSize = Int(getpagesize())
@@ -59,10 +66,16 @@ final class Mistral5NanoPrivateWeightTests: XCTestCase {
                 command, context: context, failure: "private weight GEMV")
             return 0
         }
-        let gdpRows = 3072
+        let gdpRows = gdpData.count / (columns * 2)
         let gdpBytes = gdpRows * columns * 2
+        let gdpBase = gdpData.withUnsafeBytes {
+            $0.baseAddress.map { Int(bitPattern: $0) }
+        }!
+        guard gdpBase % pageSize == 0, gdpBytes == gdpData.count else {
+            throw NSError(domain: "gdp-alignment", code: 1)
+        }
         let gdpShared = device.makeBuffer(
-            bytesNoCopy: UnsafeMutableRawPointer(bitPattern: base)!,
+            bytesNoCopy: UnsafeMutableRawPointer(bitPattern: gdpBase)!,
             length: gdpBytes, options: .storageModeShared, deallocator: nil)!
         let gdpPrivate = device.makeBuffer(
             length: gdpBytes, options: .storageModePrivate)!
@@ -73,6 +86,8 @@ final class Mistral5NanoPrivateWeightTests: XCTestCase {
         blit.endEncoding(); blitCommand.commit(); blitCommand.waitUntilCompleted()
         let gdpSharedTime = try runGEMV(weights: gdpShared, rows: gdpRows)
         let gdpPrivateTime = try runGEMV(weights: gdpPrivate, rows: gdpRows)
+        let gdpSharedTime2 = try runGEMV(weights: gdpShared, rows: gdpRows)
+        let gdpPrivateTime2 = try runGEMV(weights: gdpPrivate, rows: gdpRows)
         let lmPrivate = device.makeBuffer(
             length: data.count, options: .storageModePrivate)!
         let lmBlitCommand = context.commandQueue.makeCommandBuffer()!
@@ -82,7 +97,7 @@ final class Mistral5NanoPrivateWeightTests: XCTestCase {
         lmBlit.endEncoding(); lmBlitCommand.commit(); lmBlitCommand.waitUntilCompleted()
         let lmSharedTime = try runGEMV(weights: shared, rows: 65536)
         let lmPrivateTime = try runGEMV(weights: lmPrivate, rows: 65536)
-        print("MISTRAL_PRIVATE_WEIGHT gdp_shared=\(gdpSharedTime) gdp_private=\(gdpPrivateTime) lm_shared=\(lmSharedTime) lm_private=\(lmPrivateTime)")
+        print("MISTRAL_PRIVATE_WEIGHT gdp_rows=\(gdpRows) gdp_shared=\(gdpSharedTime) gdp_private=\(gdpPrivateTime) gdp_shared2=\(gdpSharedTime2) gdp_private2=\(gdpPrivateTime2) lm_shared=\(lmSharedTime) lm_private=\(lmPrivateTime)")
         XCTAssertGreaterThan(gdpSharedTime, 0)
     }
 }
