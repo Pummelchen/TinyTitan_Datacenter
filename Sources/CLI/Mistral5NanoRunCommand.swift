@@ -54,6 +54,8 @@ public struct Mistral5NanoSpeculativeReport: Codable, Sendable {
     public let lowConfidenceSteps: Int
     public let highAcceptedDrafts: Int
     public let highRejectedDrafts: Int
+    public let targetExpertReadSeconds: Double
+    public let targetExpertReadCount: Int
 }
 
 public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
@@ -619,12 +621,23 @@ public enum Mistral5NanoRunCommand {
             return
         }
         if batch8Speculate || batch8AdaptiveMargin != nil {
+            let expertReadLock = NSLock()
+            var targetExpertReadSeconds = 0.0
+            var targetExpertReadCount = 0
             let batchModel = try Mistral5NanoBatch8Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
                 context: context,
                 expertRecordAt: { block, expert in
-                    try expertCache.record(block: block, expert: expert)
+                    let readStart = Date()
+                    let data = try expertCache.record(
+                        block: block, expert: expert)
+                    let elapsed = Date().timeIntervalSince(readStart)
+                    expertReadLock.lock()
+                    targetExpertReadSeconds += elapsed
+                    targetExpertReadCount += 1
+                    expertReadLock.unlock()
+                    return data
                 })
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
             let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
@@ -822,7 +835,9 @@ public enum Mistral5NanoRunCommand {
                 rollbackReplaySeconds: rollbackSeconds,
                 highConfidenceSteps: highSteps, lowConfidenceSteps: lowSteps,
                 highAcceptedDrafts: highAccepted,
-                highRejectedDrafts: highRejected)
+                highRejectedDrafts: highRejected,
+                targetExpertReadSeconds: targetExpertReadSeconds,
+                targetExpertReadCount: targetExpertReadCount)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -1003,7 +1018,8 @@ public enum Mistral5NanoRunCommand {
                 snapshotSeconds: snapshotSeconds,
                 rollbackReplaySeconds: rollbackSeconds,
                 highConfidenceSteps: 0, lowConfidenceSteps: 0,
-                highAcceptedDrafts: 0, highRejectedDrafts: 0)
+                highAcceptedDrafts: 0, highRejectedDrafts: 0,
+                targetExpertReadSeconds: 0, targetExpertReadCount: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -1190,7 +1206,8 @@ public enum Mistral5NanoRunCommand {
                 mtpPrefixUpdateSeconds: 0, snapshotSeconds: 0,
                 rollbackReplaySeconds: 0,
                 highConfidenceSteps: 0, lowConfidenceSteps: 0,
-                highAcceptedDrafts: 0, highRejectedDrafts: 0)
+                highAcceptedDrafts: 0, highRejectedDrafts: 0,
+                targetExpertReadSeconds: 0, targetExpertReadCount: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -1310,7 +1327,8 @@ public enum Mistral5NanoRunCommand {
                 snapshotSeconds: snapshotSeconds,
                 rollbackReplaySeconds: rollbackReplaySeconds,
                 highConfidenceSteps: 0, lowConfidenceSteps: 0,
-                highAcceptedDrafts: 0, highRejectedDrafts: 0)
+                highAcceptedDrafts: 0, highRejectedDrafts: 0,
+                targetExpertReadSeconds: 0, targetExpertReadCount: 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
