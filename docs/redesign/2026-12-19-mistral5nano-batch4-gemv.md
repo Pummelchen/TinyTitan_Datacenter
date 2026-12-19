@@ -182,3 +182,22 @@ Still below the 9.16 tok/s single-token baseline and slightly below batch2
 K=3 (3.17 tok/s). K=3 accepted 38 draft tokens and rejected 43; rejected
 drafts waste target positions and rollback. The batch4 target is faster than
 the first batch4 K=3 run but not yet faster per token than the single path.
+
+## Batch-4 K=3 blocker analysis
+
+After MoE overlap, 64-token batch4 K=3 is token-exact and runs at 2.986 tok/s:
+
+- accepted drafts: 38; rejected drafts: 43
+- steps: 27; target positions processed: 27 × 4 = 108 for 64 emitted tokens
+- target forward: 14.62 s (≈0.541 s per four-position call)
+- rollback replay: 5.57 s
+- MTP proposal/prefix: 1.30 s
+- single-token baseline: 9.16 tok/s, ≈0.436 s for four tokens
+
+Thus the batch4 target is still ~24% slower per token than the single-token
+path (0.135 vs 0.109 s/token), and K=3 also wastes 1.69 target positions per
+emitted token. Even eliminating all rollback/MTP cost would leave target work
+slower than the single baseline. The batch4 target would need to be
+substantially faster than four single forwards per call, and/or acceptance
+would need to avoid the rejected-draft waste, before single-stream throughput
+can improve.
