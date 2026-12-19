@@ -152,3 +152,33 @@ Full-weight, stub-collective validation:
 
 Still required: batch4 K=3 verification, physical prefix/rollback validation,
 and steady-state single-stream measurement.
+
+## Batch-4 K=3 verification and MoE overlap
+
+Added `--batch4-speculate 1` using one batch4 target forward for bonus + three
+drafts, target/MTP snapshots, prefix updates, and single-token replay for
+rejected suffix rollback.
+
+First run was token-exact but slow: 1.322 tok/s, target forward 35.17 s,
+rollback 11.61 s. The batch4 MoE path was still synchronous (no prefetch or
+background expert overlap), unlike the retained batch2 path.
+
+Added to batch4 MoE/block:
+
+- four-token routing/gate/down preparation before attention
+- four expert prefetches started before attention
+- a background worker computing all four tokens' routed experts
+- shared FFN + finish after attention
+
+All batch4 exactness tests pass. Retested clean 64-token K=3:
+
+- target forward: 35.17 s -> **14.62 s**
+- rollback replay: 11.61 s -> **5.57 s**
+- MTP proposal/prefix: 1.31 s -> **1.30 s**
+- throughput: 1.322 -> **2.986 tok/s**
+- token-exact canonical 64 tokens on all four ranks
+
+Still below the 9.16 tok/s single-token baseline and slightly below batch2
+K=3 (3.17 tok/s). K=3 accepted 38 draft tokens and rejected 43; rejected
+drafts waste target positions and rollback. The batch4 target is faster than
+the first batch4 K=3 run but not yet faster per token than the single path.
