@@ -44,3 +44,19 @@ Real dense block 0, intermediate 3,072, eight positions:
 - Speedup: **5.15×**
 - Per token: ~0.107 ms vs ~0.161 ms for batch4
 - Max diff: **0.0**
+
+## Batch8 MoE local
+
+`Mistral5NanoMoEFFNBatch8` batches gate/down and the shared FFN across eight
+positions; routed experts remain per-position.
+
+Real MoE block 3:
+
+- Eight single MoE locals: 14.338 ms
+- One batch8 MoE local: **9.909 ms**
+- Speedup: **1.45×**
+- Max diff: **0.0**
+- All eight routes equal the single-token routes
+
+Per token MoE is ~1.24 ms versus ~1.28 ms for batch4. Routed expert work still
+dominates and is not batched across tokens.
