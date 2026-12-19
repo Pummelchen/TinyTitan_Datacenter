@@ -215,19 +215,16 @@ public final class Mistral5NanoSparseMQADCP {
         try Mistral5NanoCommandWait.commitAndSpin(
             projectionCommand, context: context,
             failure: "sparse batch-4 projection failed")
-        var finalized: [(query: [Float], key: MTLBuffer, value: MTLBuffer)] = []
-        for projection in projections {
-            finalized.append((
-                query: attention.finalizeProjection(
-                    query: projection.query, key: projection.key,
-                    value: projection.value).query,
-                key: projection.key, value: projection.value))
+        let finalized = projections.map { projection in
+            attention.finalizeProjection(
+                query: projection.query, key: projection.key,
+                value: projection.value)
         }
         var partials: [Mistral5NanoSparsePartial] = []
         for offset in 0..<4 {
             let currentPosition = position + offset
             let input = inputs[offset]
-            let projection = projections[offset]
+            let projection = finalized[offset]
             let owns = Mistral5NanoDCP.owns(
                 position: currentPosition, rank: rank, worldSize: worldSize)
             if owns {
