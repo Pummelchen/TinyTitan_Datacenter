@@ -7,6 +7,17 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatchServingReport: Codable, Sendable {
+    public let rank: Int
+    public let sequences: Int
+    public let tokensPerSequence: Int
+    public let totalPositions: Int
+    public let seconds: Double
+    public let secondsPerPosition: Double
+    public let expertCacheHits: Int
+    public let expertCacheMisses: Int
+}
+
 public struct Mistral5NanoBatch64CheckReport: Codable, Sendable {
     public let rank: Int
     public let tokens: Int
@@ -477,6 +488,93 @@ public enum Mistral5NanoRunCommand {
         }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_BATCH_SERVING_CHECK"] == "1"
+            || ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH_SERVING_BENCH"] == "1"
+        {
+            let servingTokens = (0..<64).map {
+                promptTokens[$0 % promptTokens.count]
+            }
+            let sequences = (0..<8).map { index in
+                Array(servingTokens[(index * 8)..<(index * 8 + 8)])
+            }
+            let cache = Mistral5NanoExpertRecordCache(
+                capacityPerBlock: 512) { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            }
+            let model = try Mistral5NanoBatch64Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                sequenceCount: 8, context: context,
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                },
+                resetExpertCache: { cache.clear() })
+            if ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_BATCH_SERVING_CHECK"] == "1"
+            {
+                var referenceLogits: [[Float]] = []
+                var referenceHidden: [[Float]] = []
+                let referenceCache = Mistral5NanoExpertRecordCache(
+                    capacityPerBlock: 4) { block, expert in
+                    try reader.readExpertRecord(
+                        kind: .routed, block: block, expert: expert)
+                }
+                let reference = try Mistral5NanoBatch8Model(
+                    blocks: geometry.blocks, weights: blockWeights,
+                    topLevel: topLevel, collectives: collectives,
+                    context: context,
+                    expertRecordAt: { block, expert in
+                        try referenceCache.record(
+                            block: block, expert: expert)
+                    })
+                for sequence in sequences {
+                    reference.reset()
+                    let result = try reference.forwardEightTokens(sequence)
+                    referenceLogits.append(contentsOf: result.logits)
+                    referenceHidden.append(contentsOf: result.hidden)
+                }
+                let actual = try model.forwardBatchedSequences(sequences)
+                var maxDiff = Float(0)
+                var hiddenDiff = Float(0)
+                for position in 0..<64 {
+                    for i in 0..<referenceLogits[position].count {
+                        maxDiff = max(maxDiff, abs(
+                            referenceLogits[position][i]
+                                - actual.logits[position][i]))
+                    }
+                    for i in 0..<referenceHidden[position].count {
+                        hiddenDiff = max(hiddenDiff, abs(
+                            referenceHidden[position][i]
+                                - actual.hidden[position][i]))
+                    }
+                }
+                let report = Mistral5NanoBatch64CheckReport(
+                    rank: Int(rank.rawValue), tokens: 64,
+                    logitsPerToken: referenceLogits[0].count,
+                    maxDiff: maxDiff, hiddenDiff: hiddenDiff)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+                return
+            }
+            let start = Date()
+            _ = try model.forwardBatchedSequences(sequences)
+            let seconds = Date().timeIntervalSince(start)
+            let statistics = cache.statistics
+            let report = Mistral5NanoBatchServingReport(
+                rank: Int(rank.rawValue), sequences: 8,
+                tokensPerSequence: 8, totalPositions: 64,
+                seconds: seconds, secondsPerPosition: seconds / 64,
+                expertCacheHits: statistics.hits,
+                expertCacheMisses: statistics.misses)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_BATCH64_CHECK"] == "1"
         {

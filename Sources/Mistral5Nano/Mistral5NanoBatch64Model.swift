@@ -9,7 +9,9 @@ import Package
 public final class Mistral5NanoBatch64Model {
     public let rank: Int
     public let worldSize: Int
+    public let sequenceCount: Int
     public private(set) var processedTokens = 0
+    public private(set) var processedTokensBySequence: [Int]
 
     private let weights: [Mistral5NanoLoadedBlockWeights]
     private let topLevel: Mistral5NanoTopLevelWeights
@@ -26,6 +28,7 @@ public final class Mistral5NanoBatch64Model {
         weights: [Mistral5NanoLoadedBlockWeights],
         topLevel: Mistral5NanoTopLevelWeights,
         collectives: Mistral5NanoCollectives,
+        sequenceCount: Int = 1,
         context: MetalContext? = nil,
         kvCacheDirectory: URL? = nil,
         expertRecordAt: @escaping (Int, Int) throws -> Data = { _, _ in
@@ -38,6 +41,13 @@ public final class Mistral5NanoBatch64Model {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "blocks and block weights must be nonempty and matched")
         }
+        guard sequenceCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 sequenceCount must be positive")
+        }
+        self.sequenceCount = sequenceCount
+        self.processedTokensBySequence = [Int](
+            repeating: 0, count: sequenceCount)
         for (block, weight) in zip(blocks, weights) {
             guard block.block == weight.block else {
                 throw Mistral5NanoMetalError.invalidBuffer(
@@ -56,7 +66,9 @@ public final class Mistral5NanoBatch64Model {
         self.executors = try blocks.map { block in
             try Mistral5NanoBatch8BlockExecutor(
                 block: block, rank: collectives.rank,
-                worldSize: collectives.worldSize, context: resolved,
+                worldSize: collectives.worldSize,
+                sequenceCount: sequenceCount,
+                context: resolved,
                 kvCacheDirectory: kvCacheDirectory)
         }
         self.finalReadout = try Mistral5NanoFinalReadout(context: resolved)
@@ -65,13 +77,20 @@ public final class Mistral5NanoBatch64Model {
 
     public func reset() {
         processedTokens = 0
+        processedTokensBySequence = [Int](
+            repeating: 0, count: sequenceCount)
         for executor in executors { executor.reset() }
     }
 
     public func forwardSingleTokenWithHidden(
-        token: Int
+        token: Int, sequence: Int = 0
     ) throws -> (logits: [Float], hidden: [Float]) {
-        guard processedTokens + 1 <= Mistral5NanoModelGeometry.contextLength else {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 sequence out of range")
+        }
+        let sequencePosition = processedTokensBySequence[sequence]
+        guard sequencePosition + 1 <= Mistral5NanoModelGeometry.contextLength else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "batch64 model context length exceeded")
         }
@@ -83,17 +102,18 @@ public final class Mistral5NanoBatch64Model {
             .withUnsafeBytes { Data($0) }
         var streams = try Mistral5NanoResidualInitialization.initialStreams(
             embeddingBF16: bf16)
-        let position = processedTokens
+        let position = sequencePosition
         for (index, executor) in executors.enumerated() {
             let blockIndex = executor.block.block
             streams = try executor.forwardSingle(
-                streams: streams, position: position,
+                streams: streams, position: position, sequence: sequence,
                 weights: weights[index], collectives: collectives,
                 recordAt: { expert in
                     try self.expertRecordAt(blockIndex, expert)
                 })
         }
-        processedTokens += 1
+        processedTokensBySequence[sequence] += 1
+        processedTokens = processedTokensBySequence.reduce(0, +)
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
@@ -115,8 +135,9 @@ public final class Mistral5NanoBatch64Model {
     public func forwardSixtyFourTokens(
         _ tokens: [Int]
     ) throws -> (logits: [[Float]], hidden: [[Float]]) {
-        guard tokens.count == 64,
-            processedTokens + 64 <= Mistral5NanoModelGeometry.contextLength
+        guard sequenceCount == 1, tokens.count == 64,
+            processedTokensBySequence[0] + 64
+                <= Mistral5NanoModelGeometry.contextLength
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "batch64 model forward requires 64 tokens in context")
@@ -146,7 +167,7 @@ public final class Mistral5NanoBatch64Model {
             }
             chunkStreams.append(streams)
         }
-        let basePosition = processedTokens
+        let basePosition = processedTokensBySequence[0]
         for (index, executor) in executors.enumerated() {
             let blockIndex = executor.block.block
             let record: Mistral5NanoExpertRecordProvider = { expert in
@@ -156,15 +177,123 @@ public final class Mistral5NanoBatch64Model {
                 chunkStreams[chunk] = try executor.forward(
                     streams: chunkStreams[chunk],
                     position: basePosition + chunk * 8,
+                    sequence: 0,
                     weights: weights[index], collectives: collectives,
                     records: Array(repeating: record, count: 8))
             }
             resetExpertCache?()
         }
-        processedTokens += 64
+        processedTokensBySequence[0] += 64
+        processedTokens = processedTokensBySequence.reduce(0, +)
         let streams = chunkStreams.reduce(into: Data()) { result, chunk in
             result.append(chunk)
         }
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        var hiddenStates: [[Float]] = []
+        hiddenStates.reserveCapacity(64)
+        for position in 0..<64 {
+            hiddenStates.append(
+                Array(hidden[(position * width)..<((position + 1) * width)]))
+        }
+        var logits: [[Float]] = []
+        logits.reserveCapacity(64)
+        for state in hiddenStates {
+            logits.append(try lmHead.localLogits(
+                hidden: state, weights: topLevel.lmHead))
+        }
+        return (logits, hiddenStates)
+    }
+
+    /// Process independent sequences whose token counts are multiples of
+    /// eight. Each sequence uses its own attention state; the shared expert
+    /// cache is cleared at each block boundary. Total positions must be 64.
+    public func forwardBatchedSequences(
+        _ sequences: [[Int]]
+    ) throws -> (logits: [[Float]], hidden: [[Float]]) {
+        guard sequences.count == sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 sequence count mismatch")
+        }
+        let totalTokens = sequences.reduce(0) { $0 + $1.count }
+        guard totalTokens == 64,
+            sequences.allSatisfy({ $0.count > 0 && $0.count % 8 == 0 })
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 serving requires 64 total positions in multiples of 8")
+        }
+        var chunksPerSequence: [Int] = []
+        for sequence in sequences {
+            let chunks = sequence.count / 8
+            chunksPerSequence.append(chunks)
+            guard processedTokensBySequence[
+                chunksPerSequence.count - 1] + sequence.count
+                <= Mistral5NanoModelGeometry.contextLength
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batch64 serving context length exceeded")
+            }
+        }
+        let allTokens = sequences.flatMap { $0 }
+        let locals = try allTokens.map {
+            try Mistral5NanoEmbedding.localEmbedding(
+                token: $0, weights: topLevel.embedding)
+        }
+        var embeddings: [[Float]] = []
+        for pair in 0..<32 {
+            let reduced = try collectives.allReducePair(
+                locals[pair * 2], locals[pair * 2 + 1],
+                layer: 0xFF, phase: .attention)
+            embeddings.append(reduced.first)
+            embeddings.append(reduced.second)
+        }
+        func bf16Data(_ values: [Float]) -> Data {
+            values.map { BF16.fromFloat($0) }.withUnsafeBytes { Data($0) }
+        }
+        var sequenceStreams: [[Data]] = (0..<sequenceCount).map { _ in [] }
+        var tokenOffset = 0
+        for sequence in 0..<sequenceCount {
+            for _ in 0..<chunksPerSequence[sequence] {
+                var streams = Data()
+                for _ in 0..<8 {
+                    streams.append(
+                        try Mistral5NanoResidualInitialization.initialStreams(
+                            embeddingBF16: bf16Data(embeddings[tokenOffset])))
+                    tokenOffset += 1
+                }
+                sequenceStreams[sequence].append(streams)
+            }
+        }
+        let basePositions = processedTokensBySequence
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            let record: Mistral5NanoExpertRecordProvider = { expert in
+                try self.expertRecordAt(blockIndex, expert)
+            }
+            for sequence in 0..<sequenceCount {
+                for chunk in 0..<chunksPerSequence[sequence] {
+                    let position =
+                        basePositions[sequence] + chunk * 8
+                    sequenceStreams[sequence][chunk] =
+                        try executor.forward(
+                            streams: sequenceStreams[sequence][chunk],
+                            position: position, sequence: sequence,
+                            weights: weights[index],
+                            collectives: collectives,
+                            records: Array(repeating: record, count: 8))
+                }
+            }
+            resetExpertCache?()
+        }
+        for sequence in 0..<sequenceCount {
+            processedTokensBySequence[sequence] +=
+                sequences[sequence].count
+        }
+        processedTokens = processedTokensBySequence.reduce(0, +)
+        let streams = sequenceStreams.flatMap { $0 }
+            .reduce(into: Data()) { result, chunk in result.append(chunk) }
         let hidden = try finalReadout.read(
             streams: streams, readLogit: topLevel.finalReadLogit,
             normWeight: topLevel.finalNorm)
