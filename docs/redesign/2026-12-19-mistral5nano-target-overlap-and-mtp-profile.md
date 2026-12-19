@@ -98,3 +98,19 @@ The MTP per-token cost is approaching its structural floor: one MTP layer plus
 one shared LM head per accepted token. The remaining K=1 cost is still target
 pairs (10.524 s for 37 pairs) and rollback replay (2.490 s). The single-stream
 result remains below the 9.16 tok/s single-token baseline.
+
+## Speculative CLI memory cleanup
+
+The speculative CLI was constructing both the single-token model and the batch2
+target model, while only the batch2 target was used. The single model is now
+skipped in `--mtp-speculate 1` and `--mtp-speculate 3`.
+
+64-token K=1 result, all four ranks token-exact:
+
+- 4.617 tok/s, 13.862 s
+- target pair 10.594 s, rollback 2.533 s, MTP proposal 0.473 s,
+  prefix update 0.210 s
+- Previous 4.647 tok/s / 13.772 s; difference is within run-to-run noise
+
+Skipping the unused model removes memory/executor pressure but does not fix the
+target-pair or rollback bottleneck.
