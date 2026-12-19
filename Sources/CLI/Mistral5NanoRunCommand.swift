@@ -7,6 +7,14 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatch64CheckReport: Codable, Sendable {
+    public let rank: Int
+    public let tokens: Int
+    public let logitsPerToken: Int
+    public let maxDiff: Float
+    public let hiddenDiff: Float
+}
+
 public struct Mistral5NanoBatch64TargetBenchReport: Codable, Sendable {
     public let rank: Int
     public let promptTokens: Int
@@ -466,6 +474,79 @@ public enum Mistral5NanoRunCommand {
         }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_BATCH64_CHECK"] == "1"
+        {
+            let targetTokens = (0..<64).map {
+                promptTokens[$0 % promptTokens.count]
+            }
+            var referenceLogits: [[Float]] = []
+            var referenceHidden: [[Float]] = []
+            do {
+                let referenceCache = Mistral5NanoExpertRecordCache(
+                    capacityPerBlock: 4) { block, expert in
+                    try reader.readExpertRecord(
+                        kind: .routed, block: block, expert: expert)
+                }
+                let reference = try Mistral5NanoBatch8Model(
+                    blocks: geometry.blocks, weights: blockWeights,
+                    topLevel: topLevel, collectives: collectives,
+                    context: context,
+                    expertRecordAt: { block, expert in
+                        try referenceCache.record(
+                            block: block, expert: expert)
+                    })
+                for token in promptTokens {
+                    _ = try reference.forwardSingleTokenWithHidden(token: token)
+                }
+                for chunk in 0..<8 {
+                    let result = try reference.forwardEightTokens(
+                        Array(targetTokens[(chunk * 8)..<(chunk * 8 + 8)]))
+                    referenceLogits.append(contentsOf: result.logits)
+                    referenceHidden.append(contentsOf: result.hidden)
+                }
+            }
+            let cache = Mistral5NanoExpertRecordCache(
+                capacityPerBlock: 512) { block, expert in
+                try reader.readExpertRecord(
+                    kind: .routed, block: block, expert: expert)
+            }
+            let batchModel = try Mistral5NanoBatch64Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                },
+                resetExpertCache: { cache.clear() })
+            for token in promptTokens {
+                _ = try batchModel.forwardSingleTokenWithHidden(token: token)
+            }
+            cache.clear()
+            let actual = try batchModel.forwardSixtyFourTokens(targetTokens)
+            var maxDiff = Float(0)
+            var hiddenDiff = Float(0)
+            for position in 0..<64 {
+                for i in 0..<referenceLogits[position].count {
+                    maxDiff = max(maxDiff, abs(
+                        referenceLogits[position][i]
+                            - actual.logits[position][i]))
+                }
+                for i in 0..<referenceHidden[position].count {
+                    hiddenDiff = max(hiddenDiff, abs(
+                        referenceHidden[position][i]
+                            - actual.hidden[position][i]))
+                }
+            }
+            let report = Mistral5NanoBatch64CheckReport(
+                rank: Int(rank.rawValue), tokens: 64,
+                logitsPerToken: referenceLogits[0].count,
+                maxDiff: maxDiff, hiddenDiff: hiddenDiff)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_BATCH64_TARGET_BENCH"] == "1"
         {
