@@ -73,3 +73,18 @@ Real GDP block 0:
 - One batch8 decode: **1.459 ms**
 - Speedup: **3.37×**
 - Max diff: **0.0**
+
+## Batch8 sparse MQA
+
+`Mistral5NanoSparseMQADCP.forwardBatchAllVisible8` adds eight-input q/k/v
+projection then sequential causal attention/KV updates.
+
+Real sparse block 3, positions 0-7:
+
+- Eight sequential single sparse steps: 3.930 ms
+- One batch8 sparse step: **3.048 ms**
+- Speedup: **1.29×**
+- Max attended/LSE diff: **0.0**
+
+All individual batch8 primitives are now present: GEMV, dense FFN, MoE local,
+GDP, and sparse MQA. The batch8 block executor and model forward are next.
