@@ -261,6 +261,11 @@ public final class Mistral5NanoModel {
     /// Target hidden state at the next position (before LM head) for the MTP
     /// draft head. Returns the final-normalized hidden state and the sampled
     /// next token.
+    public func forwardLocalLogits(token: Int) throws -> [Float] {
+        let streams = try advanceStreams(token: token)
+        return try localLogits(streams: streams)
+    }
+
     public func forwardGreedyWithHidden(
         token: Int
     ) throws -> (token: Int, hidden: [Float]) {

@@ -7,6 +7,15 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
+    public let rank: Int
+    public let tokenA: Int
+    public let tokenB: Int
+    public let logitsPerToken: Int
+    public let maxDiffA: Float
+    public let maxDiffB: Float
+}
+
 public struct Mistral5NanoMTPEvalReport: Codable, Sendable {
     public struct Evaluation: Codable, Sendable {
         public let position: Int
@@ -57,6 +66,7 @@ public enum Mistral5NanoRunCommand {
         var requestCount = 1
         var pairedRequests = false
         var mtpEvalDrafts = 0
+        var batch2Check = false
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -134,6 +144,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1..3 draft tokens")
                 }
                 mtpEvalDrafts = parsed
+            case "--batch2-check":
+                guard value == "1" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1")
+                }
+                batch2Check = true
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -155,11 +171,19 @@ public enum Mistral5NanoRunCommand {
         }
         if pairedRequests {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0
+                mtpEvalDrafts == 0, !batch2Check
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
                     "paired mode supports one greedy request only and no MTP eval")
+            }
+        }
+        if batch2Check {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
+                mtpEvalDrafts == 0, !pairedRequests
+            else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--batch2-check", "batch2 check supports one greedy request only")
             }
         }
         if mtpEvalDrafts > 0 {
@@ -174,7 +198,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -309,6 +333,31 @@ public enum Mistral5NanoRunCommand {
                 try expertCache.record(block: block, expert: expert)
             })
 
+        if batch2Check {
+            let batchModel = try Mistral5NanoBatch2Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let tokenA = 34
+            let tokenB = 1073
+            let singleA = try model.forwardLocalLogits(token: tokenA)
+            let singleB = try model.forwardLocalLogits(token: tokenB)
+            let pair = try batchModel.forwardTwoTokens(
+                tokenA: tokenA, tokenB: tokenB)
+            let diffA = zip(singleA, pair.a).map { abs($0 - $1) }.max() ?? 0
+            let diffB = zip(singleB, pair.b).map { abs($0 - $1) }.max() ?? 0
+            let report = Mistral5NanoBatch2CheckReport(
+                rank: Int(rank.rawValue), tokenA: tokenA, tokenB: tokenB,
+                logitsPerToken: singleA.count, maxDiffA: diffA,
+                maxDiffB: diffB)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
         if mtpEvalDrafts > 0 {
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
             let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
