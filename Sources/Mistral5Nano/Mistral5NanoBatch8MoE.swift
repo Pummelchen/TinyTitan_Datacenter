@@ -124,17 +124,18 @@ public final class Mistral5NanoMoEFFNBatch8 {
 
     public func startRoutedExperts(
         prepared: Mistral5NanoBatch8MoEPrepared,
-        records: [Mistral5NanoExpertRecordProvider]
+        records: [() throws -> [Data]]
     ) -> Mistral5NanoBatch8PendingExperts {
         let pending = Mistral5NanoBatch8PendingExperts()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 var values: [[Float]] = []
                 for index in 0..<8 {
+                    let expertRecords = try records[index]()
                     values.append(try self.routed.routedExperts(
                         latent: prepared.latent[index],
                         routing: prepared.routing[index],
-                        recordAt: records[index]))
+                        records: expertRecords, useEventWait: false))
                 }
                 pending.complete(.success(values))
             } catch {
