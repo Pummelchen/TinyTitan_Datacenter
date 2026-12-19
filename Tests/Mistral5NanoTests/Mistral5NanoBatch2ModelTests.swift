@@ -64,8 +64,20 @@ final class Mistral5NanoBatch2ModelTests: XCTestCase {
         let pair = try batch.forwardTwoTokens(tokenA: tokenA, tokenB: tokenB)
         let diffA = zip(singleA, pair.a).map { abs($0 - $1) }.max() ?? 0
         let diffB = zip(singleB, pair.b).map { abs($0 - $1) }.max() ?? 0
-        print("MISTRAL_BATCH2_MODEL tokens=\(tokenA),\(tokenB) diffA=\(diffA) diffB=\(diffB) count=\(singleA.count)")
+        single.reset()
+        batch.reset()
+        let prefixSingleA = try single.forwardLocalLogits(token: tokenA)
+        let prefixSingleB = try single.forwardLocalLogits(token: tokenB)
+        let prefixBatchA = try batch.forwardSingleToken(token: tokenA)
+        let prefixBatchB = try batch.forwardSingleToken(token: tokenB)
+        let prefixDiffA = zip(prefixSingleA, prefixBatchA)
+            .map { abs($0 - $1) }.max() ?? 0
+        let prefixDiffB = zip(prefixSingleB, prefixBatchB)
+            .map { abs($0 - $1) }.max() ?? 0
+        print("MISTRAL_BATCH2_MODEL tokens=\(tokenA),\(tokenB) diffA=\(diffA) diffB=\(diffB) prefixDiffA=\(prefixDiffA) prefixDiffB=\(prefixDiffB) count=\(singleA.count)")
         XCTAssertEqual(diffA, 0)
         XCTAssertEqual(diffB, 0)
+        XCTAssertEqual(prefixDiffA, 0)
+        XCTAssertEqual(prefixDiffB, 0)
     }
 }
