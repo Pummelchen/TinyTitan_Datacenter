@@ -436,6 +436,7 @@ public enum Mistral5NanoRunCommand {
                 })
             let tokens = promptTokens
             let pairCount = tokens.count / 2
+            Mistral5NanoDecodeTrace.shared.setDecodeStart(position: 0)
             func timed(_ body: () throws -> Void) rethrows -> Double {
                 let start = Date()
                 try body()
@@ -466,6 +467,7 @@ public enum Mistral5NanoRunCommand {
                 }
             }
             let measuredTokens = pairCount * 2
+            Mistral5NanoDecodeTrace.shared.report()
             let report = Mistral5NanoBatch2BenchReport(
                 rank: Int(rank.rawValue), tokens: measuredTokens,
                 singleGreedySeconds: singleGreedy,
