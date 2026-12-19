@@ -310,10 +310,9 @@ public enum Mistral5NanoServeCommand {
                         sampling: serviceSampling, eosID: tokenizer.eosID)
                 } else {
                     let request = Mistral5NanoServeRequest(
-                        requestID: 1, prompts: [promptIDs], maxTokens: limit,
-                        temperature: sampling.temperature,
-                        topK: sampling.topK > 0 ? sampling.topK : nil,
-                        seed: sampling.seed, eosID: tokenizer.eosID)
+                        requestID: 1, prompts: [promptIDs], maxTokens: [limit],
+                        samplings: [serviceSampling],
+                        eosID: tokenizer.eosID)
                     _ = try control.broadcast(request: request)
                     output = try generateSingle(
                         request: request, model: model,
@@ -565,7 +564,7 @@ public enum Mistral5NanoServeCommand {
                         lastLogits[sequence])
                     token = try Mistral5NanoSampler.sample(
                         logits: all, temperature: sampling.temperature,
-                        topK: sampling.topK,
+                        topK: sampling.topK, topP: sampling.topP,
                         seed: sampling.seed &+ UInt64(step))
                 }
                 if token == request.eosID {
