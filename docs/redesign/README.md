@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano LZMESH evaluation (2026-12-19)](2026-12-19-mistral5nano-lzmesh-evaluation.md)** — LZMESH raw ratio 0.964, 17-plane split 0.921; decompression only ~2.4–2.6 GB/s, so Mistral native MXFP4 expert records do not benefit; not integrated.
 - **[Mistral 5 Nano all-visible sparse fast path test (2026-12-19)](2026-12-19-mistral5nano-allvisible-fast-test.md)** — index-free all-visible attention with no-copy memory KV snapshots; clean A/B average 9.8838 vs 9.8865 tok/s (neutral, identical tokens); opt-in.
 - **[Mistral 5 Nano F_RDAHEAD test (2026-12-19)](2026-12-19-mistral5nano-rdahead-test.md)** — readahead on expert reads regressed decode (9.46 vs 9.72–9.80 tok/s); env-gated and default-off.
 - **[Mistral 5 Nano 8-lane W1 expert-kernel test (2026-12-19)](2026-12-19-mistral5nano-w1-subgroup-test.md)** — opt-in subgroup W1 kernel is 12–23% faster in microbench and ~2% faster at 64 tokens, but changes FP32 summation order and diverges at token 86 on a 256-token run; not default.
