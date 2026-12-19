@@ -1,0 +1,175 @@
+# Mistral 5 Nano prefill/decode performance plan (2026-12-20)
+
+## Decision
+
+Mistral 5 Nano serving must meet Qwen-class throughput on the **real 11,191-token
+"my prompt"** request on the four-node TP4 ring:
+
+| Metric | Current | Target |
+|---|---:|---:|
+| Prefill | ~6 tok/s | **15–17 tok/s** |
+| Decode after that prompt | to be measured at the 11k context; short-context historical peak 9.16 tok/s | **9–11 tok/s** |
+| Quality | BF16 trunk/KV, FP32 accumulation, native MXFP4 experts, no KV quantization | **unchanged; output parity required** |
+
+These are acceptance gates on the fixed 11k prompt, not synthetic short prompts.
+The Qwen 15–17 prefill / 9–11 decode figures are the comparison target supplied
+by the owner.
+
+Measured current prefill from rank-0 live metrics: 1,011 prompt tokens in 180 s
+= 5.63 tok/s; earlier 26-token requests measured ~4.6–5.6 tok/s. At 15–17 tok/s
+the 11,191-token prefill takes roughly 11–12 minutes; at 6 tok/s it takes
+~31 minutes. This is the primary issue.
+
+## What the measurements already establish
+
+- The current default `Mistral5NanoModel` prefill advances **one prompt token at
+  a time** through all 40 blocks. Its long-context DCP sparse attention works,
+  but there is no batch-of-prompt-positions execution.
+- The batch64 target (`Mistral5NanoBatch64Model`) is block-major over eight
+  8-token chunks and shares expert reads across 64 positions. Its target-only
+  floor was **0.107 s/position (~9.3 positions/s)** with a 512-slot cache and
+  sorted+8-worker reads; the batch8 target floor was ~0.15 s/position.
+- The batch64/8 block executors currently use only all-visible sparse attention
+  for their batched forward path. They reject positions above 2048. Long-context
+  DCP exists only in the single-token executor; that is why the 11k prompt falls
+  back to token-at-a-time prefill and previously failed at position 2048.
+- A simple move to GPU I/O is not a win: integrated MTLIO was
+  **7.94 vs 9.93 tok/s** decode and bulk MTLIO was **17.92 ms vs 9.33 ms** warm
+  parallel `pread`. Only the async MTLIO + private-slot micro-overlap is
+  promising (0.818 ms load + 0.597 ms GEMV → 0.909 ms concurrent).
+- At 11k prefill the monitor showed GPU ~41%, P-CPU ~68%, E-CPU ~36%,
+  TB4 ~0.02 GB/s, SSD ~0.46 GB/s, RAM ~77%. This is a latency/serialization
+  profile, not a saturated hardware profile.
+
+## Plan
+
+### P0 — Freeze the test and find the bubble (1–2 days)
+
+1. Capture the exact 11,191-token token-ID request from the UI session and
+   store its hash/token count; use it for every gate. Do not substitute the
+   26-token canonical prompt.
+2. Add stage timings for that request: embedding, per-block GDP/sparse attention,
+   MoE expert read/wait, FFN GEMV, ring collectives, host dispatch, and decode.
+3. Measure the current Mistral and Qwen paths on the same request and the same
+   generated-token window (64 and 512 tokens), three runs, median.
+4. Establish decode baseline at the 11k context; the short-context 9.16 tok/s
+   historical number is not assumed to hold there.
+
+Exit: a reproducible benchmark command and a per-stage profile showing the top
+three exposed costs.
+
+### P1 — Batched long-context prompt prefill (highest value)
+
+1. Extend batched sparse/GDP attention to a **batch of sequential prompt
+   positions** with causal masking and DCP top-k beyond 2,048 positions.
+   Preserve the per-position indexer selection and exact score arithmetic.
+2. Use block-major prompt chunks (8/16/32/64 positions) with a shared expert
+   cache and per-block reset. This is known-token prefill, not speculative
+   verification.
+3. Wire the batch64 prompt path into the default single-stream serve path for
+   the fixed 11k prompt; keep the single-token path for short/fallback cases.
+4. A/B against the current 6 tok/s path and validate exact prefill outputs and
+   the next generated tokens.
+
+Hypothesis: batched prefill raises GPU utilization and expert-read union reuse,
+moving prefill from ~6 to ~9–11 tok/s on the 11k prompt. The known short-context
+batch64 floor of 9.3 positions/s is the first checkpoint; reaching 15–17 needs
+P2/P4 too.
+
+Kill criterion: if batched long-context prompt prefill is exact but below
+~9 positions/s with the batch64 target, stop adding batching knobs and move
+directly to the expert/kernel workstreams.
+
+### P2 — Expert bandwidth, overlap and cache
+
+1. For batched prompt positions, use a cache large enough for the 64-position
+   union per block (e.g. 512 slots); measure hit rate, expert bytes, wait time,
+   and footprint.
+2. Overlap expert reads with attention/FFN and with the next block where exact
+   and safe. Evaluate sorted reads and worker counts; do not assume more workers
+   help.
+3. Re-evaluate a lossless compressed expert representation for prefill
+   (LZMESH-style); native MXFP4 must remain the decode precision. No quality
+   loss is allowed.
+4. Only after the batched pipeline exists, test the async MTLIO + private-slot
+   design as an A/B; a plain MTLIO swap is already a measured regression.
+
+Hypothesis: union/overlap work moves prefill from ~9–11 toward ~13–15 tok/s.
+The batch64 target's measured 0.107 s/position is an expert-I/O-bound starting
+point, not the final floor.
+
+### P3 — Decode at the 11k context
+
+1. Measure the current single-token decode on the same 11k prompt. Optimize the
+   long-context DCP sparse path first: indexer, top-k gather, sparse attention,
+   and ring collectives at every decode position.
+2. Keep the 4-stream residual, BF16/FP32 and native MXFP4 arithmetic unchanged;
+   batch only where per-position accumulation order and outputs remain exact.
+3. Evaluate a small decode batch only where a causal/draft-free formulation is
+   exact; single-stream speculative MTP is out of scope.
+4. Target **9–11 tok/s** at the 11k context, not merely the historical 9.16
+   short-context result. Report per-token latency and the full decode wall time.
+
+### P4 — Kernel/device headroom to reach 15–17 prefill
+
+1. Batch/fuse the remaining Mistral GPU kernels (GDP projections, sparse q/k/v,
+   MoE gate/up/down, wide residual) for 8/64 positions; reduce command-buffer
+   and host dispatch count.
+2. Evaluate ANE placement for selected prefill stages only if the batched GPU
+   path cannot reach the target. Device placement is unrestricted, but every
+   candidate must pass exactness, determinism, memory and 11k-context gates.
+3. Reduce the P-CPU host path (fewer per-token command encoders, batched
+   collectives, ring message size) while keeping TB4 as raw L2 only.
+
+The order is deliberate: batching and expert reuse first, then overlap, then
+ANE/device offload. Without batched work, moving I/O to the GPU or adding
+collective bandwidth only changes which stage idles.
+
+### P5 — Qualification and rollout
+
+Pass all of these together on the fixed 11k prompt and four physical ranks:
+
+- prefill **≥15 tok/s** (stretch 17);
+- decode **≥9 tok/s** (stretch 11) at the 11k context;
+- no quality loss: unchanged precision contract and exact vs the current
+  reference for deterministic greedy and fixed-seed sampling; token and logit
+  comparison where available;
+- no new swap; documented per-node footprint and peak;
+- short-prompt regression check against the current single-stream peak;
+- all four ranks agree on token counts, exactness and timing; no rank is left
+  degraded.
+
+Rollout is default-off until the 11k gate passes; the existing single-stream
+path remains the fallback.
+
+## Benchmark matrix
+
+| Case | Prompt | Generated window | Purpose |
+|---|---|---|---|
+| Primary | exact 11,191-token "my prompt" | 64 and 512 tokens | prefill and decode acceptance |
+| Comparison | same prompt through Qwen | same windows | apples-to-apples owner target |
+| Correctness | fixed prompt and fixed seeds | 64 tokens | exactness vs current reference |
+| Regression | 26-token canonical prompt | 64 tokens | no short-prompt regression |
+| Memory | 11k prompt, 512 decode | 3 runs | footprint/swap/peak |
+
+## Acceptance semantics
+
+- Prefill rate = prompt tokens / time from first compute after tokenization to
+  final prompt logits (TTFT reported separately).
+- Decode rate = generated tokens / time after prefill to final token, excluding
+  the first-token sample.
+- Every result is a median of at least three physical four-rank runs; report
+  all ranks and the slowest rank.
+- Quality is not traded for speed: no KV quantization, no reduced-precision
+  trunk, no approximate top-k, no speculative output substitution.
+- Resource utilization is diagnostic; tok/s on the fixed prompt is the gate.
+  The intended profile is materially higher GPU/ANE and TB4/SSD utilization
+  during prefill, with P-CPU no longer the dominant serial bottleneck.
+
+## Immediate next three experiments
+
+1. P0 stage profile on the exact 11k prompt; capture the token-ID fixture.
+2. P1 batch-of-prompt-positions DCP prefill on the short-context batch path;
+   verify exactness before timing.
+3. If exact, A/B the 11k prefill against ~6 tok/s; then add the 64-position
+   expert union/cache and measure the next bottleneck.
