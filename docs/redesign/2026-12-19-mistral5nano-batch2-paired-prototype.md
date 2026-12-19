@@ -69,3 +69,16 @@ The two batch-2 request workers were optionally pinned to P-cores via
 | on | 6.765 / 6.672 | 13.530 / 13.343 |
 
 Pinning is neutral; it remains opt-in and default-off.
+
+## Shared Metal context A/B
+
+`MISTRAL5NANO_PAIRED_SHARED_CONTEXT=1` makes both requests use one
+`MetalContext`/command queue.
+
+| Shared context | Decode each | Aggregate | Peak RSS |
+|---|---|---:|---:|
+| off | 6.557 / 6.738 | 13.114 / 13.475 | 2.46–2.65 GB |
+| on | 6.717 / 6.630 | 13.434 / 13.260 | 2.45–2.47 GB |
+
+Throughput is neutral; shared context slightly reduces memory but is not a
+performance gain. It remains opt-in and default-off.
