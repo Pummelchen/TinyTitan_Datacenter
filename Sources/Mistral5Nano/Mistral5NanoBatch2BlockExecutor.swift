@@ -107,7 +107,7 @@ public final class Mistral5NanoBatch2BlockExecutor {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let prefetchA = Mistral5NanoExpertPrefetch()
         let prefetchB = Mistral5NanoExpertPrefetch()
-        var routingMoE: Mistral5NanoBatch2MoERouting?
+        var preparedMoE: Mistral5NanoBatch2MoEPrepared?
         var pendingMoE: Mistral5NanoBatch2PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
@@ -123,21 +123,18 @@ public final class Mistral5NanoBatch2BlockExecutor {
             {
                 let shortcutA = Array(shortcut[0..<hidden])
                 let shortcutB = Array(shortcut[hidden..<(2 * hidden)])
-                let down = try moeFFNBatch.startDown(
-                    weights: moeWeights, shortcutA: shortcutA,
-                    shortcutB: shortcutB)
-                let routing = try moeFFNBatch.prepareGate(
+                let prepared = try moeFFNBatch.prepare(
                     weights: moeWeights, shortcutA: shortcutA,
                     shortcutB: shortcutB)
                 prefetchA.start(
-                    ids: routing.routingA.expertIDs,
+                    ids: prepared.routingA.expertIDs,
                     recordAt: recordAtA)
                 prefetchB.start(
-                    ids: routing.routingB.expertIDs,
+                    ids: prepared.routingB.expertIDs,
                     recordAt: recordAtB)
-                routingMoE = routing
+                preparedMoE = prepared
                 pendingMoE = moeFFNBatch.startRoutedExperts(
-                    routing: routing, down: down,
+                    prepared: prepared,
                     recordsA: { [prefetchA] in try prefetchA.wait() },
                     recordsB: { [prefetchB] in try prefetchB.wait() })
             }
@@ -197,13 +194,13 @@ public final class Mistral5NanoBatch2BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE requires two shortcut inputs")
                     }
-                    guard let routing = routingMoE, let pending = pendingMoE else {
+                    guard let prepared = preparedMoE, let pending = pendingMoE else {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE expert work was not prepared")
                     }
                     let local = try moeFFNBatch.localWithPending(
                         ffnInputA: inputA, ffnInputB: inputB,
-                        weights: moeWeights, routing: routing,
+                        weights: moeWeights, prepared: prepared,
                         pending: pending)
                     let combinedA = local.routedLatentA + local.sharedHiddenA
                     let combinedB = local.routedLatentB + local.sharedHiddenB
