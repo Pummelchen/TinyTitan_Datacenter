@@ -498,6 +498,31 @@ public struct Mistral5NanoPackageReader: Sendable {
             context: "\(kind.rawValue) block \(block) expert \(expert)")
     }
 
+    public func expertRecordLocation(
+        kind: Mistral5NanoExpertKind = .routed, block: Int, expert: Int
+    ) throws -> (url: URL, offset: UInt64, length: Int) {
+        let blocks = kind == .routed ? node.expertBlocks : node.mtpExpertBlocks
+        guard let blockRecord = blocks.first(where: { $0.block == block }) else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "unknown \(kind.rawValue) expert block \(block)")
+        }
+        guard expert >= 0, expert < blockRecord.recordCount else {
+            throw Mistral5NanoPackageError.invalidGeometry(
+                "expert \(expert) outside 0..<\(blockRecord.recordCount) for block \(block)")
+        }
+        guard let url = fileURLs[blockRecord.file] else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "unknown file \(blockRecord.file) for expert block \(block)")
+        }
+        let offset = blockRecord.offset
+            + UInt64(expert) * UInt64(blockRecord.recordBytes)
+        guard let length = Int(exactly: blockRecord.recordBytes) else {
+            throw Mistral5NanoPackageError.invalidRange(
+                "\(kind.rawValue) block \(block) expert \(expert)")
+        }
+        return (url, offset, length)
+    }
+
     private static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
