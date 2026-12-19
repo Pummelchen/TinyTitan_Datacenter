@@ -82,15 +82,18 @@ private final class MistralServeScheduler: @unchecked Sendable {
     private let collectives: Mistral5NanoCollectives
     private let cache: Mistral5NanoExpertRecordCache
     private let control: Mistral5NanoServeControl
+    private let liveMetrics: TTDDLiveMetrics
     private var nextRequestID = 1
 
     init(model: Mistral5NanoBatch64Model, collectives: Mistral5NanoCollectives,
          cache: Mistral5NanoExpertRecordCache,
-         control: Mistral5NanoServeControl) {
+         control: Mistral5NanoServeControl,
+         liveMetrics: TTDDLiveMetrics) {
         self.model = model
         self.collectives = collectives
         self.cache = cache
         self.control = control
+        self.liveMetrics = liveMetrics
     }
 
     func start() {
@@ -155,7 +158,8 @@ private final class MistralServeScheduler: @unchecked Sendable {
                 _ = try control.broadcast(request: request)
                 let output = try Mistral5NanoServeCommand.generateBatch(
                     request: request, model: model,
-                    collectives: collectives, cache: cache)
+                    collectives: collectives, cache: cache,
+                    liveMetrics: liveMetrics)
                 for (index, job) in jobs.enumerated() {
                     job.result = .success((
                         tokens: output.tokens[index],
@@ -228,6 +232,15 @@ public enum Mistral5NanoServeCommand {
         let control = Mistral5NanoServeControl(
             transport: ring, rank: Int(options.rank.rawValue))
         _ = try collectives.allReduce([0], layer: 0, phase: .attention)
+        let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
+            !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
+        }
+        let liveMetrics = TTDDLiveMetrics(
+            rank: Int(options.rank.rawValue), directory: metricsDirectory)
         if options.rank.rawValue != 0 {
             while true {
                 guard let request = try control.broadcast(request: nil) else {
@@ -237,11 +250,13 @@ public enum Mistral5NanoServeCommand {
                     if servingPath == .parallelEight {
                         _ = try generateBatch(
                             request: request, model: model,
-                            collectives: collectives, cache: cache)
+                            collectives: collectives, cache: cache,
+                            liveMetrics: liveMetrics)
                     } else {
                         _ = try generateSingle(
                             request: request, model: model,
-                            collectives: collectives, cache: cache)
+                            collectives: collectives, cache: cache,
+                            liveMetrics: liveMetrics)
                     }
                 } catch {
                     FileHandle.standardError.write(Data(
@@ -255,16 +270,9 @@ public enum Mistral5NanoServeCommand {
         if servingPath == .parallelEight {
             let parallelScheduler = MistralServeScheduler(
                 model: model, collectives: collectives, cache: cache,
-                control: control)
+                control: control, liveMetrics: liveMetrics)
             parallelScheduler.start()
             scheduler = parallelScheduler
-        }
-        let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
-            !env.isEmpty {
-            URL(fileURLWithPath: env, isDirectory: true)
-        } else {
-            FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
         }
         let router = OpenAIClusterRouter(
             modelID: "mistral-5-nano",
@@ -357,6 +365,7 @@ public enum Mistral5NanoServeCommand {
                     output = try generateSingle(
                         request: request, model: model,
                         collectives: collectives, cache: cache,
+                        liveMetrics: liveMetrics,
                         onToken: { tokens in
                             try streamEmitter.accept(
                                 tokens: tokens, emit: emit)
@@ -470,6 +479,7 @@ public enum Mistral5NanoServeCommand {
         model: Mistral5NanoBatch64Model,
         collectives: Mistral5NanoCollectives,
         cache: Mistral5NanoExpertRecordCache,
+        liveMetrics: TTDDLiveMetrics,
         onToken: (([Int]) throws -> Void)? = nil
     ) throws -> (tokens: [Int], stopped: Bool) {
         guard let prompt = request.prompts.first, !prompt.isEmpty else {
@@ -487,7 +497,16 @@ public enum Mistral5NanoServeCommand {
         guard maximum > 0 else {
             throw MistralServeError.unsupported("single-stream context exceeded")
         }
-        var logits = try model.prefill(sequence: 0, tokens: prompt).logits
+        liveMetrics.beginAttempt(
+            promptTokens: prompt.count, maxTokens: maximum,
+            attempt: 1, maxAttempts: 1)
+        defer { liveMetrics.finish(error: nil) }
+        var logits: [Float] = []
+        for (index, token) in prompt.enumerated() {
+            logits = try model.forwardSingleTokenWithHidden(
+                token: token, sequence: 0).logits
+            liveMetrics.prefillProgress(completed: index + 1)
+        }
         var generated: [Int] = []
         var stopped = false
         let sampling = request.samplings[0]
@@ -508,6 +527,7 @@ public enum Mistral5NanoServeCommand {
                 break
             }
             generated.append(token)
+            liveMetrics.decodeProgress(generated: generated.count)
             if let onToken { try onToken(generated) }
             if step + 1 < maximum {
                 logits = try model.forwardSingleTokenWithHidden(
@@ -521,7 +541,8 @@ public enum Mistral5NanoServeCommand {
         request: Mistral5NanoServeRequest,
         model: Mistral5NanoBatch64Model,
         collectives: Mistral5NanoCollectives,
-        cache: Mistral5NanoExpertRecordCache
+        cache: Mistral5NanoExpertRecordCache,
+        liveMetrics: TTDDLiveMetrics
     ) throws -> (tokens: [[Int]], stopped: [Bool]) {
         let promptCount = request.prompts.count
         guard promptCount > 0, promptCount <= 8,
@@ -546,6 +567,13 @@ public enum Mistral5NanoServeCommand {
             model.reset()
             cache.clear()
         }
+        let batchPromptTokens = request.prompts.reduce(0) { $0 + $1.count }
+        let batchMaxTokens = request.maxTokens.reduce(0, +)
+        liveMetrics.beginAttempt(
+            promptTokens: batchPromptTokens, maxTokens: batchMaxTokens,
+            attempt: 1, maxAttempts: 1)
+        defer { liveMetrics.finish(error: nil) }
+        var prefillCompleted = 0
         let timingStart = Date()
         let traceTiming = ProcessInfo.processInfo.environment[
             "MISTRAL_SERVE_TRACE_TIMING"] == "1"
@@ -566,20 +594,25 @@ public enum Mistral5NanoServeCommand {
                 for sequence in 0..<8 {
                     lastLogits[sequence] = result.logits[sequence * 8 + 7]
                 }
+                prefillCompleted += 64
+                liveMetrics.prefillProgress(completed: prefillCompleted)
             }
             for sequence in 0..<8 {
                 let consumed = commonChunks * 8
                 if request.prompts[sequence].count > consumed {
+                    let leftover = Array(request.prompts[sequence][consumed...])
                     lastLogits[sequence] = try model.prefill(
-                        sequence: sequence,
-                        tokens: Array(request.prompts[sequence][consumed...])
-                    ).logits
+                        sequence: sequence, tokens: leftover).logits
+                    prefillCompleted += leftover.count
+                    liveMetrics.prefillProgress(completed: prefillCompleted)
                 }
             }
         } else {
             for sequence in 0..<promptCount {
                 lastLogits[sequence] = try model.prefill(
                     sequence: sequence, tokens: request.prompts[sequence]).logits
+                prefillCompleted += request.prompts[sequence].count
+                liveMetrics.prefillProgress(completed: prefillCompleted)
             }
         }
         let prefillDone = Date()
@@ -623,6 +656,8 @@ public enum Mistral5NanoServeCommand {
                     needsForward = true
                 }
             }
+            liveMetrics.decodeProgress(
+                generated: generated.reduce(0) { $0 + $1.count })
             if !needsForward { break }
             let result = try model.forwardIndependentTokens(feed)
             for sequence in 0..<promptCount {
