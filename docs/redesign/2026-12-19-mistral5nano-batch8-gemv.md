@@ -212,3 +212,17 @@ Eight per-position `globalArgmax` calls take only ~0.002-0.043 s, so argument
 gathering is not the context-time bottleneck. The batch target's remaining
 overhead is elsewhere (context-sensitive target compute / batch kernels), and
 the LM-head and argmax paths are not the cause.
+
+## Context sparse test and worker count
+
+Batch8 sparse at prefill=64:
+
+- eight single sparse steps: 4.716 ms
+- batch8 sparse: 4.351 ms
+- only ~1.08× at context 64 (vs 1.29× at positions 0-7)
+
+So the batching speedup shrinks at context because the per-token causal
+attention work remains sequential.
+
+K=7 with `MISTRAL5NANO_PREFETCH_WORKERS=8`: target 30.2 s, rollback 26.0 s,
+1.09 tok/s vs 1.076 tok/s at 4 workers. No material gain.
