@@ -92,3 +92,23 @@ Real physical request:
 The historical single-stream reference starts the same text. Server-vs-single
 token-exact comparison, streaming checks, concurrent requests, batched prefill
 through the batch64 target, and memory/swap qualification are still pending.
+
+## Token exactness, streaming, and single-request memory
+
+Server token trace (`MISTRAL_SERVE_TRACE_TOKENS=1`) for the canonical prompt,
+max_tokens 8, temperature 0:
+
+- served token IDs: `[34,1073,2731,14852,1376,3236,1058,1418]`
+- single-stream reference token IDs: the same sequence, exact match
+- prompt tokens: 26
+
+Streaming (`stream: true`) returned 3 SSE delta events totaling exactly
+`I need respond to user: "` (the same 8 tokens).
+
+Single-request memory/swap on node1:
+
+- swap before: 521.06 MB; swap after: 521.06 MB
+- rank-0 `ttdd serve` resident memory: ~1.36 GB
+
+These are single-request serving numbers. Concurrent/batched request scheduling
+and batch64-prefill integration are still pending.
