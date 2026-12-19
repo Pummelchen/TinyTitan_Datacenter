@@ -190,10 +190,15 @@ public enum Mistral5NanoRunCommand {
                         at: directory, withIntermediateDirectories: true)
                 }
             }
+            let sharedContext: MetalContext? = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_PAIRED_SHARED_CONTEXT"] == "1"
+                ? try MetalContext() : nil
+            let firstContext = try sharedContext ?? MetalContext()
+            let secondContext = try sharedContext ?? MetalContext()
             let firstModel = try Mistral5NanoModel(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: coordinator.makeView(slot: 0),
-                context: try MetalContext(), kvCacheDirectory: directories.0,
+                context: firstContext, kvCacheDirectory: directories.0,
                 embeddingBatchTokens: 256,
                 expertRecordAt: { block, expert in
                     try expertCache.record(block: block, expert: expert)
@@ -201,7 +206,7 @@ public enum Mistral5NanoRunCommand {
             let secondModel = try Mistral5NanoModel(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: coordinator.makeView(slot: 1),
-                context: try MetalContext(), kvCacheDirectory: directories.1,
+                context: secondContext, kvCacheDirectory: directories.1,
                 embeddingBatchTokens: 256,
                 expertRecordAt: { block, expert in
                     try expertCache.record(block: block, expert: expert)
