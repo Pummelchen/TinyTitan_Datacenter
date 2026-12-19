@@ -57,7 +57,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         var header = [Float](repeating: 0, count: Self.headerWords)
         if rank == 0, let request {
             guard request.prompts.count <= Self.maximumSequences,
-                request.maxTokens > 0, request.seed <= UInt64(UInt32.max) * 2 + 1
+                request.maxTokens > 0
             else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "serve request exceeds batch header capacity")
