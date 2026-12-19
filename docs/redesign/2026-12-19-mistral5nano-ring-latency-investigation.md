@@ -162,3 +162,24 @@ prev-hop-0 + 30 µs relay + 17 µs next-hop-0 + 27 µs prev-hop-1 (p50 total
   topology floor, not a payload-bandwidth problem. The large remaining cost is
   the number of collectives; 72 per token cannot be removed by micro-tuning the
   current ring.
+
+## New protocol experiments (2026-12-19 follow-up)
+
+Two additional protocols were implemented and benchmarked against the current
+pinned bidirectional 2-hop inline allreduce:
+
+| Variant | 256 B p50 | 12 KB p50 | Result |
+|---|---:|---:|---|
+| Current bidirectional two-hop | 121.42 µs | 125.71 µs | baseline |
+| Unidirectional 3-step rotating allreduce | 164.58 µs | ~171.6 µs at 8 KB | slower |
+| Overlapped parallel initial sends | 144.54 µs | 138.42 µs | slower |
+
+The rotating allreduce removes the simultaneous dual send and relay, but
+serializes three send/receive steps; it is ~35% slower at small payloads.
+The parallel-send variant overlaps the two initial sends with the first
+receive, but DispatchQueue handoff/orderly completion outweighs the overlap;
+it is ~14–16% slower. Both are rejected and remain env-gated experiments.
+
+Conclusion: the current inline two-hop path remains the fastest measured
+protocol on this ring; the fixed frame/syscall latency is not removed by these
+scheduling alternatives.
