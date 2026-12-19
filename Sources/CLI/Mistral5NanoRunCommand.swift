@@ -423,12 +423,14 @@ public enum Mistral5NanoRunCommand {
                     seed: 42, eosID: 2)
                 : nil
             let received = try control.broadcast(request: request)
+            let firstSampling = received?.samplings.first
             let report = Mistral5NanoServeControlCheckReport(
                 rank: Int(rank.rawValue), received: received != nil,
                 prompts: received?.prompts ?? [],
-                maxTokens: received?.maxTokens ?? 0,
-                temperature: received?.temperature ?? 0,
-                topK: received?.topK, seed: received?.seed ?? 0,
+                maxTokens: received?.maxTokens.first ?? 0,
+                temperature: firstSampling?.temperature ?? 0,
+                topK: firstSampling?.topK,
+                seed: firstSampling?.seed ?? 0,
                 eosID: received?.eosID ?? 0)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
