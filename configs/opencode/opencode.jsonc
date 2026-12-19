@@ -75,6 +75,43 @@
             { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
           ]
         },
+        // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]` and accepts
+        // reasoning_effort low, high, or max (default high). There is no off
+        // mode; asking for `none` falls back to low. This entry requires a
+        // Mistral-capable TTDD OpenAI-compatible endpoint at the same base URL.
+        "mistral5nano": {
+          "modelID": "mistral5nano",
+          "name": "Mistral 5 Nano 95B-A7B (4-Node TTDD)",
+          "body": {
+            "reasoning_effort": "high",
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image", "pdf"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 262144
+          },
+          "variants": [
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
+          ]
+        },
         // Qwen Cloud is an optional upstream, not part of the local 4-node
         // cluster. Start `ttdd serve` with TTDD_QWENCLOUD_API_KEY (or
         // DASHSCOPE_API_KEY) to make this model and the hosted tools

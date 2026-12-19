@@ -14,7 +14,7 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 
 | File | Purpose |
 |---|---|
-| [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the local `qwen3.8-flash-next` model with its sampling defaults and effort variants, and the optional Qwen Cloud `qwen4-35b-a3b` model |
+| [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the local `qwen3.8-flash-next` model with its sampling defaults and effort variants, the Mistral 5 Nano model entry, and the optional Qwen Cloud `qwen4-35b-a3b` model |
 
 ## Install
 
@@ -22,6 +22,7 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 mkdir -p ~/.config/opencode
 cp configs/opencode/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode models | grep ttdd        # -> ttdd/qwen3.8-flash-next
+opencode models | grep mistral     # -> ttdd/mistral5nano
 opencode models | grep qwen4       # -> ttdd/qwen4-35b-a3b when Qwen Cloud is enabled
 ```
 
@@ -46,12 +47,20 @@ opencode run -m ttdd/qwen3.8-flash-next "explain this function"
 opencode run -m ttdd/qwen3.8-flash-next#off "answer in one sentence"   # no scratchpad
 opencode run -m ttdd/qwen3.8-flash-next#low "summarise this log"
 opencode run -m ttdd/qwen3.8-flash-next --file photo.jpg "name the subject"
+opencode run -m ttdd/mistral5nano#low "difference swift vs c++ in detail in 10 chapters"
 ```
 
 | Variant | Effect |
 |---|---|
 | `#off` | `enable_thinking: false` — the template prefills a closed scratchpad, the answer starts immediately |
 | `#low` / `#medium` / `#xhigh` | `reasoning_effort`; `xhigh` is the default |
+
+Mistral 5 Nano uses `#low`, `#high`, or `#max`; its default is `#high` and it
+has no `#off` mode. The model always emits reasoning between `[THINK]` and
+`[/THINK]`; its runner default of 64 tokens is too short to reach the final
+answer, so use a large output budget. The entry requires a Mistral-capable
+TTDD OpenAI-compatible endpoint at the provider base URL; the current Qwen-only
+`ttdd serve` endpoint does not expose it.
 
 ## What the server does with these fields
 
