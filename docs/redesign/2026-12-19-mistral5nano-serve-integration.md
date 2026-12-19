@@ -154,3 +154,29 @@ to call it for one-token-per-sequence decode.
 The wider batch path is exact but only marginally faster. Prompt prefill and
 per-token attention/communication still dominate; serving is not yet
 production-competitive with the 9.16 tok/s single-stream decode reference.
+
+## Sustained rounds and cache/swap pressure
+
+Made the serve expert-cache slot count and scheduler coalescing window
+configurable (`MISTRAL5NANO_SERVE_CACHE_SLOTS`,
+`MISTRAL5NANO_SERVE_BATCH_WINDOW_MS`). Token traces for every concurrent
+request matched the single-stream reference IDs
+`[34,1073,2731,14852,1376,3236,1058,1418]`.
+
+Cache=128, 20 ms window, one 8-request batch (no prior requests):
+
+- full n=8 batch
+- wall 30.73 s; node1 swap 1.03 GB (stopped baseline 400 MB)
+
+Cache=64, 20 ms window:
+
+- first batch wall 27.42 s; node1 swap 970 MB
+- two sustained batches wall 37.04 s and 38.90 s
+- after sustained: node1 swap 1.84 GB used / 3.07 GB total (swap grew from
+  2.05 GB); node2 913 MB / 2.05 GB, node3 928 MB / 2.05 GB, node4 887 MB /
+  2.05 GB
+
+So sustained concurrent serving is token-exact, but swap grows under repeated
+batches and is not production-qualified. Cache size alone does not bound it;
+the batch64 serving path still has unresolved memory retention/pressure and
+decode throughput far below the 9.16 tok/s single-stream reference.
