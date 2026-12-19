@@ -247,3 +247,37 @@ correct target-only reference.
 Next step for the batched-serving goal: extend the block-major driver from one
 64-position sequence to multiple independent sequences with per-sequence
 decoder state, then validate exactness and batched throughput.
+
+## Batched serving with independent sequence state
+
+The batch8 block executor now holds an array of attention states, one per
+independent sequence, while FFN/MoE kernels are shared. Sparse and GDP
+attention projection-weight caches are shared per block across all sequence
+states (the per-state duplication was the dominant serving cost).
+
+Serving geometry: 8 independent sequences x 8 token positions = 64 total
+positions, using the same realistic token stream split into eight sequences.
+
+Physical four-rank serving exactness against independent batch8 references:
+**maxDiff=0, hiddenDiff=0 on every rank**.
+
+Steady-state result (warm-up pass then timed second call, shared weight caches):
+
+| Rank | Warm | Steady | s/position | Positions/s |
+|---:|---:|---:|---:|---:|
+| 0 | 7.891 s | **6.382 s** | 0.0997 | 10.03 |
+| 1 | 7.481 s | **6.808 s** | 0.1064 | 9.40 |
+| 2 | 7.482 s | **6.811 s** | 0.1064 | 9.40 |
+| 3 | 7.489 s | **6.797 s** | 0.1062 | 9.42 |
+
+The historical single-stream baseline is 9.16 tok/s (0.109 s/position). The
+batched-serving target is below that per-position floor on all ranks and
+slightly above it in aggregate position throughput.
+
+Cache/memory during steady state: ~10,700 hits / ~7,200 misses per rank;
+max resident memory 2.51-2.76 GB.
+
+Before weight-cache sharing, 2x32 serving was 23-25 s and 8x8 exceeded 80 s on
+a second call; sharing projection weights reduced 2x32 to 6.4-7.7 s and 8x8 to
+6.4-6.8 s. This is a target-only serving result; no end-to-end MTP/verification
+path is claimed.
