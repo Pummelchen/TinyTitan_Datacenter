@@ -32,6 +32,29 @@ private enum MistralServeSamplingTLS {
     }
 }
 
+private final class MistralServeStreamEmitter {
+    private let tokenizer: Mistral5NanoTokenizer
+    private var emitted = ""
+
+    init(tokenizer: Mistral5NanoTokenizer) {
+        self.tokenizer = tokenizer
+    }
+
+    func accept(tokens: [Int], emit: @escaping (OpenAIGeneratedDelta) throws -> Void) throws {
+        let full = try tokenizer.decode(ids: tokens, keepSpecialTokens: false)
+        let prefix = String(full.prefix(emitted.count))
+        guard prefix == emitted else {
+            emitted = full
+            return
+        }
+        let delta = String(full.dropFirst(emitted.count))
+        if !delta.isEmpty {
+            try emit(OpenAIGeneratedDelta(text: delta))
+            emitted = full
+        }
+    }
+}
+
 private final class MistralServeJob: @unchecked Sendable {
     let prompt: [Int]
     let maxTokens: Int
@@ -304,6 +327,7 @@ public enum Mistral5NanoServeCommand {
                     topK: sampling.topK > 0 ? sampling.topK : nil,
                     topP: sampling.topP, seed: sampling.seed)
                 let output: (tokens: [Int], stopped: Bool)
+                var streamedSingle = false
                 if let scheduler {
                     output = try scheduler.submit(
                         prompt: promptIDs, maxTokens: limit,
@@ -314,18 +338,16 @@ public enum Mistral5NanoServeCommand {
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID)
                     _ = try control.broadcast(request: request)
+                    let streamEmitter = MistralServeStreamEmitter(
+                        tokenizer: tokenizer)
                     output = try generateSingle(
                         request: request, model: model,
-                        collectives: collectives, cache: cache)
-                }
-                if ProcessInfo.processInfo.environment[
-                    "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
-                {
-                    let promptText = promptIDs.map(String.init).joined(separator: ",")
-                    let generatedText = output.tokens.map(String.init)
-                        .joined(separator: ",")
-                    FileHandle.standardError.write(Data(
-                        "MISTRAL_SERVE_TRACE prompt=\(promptText) generated=\(generatedText) stopped=\(output.stopped)\n".utf8))
+                        collectives: collectives, cache: cache,
+                        onToken: { tokens in
+                            try streamEmitter.accept(
+                                tokens: tokens, emit: emit)
+                        })
+                    streamedSingle = true
                 }
                 if ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
@@ -337,7 +359,7 @@ public enum Mistral5NanoServeCommand {
                         "MISTRAL_SERVE_TRACE prompt=\(promptText) generated=\(generatedText) stopped=\(output.stopped)\n".utf8))
                 }
                 var emitted = ""
-                for token in output.tokens {
+                for token in output.tokens where !streamedSingle {
                     let prefixIDs = output.tokens.prefix(while: { $0 != token })
                         .map { $0 }
                     _ = prefixIDs
@@ -432,7 +454,8 @@ public enum Mistral5NanoServeCommand {
         request: Mistral5NanoServeRequest,
         model: Mistral5NanoBatch64Model,
         collectives: Mistral5NanoCollectives,
-        cache: Mistral5NanoExpertRecordCache
+        cache: Mistral5NanoExpertRecordCache,
+        onToken: (([Int]) throws -> Void)? = nil
     ) throws -> (tokens: [Int], stopped: Bool) {
         guard let prompt = request.prompts.first, !prompt.isEmpty else {
             throw MistralServeError.unsupported("empty single-stream prompt")
@@ -469,6 +492,7 @@ public enum Mistral5NanoServeCommand {
                 break
             }
             generated.append(token)
+            if let onToken { try onToken(generated) }
             if step + 1 < maximum {
                 logits = try model.forwardSingleTokenWithHidden(
                     token: token, sequence: 0).logits
