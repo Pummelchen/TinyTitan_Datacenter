@@ -40,16 +40,25 @@ final class Mistral5NanoExpertSubgroupTests: XCTestCase {
         setenv("TTDD_EXPERT_W1_SUBGROUP_EXACT", "1", 1)
         let exact = try kernel.forwardTopK(
             records: records, weights: weights, input: input)
+        setenv("TTDD_EXPERT_W1_SUBGROUP_EXACT", "0", 1)
+        setenv("TTDD_EXPERT_W1_SUBGROUP_EXACT6", "1", 1)
+        let exact6 = try kernel.forwardTopK(
+            records: records, weights: weights, input: input)
         var maxDiff: Float = 0
         var exactDiff: Float = 0
+        var exact6Diff: Float = 0
         for (a, b) in zip(base, subgroup) {
             maxDiff = max(maxDiff, abs(a - b))
         }
         for (a, b) in zip(base, exact) {
             exactDiff = max(exactDiff, abs(a - b))
         }
-        print("MISTRAL_SUBGROUP_DIFF max=\(maxDiff) exact=\(exactDiff)")
+        for (a, b) in zip(base, exact6) {
+            exact6Diff = max(exact6Diff, abs(a - b))
+        }
+        print("MISTRAL_SUBGROUP_DIFF max=\(maxDiff) exact=\(exactDiff) exact6=\(exact6Diff)")
         XCTAssertLessThan(maxDiff, 1e-4)
         XCTAssertEqual(exactDiff, 0)
+        XCTAssertEqual(exact6Diff, 0)
     }
 }
