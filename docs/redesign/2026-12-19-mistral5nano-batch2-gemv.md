@@ -34,3 +34,23 @@ requests. The LM head alone could save ~4.1–4.2 ms per token pair. Applying it
 end-to-end requires exposing each model's final hidden stream and running a
 shared batch2 LM head before the per-request argmax; batched attention/MoE/FFN
 kernels and a shared-sequence speculative path remain separate work.
+
+## End-to-end batch2 LM-head wiring (opt-in, negative)
+
+The shared `Mistral5NanoBatch2LMHead` and `Mistral5NanoPairedLogitsCoordinator`
+were wired into the paired runner behind `MISTRAL5NANO_PAIRED_BATCHED_LMHEAD=1`
+and A/B tested at 64 tokens.
+
+| Batched LM head | Decode each | Aggregate | Prefill |
+|---|---:|---:|---:|
+| off | 6.733 / 6.677 | 13.467 / 13.355 | 4.442 / 4.589 |
+| on | 6.573 / 4.698 | 13.145 / 9.396 | 4.694 / 5.930 |
+
+Token streams remained identical, but the shared LM head was slower end-to-end.
+The two per-model LM heads already run concurrently on separate Metal contexts;
+scheduling one shared LM head serializes both final readouts and removes that
+concurrency. The 1.87× sequential-kernel gain is therefore not a paired-model
+gain. Default remains off; the kernel remains a standalone prototype.
+
+The supervisor `.real` backup was also repaired from `baseline-src` after a
+restore-script copy mistake; TTDD was brought back to ready on all ranks.
