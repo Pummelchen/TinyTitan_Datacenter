@@ -112,6 +112,12 @@ private final class MistralServeScheduler: @unchecked Sendable {
             let jobs = Array(queue.prefix(count))
             queue.removeFirst(count)
             condition.unlock()
+            if ProcessInfo.processInfo.environment[
+                "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
+            {
+                FileHandle.standardError.write(Data(
+                    "MISTRAL_SERVE_BATCH n=\(jobs.count) requests=\(jobs.map { $0.prompt.count })\n".utf8))
+            }
             let request = Mistral5NanoServeRequest(
                 requestID: nextRequestID,
                 prompts: jobs.map { $0.prompt },
@@ -274,6 +280,15 @@ public enum Mistral5NanoServeCommand {
                 let output = try scheduler.submit(
                     prompt: promptIDs, maxTokens: limit,
                     sampling: serviceSampling, eosID: tokenizer.eosID)
+                if ProcessInfo.processInfo.environment[
+                    "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
+                {
+                    let promptText = promptIDs.map(String.init).joined(separator: ",")
+                    let generatedText = output.tokens.map(String.init)
+                        .joined(separator: ",")
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_TRACE prompt=\(promptText) generated=\(generatedText) stopped=\(output.stopped)\n".utf8))
+                }
                 if ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_TRACE_TOKENS"] == "1"
                 {
