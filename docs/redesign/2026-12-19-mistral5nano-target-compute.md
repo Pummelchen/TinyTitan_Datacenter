@@ -177,3 +177,19 @@ Target-only batch8 remains the best isolated target measurement at
 session. Cache/reader tuning cannot close the gap. The remaining architecture
 lever is the larger cross-token target batch (batch64 ~42% union overlap) or a
 different target execution model that amortizes expert reads per position.
+
+## Prefetch-worker check and blocking condition
+
+Single-stream decode with 8 prefetch workers alone: 8.372 tok/s (7.644 s
+decode), worse than the 8.994 tok/s default. The default cache/reader
+configuration remains best.
+
+Target-only batch8 is 0.150 s/position (best reader settings) or 0.156 s/position
+(default); the single target is ~0.111 s/position in this session. The only
+remaining way found to lower target-only cost materially is a much larger
+cross-token target batch (batch64, ~42% expert-union overlap). At batch64 the
+target call would need 64 candidate positions; the current depth-3 MTP head
+cannot propose 64 useful candidates (K=7 acceptance is already only 41/168),
+and verification work is explicitly out of scope for this goal. Therefore the
+target-only and end-to-end throughput criteria cannot both be satisfied with
+the current target/MTP architecture.
