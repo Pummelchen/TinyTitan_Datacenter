@@ -184,3 +184,21 @@ measured:
 
 The batch8 block now uses workerLimitOverride 2 while the single path keeps
 its environment-configured limit.
+
+## Context sensitivity and early-argmax failure
+
+The batch8 prefetch workerLimitOverride of 2 measured 0.698 s in the cold
+positions-0-7 check (vs 0.765 s at 4 workers), but at the longer K=7 context
+the reduced concurrency made the target much slower (K=7 run ~65.7 s target
+time vs ~30.9 s before). The override was reverted; default worker
+configuration is retained.
+
+A sequential early-exit globalArgmax implementation (stop at the first draft
+mismatch) timed out at K=7. Because acceptance can differ by a position across
+ranks, the number of per-position `globalArgmax` collectives varied across
+ranks and deadlocked the ring. Reverted. Any early-exit verification must use
+a single batched argmax collective or keep collective counts rank-identical.
+
+The adaptive K0/K7 results remain: first-draft logit margin is not a sufficient
+predictor of all-seven acceptance, and K=7 against the 9.16 tok/s baseline
+still loses.
