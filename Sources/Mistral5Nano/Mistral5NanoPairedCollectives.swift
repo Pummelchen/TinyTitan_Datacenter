@@ -65,6 +65,9 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
                 condition.lock()
                 results[0] = responses[0]
                 results[1] = responses[1]
+                // The performing thread returns its own response directly;
+                // leave only the peer's slot for that thread to consume.
+                results[slot] = nil
                 condition.broadcast()
                 condition.unlock()
                 return responses[slot]
