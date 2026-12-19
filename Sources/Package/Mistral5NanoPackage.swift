@@ -948,6 +948,29 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
         defer { try? handle.close() }
         let pageSize = Int(getpagesize())
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_MMAP_WEIGHTS"] == "1", count >= 1 << 20
+        {
+            let delta = Int(offset % UInt64(pageSize))
+            let pageOffset = offset - UInt64(delta)
+            let allocation = delta + count
+            let mapped = mmap(
+                nil, allocation, PROT_READ, MAP_PRIVATE,
+                handle.fileDescriptor, off_t(pageOffset))
+            guard let mapped,
+                mapped != UnsafeMutableRawPointer(bitPattern: -1)
+            else {
+                throw Mistral5NanoPackageError.shortRead(
+                    "\(context): mmap failed at offset \(offset)")
+            }
+            let base = mapped
+            let mappedLength = allocation
+            return Data(
+                bytesNoCopy: base.advanced(by: delta), count: count,
+                deallocator: .custom { _, _ in
+                    munmap(base, mappedLength)
+                })
+        }
         let allocation = ((count + pageSize - 1) / pageSize) * pageSize
         var raw: UnsafeMutableRawPointer?
         guard posix_memalign(&raw, pageSize, allocation) == 0,
