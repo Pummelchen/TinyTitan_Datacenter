@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano MTP head implementation (2026-12-19)](2026-12-19-mistral5nano-mtp-implementation.md)** — typed MTP weight loader, Eagle input projection, and one SparseMQA+shortcut-MoE MTP block implemented and tested on packaged weights; target-hidden capture/KV prefill/acceptance still next.
 - **[Mistral 5 Nano adjacent-token expert overlap (2026-12-19)](2026-12-19-mistral5nano-route-overlap.md)** — adjacent generated tokens share 3.19/10 experts (31.9%; union 16.81/20), so batch-2 MoE can reuse only ~16% of expert reads.
 - **[Mistral 5 Nano speculative draft acceptance (2026-12-19)](2026-12-19-mistral5nano-speculative-acceptance.md)** — prompt-lookup n-gram coverage is only 15/64 at 80% match (n=2); a real draft model/MTP would be required, so no speculative implementation was added.
 - **[Mistral 5 Nano two-input BF16 GEMV (2026-12-19)](2026-12-19-mistral5nano-batch2-gemv.md)** — first batched kernel: real LM-head shape 65536×3072 is bit-exact and 1.86–1.87× faster than two separate GEMVs (4.76–4.87 ms vs 8.89–9.05 ms); not yet wired into the paired model.
