@@ -2,6 +2,71 @@ import Foundation
 import MetalBackend
 import Package
 
+/// Cross-token union expert prefetch with per-token readiness. Each unique
+/// expert record is read once; a token's routed computation starts as soon as
+/// its ten experts are available rather than waiting for the whole union.
+final class Mistral5NanoUnionExpertPrefetch: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let ids: [Int]
+    private let slots: [Int: Int]
+    private var values: [Data?]
+    private var failure: Error?
+
+    init(
+        ids: [Int], recordAt: @escaping (Int) throws -> Data, workerLimit: Int
+    ) {
+        self.ids = ids
+        var index: [Int: Int] = [:]
+        for (slot, id) in ids.enumerated() { index[id] = slot }
+        self.slots = index
+        self.values = [Data?](repeating: nil, count: ids.count)
+        let semaphore = DispatchSemaphore(value: max(1, workerLimit))
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            DispatchQueue.concurrentPerform(iterations: ids.count) { slot in
+                semaphore.wait()
+                defer { semaphore.signal() }
+                do {
+                    let data = try recordAt(ids[slot])
+                    condition.lock()
+                    values[slot] = data
+                    condition.broadcast()
+                    condition.unlock()
+                } catch {
+                    condition.lock()
+                    if failure == nil { failure = error }
+                    condition.broadcast()
+                    condition.unlock()
+                }
+            }
+        }
+    }
+
+    func records(for requested: [Int]) throws -> [Data] {
+        var result: [Data] = []
+        result.reserveCapacity(requested.count)
+        for id in requested {
+            guard let slot = slots[id] else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "union expert prefetch missing expert \(id)")
+            }
+            condition.lock()
+            while values[slot] == nil && failure == nil {
+                condition.wait()
+            }
+            let error = failure
+            let value = values[slot]
+            condition.unlock()
+            if let error { throw error }
+            guard let value else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "union expert prefetch returned no record")
+            }
+            result.append(value)
+        }
+        return result
+    }
+}
+
 public struct Mistral5NanoBatch8BlockSnapshot: Sendable {
     public let gdp: Mistral5NanoGDPStateSnapshot?
     public let sparse: Mistral5NanoSparseMQADCPAllVisibleSnapshot?
@@ -155,28 +220,17 @@ public final class Mistral5NanoBatch8BlockExecutor {
                         uniqueIDs.formUnion(routing.expertIDs)
                     }
                     let orderedIDs = uniqueIDs.sorted()
-                    let table = Dictionary(
-                        uniqueKeysWithValues: orderedIDs.enumerated().map {
-                            ($0.element, $0.offset)
-                        })
-                    let unionPrefetch = Mistral5NanoExpertPrefetch()
                     let unionWorkerLimit = Int(
                         ProcessInfo.processInfo.environment[
-                            "MISTRAL5NANO_UNION_WORKERS"] ?? "8") ?? 8
-                    unionPrefetch.start(
-                        ids: orderedIDs, recordAt: records[0],
-                        workerLimitOverride: unionWorkerLimit)
+                            "MISTRAL5NANO_UNION_WORKERS"] ?? "32") ?? 32
+                    let unionPrefetch = Mistral5NanoUnionExpertPrefetch(
+                        ids: orderedIDs, recordAt: { try records[0]($0) },
+                        workerLimit: unionWorkerLimit)
                     for token in 0..<8 {
                         let tokenRouting = prepared.routing[token]
                         recordClosures.append {
-                            let allRecords = try unionPrefetch.wait()
-                            return try tokenRouting.expertIDs.map { id in
-                                guard let slot = table[id] else {
-                                    throw Mistral5NanoMetalError.invalidBuffer(
-                                        "union expert prefetch missing \(id)")
-                                }
-                                return allRecords[slot]
-                            }
+                            try unionPrefetch.records(
+                                for: tokenRouting.expertIDs)
                         }
                     }
                 } else {
