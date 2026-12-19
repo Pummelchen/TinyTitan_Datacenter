@@ -298,3 +298,11 @@ serving remains unchanged and does not use this switch.
 Physical verification: the default path served the canonical prompt
 (8 tokens, exact content, 26 prompt tokens) with the single-stream label; the
 parallel path served the same request with the eight-parallel label.
+
+## Default serve host
+
+`ttdd serve` now defaults `--host` to node1's Tailscale address
+`100.121.201.101` (`ServeOptions.defaultHost`). This applies to both Qwen and
+Mistral serving; `--host` remains the explicit override. Verified by starting
+Mistral serve with no `--host` and reaching
+`http://100.121.201.101:8089/v1/models` from the MacBook.
