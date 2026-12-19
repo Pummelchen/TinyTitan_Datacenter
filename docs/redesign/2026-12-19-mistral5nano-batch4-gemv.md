@@ -103,3 +103,18 @@ streams and stub collectives:
 The stub collectives mean this validates block arithmetic and kernel
 composition, not the physical pair allreduce path. The batch4 model forward,
 target state/rollback, and physical K=3 verification remain.
+
+## Batch-4 model forward
+
+`Mistral5NanoBatch4Model.forwardFourTokens` performs four-token embedding
+allreduces (two paired allreduces), runs all 40 batch4 block executors, then
+reads four hidden states and computes four local LM-head logits.
+
+Validation with real weights and stub collectives, tokens
+`[34, 1073, 2731, 14852]` at positions 0-3, compared with four sequential
+single-token `Mistral5NanoModel.forwardLocalLogits` calls:
+
+- **max diff 0.0** over 65,536 logits for each of the four positions
+
+This is a model-level exactness result with stub collectives; physical
+four-rank validation, prefix/state/rollback, and K=3 verification remain.
