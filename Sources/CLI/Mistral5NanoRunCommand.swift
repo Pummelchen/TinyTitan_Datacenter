@@ -208,10 +208,12 @@ public enum Mistral5NanoRunCommand {
                 })
             let firstRunner = Mistral5NanoPairedRequestRunner(
                 model: firstModel, promptTokens: promptTokens,
-                maxTokens: maxTokens, eosID: tokenizer.eosID)
+                maxTokens: maxTokens, eosID: tokenizer.eosID,
+                affinityTag: 2)
             let secondRunner = Mistral5NanoPairedRequestRunner(
                 model: secondModel, promptTokens: promptTokens,
-                maxTokens: maxTokens, eosID: tokenizer.eosID)
+                maxTokens: maxTokens, eosID: tokenizer.eosID,
+                affinityTag: 3)
             let group = DispatchGroup()
             let queue = DispatchQueue.global(qos: .userInitiated)
             queue.async(group: group) { firstRunner.run() }
@@ -370,6 +372,7 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
     let promptTokens: [Int]
     let maxTokens: Int
     let eosID: Int
+    let affinityTag: Int32
     var generated: [Int] = []
     var prefillSeconds = 0.0
     var decodeSeconds = 0.0
@@ -377,15 +380,22 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
 
     init(
         model: Mistral5NanoModel, promptTokens: [Int],
-        maxTokens: Int, eosID: Int
+        maxTokens: Int, eosID: Int, affinityTag: Int32
     ) {
         self.model = model
         self.promptTokens = promptTokens
         self.maxTokens = maxTokens
         self.eosID = eosID
+        self.affinityTag = affinityTag
     }
 
     func run() {
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_PAIRED_PIN_WORKERS"] != "0"
+        {
+            AppleSiliconThreading.pinCurrentThreadToPCore(
+                affinityTag: affinityTag)
+        }
         var generated: [Int] = []
         var prefillSeconds = 0.0
         var decodeSeconds = 0.0
