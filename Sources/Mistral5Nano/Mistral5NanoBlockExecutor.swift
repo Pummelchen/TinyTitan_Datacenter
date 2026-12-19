@@ -118,6 +118,13 @@ public final class Mistral5NanoBlockExecutor {
                 let routing = try moeFFN.routing(
                     weights: moeWeights, shortcut: shortcut)
                 trace.record("block.route", position: position, since: routeStart)
+                if ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_ROUTE_TRACE"] == "1"
+                {
+                    let ids = routing.expertIDs.map(String.init).joined(separator: ",")
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_ROUTE pos=\(position) block=\(layer) ids=\(ids)\n".utf8))
+                }
                 let fetchStart = Date()
                 prefetch.start(ids: routing.expertIDs, recordAt: expertRecordAt)
                 let experts = moeFFN.startRoutedExperts(
