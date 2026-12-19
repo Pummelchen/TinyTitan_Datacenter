@@ -67,7 +67,26 @@ final class Mistral5NanoBatch4ModelTests: XCTestCase {
                     expected[position][i] - actual.logits[position][i]))
             }
         }
-        print("MISTRAL_BATCH4_MODEL tokens=\(tokens) maxdiff=\(maxDiff) count=\(expected[0].count)")
+        single.reset()
+        batch.reset()
+        var prefixDiff = Float(0)
+        for token in tokens {
+            let expectedPrefix = try single.forwardLocalLogits(token: token)
+            let actualPrefix = try batch.forwardSingleTokenWithHidden(token: token).logits
+            for i in 0..<expectedPrefix.count {
+                prefixDiff = max(prefixDiff, abs(
+                    expectedPrefix[i] - actualPrefix[i]))
+            }
+        }
+        let snapshot = try batch.snapshotState()
+        let replayToken = 1376
+        let before = try batch.forwardSingleToken(token: replayToken)
+        try batch.restoreState(snapshot)
+        let after = try batch.forwardSingleToken(token: replayToken)
+        let rollbackDiff = zip(before, after).map { abs($0 - $1) }.max() ?? 0
+        print("MISTRAL_BATCH4_MODEL tokens=\(tokens) maxdiff=\(maxDiff) prefixDiff=\(prefixDiff) rollbackDiff=\(rollbackDiff) count=\(expected[0].count)")
         XCTAssertEqual(maxDiff, 0)
+        XCTAssertEqual(prefixDiff, 0)
+        XCTAssertEqual(rollbackDiff, 0)
     }
 }

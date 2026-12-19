@@ -2,6 +2,11 @@ import Foundation
 import MetalBackend
 import Package
 
+public struct Mistral5NanoBatch4ModelSnapshot: Sendable {
+    public let processedTokens: Int
+    public let blocks: [Mistral5NanoBatch4BlockSnapshot]
+}
+
 /// Four-position shared-sequence model forward. State is separate from the
 /// single-token model; both use the same loaded weights.
 public final class Mistral5NanoBatch4Model {
@@ -61,6 +66,72 @@ public final class Mistral5NanoBatch4Model {
     public func reset() {
         processedTokens = 0
         for executor in executors { executor.reset() }
+    }
+
+    public func snapshotState() throws -> Mistral5NanoBatch4ModelSnapshot {
+        Mistral5NanoBatch4ModelSnapshot(
+            processedTokens: processedTokens,
+            blocks: try executors.map { try $0.snapshotState() })
+    }
+
+    public func restoreState(
+        _ snapshot: Mistral5NanoBatch4ModelSnapshot
+    ) throws {
+        guard snapshot.blocks.count == executors.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch4 model snapshot block count mismatch")
+        }
+        for (executor, state) in zip(executors, snapshot.blocks) {
+            try executor.restoreState(state)
+        }
+        processedTokens = snapshot.processedTokens
+    }
+
+    /// Single-token prefix step on the batch4 model state, producing local
+    /// LM-head logits and final hidden state.
+    public func forwardSingleTokenWithHidden(
+        token: Int
+    ) throws -> (logits: [Float], hidden: [Float]) {
+        guard processedTokens + 1 <= Mistral5NanoModelGeometry.contextLength else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch4 model context length exceeded")
+        }
+        let local = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        let embedding = try collectives.allReduce(
+            local, layer: 0xFF, phase: .attention)
+        let bf16 = embedding.map { BF16.fromFloat($0) }
+            .withUnsafeBytes { Data($0) }
+        var streams = try Mistral5NanoResidualInitialization.initialStreams(
+            embeddingBF16: bf16)
+        let position = processedTokens
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            streams = try executor.forwardSingle(
+                streams: streams, position: position,
+                weights: weights[index], collectives: collectives,
+                recordAt: { expert in
+                    try self.expertRecordAt(blockIndex, expert)
+                })
+        }
+        processedTokens += 1
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let logits = try lmHead.localLogits(
+            hidden: hidden, weights: topLevel.lmHead)
+        return (logits, hidden)
+    }
+
+    public func forwardSingleToken(token: Int) throws -> [Float] {
+        try forwardSingleTokenWithHidden(token: token).logits
+    }
+
+    public func fullEmbeddingForToken(_ token: Int) throws -> [Float] {
+        let local = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        return try collectives.allReduce(
+            local, layer: 252, phase: .attention)
     }
 
     /// Four-token forward starting at `processedTokens`; returns local LM-head
