@@ -74,10 +74,18 @@ final class Mistral5NanoBatch2ModelTests: XCTestCase {
             .map { abs($0 - $1) }.max() ?? 0
         let prefixDiffB = zip(prefixSingleB, prefixBatchB)
             .map { abs($0 - $1) }.max() ?? 0
-        print("MISTRAL_BATCH2_MODEL tokens=\(tokenA),\(tokenB) diffA=\(diffA) diffB=\(diffB) prefixDiffA=\(prefixDiffA) prefixDiffB=\(prefixDiffB) count=\(singleA.count)")
+        let snapshot = try batch.snapshotState()
+        let replayToken = 2731
+        let beforeRollback = try batch.forwardSingleToken(token: replayToken)
+        try batch.restoreState(snapshot)
+        let afterRollback = try batch.forwardSingleToken(token: replayToken)
+        let rollbackDiff = zip(beforeRollback, afterRollback)
+            .map { abs($0 - $1) }.max() ?? 0
+        print("MISTRAL_BATCH2_MODEL tokens=\(tokenA),\(tokenB) diffA=\(diffA) diffB=\(diffB) prefixDiffA=\(prefixDiffA) prefixDiffB=\(prefixDiffB) rollbackDiff=\(rollbackDiff) count=\(singleA.count)")
         XCTAssertEqual(diffA, 0)
         XCTAssertEqual(diffB, 0)
         XCTAssertEqual(prefixDiffA, 0)
         XCTAssertEqual(prefixDiffB, 0)
+        XCTAssertEqual(rollbackDiff, 0)
     }
 }
