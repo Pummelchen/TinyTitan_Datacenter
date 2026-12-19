@@ -31,3 +31,16 @@ k-block and accumulate four rows:
 - Max diff: **0.0**
 
 No batch8 FFN/MoE/GDP/sparse/block/model path exists yet.
+
+## Batch8 dense FFN
+
+`Mistral5NanoClampedFFNBatch8` uses the batch8 GEMV for both w1 and w2 and
+runs eight activation calls in one command.
+
+Real dense block 0, intermediate 3,072, eight positions:
+
+- Eight single FFN calls: 4.390 ms
+- One batch8 FFN: **0.853 ms**
+- Speedup: **5.15×**
+- Per token: ~0.107 ms vs ~0.161 ms for batch4
+- Max diff: **0.0**
