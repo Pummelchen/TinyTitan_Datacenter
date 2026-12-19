@@ -523,9 +523,10 @@ public enum Mistral5NanoRunCommand {
                     "MISTRAL5NANO_BATCH_SERVING_SEQUENCES",
                     "tokens per sequence must be a multiple of 8")
             }
-            let sequences = (0..<servingSequenceCount).map { index in
-                Array(servingTokens[(index * tokensPerSequence)
-                    ..<((index + 1) * tokensPerSequence)])
+            let sequences = (0..<servingSequenceCount).map { index -> [Int] in
+                let start = index * tokensPerSequence
+                let end = start + tokensPerSequence
+                return Array(servingTokens[start..<end])
             }
             let cache = Mistral5NanoExpertRecordCache(
                 capacityPerBlock: 512) { block, expert in
