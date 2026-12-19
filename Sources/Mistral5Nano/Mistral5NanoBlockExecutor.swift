@@ -261,7 +261,7 @@ public final class Mistral5NanoBlockExecutor {
     }
 }
 
-private final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
+final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
     private struct Box<T>: @unchecked Sendable {
         let value: T
     }

@@ -6,6 +6,13 @@ import Package
 /// Local batch-2 MoE stage. Gate/down projections and the shared clamped FFN
 /// are batched across two token positions; routed experts are still dispatched
 /// once per position because their expert sets differ.
+public struct Mistral5NanoBatch2MoEPrepared: Sendable {
+    public let routingA: Mistral5NanoRouterResult
+    public let routingB: Mistral5NanoRouterResult
+    public let latentA: [Float]
+    public let latentB: [Float]
+}
+
 public final class Mistral5NanoMoEFFNBatch2 {
     public struct LocalResult: Sendable {
         public let routingA: Mistral5NanoRouterResult
@@ -96,6 +103,83 @@ public final class Mistral5NanoMoEFFNBatch2 {
             inputA: ffnInputA, inputB: ffnInputB, weights: weights.shared)
         return LocalResult(
             routingA: routingA, routingB: routingB,
+            routedLatentA: routedLatentA, routedLatentB: routedLatentB,
+            sharedHiddenA: shared.a, sharedHiddenB: shared.b)
+    }
+
+    /// Compute both gate/down projections and routes; lets the caller start
+    /// expert prefetches while batch2 attention runs.
+    public func prepare(
+        weights: Mistral5NanoMoEFFNWeights,
+        shortcutA: [Float], shortcutB: [Float]
+    ) throws -> Mistral5NanoBatch2MoEPrepared {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let latentSize = Mistral5NanoModelGeometry.expertLatentSize
+        guard shortcutA.count == hidden, shortcutB.count == hidden,
+            let command = context.commandQueue.makeCommandBuffer()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch-2 MoE prepare input shape mismatch")
+        }
+        let inputABuffer = try gemv.makeFloatBuffer(shortcutA)
+        let inputBBuffer = try gemv.makeFloatBuffer(shortcutB)
+        guard let gateA = context.device.makeBuffer(
+                length: expertCount * 4, options: .storageModeShared),
+            let gateB = context.device.makeBuffer(
+                length: expertCount * 4, options: .storageModeShared),
+            let downA = context.device.makeBuffer(
+                length: latentSize * 4, options: .storageModeShared),
+            let downB = context.device.makeBuffer(
+                length: latentSize * 4, options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate batch-2 MoE prepare buffers")
+        }
+        let gateWeights = try weightBuffer("gate", data: weights.routed.gate)
+        let downWeights = try weightBuffer("down", data: weights.routed.down)
+        try gemv.encodeGEMV(
+            weights: gateWeights, inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: gateA, outputB: gateB,
+            rows: expertCount, columns: hidden, command: command)
+        try gemv.encodeGEMV(
+            weights: downWeights, inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: downA, outputB: downB,
+            rows: latentSize, columns: hidden, command: command)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context, failure: "batch-2 MoE prepare failed")
+        let gatePointerA = gateA.contents().bindMemory(to: Float.self, capacity: expertCount)
+        let gatePointerB = gateB.contents().bindMemory(to: Float.self, capacity: expertCount)
+        let routingA = try Mistral5NanoRouterCPU.route(
+            logits: Array(UnsafeBufferPointer(start: gatePointerA, count: expertCount)),
+            biases: weights.routed.routerBiases)
+        let routingB = try Mistral5NanoRouterCPU.route(
+            logits: Array(UnsafeBufferPointer(start: gatePointerB, count: expertCount)),
+            biases: weights.routed.routerBiases)
+        let downPointerA = downA.contents().bindMemory(to: Float.self, capacity: latentSize)
+        let downPointerB = downB.contents().bindMemory(to: Float.self, capacity: latentSize)
+        return Mistral5NanoBatch2MoEPrepared(
+            routingA: routingA, routingB: routingB,
+            latentA: Array(UnsafeBufferPointer(start: downPointerA, count: latentSize)),
+            latentB: Array(UnsafeBufferPointer(start: downPointerB, count: latentSize)))
+    }
+
+    public func localPrepared(
+        ffnInputA: [Float], ffnInputB: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        prepared: Mistral5NanoBatch2MoEPrepared,
+        recordsA: [Data], recordsB: [Data]
+    ) throws -> LocalResult {
+        let routedLatentA = try routed.routedExperts(
+            latent: prepared.latentA, routing: prepared.routingA,
+            records: recordsA)
+        let routedLatentB = try routed.routedExperts(
+            latent: prepared.latentB, routing: prepared.routingB,
+            records: recordsB)
+        let shared = try sharedFFN.forward(
+            inputA: ffnInputA, inputB: ffnInputB, weights: weights.shared)
+        return LocalResult(
+            routingA: prepared.routingA, routingB: prepared.routingB,
             routedLatentA: routedLatentA, routedLatentB: routedLatentB,
             sharedHiddenA: shared.a, sharedHiddenB: shared.b)
     }

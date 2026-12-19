@@ -105,6 +105,9 @@ public final class Mistral5NanoBatch2BlockExecutor {
                 "batch2 block weights or collectives do not match")
         }
         let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let prefetchA = Mistral5NanoExpertPrefetch()
+        let prefetchB = Mistral5NanoExpertPrefetch()
+        var preparedMoE: Mistral5NanoBatch2MoEPrepared?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
             guard input.count == 2 * hidden else {
@@ -113,6 +116,23 @@ public final class Mistral5NanoBatch2BlockExecutor {
             }
             let inputA = Array(input[0..<hidden])
             let inputB = Array(input[hidden..<(2 * hidden)])
+            if let shortcut,
+                case .moe(let moeWeights) = weights.ffn,
+                let moeFFNBatch, shortcut.count == 2 * hidden
+            {
+                let shortcutA = Array(shortcut[0..<hidden])
+                let shortcutB = Array(shortcut[hidden..<(2 * hidden)])
+                let prepared = try moeFFNBatch.prepare(
+                    weights: moeWeights, shortcutA: shortcutA,
+                    shortcutB: shortcutB)
+                prefetchA.start(
+                    ids: prepared.routingA.expertIDs,
+                    recordAt: recordAtA)
+                prefetchB.start(
+                    ids: prepared.routingB.expertIDs,
+                    recordAt: recordAtB)
+                preparedMoE = prepared
+            }
             let localA: [Float]
             let localB: [Float]
             switch weights.attention {
@@ -171,11 +191,16 @@ public final class Mistral5NanoBatch2BlockExecutor {
                     }
                     let shortcutA = Array(shortcut[0..<hidden])
                     let shortcutB = Array(shortcut[hidden..<(2 * hidden)])
-                    let local = try moeFFNBatch.local(
+                    guard let prepared = preparedMoE else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch2 MoE expert prefetch was not prepared")
+                    }
+                    let recordsA = try prefetchA.wait()
+                    let recordsB = try prefetchB.wait()
+                    let local = try moeFFNBatch.localPrepared(
                         ffnInputA: inputA, ffnInputB: inputB,
-                        shortcutA: shortcutA, shortcutB: shortcutB,
-                        weights: moeWeights,
-                        recordAtA: recordAtA, recordAtB: recordAtB)
+                        weights: moeWeights, prepared: prepared,
+                        recordsA: recordsA, recordsB: recordsB)
                     let combinedA = local.routedLatentA + local.sharedHiddenA
                     let combinedB = local.routedLatentB + local.sharedHiddenB
                     let reduced = try collectives.allReducePair(
