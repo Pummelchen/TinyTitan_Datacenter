@@ -402,3 +402,11 @@ live metrics file reports one (for example `SERVING Mistral 5 Nano` with
 `COST MISTRAL NANO (USD)  [served]`). When the served model changes, the row is
 replaced automatically. The shared ledger still accumulates both models, and
 the monitor falls back to both rows only when no model ID is available.
+
+
+## Monitor layout v65
+
+The title now uses a dot spacer after the build number:
+`TTDD / CLUSTER MONITOR v65 · SERVING Mistral 5 Nano`. One blank row was added
+above the node1 card line, shifting the node block down one line. The
+active-only cost row behavior is unchanged.

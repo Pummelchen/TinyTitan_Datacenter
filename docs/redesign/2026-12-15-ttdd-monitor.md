@@ -68,7 +68,7 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v64 ... SERVING <model>`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v65 · SERVING <model>`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46. The remaining blank line between the title rule and the cards
@@ -77,16 +77,18 @@ and their two panel rows move up one more line. v55 inserts a blank row between
 the four cards and the rolling usage lines, moving those two lines down one
 line while the footer remains anchored. The footer shows
 `[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v64`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v65`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
-## Served-model discovery (v64)
+## Served-model discovery
 
 TTDD writes the active model ID into `ttdd-rankN.metrics.json` from
 `TTDDLiveMetrics`. The monitor reads that field from the local live metrics file
 without guessing or calling the HTTP API. Its title line renders
-`SERVING Mistral 5 Nano` or `SERVING Qwen 3.8`, and only the matching model's
+`v65 · SERVING Mistral 5 Nano` or `v65 · SERVING Qwen 3.8`; the dot is the
+spacer after the build number. One blank row now sits above the node1 card row
+so the node block starts one line lower. Only the matching model's
 cost row is rendered, marked `[served]`. When another model becomes active, that
 row is replaced automatically. Both models still accumulate in the shared
 rolling ledger; the hidden model's totals return if it becomes the served model.
@@ -290,7 +292,7 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v64`:
+supported path: it would silently ship a stale `vNN`. This build is `v65`:
 `v19` was the last pre-refresh build, and the 39 monitor revisions since then
 advance it one per build.
 
@@ -327,7 +329,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v64` and exit |
+| `--version` | — | print `TTDD Monitor v65` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
