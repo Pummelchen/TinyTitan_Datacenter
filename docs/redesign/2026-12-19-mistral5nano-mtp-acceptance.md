@@ -44,3 +44,28 @@ Remaining for single-stream gain:
    rollback on rejection.
 3. Measure end-to-end single-stream tok/s; acceptance alone does not imply a
    speedup until verification is batched.
+
+## Full-sequence incremental acceptance
+
+The earlier nine-position sample was biased high (22/27). With the MTP KV
+prefix maintained incrementally and rolled back after each provisional draft
+(all-visible snapshot/restore), all 61 evaluable target positions were measured:
+
+- **114 / 183 draft tokens matched (62.3%)**
+- Accepted-prefix distribution: **27 positions accepted 3**, 7 accepted 2,
+  12 accepted 1, 15 accepted 0
+- Mean accepted prefix: **1.754 tokens** per position
+- First mismatch at **position 38**
+- Mean draft-phase time: **32.5 ms** per position for the three-token proposal
+  (including the real MTP forward for that position), versus target decode
+  ~104 ms/token
+
+The incremental prefix uses `Mistral5NanoMTPBlock.snapshotAllVisibleState` /
+`restoreAllVisibleState`: it snapshots the replicated MTP KV and position
+counters for short context (<2048) and rolls back provisional draft positions.
+The DCP-local shadow cache/indexer is not part of that snapshot and is not used
+in the all-visible regime.
+
+This is a real draft head with materially higher acceptance than prompt lookup,
+but it still needs batched target verification and target/MTP rollback on
+rejection before it can produce a single-stream speedup.
