@@ -218,3 +218,32 @@ This is a target-only result by explicit user scope: there is no 64-position
 draft source, and end-to-end single-stream throughput/verification is out of
 scope. The target architecture reaches the target-only floor by sharing expert
 reads across all 64 positions.
+
+## Realistic 64-token validation
+
+Generated a real 64-token continuation from the canonical single-stream prompt
+and used it as the batch64 target input instead of cyclic prompt tokens.
+
+Physical four-rank batch64 exactness against eight sequential batch8 forwards
+on that realistic stream: **maxDiff=0, hiddenDiff=0** on every rank.
+
+Target-only batch64 results on the realistic stream:
+
+| Reader config | Rank0 | Rank1 | Rank2 | Rank3 |
+|---|---:|---:|---:|---:|
+| Default | 0.1097 | 0.1098 | 0.1089 | 0.1097 s/pos |
+| Sorted + 8 workers | **0.1066** | **0.1078** | **0.1066** | **0.1072 s/pos** |
+
+Sorted reads + 8 workers are below the 0.109 s floor on all four ranks with
+~2-3% margin.
+
+Cache/memory instrumentation at the sorted+8 setting (rank0):
+expert-cache hits 16,141, misses 9,059; maximum resident bytes 3,169,730,560.
+
+The earlier 0.0981-0.0986 s/position result used cyclic prompt tokens and was
+optimistic due to repeated-token expert reuse. The realistic stream is the
+correct target-only reference.
+
+Next step for the batched-serving goal: extend the block-major driver from one
+64-position sequence to multiple independent sequences with per-sequence
+decoder state, then validate exactness and batched throughput.
