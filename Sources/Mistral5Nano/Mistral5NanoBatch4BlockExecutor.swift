@@ -117,6 +117,12 @@ public final class Mistral5NanoBatch4BlockExecutor {
                 "batch4 block weights or collectives do not match")
         }
         let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let prefetchA = Mistral5NanoExpertPrefetch()
+        let prefetchB = Mistral5NanoExpertPrefetch()
+        let prefetchC = Mistral5NanoExpertPrefetch()
+        let prefetchD = Mistral5NanoExpertPrefetch()
+        var preparedMoE: Mistral5NanoBatch4MoEPrepared?
+        var pendingMoE: Mistral5NanoBatch4PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, _ in
             guard input.count == 4 * hidden else {
@@ -125,6 +131,39 @@ public final class Mistral5NanoBatch4BlockExecutor {
             }
             let inputs = (0..<4).map {
                 Array(input[($0 * hidden)..<(($0 + 1) * hidden)])
+            }
+            if let shortcut,
+                case .moe(let moeWeights) = weights.ffn,
+                let moeFFNBatch, shortcut.count == 4 * hidden
+            {
+                let shortcuts = (0..<4).map {
+                    Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
+                }
+                let prepared = try moeFFNBatch.prepare(
+                    shortcuts: shortcuts, weights: moeWeights)
+                prefetchA.start(
+                    ids: prepared.routing[0].expertIDs, recordAt: recordA)
+                prefetchB.start(
+                    ids: prepared.routing[1].expertIDs, recordAt: recordB)
+                prefetchC.start(
+                    ids: prepared.routing[2].expertIDs, recordAt: recordC)
+                prefetchD.start(
+                    ids: prepared.routing[3].expertIDs, recordAt: recordD)
+                preparedMoE = prepared
+                pendingMoE = moeFFNBatch.startRoutedExperts(
+                    prepared: prepared,
+                    recordA: { [prefetchA] in {
+                        try prefetchA.wait()
+                    } },
+                    recordB: { [prefetchB] in {
+                        try prefetchB.wait()
+                    } },
+                    recordC: { [prefetchC] in {
+                        try prefetchC.wait()
+                    } },
+                    recordD: { [prefetchD] in {
+                        try prefetchD.wait()
+                    } })
             }
             let outputs: [[Float]]
             switch weights.attention {
@@ -185,11 +224,13 @@ public final class Mistral5NanoBatch4BlockExecutor {
                     let shortcuts = (0..<4).map {
                         Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
                     }
-                    let local = try moeFFNBatch.local(
-                        ffnInputs: ffnInputs, shortcuts: shortcuts,
-                        weights: moeWeights,
-                        recordA: recordA, recordB: recordB,
-                        recordC: recordC, recordD: recordD)
+                    guard let prepared = preparedMoE, let pending = pendingMoE else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch4 MoE expert work was not prepared")
+                    }
+                    let local = try moeFFNBatch.localWithPending(
+                        ffnInputs: ffnInputs, weights: moeWeights,
+                        prepared: prepared, pending: pending)
                     let combined = (0..<4).map {
                         local.routedLatent[$0] + local.sharedHidden[$0]
                     }
