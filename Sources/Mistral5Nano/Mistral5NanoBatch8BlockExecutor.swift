@@ -192,6 +192,8 @@ public final class Mistral5NanoBatch8BlockExecutor {
         for _ in 0..<8 { prefetches.append(Mistral5NanoExpertPrefetch()) }
         let unionExperts = ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_EXPERT_UNION"] == "1"
+        let serialExpertReads = ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_SERIAL_EXPERT_READS"] == "1"
         var preparedMoE: Mistral5NanoBatch8MoEPrepared?
         var pendingMoE: Mistral5NanoBatch8PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
@@ -231,6 +233,16 @@ public final class Mistral5NanoBatch8BlockExecutor {
                         recordClosures.append {
                             try unionPrefetch.records(
                                 for: tokenRouting.expertIDs)
+                        }
+                    }
+                } else if serialExpertReads {
+                    for token in 0..<8 {
+                        let prefetch = prefetches[token]
+                        let provider = records[token]
+                        let ids = prepared.routing[token].expertIDs
+                        recordClosures.append {
+                            prefetch.start(ids: ids, recordAt: provider)
+                            return try prefetch.wait()
                         }
                     }
                 } else {
