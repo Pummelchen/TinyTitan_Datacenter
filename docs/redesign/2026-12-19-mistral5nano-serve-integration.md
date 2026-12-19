@@ -423,3 +423,23 @@ transport's practical maximum) so idle workers stay attached. Restarting all
 four ranks recovered service: a 26-token prompt returned the exact 8-token
 response and wrote usage sequence 207, and the long UI prompt then showed
 `prefill 1/11191`. The Qwen port remains 8080 and paused; Mistral is 8089.
+
+## Stop/cancel and long-context single path
+
+The OpenAI server's client-disconnect watcher already calls
+`OpenAIGenerationCancellation.cancel()`. Mistral now registers a cancel handler
+that aborts the TB4 ring (`ring.abort()`), so an in-flight prefill stops instead
+of continuing after the client presses Stop.
+
+Verified: a streaming request disconnected 0.5 s into prefill; rank-0 metrics
+stopped, the worker ranks logged the abort and exited, and the cluster watchdog
+restarted all four ranks (06:40:16 to 06:40:27). Cancellation therefore
+recovers through a coordinated cluster restart because the ring transport is
+closed and has no reconnect path.
+
+The default single-stream path also now uses `Mistral5NanoModel` (the
+long-context block executor with DCP sparse attention) instead of
+`Mistral5NanoBatch64Model`'s short-context `forwardSingle` path, which rejected
+positions above 2048. A short request was verified on the switched path; the
+11,191-token UI prompt should now pass the former 2048 position. Its prefill is
+still slow (roughly 30+ minutes at the measured single-stream rate).
