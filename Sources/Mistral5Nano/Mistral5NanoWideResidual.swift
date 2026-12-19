@@ -53,7 +53,14 @@ public final class Mistral5NanoWideResidualKernel {
             throw Mistral5NanoMetalError.commandFailed(
                 command.error?.localizedDescription ?? "wide read command failed")
         }
-        return Data(bytes: outputBuffer.contents(), count: outputBuffer.length)
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        let tokenWidth = Mistral5NanoModelGeometry.wideResidualStreams * width
+        guard streams.count % (tokenWidth * 2) == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "wide streams have invalid byte count")
+        }
+        let tokens = streams.count / (tokenWidth * 2)
+        return Data(bytes: outputBuffer.contents(), count: tokens * width * 2)
     }
 
     public func encodeRead(
