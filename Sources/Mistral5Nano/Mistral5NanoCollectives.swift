@@ -154,13 +154,15 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
 
     deinit {
         guard profileRing, !ringProfileCalls.isEmpty else { return }
-        let parts = ringProfileCalls.keys.sorted {
-            $0.rawValue < $1.rawValue
-        }.map { phase in
-            let calls = ringProfileCalls[phase] ?? 0
+        let phases: [Mistral5NanoReductionPhase] = [.attention, .ffn]
+        let parts = phases.compactMap { phase -> String? in
+            guard let calls = ringProfileCalls[phase], calls > 0 else {
+                return nil
+            }
             let seconds = ringProfileSeconds[phase] ?? 0
             let bytes = ringProfileBytes[phase] ?? 0
-            return "\(phase)=\(calls)calls/\(seconds)s/\(bytes)bytes"
+            let name = phase == .attention ? "attention" : "ffn"
+            return "\(name)=\(calls)calls/\(seconds)s/\(bytes)bytes"
         }
         print("MISTRAL_RING_PROFILE " + parts.joined(separator: " "))
     }
