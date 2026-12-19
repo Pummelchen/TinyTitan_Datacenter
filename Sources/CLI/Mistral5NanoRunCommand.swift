@@ -12,6 +12,7 @@ public struct Mistral5NanoBatchServingReport: Codable, Sendable {
     public let sequences: Int
     public let tokensPerSequence: Int
     public let totalPositions: Int
+    public let warmSeconds: Double
     public let seconds: Double
     public let secondsPerPosition: Double
     public let expertCacheHits: Int
@@ -592,18 +593,26 @@ public enum Mistral5NanoRunCommand {
                 print(String(decoding: try encoder.encode(report), as: UTF8.self))
                 return
             }
+            let warmStart = Date()
+            _ = try model.forwardBatchedSequences(sequences)
+            let warmSeconds = Date().timeIntervalSince(warmStart)
+            model.reset()
+            cache.clear()
+            let statisticsBefore = cache.statistics
             let start = Date()
             _ = try model.forwardBatchedSequences(sequences)
             let seconds = Date().timeIntervalSince(start)
-            let statistics = cache.statistics
+            let statisticsAfter = cache.statistics
             let memory = currentMemory()
             let report = Mistral5NanoBatchServingReport(
                 rank: Int(rank.rawValue), sequences: servingSequenceCount,
                 tokensPerSequence: tokensPerSequence,
                 totalPositions: 64,
+                warmSeconds: warmSeconds,
                 seconds: seconds, secondsPerPosition: seconds / 64,
-                expertCacheHits: statistics.hits,
-                expertCacheMisses: statistics.misses,
+                expertCacheHits: statisticsAfter.hits - statisticsBefore.hits,
+                expertCacheMisses: statisticsAfter.misses
+                    - statisticsBefore.misses,
                 maximumResidentBytes: memory.maximum)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
