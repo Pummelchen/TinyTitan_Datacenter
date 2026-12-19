@@ -108,6 +108,7 @@ public final class Mistral5NanoBatch2BlockExecutor {
         let prefetchA = Mistral5NanoExpertPrefetch()
         let prefetchB = Mistral5NanoExpertPrefetch()
         var preparedMoE: Mistral5NanoBatch2MoEPrepared?
+        var pendingMoE: Mistral5NanoBatch2PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
             guard input.count == 2 * hidden else {
@@ -132,6 +133,10 @@ public final class Mistral5NanoBatch2BlockExecutor {
                     ids: prepared.routingB.expertIDs,
                     recordAt: recordAtB)
                 preparedMoE = prepared
+                pendingMoE = moeFFNBatch.startRoutedExperts(
+                    prepared: prepared,
+                    recordsA: { [prefetchA] in try prefetchA.wait() },
+                    recordsB: { [prefetchB] in try prefetchB.wait() })
             }
             let localA: [Float]
             let localB: [Float]
@@ -189,16 +194,14 @@ public final class Mistral5NanoBatch2BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE requires two shortcut inputs")
                     }
-                    guard let prepared = preparedMoE else {
+                    guard let prepared = preparedMoE, let pending = pendingMoE else {
                         throw Mistral5NanoMetalError.invalidBuffer(
-                            "batch2 MoE expert prefetch was not prepared")
+                            "batch2 MoE expert work was not prepared")
                     }
-                    let recordsA = try prefetchA.wait()
-                    let recordsB = try prefetchB.wait()
-                    let local = try moeFFNBatch.localPrepared(
+                    let local = try moeFFNBatch.localWithPending(
                         ffnInputA: inputA, ffnInputB: inputB,
                         weights: moeWeights, prepared: prepared,
-                        recordsA: recordsA, recordsB: recordsB)
+                        pending: pending)
                     let combinedA = local.routedLatentA + local.sharedHiddenA
                     let combinedB = local.routedLatentB + local.sharedHiddenB
                     let reduced = try collectives.allReducePair(

@@ -6,6 +6,43 @@ import Package
 /// Local batch-2 MoE stage. Gate/down projections and the shared clamped FFN
 /// are batched across two token positions; routed experts are still dispatched
 /// once per position because their expert sets differ.
+public final class Mistral5NanoBatch2PendingExperts: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var resultA: [Float]?
+    private var resultB: [Float]?
+    private var failure: Error?
+
+    fileprivate init() { group.enter() }
+
+    fileprivate func complete(_ outcome: Result<([Float], [Float]), Error>) {
+        lock.lock()
+        switch outcome {
+        case .success(let value):
+            resultA = value.0
+            resultB = value.1
+        case .failure(let error): failure = error
+        }
+        lock.unlock()
+        group.leave()
+    }
+
+    public func wait() throws -> (a: [Float], b: [Float]) {
+        group.wait()
+        lock.lock()
+        let error = failure
+        let a = resultA
+        let b = resultB
+        lock.unlock()
+        if let error { throw error }
+        guard let a, let b else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "pending batch2 routed experts produced no result")
+        }
+        return (a, b)
+    }
+}
+
 public struct Mistral5NanoBatch2MoEPrepared: Sendable {
     public let routingA: Mistral5NanoRouterResult
     public let routingB: Mistral5NanoRouterResult
@@ -162,6 +199,43 @@ public final class Mistral5NanoMoEFFNBatch2 {
             routingA: routingA, routingB: routingB,
             latentA: Array(UnsafeBufferPointer(start: downPointerA, count: latentSize)),
             latentB: Array(UnsafeBufferPointer(start: downPointerB, count: latentSize)))
+    }
+
+    public func startRoutedExperts(
+        prepared: Mistral5NanoBatch2MoEPrepared,
+        recordsA: @escaping () throws -> [Data],
+        recordsB: @escaping () throws -> [Data]
+    ) -> Mistral5NanoBatch2PendingExperts {
+        let pending = Mistral5NanoBatch2PendingExperts()
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            do {
+                let a = try self.routed.routedExperts(
+                    latent: prepared.latentA, routing: prepared.routingA,
+                    records: try recordsA(), useEventWait: false)
+                let b = try self.routed.routedExperts(
+                    latent: prepared.latentB, routing: prepared.routingB,
+                    records: try recordsB(), useEventWait: false)
+                pending.complete(.success((a, b)))
+            } catch {
+                pending.complete(.failure(error))
+            }
+        }
+        return pending
+    }
+
+    public func localWithPending(
+        ffnInputA: [Float], ffnInputB: [Float],
+        weights: Mistral5NanoMoEFFNWeights,
+        prepared: Mistral5NanoBatch2MoEPrepared,
+        pending: Mistral5NanoBatch2PendingExperts
+    ) throws -> LocalResult {
+        let routed = try pending.wait()
+        let shared = try sharedFFN.forward(
+            inputA: ffnInputA, inputB: ffnInputB, weights: weights.shared)
+        return LocalResult(
+            routingA: prepared.routingA, routingB: prepared.routingB,
+            routedLatentA: routed.a, routedLatentB: routed.b,
+            sharedHiddenA: shared.a, sharedHiddenB: shared.b)
     }
 
     public func localPrepared(
