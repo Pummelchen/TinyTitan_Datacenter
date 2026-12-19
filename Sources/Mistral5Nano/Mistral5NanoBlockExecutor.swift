@@ -296,17 +296,18 @@ final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
     private var records: [Data]?
 
     func start(
-        ids: [Int], recordAt: @escaping (Int) throws -> Data
+        ids: [Int], recordAt: @escaping (Int) throws -> Data,
+        workerLimitOverride: Int? = nil
     ) {
         group.enter()
         let box = Box(value: recordAt)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
             let results = ReadResults(count: ids.count)
-            let workerLimit = max(
-                1,
-                Int(ProcessInfo.processInfo.environment[
-                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4)
+            let configuredWorkerLimit = workerLimitOverride ?? Int(
+                ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4
+            let workerLimit = max(1, configuredWorkerLimit)
             let workers = DispatchSemaphore(value: workerLimit)
             let sorted = ProcessInfo.processInfo.environment[
                 "MISTRAL5NANO_SORTED_EXPERT_READS"] == "1"
