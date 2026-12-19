@@ -837,8 +837,9 @@ public final class Mistral5NanoExpertKernel {
                     }
                     blockAcc[r] = acc;
                 }
-                groupValues[sharedBase + groupLane] =
-                    (blockAcc[0] + blockAcc[1]) + (blockAcc[2] + blockAcc[3]);
+                const float s01 = precise::fma(1.0f, blockAcc[0], blockAcc[1]);
+                const float s23 = precise::fma(1.0f, blockAcc[2], blockAcc[3]);
+                groupValues[sharedBase + groupLane] = precise::fma(1.0f, s01, s23);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane < 30u && groupLane == 0u) {
@@ -848,7 +849,11 @@ public final class Mistral5NanoExpertKernel {
                 const float g3 = groupValues[sharedBase + 3u];
                 const float g4 = groupValues[sharedBase + 4u];
                 const float g5 = groupValues[sharedBase + 5u];
-                const float total = ((g0 + g1) + (g2 + g3)) + (g4 + g5);
+                const float u0 = precise::fma(1.0f, g0, g1);
+                const float u1 = precise::fma(1.0f, g2, g3);
+                const float u2 = precise::fma(1.0f, g4, g5);
+                const float w0 = precise::fma(1.0f, u0, u1);
+                const float total = precise::fma(1.0f, w0, u2);
                 const float clamped = 16.0f * tanh(total * (1.0f / 16.0f));
                 const float relu = max(0.0f, clamped);
                 y[row] = relu * relu;
