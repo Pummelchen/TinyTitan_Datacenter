@@ -270,6 +270,69 @@ public final class Mistral5NanoExpertKernel {
             start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
     }
 
+    /// Executes top-k from preloaded private Metal buffers. The caller may
+    /// arm the command buffer on a shared event signalled by an MTLIO load.
+    public func forwardTopK(
+        recordBuffers: [MTLBuffer], weights: [Float], input: [Float],
+        waitForEvent: MTLSharedEvent? = nil, eventValue: UInt64 = 0
+    ) throws -> [Float] {
+        let topK = Mistral5NanoModelGeometry.topKExperts
+        let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
+        guard recordBuffers.count == topK else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "private top-k needs \(topK) buffers, got \(recordBuffers.count)")
+        }
+        guard recordBuffers.allSatisfy({ $0.length >= recordBytes }) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "private top-k record buffer is too small")
+        }
+        guard weights.count == topK,
+            input.count == Mistral5NanoExpertWeights.w1Columns
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "private top-k input or weight shape is invalid")
+        }
+        copy(input, into: inputBuffer)
+        copy(weights, into: weightsBuffer)
+        guard let command = queue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed(
+                "cannot create private top-k command buffer")
+        }
+        if let waitForEvent {
+            command.encodeWaitForEvent(waitForEvent, value: eventValue)
+        }
+        var w1Buffers = recordBuffers.enumerated().map {
+            ($0.element, $0.offset)
+        }
+        w1Buffers.append((inputBuffer, topK))
+        w1Buffers.append((intermediateBuffer, topK + 1))
+        try encode(
+            pipeline: topK1SplitPipeline, buffers: w1Buffers,
+            rows: topK * Mistral5NanoExpertWeights.w1Rows, command: command,
+            warpPerRow: true)
+        var w2Buffers = recordBuffers.enumerated().map {
+            ($0.element, $0.offset)
+        }
+        w2Buffers.append((intermediateBuffer, topK))
+        w2Buffers.append((weightsBuffer, topK + 1))
+        w2Buffers.append((outputBuffer, topK + 2))
+        try encode(
+            pipeline: topK2ReduceSplitPipeline, buffers: w2Buffers,
+            rows: Mistral5NanoExpertWeights.w2Rows, command: command,
+            warpPerRow: true)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription
+                    ?? "private top-k command failed")
+        }
+        let pointer = outputBuffer.contents().bindMemory(
+            to: Float.self, capacity: Mistral5NanoExpertWeights.w2Rows)
+        return Array(UnsafeBufferPointer(
+            start: pointer, count: Mistral5NanoExpertWeights.w2Rows))
+    }
+
     private func makeBuffer(_ data: Data) -> MTLBuffer {
         data.withUnsafeBytes { raw in
             device.makeBuffer(
