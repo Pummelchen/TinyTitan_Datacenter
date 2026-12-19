@@ -154,6 +154,13 @@ public enum Mistral5NanoRunCommand {
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
+        let expertBufferStore: Mistral5NanoMTLIOExpertStore? =
+            ProcessInfo.processInfo.environment["MISTRAL5NANO_MTLIO"] == "1"
+                ? try Mistral5NanoMTLIOExpertStore(
+                    reader: reader, context: context,
+                    capacityPerBlock: Int(ProcessInfo.processInfo.environment[
+                        "MISTRAL5NANO_MTLIO_SLOTS"] ?? "64") ?? 64)
+                : nil
         let model = try Mistral5NanoModel(
             blocks: geometry.blocks,
             weights: blockWeights,
@@ -166,7 +173,8 @@ public enum Mistral5NanoRunCommand {
             embeddingBatchTokens: 256,
             expertRecordAt: { block, expert in
                 try expertCache.record(block: block, expert: expert)
-            })
+            },
+            expertBufferStore: expertBufferStore)
 
         var prefillSeconds = 0.0
         var decodeSeconds = 0.0
