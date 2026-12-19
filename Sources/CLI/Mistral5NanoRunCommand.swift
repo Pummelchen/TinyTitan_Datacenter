@@ -14,6 +14,7 @@ public struct Mistral5NanoBatch8CheckReport: Codable, Sendable {
     public let maxDiffs: [Float]
     public let singleSeconds: Double
     public let batchSeconds: Double
+    public let argmaxSeconds: Double
 }
 
 public struct Mistral5NanoBatch4CheckReport: Codable, Sendable {
@@ -486,10 +487,17 @@ public enum Mistral5NanoRunCommand {
                 zip(single[position], batch.logits[position])
                     .map { abs($0 - $1) }.max() ?? 0
             }
+            let argmaxStart = Date()
+            let argmaxes = try (0..<8).map {
+                try collectives.globalArgmax(localLogits: batch.logits[$0])
+            }
+            let argmaxSeconds = Date().timeIntervalSince(argmaxStart)
+            _ = argmaxes
             let report = Mistral5NanoBatch8CheckReport(
                 rank: Int(rank.rawValue), tokens: tokens,
                 logitsPerToken: single[0].count, maxDiffs: maxDiffs,
-                singleSeconds: singleSeconds, batchSeconds: batchSeconds)
+                singleSeconds: singleSeconds, batchSeconds: batchSeconds,
+                argmaxSeconds: argmaxSeconds)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
