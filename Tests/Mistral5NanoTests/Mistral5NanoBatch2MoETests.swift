@@ -59,7 +59,25 @@ final class Mistral5NanoBatch2MoETests: XCTestCase {
             maxDiff(localB.sharedHidden, pair.sharedHiddenB))
         XCTAssertEqual(localA.routing, pair.routingA)
         XCTAssertEqual(localB.routing, pair.routingB)
-        print("MISTRAL_BATCH2_MOE block=\(block.block) maxdiff=\(diff) routing_eq=\(localA.routing == pair.routingA && localB.routing == pair.routingB)")
+        let singleStart = Date()
+        for _ in 0..<3 {
+            _ = try single.local(
+                ffnInput: inputA, shortcut: shortcutA, weights: weights,
+                recordAt: recordAt)
+            _ = try single.local(
+                ffnInput: inputB, shortcut: shortcutB, weights: weights,
+                recordAt: recordAt)
+        }
+        let singleSeconds = Date().timeIntervalSince(singleStart)
+        let batchStart = Date()
+        for _ in 0..<3 {
+            _ = try batch.local(
+                ffnInputA: inputA, ffnInputB: inputB,
+                shortcutA: shortcutA, shortcutB: shortcutB,
+                weights: weights, recordAtA: recordAt, recordAtB: recordAt)
+        }
+        let batchSeconds = Date().timeIntervalSince(batchStart)
+        print("MISTRAL_BATCH2_MOE block=\(block.block) maxdiff=\(diff) routing_eq=\(localA.routing == pair.routingA && localB.routing == pair.routingB) pair_ms=\(singleSeconds / 3 * 1000) batch_ms=\(batchSeconds / 3 * 1000)")
         XCTAssertEqual(diff, 0)
     }
 }
