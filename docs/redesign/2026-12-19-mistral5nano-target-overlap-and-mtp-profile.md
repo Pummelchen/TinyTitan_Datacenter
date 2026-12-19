@@ -74,3 +74,27 @@ with batch2 exactness tests passing (model logits and rollback diff 0.0).
 A single-stream gain requires either materially faster than single-token
 batched target compute (batch4+ or deeper MoE overlap) or eliminating the target
 pair cost disadvantage; MTP proposal/prefix alone is too small a component.
+
+## MTP block prefetch overlap
+
+The MTP block was synchronous: SparseMQA attention ran fully before the
+shortcut MoE FFN. Since the MoE routing uses the pre-attention residual, the
+block now starts:
+
+- the down projection and routing before attention
+- expert prefetch and background expert matmuls
+- attention in parallel with that work
+
+MTP exactness tests pass. K=1 64-token profile before/after:
+
+| Phase | Before | After |
+|---|---:|---:|
+| MTP proposal | 0.600 s | 0.494 s |
+| MTP prefix update | 0.299 s | 0.213 s |
+| Decode total | 13.949 s | 13.772 s |
+| Decode tok/s | 4.588 | 4.647 |
+
+The MTP per-token cost is approaching its structural floor: one MTP layer plus
+one shared LM head per accepted token. The remaining K=1 cost is still target
+pairs (10.524 s for 37 pairs) and rollback replay (2.490 s). The single-stream
+result remains below the 9.16 tok/s single-token baseline.
