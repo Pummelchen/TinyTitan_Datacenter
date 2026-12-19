@@ -104,3 +104,32 @@ Swap usage during a default K=7 run rose from 562.38 MB to 763.12 MB (total
 swap 2048 MB). This is consistent with some memory pressure from loading the
 batch8 target and MTP model together, but it is not yet isolated as the cause
 of the ~1.3 GB/s target I/O throughput.
+
+## Target-only context benchmark (no MTP)
+
+Added a target-only benchmark (`MISTRAL5NANO_BATCH8_TARGET_BENCH=1`) that loads
+only the batch8 target, prefills the canonical prompt, and times 24 batch8
+target calls (192 positions) with no MTP model loaded.
+
+- 24 calls: **29.86 s**
+- per call: **1.244 s**
+- per position: **0.156 s**
+
+The K=7 target with MTP loaded was ~0.166-0.168 s/position, so MTP memory
+pressure accounts for only ~6-7% of the target cost. The target itself is still
+above the 0.109 s baseline.
+
+Target expert bytes per position at batch8 union are ~216 MB (74 unique records
+per block x 28 blocks x 835,584 B / 8 positions), which at 0.156 s/position is
+~**1.38 GB/s**. The single-token baseline reaches ~2.14 GB/s. The target is
+therefore still I/O-throughput-bound; MTP memory is not the primary cause.
+
+## Remaining architecture lever
+
+Raising target batch size (16/32/64) increases union overlap: batch8 overlaps
+only ~7%, batch16 ~14%, batch32 ~24%, batch64 ~42%. Batch64 would reduce
+expert bytes per position enough to approach the baseline even at the current
+target throughput, but it requires a new cross-token target block/model that
+keeps the decoder state updates sequential while sharing MoE expert reads over
+the larger batch. This is larger than the batch8 union work already completed
+and is the next architecture step.
