@@ -211,14 +211,23 @@ public enum Mistral5NanoRunCommand {
                 expertRecordAt: { block, expert in
                     try expertCache.record(block: block, expert: expert)
                 })
+            let batchedLMHeadEnabled = ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_PAIRED_BATCHED_LMHEAD"] == "1"
+            let batchLMHead: Mistral5NanoBatch2LMHead? = batchedLMHeadEnabled
+                ? try Mistral5NanoBatch2LMHead(
+                    context: firstContext, topLevel: topLevel)
+                : nil
+            let logitsCoordinator = batchLMHead.map {
+                Mistral5NanoPairedLogitsCoordinator(batch: $0)
+            }
             let firstRunner = Mistral5NanoPairedRequestRunner(
                 model: firstModel, promptTokens: promptTokens,
                 maxTokens: maxTokens, eosID: tokenizer.eosID,
-                affinityTag: 2)
+                affinityTag: 2, slot: 0, pairedLogits: logitsCoordinator)
             let secondRunner = Mistral5NanoPairedRequestRunner(
                 model: secondModel, promptTokens: promptTokens,
                 maxTokens: maxTokens, eosID: tokenizer.eosID,
-                affinityTag: 3)
+                affinityTag: 3, slot: 1, pairedLogits: logitsCoordinator)
             let group = DispatchGroup()
             let queue = DispatchQueue.global(qos: .userInitiated)
             queue.async(group: group) { firstRunner.run() }
@@ -378,6 +387,8 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
     let maxTokens: Int
     let eosID: Int
     let affinityTag: Int32
+    let slot: Int
+    let pairedLogits: Mistral5NanoPairedLogitsCoordinator?
     var generated: [Int] = []
     var prefillSeconds = 0.0
     var decodeSeconds = 0.0
@@ -385,13 +396,16 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
 
     init(
         model: Mistral5NanoModel, promptTokens: [Int],
-        maxTokens: Int, eosID: Int, affinityTag: Int32
+        maxTokens: Int, eosID: Int, affinityTag: Int32,
+        slot: Int, pairedLogits: Mistral5NanoPairedLogitsCoordinator?
     ) {
         self.model = model
         self.promptTokens = promptTokens
         self.maxTokens = maxTokens
         self.eosID = eosID
         self.affinityTag = affinityTag
+        self.slot = slot
+        self.pairedLogits = pairedLogits
     }
 
     func run() {
@@ -405,17 +419,38 @@ private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
         var prefillSeconds = 0.0
         var decodeSeconds = 0.0
         do {
-            let prefillStart = Date()
-            let first = try model.prefillGreedy(tokens: promptTokens)
-            prefillSeconds = Date().timeIntervalSince(prefillStart)
-            let decodeStart = Date()
-            var token = first
-            for index in 0..<maxTokens {
-                generated.append(token)
-                if token == eosID || index + 1 == maxTokens { break }
-                token = try model.forwardGreedy(token: token)
+            if let pairedLogits {
+                let prefillStart = Date()
+                let initialStreams = try model.prefillStreamsForBatch(
+                    tokens: promptTokens)
+                let initialLogits = try pairedLogits.logits(
+                    slot: slot, streams: initialStreams)
+                let first = try model.argmaxLogits(initialLogits)
+                prefillSeconds = Date().timeIntervalSince(prefillStart)
+                let decodeStart = Date()
+                var token = first
+                for index in 0..<maxTokens {
+                    generated.append(token)
+                    if token == eosID || index + 1 == maxTokens { break }
+                    let streams = try model.advanceStreamsForBatch(token: token)
+                    let localLogits = try pairedLogits.logits(
+                        slot: slot, streams: streams)
+                    token = try model.argmaxLogits(localLogits)
+                }
+                decodeSeconds = Date().timeIntervalSince(decodeStart)
+            } else {
+                let prefillStart = Date()
+                let first = try model.prefillGreedy(tokens: promptTokens)
+                prefillSeconds = Date().timeIntervalSince(prefillStart)
+                let decodeStart = Date()
+                var token = first
+                for index in 0..<maxTokens {
+                    generated.append(token)
+                    if token == eosID || index + 1 == maxTokens { break }
+                    token = try model.forwardGreedy(token: token)
+                }
+                decodeSeconds = Date().timeIntervalSince(decodeStart)
             }
-            decodeSeconds = Date().timeIntervalSince(decodeStart)
         } catch {
             failure = error
         }

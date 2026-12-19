@@ -258,6 +258,20 @@ public final class Mistral5NanoModel {
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
+    /// Batch-2 prototypes need the final streams without the per-model logits
+    /// path; the shared LM head consumes both streams together.
+    public func prefillStreamsForBatch(tokens: [Int]) throws -> Data {
+        try prefillStreams(tokens: tokens)
+    }
+
+    public func advanceStreamsForBatch(token: Int) throws -> Data {
+        try advanceStreams(token: token)
+    }
+
+    public func argmaxLogits(_ localLogits: [Float]) throws -> Int {
+        try collectives.globalArgmax(localLogits: localLogits)
+    }
+
     public func forwardGreedy(token: Int) throws -> Int {
         let streams = try advanceStreams(token: token)
         let local = try localLogits(streams: streams)
