@@ -134,3 +134,21 @@ This validates batch4 model correctness and the physical paired-allreduce
 path. The timing is a cold-run comparison, not a steady-state decode number.
 Still to do: batch4 prefix/state snapshot and rollback, K=3 verification,
 steady-state decode measurement, and MTP integration.
+
+## Batch-4 prefix and rollback
+
+`Mistral5NanoBatch4BlockExecutor` and `Mistral5NanoBatch4Model` now provide:
+
+- `forwardSingle` / `forwardSingleTokenWithHidden` using the same attention
+  state buffers as the batch4 path
+- GDP and sparse-MQA snapshots plus processed-token count
+- `snapshotState` / `restoreState`
+
+Full-weight, stub-collective validation:
+
+- Batch4 four-token logits `maxDiff = 0.0`
+- Four sequential prefix steps `prefixDiff = 0.0`
+- Replay after snapshot restore `rollbackDiff = 0.0`
+
+Still required: batch4 K=3 verification, physical prefix/rollback validation,
+and steady-state single-stream measurement.
