@@ -264,6 +264,75 @@ public final class Mistral5NanoSparseMQADCP {
         return partials
     }
 
+    public func forwardBatchAllVisible8(
+        inputs: [[Float]], position: Int,
+        weights: Mistral5NanoSparseMQAWeights
+    ) throws -> [Mistral5NanoSparsePartial] {
+        guard inputs.count == 8, position == nextPosition,
+            position + 8 <= 2048
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "sparse batch-8 requires sequential all-visible positions")
+        }
+        guard let projectionCommand = commandQueue.makeCommandBuffer() else {
+            throw Mistral5NanoMetalError.commandFailed(
+                "cannot create sparse batch-8 projection command")
+        }
+        let projections = try attention.encodeProjectBatch8(
+            inputs: inputs, weights: weights.attention,
+            command: projectionCommand)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            projectionCommand, context: context,
+            failure: "sparse batch-8 projection failed")
+        let finalized = projections.map { projection in
+            attention.finalizeProjection(
+                query: projection.query, key: projection.key,
+                value: projection.value)
+        }
+        var partials: [Mistral5NanoSparsePartial] = []
+        for offset in 0..<8 {
+            let currentPosition = position + offset
+            let input = inputs[offset]
+            let projection = finalized[offset]
+            let owns = Mistral5NanoDCP.owns(
+                position: currentPosition, rank: rank, worldSize: worldSize)
+            if owns {
+                guard let keyCommand = commandQueue.makeCommandBuffer() else {
+                    throw Mistral5NanoMetalError.commandFailed(
+                        "cannot create sparse batch-8 key command")
+                }
+                let keyBuffer = try indexer.encodeKey(
+                    hidden: input, weights: weights.indexer,
+                    command: keyCommand)
+                let expectedLocalIndex = Mistral5NanoDCP.localIndex(
+                    of: currentPosition, worldSize: worldSize)
+                guard expectedLocalIndex == localKeyCount else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "DCP local index sequence is inconsistent")
+                }
+                let row = try indexerKeys.reserveSlot()
+                try bf16Round.encodePack(
+                    input: keyBuffer, output: indexerKeys.bf16Buffer,
+                    outputOffset: row * 128 * 2, count: 128,
+                    command: keyCommand)
+                try Mistral5NanoCommandWait.commitAndSpin(
+                    keyCommand, context: context,
+                    failure: "sparse batch-8 key command failed")
+                try attention.appendKeyValue(
+                    key: projection.key, value: projection.value)
+                localKeyCount += 1
+            }
+            try replicatedAttention.appendKeyValue(
+                key: projection.key, value: projection.value)
+            let stage = Mistral5NanoSparseMQADCPStage(
+                position: currentPosition,
+                attentionQuery: projection.query, candidates: [])
+            partials.append(try finalizeAllVisible(stage: stage))
+            nextPosition += 1
+        }
+        return partials
+    }
+
     public func stage(
         input: [Float], position: Int, topK: Int,
         weights: Mistral5NanoSparseMQAWeights,
