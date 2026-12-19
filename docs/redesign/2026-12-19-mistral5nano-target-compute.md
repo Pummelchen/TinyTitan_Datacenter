@@ -133,3 +133,23 @@ target throughput, but it requires a new cross-token target block/model that
 keeps the decoder state updates sequential while sharing MoE expert reads over
 the larger batch. This is larger than the batch8 union work already completed
 and is the next architecture step.
+
+## Target-only reader/overlap knobs
+
+Target-only (no MTP) 24-call benchmark, canonical prompt prefill:
+
+| Configuration | s/call | s/position |
+|---|---:|---:|
+| Default per-token prefetch | 1.244 | 0.156 |
+| Sorted expert reads + 8 workers | **1.203** | **0.150** |
+| Union prefetch, 8 workers | 1.423 | 0.178 |
+| F_NOCACHE + read-ahead off | 1.505 | 0.188 |
+| Serial per-token expert fetch | 1.719 | 0.215 |
+
+Concurrency is beneficial; serial fetch is much slower. The best target-only
+reader configuration is still 0.150 s/position, above the 0.109 s baseline.
+
+The target therefore cannot be fixed by cache bypass, read-ahead flags, or
+prefetch serialization. The remaining architecture lever is a larger
+cross-token target batch to increase union overlap (batch64 ~42%) or a
+different target execution model that amortizes expert reads per position.
