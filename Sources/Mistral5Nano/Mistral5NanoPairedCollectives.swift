@@ -14,7 +14,7 @@ import Transport
 /// This is a batch-2 request prototype: the model kernels remain single-token,
 /// while the transport work for the two requests is paired.
 public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
-    private enum Request {
+    fileprivate enum Request {
         case allReduce(values: [Float], layer: Int, phase: Mistral5NanoReductionPhase)
         case allGatherQueries([Float])
         case gatherSparseStage(
@@ -26,7 +26,7 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
         case globalArgmax([Float])
     }
 
-    private enum Response {
+    fileprivate enum Response {
         case floats([Float])
         case sparseStage(globalTopK: [Int], allQueries: [Float])
         case partials([Mistral5NanoSparsePartial])
