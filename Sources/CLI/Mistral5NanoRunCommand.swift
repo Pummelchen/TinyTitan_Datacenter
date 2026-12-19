@@ -213,104 +213,6 @@ public enum Mistral5NanoRunCommand {
                     "--batch2-check", "batch2 check supports one greedy request only")
             }
         }
-        if mtpSpeculate {
-            let batchModel = try Mistral5NanoBatch2Model(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
-                context: context,
-                expertRecordAt: { block, expert in
-                    try expertCache.record(block: block, expert: expert)
-                })
-            let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
-                try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
-            }
-            let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
-            let lmHead = try Mistral5NanoLMHead(context: context)
-            var promptHiddens: [[Float]] = []
-            var lastLogits: [Float] = []
-            for token in promptTokens {
-                let result = try batchModel.forwardSingleTokenWithHidden(token: token)
-                promptHiddens.append(result.hidden)
-                lastLogits = result.logits
-            }
-            let promptCount = promptTokens.count
-            guard promptCount > 0 else {
-                throw RunModelCLIError.invalidOptionValue(
-                    "--mtp-speculate", "prompt must be nonempty")
-            }
-            var bonus = try collectives.globalArgmax(localLogits: lastLogits)
-            for index in 0..<(promptCount - 1) {
-                _ = try mtpBlock.forward(
-                    embedding: try batchModel.fullEmbeddingForToken(
-                        promptTokens[index + 1]),
-                    hidden: promptHiddens[index], position: index,
-                    weights: mtpWeights, collectives: collectives,
-                    expertRecordAt: { expert in
-                        try mtpCache.record(block: 0, expert: expert)
-                    })
-            }
-            var lastHidden = promptHiddens[promptCount - 1]
-            var position = promptCount
-            var generated: [Int] = []
-            var accepted = 0
-            var rejected = 0
-            let decodeStart = Date()
-            while generated.count < maxTokens {
-                let mtpHidden = try mtpBlock.forward(
-                    embedding: try batchModel.fullEmbeddingForToken(bonus),
-                    hidden: lastHidden, position: position - 1,
-                    weights: mtpWeights, collectives: collectives,
-                    expertRecordAt: { expert in
-                        try mtpCache.record(block: 0, expert: expert)
-                    })
-                let draft = try collectives.globalArgmax(
-                    localLogits: try lmHead.localLogits(
-                        hidden: mtpHidden, weights: topLevel.lmHead))
-                let snapshot = try batchModel.snapshotState()
-                let pair = try batchModel.forwardTwoTokensWithHidden(
-                    tokenA: bonus, tokenB: draft)
-                let actual = try collectives.globalArgmax(
-                    localLogits: pair.a)
-                if actual == draft {
-                    accepted += 1
-                    if generated.count < maxTokens { generated.append(bonus) }
-                    if generated.count < maxTokens { generated.append(draft) }
-                    _ = try mtpBlock.forward(
-                        embedding: try batchModel.fullEmbeddingForToken(draft),
-                        hidden: pair.hiddenA, position: position,
-                        weights: mtpWeights, collectives: collectives,
-                        expertRecordAt: { expert in
-                            try mtpCache.record(block: 0, expert: expert)
-                        })
-                    bonus = try collectives.globalArgmax(localLogits: pair.b)
-                    lastHidden = pair.hiddenB
-                    position += 2
-                } else {
-                    rejected += 1
-                    if generated.count < maxTokens { generated.append(bonus) }
-                    try batchModel.restoreState(snapshot)
-                    let single = try batchModel.forwardSingleTokenWithHidden(
-                        token: bonus)
-                    bonus = try collectives.globalArgmax(
-                        localLogits: single.logits)
-                    lastHidden = single.hidden
-                    position += 1
-                }
-            }
-            let decodeSeconds = Date().timeIntervalSince(decodeStart)
-            let report = Mistral5NanoSpeculativeReport(
-                rank: Int(rank.rawValue), promptTokens: promptCount,
-                generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
-                decodeTokensPerSecond: decodeSeconds > 0
-                    ? Double(generated.count) / decodeSeconds : 0,
-                acceptedDrafts: accepted, rejectedDrafts: rejected)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            print(String(decoding: try encoder.encode(report), as: UTF8.self))
-            return
-        }
         if mtpEvalDrafts > 0 {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1 else {
                 throw RunModelCLIError.invalidOptionValue(
@@ -483,6 +385,104 @@ public enum Mistral5NanoRunCommand {
                 logitsPerToken: singleA.count, maxDiffA: diffA,
                 maxDiffB: diffB, singleSeconds: singleSeconds,
                 batchSeconds: batchSeconds)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
+        }
+        if mtpSpeculate {
+            let batchModel = try Mistral5NanoBatch2Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
+                _, expert in
+                try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
+            }
+            let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
+            let lmHead = try Mistral5NanoLMHead(context: context)
+            var promptHiddens: [[Float]] = []
+            var lastLogits: [Float] = []
+            for token in promptTokens {
+                let result = try batchModel.forwardSingleTokenWithHidden(token: token)
+                promptHiddens.append(result.hidden)
+                lastLogits = result.logits
+            }
+            let promptCount = promptTokens.count
+            guard promptCount > 0 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mtp-speculate", "prompt must be nonempty")
+            }
+            var bonus = try collectives.globalArgmax(localLogits: lastLogits)
+            for index in 0..<(promptCount - 1) {
+                _ = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(
+                        promptTokens[index + 1]),
+                    hidden: promptHiddens[index], position: index,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+            }
+            var lastHidden = promptHiddens[promptCount - 1]
+            var position = promptCount
+            var generated: [Int] = []
+            var accepted = 0
+            var rejected = 0
+            let decodeStart = Date()
+            while generated.count < maxTokens {
+                let mtpHidden = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(bonus),
+                    hidden: lastHidden, position: position - 1,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let draft = try collectives.globalArgmax(
+                    localLogits: try lmHead.localLogits(
+                        hidden: mtpHidden, weights: topLevel.lmHead))
+                let snapshot = try batchModel.snapshotState()
+                let pair = try batchModel.forwardTwoTokensWithHidden(
+                    tokenA: bonus, tokenB: draft)
+                let actual = try collectives.globalArgmax(
+                    localLogits: pair.a)
+                if actual == draft {
+                    accepted += 1
+                    if generated.count < maxTokens { generated.append(bonus) }
+                    if generated.count < maxTokens { generated.append(draft) }
+                    _ = try mtpBlock.forward(
+                        embedding: try batchModel.fullEmbeddingForToken(draft),
+                        hidden: pair.hiddenA, position: position,
+                        weights: mtpWeights, collectives: collectives,
+                        expertRecordAt: { expert in
+                            try mtpCache.record(block: 0, expert: expert)
+                        })
+                    bonus = try collectives.globalArgmax(localLogits: pair.b)
+                    lastHidden = pair.hiddenB
+                    position += 2
+                } else {
+                    rejected += 1
+                    if generated.count < maxTokens { generated.append(bonus) }
+                    try batchModel.restoreState(snapshot)
+                    let single = try batchModel.forwardSingleTokenWithHidden(
+                        token: bonus)
+                    bonus = try collectives.globalArgmax(
+                        localLogits: single.logits)
+                    lastHidden = single.hidden
+                    position += 1
+                }
+            }
+            let decodeSeconds = Date().timeIntervalSince(decodeStart)
+            let report = Mistral5NanoSpeculativeReport(
+                rank: Int(rank.rawValue), promptTokens: promptCount,
+                generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
+                decodeTokensPerSecond: decodeSeconds > 0
+                    ? Double(generated.count) / decodeSeconds : 0,
+                acceptedDrafts: accepted, rejectedDrafts: rejected)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
