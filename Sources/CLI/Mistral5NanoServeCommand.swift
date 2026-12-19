@@ -310,8 +310,7 @@ public enum Mistral5NanoServeCommand {
                         "prompt plus max tokens exceeds context")
                 }
                 let sampling = MistralServeSamplingTLS.current()
-                guard sampling.minP == 0,
-                    sampling.presencePenalty == 0,
+                guard sampling.presencePenalty == 0,
                     sampling.repetitionPenalty == 1,
                     sampling.frequencyPenalty == 0,
                     sampling.logitBias.isEmpty,
@@ -320,12 +319,20 @@ public enum Mistral5NanoServeCommand {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_SAMPLING_UNSUPPORTED temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP) presence=\(sampling.presencePenalty) repetition=\(sampling.repetitionPenalty) frequency=\(sampling.frequencyPenalty) bias=\(sampling.logitBias.count) capture=\(sampling.captureLogprobs)\n".utf8))
                     throw OpenAIServerError.invalidRequest(
-                        "Mistral 5 Nano serving supports greedy/temperature/top-k/seed sampling only")
+                        "Mistral 5 Nano sampling is fixed internally to temperature=1.0, top_p=1.0, min_p=0.005; other sampling controls are not accepted")
                 }
+                // Mistral serving keeps the recommended sampling fixed. Client
+                // overrides are intentionally ignored internally; only the seed
+                // is carried through for reproducibility.
                 let serviceSampling = Mistral5NanoServeSampling(
-                    temperature: sampling.temperature,
-                    topK: sampling.topK > 0 ? sampling.topK : nil,
-                    topP: sampling.topP, seed: sampling.seed)
+                    temperature: 1.0, topK: nil,
+                    topP: 1.0, minP: 0.005, seed: sampling.seed)
+                if sampling.temperature != 1.0 || sampling.topP != 1.0
+                    || sampling.minP != 0.005 || sampling.topK != 0
+                {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_SAMPLING_FIXED requested temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP); enforced temp=1.0 topP=1.0 topK=nil minP=0.005\n".utf8))
+                }
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 if let scheduler {
@@ -589,6 +596,7 @@ public enum Mistral5NanoServeCommand {
                     token = try Mistral5NanoSampler.sample(
                         logits: all, temperature: sampling.temperature,
                         topK: sampling.topK, topP: sampling.topP,
+                        minP: sampling.minP,
                         seed: sampling.seed &+ UInt64(step))
                 }
                 if token == request.eosID {

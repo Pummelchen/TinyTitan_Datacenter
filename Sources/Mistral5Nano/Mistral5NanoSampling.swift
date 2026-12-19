@@ -24,7 +24,7 @@ public enum Mistral5NanoSampler {
 
     public static func sample(
         logits: [Float], temperature: Float, topK: Int? = nil,
-        topP: Float = 1, seed: UInt64
+        topP: Float = 1, minP: Float = 0, seed: UInt64
     ) throws -> Int {
         guard !logits.isEmpty, temperature.isFinite, temperature >= 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -40,6 +40,10 @@ public enum Mistral5NanoSampler {
         guard topP.isFinite, topP > 0, topP <= 1 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "top-p sampling requires a threshold in (0, 1]")
+        }
+        guard minP.isFinite, minP >= 0, minP <= 1 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "min-p sampling requires a threshold in [0, 1]")
         }
         let values = logits.map { $0.isNaN ? -Float.infinity : $0 }
         var indices = Array(values.indices).filter { values[$0].isFinite }
@@ -85,6 +89,22 @@ public enum Mistral5NanoSampler {
             indices = keptIndices
             weights = keptWeights
             total = weights.reduce(0.0) { $0 + Double($1) }
+        }
+        if minP > 0, let maxWeight = weights.max() {
+            let threshold = maxWeight * minP
+            var keptIndices: [Int] = []
+            var keptWeights: [Float] = []
+            for (position, index) in indices.enumerated()
+                where weights[position] >= threshold
+            {
+                keptIndices.append(index)
+                keptWeights.append(weights[position])
+            }
+            if !keptIndices.isEmpty {
+                indices = keptIndices
+                weights = keptWeights
+                total = weights.reduce(0.0) { $0 + Double($1) }
+            }
         }
         var rng = SplitMix64(seed: seed)
         var target = rng.nextUnit() * total
