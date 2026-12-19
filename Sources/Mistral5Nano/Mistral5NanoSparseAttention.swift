@@ -329,23 +329,23 @@ public final class Mistral5NanoSparseAttention {
     }
 
     private func batch8Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch8WeightCache[key] { return cached }
+        if let cached = weightCache.batch8WeightCache[key] { return cached }
         let buffer = try batch8GEMV.makeWeightBuffer(data)
-        batch8WeightCache[key] = buffer
+        weightCache.batch8WeightCache[key] = buffer
         return buffer
     }
 
     private func batch4Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch4WeightCache[key] { return cached }
+        if let cached = weightCache.batch4WeightCache[key] { return cached }
         let buffer = try batch4GEMV.makeWeightBuffer(data)
-        batch4WeightCache[key] = buffer
+        weightCache.batch4WeightCache[key] = buffer
         return buffer
     }
 
     private func batch2Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch2WeightCache[key] { return cached }
+        if let cached = weightCache.batch2WeightCache[key] { return cached }
         let buffer = try batch2GEMV.makeWeightBuffer(data)
-        batch2WeightCache[key] = buffer
+        weightCache.batch2WeightCache[key] = buffer
         return buffer
     }
 

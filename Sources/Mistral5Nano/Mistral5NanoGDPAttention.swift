@@ -540,23 +540,23 @@ public final class Mistral5NanoGDPAttention {
     }
 
     private func batch8Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch8Weights[key] { return cached }
+        if let cached = weightCache.batch8Weights[key] { return cached }
         let buffer = try batch8GEMV.makeWeightBuffer(data)
-        batch8Weights[key] = buffer
+        weightCache.batch8Weights[key] = buffer
         return buffer
     }
 
     private func batch4Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch4Weights[key] { return cached }
+        if let cached = weightCache.batch4Weights[key] { return cached }
         let buffer = try batch4GEMV.makeWeightBuffer(data)
-        batch4Weights[key] = buffer
+        weightCache.batch4Weights[key] = buffer
         return buffer
     }
 
     private func batch2Weight(_ key: String, data: Data) throws -> MTLBuffer {
-        if let cached = batch2Weights[key] { return cached }
+        if let cached = weightCache.batch2Weights[key] { return cached }
         let buffer = try batch2GEMV.makeWeightBuffer(data)
-        batch2Weights[key] = buffer
+        weightCache.batch2Weights[key] = buffer
         return buffer
     }
 
