@@ -19,6 +19,15 @@ Real LM-head weights, rows 65,536, columns 3,072:
 - Speedup: **3.56×**
 - Max diff: **0.0**
 
-Per-token cost is ~1.25 ms for batch8 versus ~1.16 ms for batch4; the batch8
-shader is a simpler row-loop implementation and will need optimization for the
-target path. No batch8 FFN/MoE/GDP/sparse/block/model path exists yet.
+Per-token cost was ~1.25 ms for batch8 versus ~1.16 ms for batch4.
+
+After restructuring the vector path to load the eight input vectors once per
+k-block and accumulate four rows:
+
+- One batch8 GEMV: **5.81 ms**
+- Eight single GEMVs: **35.76 ms**
+- Speedup: **6.15×**
+- Per token: **~0.73 ms** vs ~1.16 ms for batch4
+- Max diff: **0.0**
+
+No batch8 FFN/MoE/GDP/sparse/block/model path exists yet.
