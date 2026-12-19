@@ -47,23 +47,25 @@ final class Mistral5NanoBatch2SparseTests: XCTestCase {
             maxDiff(partialB.attended, pair.b.attended),
             maxDiff(partialA.lse, pair.a.lse),
             maxDiff(partialB.lse, pair.b.lse))
+        single.reset()
+        batch.reset()
         let singleStart = Date()
         for _ in 0..<3 {
-            let s = try Mistral5NanoSparseMQADCP(rank: rank, worldSize: 4)
-            let a = try s.stage(
+            single.reset()
+            let a = try single.stage(
                 input: inputA, position: 0, topK: 2048, weights: weights,
                 allVisible: true)
-            _ = try s.finalizeAllVisible(stage: a)
-            let b = try s.stage(
+            _ = try single.finalizeAllVisible(stage: a)
+            let b = try single.stage(
                 input: inputB, position: 1, topK: 2048, weights: weights,
                 allVisible: true)
-            _ = try s.finalizeAllVisible(stage: b)
+            _ = try single.finalizeAllVisible(stage: b)
         }
         let singleSeconds = Date().timeIntervalSince(singleStart)
         let batchStart = Date()
         for _ in 0..<3 {
-            let s = try Mistral5NanoSparseMQADCP(rank: rank, worldSize: 4)
-            _ = try s.forwardBatchAllVisible(
+            batch.reset()
+            _ = try batch.forwardBatchAllVisible(
                 inputA: inputA, inputB: inputB, position: 0, weights: weights)
         }
         let batchSeconds = Date().timeIntervalSince(batchStart)
