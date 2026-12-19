@@ -4,6 +4,25 @@ import XCTest
 @testable import MetalBackend
 
 final class Mistral5NanoSIMDSumOrderTests: XCTestCase {
+    func testPreciseAddCompilesWhenAvailable() throws {
+        let context = try MetalContext()
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void test(device const float* a [[buffer(0)]], device float* b [[buffer(1)]]) {
+            float x = precise::add(a[0], a[1]);
+            float y = precise::fma(1.0f, x, a[2]);
+            b[0] = y;
+        }
+        """
+        do {
+            _ = try context.device.makeLibrary(source: source, options: nil)
+            print("PRECISE_ADD compiles")
+        } catch {
+            print("PRECISE_ADD failed: \(error)")
+        }
+    }
+
     func testSIMDSumOrderWhenAvailable() throws {
         let context = try MetalContext()
         let source = """
