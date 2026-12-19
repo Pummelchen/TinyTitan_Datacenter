@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import MetalBackend
 import Package
 
 public struct Mistral5NanoMTLIOBatch: @unchecked Sendable {
