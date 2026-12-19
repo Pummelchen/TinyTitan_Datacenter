@@ -39,6 +39,14 @@ final class Mistral5NanoRingCollectivesTests: XCTestCase {
                     guard reduced == [Float](repeating: 10, count: 4) else {
                         throw TestError.message("bad all-reduce \(reduced)")
                     }
+                    let pair = try collectives.allReducePair(
+                        values, values.map { $0 * 10 }, layer: 1,
+                        phase: .attention)
+                    guard pair.first == [Float](repeating: 10, count: 4),
+                        pair.second == [Float](repeating: 100, count: 4)
+                    else {
+                        throw TestError.message("bad paired all-reduce \(pair)")
+                    }
                     let batch = [Float](
                         repeating: Float(rank + 1), count: 64 * 3072)
                     let batchReduced = try collectives.allReduce(
