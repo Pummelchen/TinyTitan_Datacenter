@@ -16,6 +16,7 @@ public struct Mistral5NanoBatchServingReport: Codable, Sendable {
     public let secondsPerPosition: Double
     public let expertCacheHits: Int
     public let expertCacheMisses: Int
+    public let maximumResidentBytes: UInt64?
 }
 
 public struct Mistral5NanoBatch64CheckReport: Codable, Sendable {
@@ -507,8 +508,24 @@ public enum Mistral5NanoRunCommand {
                 }
                 servingTokens = parsed
             }
-            let sequences = (0..<8).map { index in
-                Array(servingTokens[(index * 8)..<(index * 8 + 8)])
+            let requestedSequences = Int(
+                ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_BATCH_SERVING_SEQUENCES"] ?? "8") ?? 8
+            guard requestedSequences > 0, 64 % requestedSequences == 0 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "MISTRAL5NANO_BATCH_SERVING_SEQUENCES",
+                    "must divide 64")
+            }
+            let servingSequenceCount = requestedSequences
+            let tokensPerSequence = 64 / servingSequenceCount
+            guard tokensPerSequence % 8 == 0 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "MISTRAL5NANO_BATCH_SERVING_SEQUENCES",
+                    "tokens per sequence must be a multiple of 8")
+            }
+            let sequences = (0..<servingSequenceCount).map { index in
+                Array(servingTokens[(index * tokensPerSequence)
+                    ..<((index + 1) * tokensPerSequence)])
             }
             let cache = Mistral5NanoExpertRecordCache(
                 capacityPerBlock: 512) { block, expert in
@@ -518,7 +535,7 @@ public enum Mistral5NanoRunCommand {
             let model = try Mistral5NanoBatch64Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
-                sequenceCount: 8, context: context,
+                sequenceCount: servingSequenceCount, context: context,
                 expertRecordAt: { block, expert in
                     try cache.record(block: block, expert: expert)
                 },
@@ -543,9 +560,12 @@ public enum Mistral5NanoRunCommand {
                     })
                 for sequence in sequences {
                     reference.reset()
-                    let result = try reference.forwardEightTokens(sequence)
-                    referenceLogits.append(contentsOf: result.logits)
-                    referenceHidden.append(contentsOf: result.hidden)
+                    for offset in stride(from: 0, to: sequence.count, by: 8) {
+                        let result = try reference.forwardEightTokens(
+                            Array(sequence[offset..<(offset + 8)]))
+                        referenceLogits.append(contentsOf: result.logits)
+                        referenceHidden.append(contentsOf: result.hidden)
+                    }
                 }
                 let actual = try model.forwardBatchedSequences(sequences)
                 var maxDiff = Float(0)
@@ -575,12 +595,15 @@ public enum Mistral5NanoRunCommand {
             _ = try model.forwardBatchedSequences(sequences)
             let seconds = Date().timeIntervalSince(start)
             let statistics = cache.statistics
+            let memory = currentMemory()
             let report = Mistral5NanoBatchServingReport(
-                rank: Int(rank.rawValue), sequences: 8,
-                tokensPerSequence: 8, totalPositions: 64,
+                rank: Int(rank.rawValue), sequences: servingSequenceCount,
+                tokensPerSequence: tokensPerSequence,
+                totalPositions: 64,
                 seconds: seconds, secondsPerPosition: seconds / 64,
                 expertCacheHits: statistics.hits,
-                expertCacheMisses: statistics.misses)
+                expertCacheMisses: statistics.misses,
+                maximumResidentBytes: memory.maximum)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
