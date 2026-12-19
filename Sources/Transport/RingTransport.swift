@@ -12,6 +12,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private static let useFP32WireEnv = ProcessInfo.processInfo.environment["TTDD_RING_FP32"] == "1"
     private static let unidirectionalRing =
         ProcessInfo.processInfo.environment["TTDD_RING_UNIDIRECTIONAL"] == "1"
+    private static let parallelInitialSend =
+        ProcessInfo.processInfo.environment["TTDD_RING_PARALLEL_INITIAL"] == "1"
     private static var useFP16WireAnyCount: Bool {
         guard let value = getenv("TTDD_RING_FP16_ANY") else { return false }
         return String(cString: value) == "1"
@@ -892,8 +894,28 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             if prof {
                 cp.record(op: .ringSendInit, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seq32)
             }
-            try sockNext.sendFrame(header: hdr1, payload: local)
-            try sockPrev.sendFrame(header: hdr1, payload: local)
+            let sendGroup = DispatchGroup()
+            let sendErrors = FirstErrorBox()
+            if Self.parallelInitialSend {
+                let payload = SendableRawPtr(local)
+                sendGroup.enter()
+                qSendNext.async { [sockNext] in
+                    defer { sendGroup.leave() }
+                    do {
+                        try sockNext.sendFrame(header: hdr1, payload: payload.ptr)
+                    } catch { sendErrors.record(error) }
+                }
+                sendGroup.enter()
+                qSendPrev.async { [sockPrev] in
+                    defer { sendGroup.leave() }
+                    do {
+                        try sockPrev.sendFrame(header: hdr1, payload: payload.ptr)
+                    } catch { sendErrors.record(error) }
+                }
+            } else {
+                try sockNext.sendFrame(header: hdr1, payload: local)
+                try sockPrev.sendFrame(header: hdr1, payload: local)
+            }
             let afterFirstSends = DispatchTime.now().uptimeNanoseconds
             if prof {
                 cp.record(op: .cpuRingPollWait, flags: CausalEventFlags.start | causalPhaseFlags, layer: layer, auxID: seq32)
@@ -909,6 +931,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 expectedSenderRank: (self.rank.rawValue + 3) & 3
             )
             let afterRecvPrevHop0 = DispatchTime.now().uptimeNanoseconds
+            if Self.parallelInitialSend {
+                sendGroup.wait()
+                try sendErrors.throwIfPresent()
+            }
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
                 cp.record(
