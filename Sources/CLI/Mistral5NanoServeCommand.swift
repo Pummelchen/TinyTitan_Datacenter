@@ -154,6 +154,11 @@ public enum Mistral5NanoServeCommand {
     private static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
     public static func run(options: ServeOptions) async throws {
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_MMAP_WEIGHTS"] == nil
+        {
+            setenv("MISTRAL5NANO_MMAP_WEIGHTS", "1", 1)
+        }
         let packageRoot = options.packagesDirectory
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: packageRoot, rank: Int(options.rank.rawValue))
@@ -162,7 +167,7 @@ public enum Mistral5NanoServeCommand {
         let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let cacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "512") ?? 512)
+            "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "64") ?? 64)
         let cache = Mistral5NanoExpertRecordCache(
             capacityPerBlock: cacheSlots) {
             block, expert in
