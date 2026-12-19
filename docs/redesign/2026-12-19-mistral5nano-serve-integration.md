@@ -410,3 +410,16 @@ The title now uses a dot spacer after the build number:
 `TTDD / CLUSTER MONITOR v65 · SERVING Mistral 5 Nano`. One blank row was added
 above the node1 card line, shifting the node block down one line. The
 active-only cost row behavior is unchanged.
+
+## Idle worker lifetime
+
+The Mistral control all-gather is only entered when rank 0 has a request, so
+worker ranks sit in it while the HTTP server is idle. The original 300-second
+transport timeout retired workers after five idle minutes; rank 0 then answered
+`/v1/models` but any chat request blocked forever.
+
+Fixed by raising the Mistral serve ring wait to 4,000,000 seconds (the
+transport's practical maximum) so idle workers stay attached. Restarting all
+four ranks recovered service: a 26-token prompt returned the exact 8-token
+response and wrote usage sequence 207, and the long UI prompt then showed
+`prefill 1/11191`. The Qwen port remains 8080 and paused; Mistral is 8089.
