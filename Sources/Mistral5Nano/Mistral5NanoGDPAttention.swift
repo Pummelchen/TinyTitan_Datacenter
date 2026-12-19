@@ -63,6 +63,8 @@ public final class Mistral5NanoGDPAttention {
     private let context: MetalContext
     private let linear: Mistral5NanoBF16LinearKernel
     private let gdp: Mistral5NanoGDPKernel
+    private let batch2GEMV: Mistral5NanoBatch2GEMV
+    private var batch2Weights: [String: MTLBuffer] = [:]
     private let qConvState: MTLBuffer
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
@@ -79,6 +81,7 @@ public final class Mistral5NanoGDPAttention {
         self.context = resolved
         self.linear = try Mistral5NanoBF16LinearKernel(context: resolved)
         self.gdp = try Mistral5NanoGDPKernel(context: resolved)
+        self.batch2GEMV = try Mistral5NanoBatch2GEMV(context: resolved)
         let qChannels = Mistral5NanoModelGeometry.gdpQKHeads
             / Mistral5NanoModelGeometry.ranks * Mistral5NanoModelGeometry.gdpQKHeadDim
         let kChannels = Mistral5NanoModelGeometry.gdpQKHeads
@@ -176,6 +179,109 @@ public final class Mistral5NanoGDPAttention {
         let pointer = outputBuffer.contents().bindMemory(
             to: Float.self, capacity: hidden)
         return Array(UnsafeBufferPointer(start: pointer, count: hidden))
+    }
+
+    /// Shared-sequence batch-2 GDP decode. The projection and output GEMVs
+    /// reuse weights across the two positions; the convolution and recurrent
+    /// state updates remain strictly sequential.
+    public func decodeBatch2(
+        inputA: [Float], inputB: [Float],
+        weights: Mistral5NanoGDPAttentionWeights
+    ) throws -> (a: [Float], b: [Float]) {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard inputA.count == hidden, inputB.count == hidden else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch-2 GDP inputs must each have 3072 elements")
+        }
+        let localKeyHeads = Mistral5NanoModelGeometry.gdpQKHeads
+            / Mistral5NanoModelGeometry.ranks
+        let localValueHeads = Mistral5NanoModelGeometry.gdpVHeads
+            / Mistral5NanoModelGeometry.ranks
+        let keyDim = Mistral5NanoModelGeometry.gdpQKHeadDim
+        let valueDim = Mistral5NanoModelGeometry.gdpVHeadDim
+        let householders = Mistral5NanoModelGeometry.gdpHouseholderCount
+        let qDim = localKeyHeads * keyDim
+        let kDim = localKeyHeads * householders * keyDim
+        let vDim = localValueHeads * householders * valueDim
+        let outDim = localValueHeads * valueDim
+        let totalRows = qDim + kDim + vDim + outDim
+            + localValueHeads + localValueHeads * householders
+        let kRow = qDim
+        let vRow = kRow + kDim
+        let gateRow = vRow + vDim
+        let decayRow = gateRow + outDim
+        let betaRow = decayRow + localValueHeads
+        let command = try linear.makeCommandBuffer()
+        let inputABuffer = try batch2GEMV.makeFloatBuffer(inputA)
+        let inputBBuffer = try batch2GEMV.makeFloatBuffer(inputB)
+        let fusedA = try scratchBuffer(
+            "gdp.batch2.fusedA", length: totalRows * 4)
+        let fusedB = try scratchBuffer(
+            "gdp.batch2.fusedB", length: totalRows * 4)
+        let projectionWeights = try batch2Weight(
+            "projection", data: weights.projection)
+        try batch2GEMV.encodeGEMV(
+            weights: projectionWeights,
+            inputA: inputABuffer, inputB: inputBBuffer,
+            outputA: fusedA, outputB: fusedB,
+            rows: totalRows, columns: hidden, command: command)
+        let convolutionsA = try convolveBatch(
+            input: fusedA, offsets: [0, kRow, vRow],
+            states: [qConvState, kConvState, vConvState],
+            weights: [weights.qConv, weights.kConv, weights.vConv],
+            channels: [qDim, kDim, vDim], command: command)
+        let deltaA = try gdp.encodePrepareAndDelta(
+            qConv: convolutionsA[0], kConv: convolutionsA[1],
+            vConv: convolutionsA[2], decayLogits: fusedA, betaLogits: fusedA,
+            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+            state: recurrentState, command: command,
+            decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+        let normedA = try gdp.encodeGatedNorm(
+            yBuffer: deltaA, gateBuffer: fusedA,
+            weightBF16: weights.oNorm,
+            eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+            command: command, gateOffset: gateRow * 4)
+        let convolutionsB = try convolveBatch(
+            input: fusedB, offsets: [0, kRow, vRow],
+            states: [qConvState, kConvState, vConvState],
+            weights: [weights.qConv, weights.kConv, weights.vConv],
+            channels: [qDim, kDim, vDim], command: command)
+        let deltaB = try gdp.encodePrepareAndDelta(
+            qConv: convolutionsB[0], kConv: convolutionsB[1],
+            vConv: convolutionsB[2], decayLogits: fusedB, betaLogits: fusedB,
+            aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
+            state: recurrentState, command: command,
+            decayOffset: decayRow * 4, betaOffset: betaRow * 4)
+        let normedB = try gdp.encodeGatedNorm(
+            yBuffer: deltaB, gateBuffer: fusedB,
+            weightBF16: weights.oNorm,
+            eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
+            command: command, gateOffset: gateRow * 4)
+        let outputABuffer = try scratchBuffer(
+            "gdp.batch2.outA", length: hidden * 4)
+        let outputBBuffer = try scratchBuffer(
+            "gdp.batch2.outB", length: hidden * 4)
+        let woWeights = try batch2Weight("wo", data: weights.wo)
+        try batch2GEMV.encodeGEMV(
+            weights: woWeights, inputA: normedA, inputB: normedB,
+            outputA: outputABuffer, outputB: outputBBuffer,
+            rows: hidden, columns: outDim, command: command)
+        try Mistral5NanoCommandWait.commitAndSpin(
+            command, context: context,
+            failure: "batch-2 GDP decode command failed")
+        let pointerA = outputABuffer.contents().bindMemory(to: Float.self, capacity: hidden)
+        let pointerB = outputBBuffer.contents().bindMemory(to: Float.self, capacity: hidden)
+        return (
+            Array(UnsafeBufferPointer(start: pointerA, count: hidden)),
+            Array(UnsafeBufferPointer(start: pointerB, count: hidden))
+        )
+    }
+
+    private func batch2Weight(_ key: String, data: Data) throws -> MTLBuffer {
+        if let cached = batch2Weights[key] { return cached }
+        let buffer = try batch2GEMV.makeWeightBuffer(data)
+        batch2Weights[key] = buffer
+        return buffer
     }
 
     private func convolveBatch(
