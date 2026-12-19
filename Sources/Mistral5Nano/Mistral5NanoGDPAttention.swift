@@ -138,10 +138,10 @@ public final class Mistral5NanoGDPAttention {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "GDP state snapshot size mismatch")
         }
-        snapshot.qConv.withUnsafeBytes { memcpy(qConvState.contents(), $0.baseAddress!, snapshot.qConv.count) }
-        snapshot.kConv.withUnsafeBytes { memcpy(kConvState.contents(), $0.baseAddress!, snapshot.kConv.count) }
-        snapshot.vConv.withUnsafeBytes { memcpy(vConvState.contents(), $0.baseAddress!, snapshot.vConv.count) }
-        snapshot.recurrent.withUnsafeBytes { memcpy(recurrentState.contents(), $0.baseAddress!, snapshot.recurrent.count) }
+        _ = snapshot.qConv.withUnsafeBytes { memcpy(qConvState.contents(), $0.baseAddress!, snapshot.qConv.count) }
+        _ = snapshot.kConv.withUnsafeBytes { memcpy(kConvState.contents(), $0.baseAddress!, snapshot.kConv.count) }
+        _ = snapshot.vConv.withUnsafeBytes { memcpy(vConvState.contents(), $0.baseAddress!, snapshot.vConv.count) }
+        _ = snapshot.recurrent.withUnsafeBytes { memcpy(recurrentState.contents(), $0.baseAddress!, snapshot.recurrent.count) }
     }
 
     public func resetState() {
