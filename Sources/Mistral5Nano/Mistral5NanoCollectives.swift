@@ -13,6 +13,10 @@ public protocol Mistral5NanoCollectives: AnyObject {
     func allReduce(
         _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
     ) throws -> [Float]
+    func allReducePair(
+        _ first: [Float], _ second: [Float], layer: Int,
+        phase: Mistral5NanoReductionPhase
+    ) throws -> (first: [Float], second: [Float])
     func allGatherQueries(_ local: [Float]) throws -> [Float]
     func gatherSparseStage(
         localCandidates: [Mistral5NanoIndexerCandidate],
@@ -29,6 +33,14 @@ public protocol Mistral5NanoCollectives: AnyObject {
 }
 
 public extension Mistral5NanoCollectives {
+    func allReducePair(
+        _ first: [Float], _ second: [Float], layer: Int,
+        phase: Mistral5NanoReductionPhase
+    ) throws -> (first: [Float], second: [Float]) {
+        (try allReduce(first, layer: layer, phase: phase),
+         try allReduce(second, layer: layer, phase: phase))
+    }
+
     func gatherSparseStage(
         localCandidates: [Mistral5NanoIndexerCandidate],
         localQuery: [Float], topK: Int
@@ -209,6 +221,49 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
             ringProfileBytes[phase, default: 0] += count * MemoryLayout<Float>.stride
         }
         return result
+    }
+
+    public func allReducePair(
+        _ first: [Float], _ second: [Float], layer: Int,
+        phase: Mistral5NanoReductionPhase
+    ) throws -> (first: [Float], second: [Float]) {
+        guard first.count == second.count, !first.isEmpty else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "paired all-reduce payloads must be equal and nonempty")
+        }
+        if skipAllGather
+            || (phase == .attention && skipAttentionRing)
+            || (phase == .ffn && skipFFNRing)
+        {
+            return (first, second)
+        }
+        if !BidirectionalRingTransport.supportsPairedAllReduce(count: first.count) {
+            return (
+                try allReduce(first, layer: layer, phase: phase),
+                try allReduce(second, layer: layer, phase: phase)
+            )
+        }
+        var a = first
+        var b = second
+        let flags = phase == .ffn
+            ? CausalEventFlags.ringPhaseMoE
+            : CausalEventFlags.ringPhaseAttn
+        try a.withUnsafeMutableBytes { rawA in
+            try b.withUnsafeMutableBytes { rawB in
+                guard let pointerA = rawA.baseAddress,
+                    let pointerB = rawB.baseAddress
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "nil paired all-reduce buffer")
+                }
+                try transport.allReduceFP32Pair(
+                    inPlaceA: pointerA.assumingMemoryBound(to: Float.self),
+                    inPlaceB: pointerB.assumingMemoryBound(to: Float.self),
+                    count: first.count, layer: UInt8(clamping: layer),
+                    causalPhaseFlags: flags)
+            }
+        }
+        return (a, b)
     }
 
     public func allGatherQueries(_ local: [Float]) throws -> [Float] {
