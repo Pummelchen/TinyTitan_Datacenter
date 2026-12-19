@@ -206,3 +206,27 @@ is a hardware/working-set constraint, not a cache-clear leak. A zero-swap
 production configuration needs a larger per-node RAM budget or a smaller
 resident working set (for example mapped/evictable weights or fewer concurrent
 sequences).
+
+## Mapped weights and production memory budget
+
+Added an opt-in `MISTRAL5NANO_MMAP_WEIGHTS=1` path for large tensor reads and
+made it the default for `ttdd serve --engine mistral`, with the default serve
+cache reduced to 64 slots. Mapped tensor pages are `MAP_PRIVATE` clean
+file-backed pages instead of copied heap data.
+
+Footprint results (cache=64):
+
+- fresh mapped server: **1.12 GB** footprint, node1 swap 322 MB
+- one 8-request batch: **3.46 GB** footprint, node1 swap 837 MB
+- sustained batches: **4.74 GB** footprint, node1 swap ~1.10 GB; node2 footprint
+  4.64 GB, node2 swap ~0.52 GB
+- default configuration (no tuning env), one 8-request batch: wall 28.86 s,
+  all 8 responses correct, footprint 3.46 GB, node1 swap 1.21 GB
+
+Compared with copied weights (6.66 GB footprint), mapped weights remove about
+1.9 GB of resident heap and substantially reduce swap pressure. A sustained
+working set of ~4.7 GB per 8 GB node still produces swap under load, so the
+verified production budget is: **~4.8 GB process footprint per node plus
+temporary swap**; a zero-swap production deployment needs more RAM or a
+smaller resident working set. This remains a production gap, not a completed
+zero-swap qualification.
