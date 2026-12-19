@@ -427,12 +427,18 @@ public enum Mistral5NanoServeCommand {
             model.reset()
             cache.clear()
         }
+        let timingStart = Date()
+        let traceTiming = ProcessInfo.processInfo.environment[
+            "MISTRAL_SERVE_TRACE_TIMING"] == "1"
+            && collectives.rank == 0
+        var usedBatch64Prefill = false
         var lastLogits = [[Float]](repeating: [], count: 8)
         var commonChunks = 0
         if promptCount == 8 {
             commonChunks = request.prompts.map { $0.count / 8 }.min() ?? 0
         }
         if promptCount == 8, commonChunks > 0 {
+            usedBatch64Prefill = true
             for chunk in 0..<commonChunks {
                 let chunkTokens = request.prompts.map { prompt in
                     Array(prompt[(chunk * 8)..<(chunk * 8 + 8)])
@@ -457,6 +463,7 @@ public enum Mistral5NanoServeCommand {
                     sequence: sequence, tokens: request.prompts[sequence]).logits
             }
         }
+        let prefillDone = Date()
         let maximum = request.maxTokens.max() ?? 0
         var generated = [[Int]](repeating: [], count: promptCount)
         var stopped = [Bool](repeating: false, count: promptCount)
@@ -505,6 +512,13 @@ public enum Mistral5NanoServeCommand {
                     lastLogits[sequence] = result.logits[sequence]
                 }
             }
+        }
+        if traceTiming {
+            let decodeDone = Date()
+            let promptPositions = request.prompts.reduce(0) { $0 + $1.count }
+            let generatedCount = generated.reduce(0) { $0 + $1.count }
+            FileHandle.standardError.write(Data(
+                "MISTRAL_SERVE_TIMING batch=\(promptCount) prompts=\(promptPositions) generated=\(generatedCount) batch64prefill=\(usedBatch64Prefill) prefill=\(String(format: "%.3f", prefillDone.timeIntervalSince(timingStart))) decode=\(String(format: "%.3f", decodeDone.timeIntervalSince(prefillDone))) total=\(String(format: "%.3f", decodeDone.timeIntervalSince(timingStart)))\n".utf8))
         }
         return (generated, stopped)
     }
