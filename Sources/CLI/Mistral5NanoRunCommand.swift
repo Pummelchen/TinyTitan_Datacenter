@@ -7,6 +7,16 @@ import Package
 import TB4Net
 import Transport
 
+public struct Mistral5NanoSpeculativeReport: Codable, Sendable {
+    public let rank: Int
+    public let promptTokens: Int
+    public let generatedTokenIDs: [Int]
+    public let decodeSeconds: Double
+    public let decodeTokensPerSecond: Double
+    public let acceptedDrafts: Int
+    public let rejectedDrafts: Int
+}
+
 public struct Mistral5NanoBatch2CheckReport: Codable, Sendable {
     public let rank: Int
     public let tokenA: Int
@@ -69,6 +79,7 @@ public enum Mistral5NanoRunCommand {
         var pairedRequests = false
         var mtpEvalDrafts = 0
         var batch2Check = false
+        var mtpSpeculate = false
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -152,6 +163,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected 1")
                 }
                 batch2Check = true
+            case "--mtp-speculate":
+                guard value == "1" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 1 (K=1)")
+                }
+                mtpSpeculate = true
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -173,11 +190,19 @@ public enum Mistral5NanoRunCommand {
         }
         if pairedRequests {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
-                mtpEvalDrafts == 0, !batch2Check
+                mtpEvalDrafts == 0, !batch2Check, !mtpSpeculate
             else {
                 throw RunModelCLIError.invalidOptionValue(
                     "--paired-requests",
                     "paired mode supports one greedy request only and no MTP eval")
+            }
+        }
+        if mtpSpeculate {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1,
+                mtpEvalDrafts == 0, !pairedRequests, !batch2Check
+            else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mtp-speculate", "speculation supports one greedy request only")
             }
         }
         if batch2Check {
@@ -187,6 +212,104 @@ public enum Mistral5NanoRunCommand {
                 throw RunModelCLIError.invalidOptionValue(
                     "--batch2-check", "batch2 check supports one greedy request only")
             }
+        }
+        if mtpSpeculate {
+            let batchModel = try Mistral5NanoBatch2Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
+                _, expert in
+                try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
+            }
+            let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
+            let lmHead = try Mistral5NanoLMHead(context: context)
+            var promptHiddens: [[Float]] = []
+            var lastLogits: [Float] = []
+            for token in promptTokens {
+                let result = try batchModel.forwardSingleTokenWithHidden(token: token)
+                promptHiddens.append(result.hidden)
+                lastLogits = result.logits
+            }
+            let promptCount = promptTokens.count
+            guard promptCount > 0 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mtp-speculate", "prompt must be nonempty")
+            }
+            var bonus = try collectives.globalArgmax(localLogits: lastLogits)
+            for index in 0..<(promptCount - 1) {
+                _ = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(
+                        promptTokens[index + 1]),
+                    hidden: promptHiddens[index], position: index,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+            }
+            var lastHidden = promptHiddens[promptCount - 1]
+            var position = promptCount
+            var generated: [Int] = []
+            var accepted = 0
+            var rejected = 0
+            let decodeStart = Date()
+            while generated.count < maxTokens {
+                let mtpHidden = try mtpBlock.forward(
+                    embedding: try batchModel.fullEmbeddingForToken(bonus),
+                    hidden: lastHidden, position: position - 1,
+                    weights: mtpWeights, collectives: collectives,
+                    expertRecordAt: { expert in
+                        try mtpCache.record(block: 0, expert: expert)
+                    })
+                let draft = try collectives.globalArgmax(
+                    localLogits: try lmHead.localLogits(
+                        hidden: mtpHidden, weights: topLevel.lmHead))
+                let snapshot = try batchModel.snapshotState()
+                let pair = try batchModel.forwardTwoTokensWithHidden(
+                    tokenA: bonus, tokenB: draft)
+                let actual = try collectives.globalArgmax(
+                    localLogits: pair.a)
+                if actual == draft {
+                    accepted += 1
+                    if generated.count < maxTokens { generated.append(bonus) }
+                    if generated.count < maxTokens { generated.append(draft) }
+                    _ = try mtpBlock.forward(
+                        embedding: try batchModel.fullEmbeddingForToken(draft),
+                        hidden: pair.hiddenA, position: position,
+                        weights: mtpWeights, collectives: collectives,
+                        expertRecordAt: { expert in
+                            try mtpCache.record(block: 0, expert: expert)
+                        })
+                    bonus = try collectives.globalArgmax(localLogits: pair.b)
+                    lastHidden = pair.hiddenB
+                    position += 2
+                } else {
+                    rejected += 1
+                    if generated.count < maxTokens { generated.append(bonus) }
+                    try batchModel.restoreState(snapshot)
+                    let single = try batchModel.forwardSingleTokenWithHidden(
+                        token: bonus)
+                    bonus = try collectives.globalArgmax(
+                        localLogits: single.logits)
+                    lastHidden = single.hidden
+                    position += 1
+                }
+            }
+            let decodeSeconds = Date().timeIntervalSince(decodeStart)
+            let report = Mistral5NanoSpeculativeReport(
+                rank: Int(rank.rawValue), promptTokens: promptCount,
+                generatedTokenIDs: generated, decodeSeconds: decodeSeconds,
+                decodeTokensPerSecond: decodeSeconds > 0
+                    ? Double(generated.count) / decodeSeconds : 0,
+                acceptedDrafts: accepted, rejectedDrafts: rejected)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            return
         }
         if mtpEvalDrafts > 0 {
             guard temperature == 0, auditSeedPosition == nil, requestCount == 1 else {
@@ -200,7 +323,7 @@ public enum Mistral5NanoRunCommand {
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2] [--mtp-eval 1..3] [--batch2-check 1] [--mtp-speculate 1]")
         }
 
         let reader = try Mistral5NanoPackageReader(
