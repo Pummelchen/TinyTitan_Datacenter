@@ -55,3 +55,11 @@ independent one-token states yet), plus the shared expert cache.
 
 This is the first decode-capable serving path. It is not yet wired to HTTP and
 does not yet have a batched independent-token attention/GDP/MoE kernel.
+
+## Request control plane
+
+Added `Mistral5NanoServeControl`: rank-0 request broadcast over the TB4 ring
+all-gather. The header carries request ID, up to 8 prompt lengths, max tokens,
+temperature, top-K, seed, EOS ID, and total prompt token count; prompts follow
+in fixed-size all-gather chunks. A zero command shuts workers down. This is the
+first Mistral-specific request-control component; no HTTP server loop yet.
