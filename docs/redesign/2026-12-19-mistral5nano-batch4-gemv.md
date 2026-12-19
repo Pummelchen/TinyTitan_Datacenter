@@ -55,3 +55,16 @@ Real MoE block 3:
 The MoE gain is smaller because routed expert work does not batch and dominates
 the stage. Next: batch-4 GDP attention and sparse MQA, then block/model forward,
 target state/rollback, and K=3 verification.
+
+## Batch-4 GDP attention
+
+`decodeBatch4` uses batch4 GEMV for the fused input projection and output
+projection; convolution and recurrent state updates remain sequential in token
+order.
+
+Real GDP block 0:
+
+- Four sequential single-token GDP decodes: **2.678 ms**
+- One batch4 decode: **1.170 ms**
+- Speedup: **2.29×**
+- Max diff: **0.0**
