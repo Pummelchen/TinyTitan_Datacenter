@@ -202,3 +202,13 @@ a single batched argmax collective or keep collective counts rank-identical.
 The adaptive K0/K7 results remain: first-draft logit margin is not a sufficient
 predictor of all-seven acceptance, and K=7 against the 9.16 tok/s baseline
 still loses.
+
+## Batch LM head and argmax overhead
+
+A batched batch4/batch8 LM-head GEMV was implemented and exact, but physical
+batch8 timing did not improve (0.768-0.811 s vs 0.740 s before); reverted.
+
+Eight per-position `globalArgmax` calls take only ~0.002-0.043 s, so argument
+gathering is not the context-time bottleneck. The batch target's remaining
+overhead is elsewhere (context-sensitive target compute / batch kernels), and
+the LM-head and argmax paths are not the cause.
