@@ -115,3 +115,99 @@ public final class Mistral5NanoMTPInputProjection {
         return projected
     }
 }
+
+/// One depth step of the MTP decoder: Eagle input projection, SparseMQA,
+/// pre-attention shortcut latent MoE, and the megatron output norm.
+public final class Mistral5NanoMTPBlock {
+    private let context: MetalContext
+    private let projection: Mistral5NanoMTPInputProjection
+    private let norm: Mistral5NanoRMSNormKernel
+    private let sparseAttention: Mistral5NanoSparseMQADCP
+    private let moeFFN: Mistral5NanoMoEFFN
+    private var nextPosition = 0
+    private let topK = 2048
+    private let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
+
+    public init(
+        rank: Int, worldSize: Int = Mistral5NanoModelGeometry.ranks,
+        context: MetalContext? = nil
+    ) throws {
+        let resolved = try context ?? MetalContext()
+        self.context = resolved
+        self.projection = try Mistral5NanoMTPInputProjection(context: resolved)
+        self.norm = try Mistral5NanoRMSNormKernel(context: resolved)
+        self.sparseAttention = try Mistral5NanoSparseMQADCP(
+            rank: rank, worldSize: worldSize, context: resolved)
+        self.moeFFN = try Mistral5NanoMoEFFN(context: resolved)
+    }
+
+    public func reset() {
+        nextPosition = 0
+        sparseAttention.reset()
+    }
+
+    public func forward(
+        embedding: [Float], hidden: [Float], position: Int,
+        weights: Mistral5NanoMTPWeights,
+        collectives: Mistral5NanoCollectives,
+        expertRecordAt: Mistral5NanoExpertRecordProvider
+    ) throws -> [Float] {
+        guard position == nextPosition else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "MTP positions must be processed sequentially")
+        }
+        nextPosition += 1
+        let x = try projection.project(
+            embedding: embedding, hidden: hidden, weights: weights)
+        let normedAttention = try norm.norm(
+            input: x, weightBF16: weights.attentionNorm, eps: eps)
+        let stage = try sparseAttention.stage(
+            input: normedAttention, position: position, topK: topK,
+            weights: weights.attention,
+            allVisible: position + 1 <= topK)
+        let attended: [Float]
+        if position + 1 <= topK,
+            sparseAttention.replicatedReady(for: position + 1)
+        {
+            let partial = try sparseAttention.finalizeAllVisible(stage: stage)
+            attended = partial.attended
+        } else {
+            let global: [Int]
+            let queries: [Float]
+            if position + 1 <= topK {
+                global = Array(0...position)
+                queries = try collectives.allGatherQueries(stage.attentionQuery)
+            } else {
+                let gathered = try collectives.gatherSparseStage(
+                    localCandidates: stage.candidates,
+                    localQuery: stage.attentionQuery, topK: topK)
+                global = gathered.globalTopK
+                queries = gathered.allQueries
+            }
+            let partial = try sparseAttention.finalize(
+                stage: stage, globalTopK: global, allQueries: queries)
+            let partials = try collectives.allGatherSparsePartials(partial)
+            attended = try Mistral5NanoLSECombine.combine(
+                outputs: partials.map(\.attended),
+                lseValues: partials.map(\.lse), headDim: 256)
+        }
+        let localAttention = try sparseAttention.applyLocalOutputProjection(
+            attended: attended, weights: weights.attention)
+        let attentionOut = try collectives.allReduce(
+            localAttention, layer: 254, phase: .attention)
+        let residualPost = zip(x, attentionOut).map { $0 + $1 }
+        let normedFFN = try norm.norm(
+            input: residualPost, weightBF16: weights.ffnNorm, eps: eps)
+        let routedInput = try norm.norm(
+            input: x, weightBF16: weights.shortcutMoEPreNorm, eps: eps)
+        let moeOut = try moeFFN.forwardCombined(
+            ffnInput: normedFFN, shortcut: routedInput,
+            weights: weights.moe, recordAt: expertRecordAt,
+            allReduce: {
+                try collectives.allReduce($0, layer: 253, phase: .ffn)
+            })
+        let output = zip(residualPost, moeOut).map { $0 + $1 }
+        return try norm.norm(
+            input: output, weightBF16: weights.norm, eps: eps)
+    }
+}
