@@ -213,9 +213,6 @@ public final class Mistral5NanoBatch4BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch4 MoE requires four shortcut inputs")
                     }
-                    let shortcuts = (0..<4).map {
-                        Array(shortcut[($0 * hidden)..<(($0 + 1) * hidden)])
-                    }
                     guard let prepared = preparedMoE, let pending = pendingMoE else {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch4 MoE expert work was not prepared")
