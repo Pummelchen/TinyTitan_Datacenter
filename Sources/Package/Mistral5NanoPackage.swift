@@ -949,7 +949,7 @@ public struct Mistral5NanoPackageReader: Sendable {
         defer { try? handle.close() }
         let pageSize = Int(getpagesize())
         if ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_MMAP_WEIGHTS"] == "1", count >= 1 << 20
+            "MISTRAL5NANO_MMAP_WEIGHTS"] == "1", count >= 64 * 1024
         {
             let delta = Int(offset % UInt64(pageSize))
             let pageOffset = offset - UInt64(delta)
