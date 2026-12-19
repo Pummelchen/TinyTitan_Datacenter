@@ -119,3 +119,19 @@ Full-weight, stub-collective validation with tokens
 - snapshot replay/rollback diff: **0.0**
 
 Physical four-rank batch8 validation and batch8 K=3 verification remain.
+
+## Physical four-rank batch8 model validation
+
+`--batch8-check 1` ran the real batch8 model on all four ranks with the real
+ring and paired allreduces. Tokens
+`[34, 1073, 2731, 14852, 1376, 3236, 1058, 1418]` at positions 0-7:
+
+- **maxDiffs = [0,0,0,0,0,0,0,0] on every rank** (65,536 logits each)
+- Batch8 forward: 0.765 s on all ranks
+- Eight sequential single-token forwards: rank0 1.301 s; ranks1-3 1.418-1.460 s
+- Cold-run speedup: **1.70-1.91×**
+- Cold per-token batch8: ~0.096 s vs 0.163-0.183 s single; baseline steady-state
+  reference is 0.109 s/token
+
+This is a cold-run comparison. Batch8 target correctness and ring transport are
+validated; steady-state/batch8 verification and MTP acceptance remain.
