@@ -391,8 +391,6 @@ public enum Mistral5NanoRunCommand {
         }
         var reports: [Mistral5NanoRunReport] = []
         reports.reserveCapacity(requestCount)
-        var reports: [Mistral5NanoRunReport] = []
-        reports.reserveCapacity(requestCount)
         for requestIndex in 0..<requestCount {
             if requestIndex > 0 {
                 model.reset()
