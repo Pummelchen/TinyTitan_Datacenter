@@ -101,3 +101,21 @@ single-token block forwards versus one eight-token batch8 block forward:
 - Covered GDP+dense, GDP+MoE, GDP+no-FFN, and sparse-MQA+MoE
 
 The batch8 model forward and prefix/state support are next.
+
+## Batch8 model forward, prefix, and rollback
+
+`Mistral5NanoBatch8Model.forwardEightTokens`:
+
+- eight embeddings via four paired allreduces
+- all 40 batch8 block executors
+- eight final readouts and local LM-head logits
+- `forwardSingleTokenWithHidden`, snapshot/restore for prefix and rollback
+
+Full-weight, stub-collective validation with tokens
+`[34, 1073, 2731, 14852, 1376, 3236, 1058, 1418]`:
+
+- eight-token logits max diff: **0.0**
+- eight sequential prefix steps max diff: **0.0**
+- snapshot replay/rollback diff: **0.0**
+
+Physical four-rank batch8 validation and batch8 K=3 verification remain.
