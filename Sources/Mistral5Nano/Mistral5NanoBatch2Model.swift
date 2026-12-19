@@ -87,15 +87,16 @@ public final class Mistral5NanoBatch2Model {
             embeddingBF16: bf16Data(embeddings.second))
         var streams = streamsA + streamsB
         let position = processedTokens
-        for (index, block) in executors.enumerated() {
-            streams = try block.forward(
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            streams = try executor.forward(
                 streams: streams, position: position,
                 weights: weights[index], collectives: collectives,
                 recordAtA: { expert in
-                    try self.expertRecordAt(block.block.index, expert)
+                    try self.expertRecordAt(blockIndex, expert)
                 },
                 recordAtB: { expert in
-                    try self.expertRecordAt(block.block.index, expert)
+                    try self.expertRecordAt(blockIndex, expert)
                 })
         }
         processedTokens += 2
