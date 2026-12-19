@@ -172,7 +172,7 @@ public final class Mistral5NanoMTPBlock {
         embedding: [Float], hidden: [Float], position: Int,
         weights: Mistral5NanoMTPWeights,
         collectives: Mistral5NanoCollectives,
-        expertRecordAt: Mistral5NanoExpertRecordProvider
+        expertRecordAt: @escaping Mistral5NanoExpertRecordProvider
     ) throws -> [Float] {
         guard position == nextPosition else {
             throw Mistral5NanoMetalError.invalidBuffer(
