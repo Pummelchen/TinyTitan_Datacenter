@@ -41,6 +41,7 @@ public enum Mistral5NanoRunCommand {
         var seed: UInt64 = 0
         var auditSeedPosition: Int?
         var requestCount = 1
+        var pairedRequests = false
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
@@ -106,6 +107,12 @@ public enum Mistral5NanoRunCommand {
                         option, "expected positive integer")
                 }
                 requestCount = parsed
+            case "--paired-requests":
+                guard value == "2" else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        option, "expected 2")
+                }
+                pairedRequests = true
             case "--seed":
                 guard let parsed = UInt64(value) else {
                     throw RunModelCLIError.invalidOptionValue(
@@ -125,12 +132,19 @@ public enum Mistral5NanoRunCommand {
             }
             index += 2
         }
+        if pairedRequests {
+            guard temperature == 0, auditSeedPosition == nil, requestCount == 1 else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--paired-requests",
+                    "paired mode supports one greedy request only")
+            }
+        }
         guard let rawRank = rankValue, let rank = Rank(rawValue: rawRank),
             let packageRoot, let prompt, !prompt.isEmpty
         else {
             throw RunModelCLIError.invalidOptionValue(
                 "run-mistral",
-                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N]")
+                "usage: ttdd run-mistral --rank <0..3> --package-root <dir> --prompt <text> [--max-tokens N] [--kv-cache-dir <dir>] [--expert-cache-slots N] [--timeout seconds] [--temperature F] [--top-k N] [--reasoning-effort low|high|max] [--seed N] [--audit-seed-position N] [--repeat-requests N] [--paired-requests 2]")
         }
 
         let reader = try Mistral5NanoPackageReader(
@@ -161,6 +175,78 @@ public enum Mistral5NanoRunCommand {
             timeoutSeconds: timeoutSeconds,
             forceFP32Wire: false)
         defer { ring.close() }
+        if pairedRequests {
+            let coordinator = Mistral5NanoPairedCoordinator(transport: ring)
+            let directories: (URL?, URL?) = {
+                guard let kvCacheDirectory else { return (nil, nil) }
+                let root = URL(fileURLWithPath: kvCacheDirectory, isDirectory: true)
+                let first = root.appendingPathComponent("paired0", isDirectory: true)
+                let second = root.appendingPathComponent("paired1", isDirectory: true)
+                return (first, second)
+            }()
+            for directory in [directories.0, directories.1] {
+                if let directory {
+                    try FileManager.default.createDirectory(
+                        at: directory, withIntermediateDirectories: true)
+                }
+            }
+            let firstModel = try Mistral5NanoModel(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: coordinator.makeView(slot: 0),
+                context: try MetalContext(), kvCacheDirectory: directories.0,
+                embeddingBatchTokens: 256,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let secondModel = try Mistral5NanoModel(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: coordinator.makeView(slot: 1),
+                context: try MetalContext(), kvCacheDirectory: directories.1,
+                embeddingBatchTokens: 256,
+                expertRecordAt: { block, expert in
+                    try expertCache.record(block: block, expert: expert)
+                })
+            let firstRunner = Mistral5NanoPairedRequestRunner(
+                model: firstModel, promptTokens: promptTokens,
+                maxTokens: maxTokens, eosID: tokenizer.eosID)
+            let secondRunner = Mistral5NanoPairedRequestRunner(
+                model: secondModel, promptTokens: promptTokens,
+                maxTokens: maxTokens, eosID: tokenizer.eosID)
+            let group = DispatchGroup()
+            let queue = DispatchQueue.global(qos: .userInitiated)
+            queue.async(group: group) { firstRunner.run() }
+            queue.async(group: group) { secondRunner.run() }
+            group.wait()
+            if let failure = firstRunner.failure ?? secondRunner.failure {
+                throw failure
+            }
+            let memory = currentMemory()
+            let cacheStatistics = expertCache.statistics
+            let reports = try [firstRunner, secondRunner].map { runner in
+                Mistral5NanoRunReport(
+                    rank: Int(rank.rawValue),
+                    promptTokens: promptTokens.count,
+                    prefillSeconds: runner.prefillSeconds,
+                    prefillTokensPerSecond: runner.prefillSeconds > 0
+                        ? Double(promptTokens.count) / runner.prefillSeconds : 0,
+                    generatedTokens: runner.generated.count,
+                    decodeSeconds: runner.decodeSeconds,
+                    decodeTokensPerSecond: runner.decodeSeconds > 0
+                        ? Double(runner.generated.count) / runner.decodeSeconds : 0,
+                    generatedText: try tokenizer.decode(ids: runner.generated),
+                    generatedTokenIDs: runner.generated,
+                    residentBytes: memory.current,
+                    maxResidentBytes: memory.maximum,
+                    expertCacheHits: cacheStatistics.hits,
+                    expertCacheMisses: cacheStatistics.misses,
+                    auditSeedPosition: auditSeedPosition)
+            }
+            Mistral5NanoDecodeTrace.shared.report()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try encoder.encode(reports), as: UTF8.self))
+            return
+        }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
         let model = try Mistral5NanoModel(
@@ -276,4 +362,52 @@ public enum Mistral5NanoRunCommand {
             UInt64(info.resident_size_max)
         )
     }
+
+/// Per-request worker for the batch-2 paired prototype. Both instances run
+/// simultaneously; their collective views rendezvous in the coordinator.
+private final class Mistral5NanoPairedRequestRunner: @unchecked Sendable {
+    let model: Mistral5NanoModel
+    let promptTokens: [Int]
+    let maxTokens: Int
+    let eosID: Int
+    var generated: [Int] = []
+    var prefillSeconds = 0.0
+    var decodeSeconds = 0.0
+    var failure: Error?
+
+    init(
+        model: Mistral5NanoModel, promptTokens: [Int],
+        maxTokens: Int, eosID: Int
+    ) {
+        self.model = model
+        self.promptTokens = promptTokens
+        self.maxTokens = maxTokens
+        self.eosID = eosID
+    }
+
+    func run() {
+        var generated: [Int] = []
+        var prefillSeconds = 0.0
+        var decodeSeconds = 0.0
+        do {
+            let prefillStart = Date()
+            let first = try model.prefillGreedy(tokens: promptTokens)
+            prefillSeconds = Date().timeIntervalSince(prefillStart)
+            let decodeStart = Date()
+            var token = first
+            for index in 0..<maxTokens {
+                generated.append(token)
+                if token == eosID || index + 1 == maxTokens { break }
+                token = try model.forwardGreedy(token: token)
+            }
+            decodeSeconds = Date().timeIntervalSince(decodeStart)
+        } catch {
+            failure = error
+        }
+        self.generated = generated
+        self.prefillSeconds = prefillSeconds
+        self.decodeSeconds = decodeSeconds
+    }
+}
+
 }
