@@ -105,14 +105,12 @@ public final class Mistral5NanoBatch2BlockExecutor {
                 "batch2 block weights or collectives do not match")
         }
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        let blockStart = Date()
-        let trace = Mistral5NanoDecodeTrace.shared
-        let prefetchUnion = Mistral5NanoExpertPrefetch()
+        let prefetchA = Mistral5NanoExpertPrefetch()
+        let prefetchB = Mistral5NanoExpertPrefetch()
         var preparedMoE: Mistral5NanoBatch2MoEPrepared?
         var pendingMoE: Mistral5NanoBatch2PendingExperts?
         let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
             [self] input, shortcut in
-            let attentionStart = Date()
             guard input.count == 2 * hidden else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "batch2 attention input must contain two tokens")
@@ -123,42 +121,23 @@ public final class Mistral5NanoBatch2BlockExecutor {
                 case .moe(let moeWeights) = weights.ffn,
                 let moeFFNBatch, shortcut.count == 2 * hidden
             {
-                let prepareStart = Date()
                 let shortcutA = Array(shortcut[0..<hidden])
                 let shortcutB = Array(shortcut[hidden..<(2 * hidden)])
                 let prepared = try moeFFNBatch.prepare(
                     weights: moeWeights, shortcutA: shortcutA,
                     shortcutB: shortcutB)
-                let idsA = prepared.routingA.expertIDs
-                let idsB = prepared.routingB.expertIDs
-                let unionIds = Array(Set(idsA + idsB))
-                prefetchUnion.start(ids: unionIds, recordAt: recordAtA)
+                prefetchA.start(
+                    ids: prepared.routingA.expertIDs,
+                    recordAt: recordAtA)
+                prefetchB.start(
+                    ids: prepared.routingB.expertIDs,
+                    recordAt: recordAtB)
                 preparedMoE = prepared
-                let unionWait: () throws -> [Data] = { [prefetchUnion] in
-                    try prefetchUnion.wait()
-                }
-                func records(for ids: [Int]) throws -> [Data] {
-                    let records = try unionWait()
-                    var map = [Int: Data]()
-                    map.reserveCapacity(unionIds.count)
-                    for (id, record) in zip(unionIds, records) {
-                        map[id] = record
-                    }
-                    return try ids.map { id in
-                        guard let record = map[id] else {
-                            throw Mistral5NanoMetalError.invalidBuffer(
-                                "union expert prefetch omitted expert \(id)")
-                        }
-                        return record
-                    }
-                }
                 pendingMoE = moeFFNBatch.startRoutedExperts(
                     prepared: prepared,
-                    recordsA: { try records(for: idsA) },
-                    recordsB: { try records(for: idsB) })
-                trace.record("batch2.moe_prepare", position: position, since: prepareStart)
+                    recordsA: { [prefetchA] in try prefetchA.wait() },
+                    recordsB: { [prefetchB] in try prefetchB.wait() })
             }
-            let mixerStart = Date()
             let localA: [Float]
             let localB: [Float]
             switch weights.attention {
@@ -184,14 +163,8 @@ public final class Mistral5NanoBatch2BlockExecutor {
                 localB = try sparseAttention.applyLocalOutputProjection(
                     attended: partials.b.attended, weights: attentionWeights)
             }
-            trace.record("batch2.mixer", position: position, since: mixerStart)
-            let attentionReduceStart = Date()
             let reduced = try collectives.allReducePair(
                 localA, localB, layer: block.block, phase: .attention)
-            trace.record("batch2.attn_reduce", position: position,
-                since: attentionReduceStart)
-            trace.record("batch2.attention", position: position,
-                since: attentionStart)
             return reduced.first + reduced.second
         }
         let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
@@ -225,12 +198,10 @@ public final class Mistral5NanoBatch2BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE expert work was not prepared")
                     }
-                    let localStart = Date()
                     let local = try moeFFNBatch.localWithPending(
                         ffnInputA: inputA, ffnInputB: inputB,
                         weights: moeWeights, prepared: prepared,
                         pending: pending)
-                    trace.record("batch2.ffn_local", position: position, since: localStart)
                     let combinedA = local.routedLatentA + local.sharedHiddenA
                     let combinedB = local.routedLatentB + local.sharedHiddenB
                     let reduced = try collectives.allReducePair(
@@ -243,8 +214,6 @@ public final class Mistral5NanoBatch2BlockExecutor {
                     let outA = try moeFFN.finish(
                         routedLatentReduced: routedLatentA,
                         sharedHidden: sharedA, weights: moeWeights)
-                    trace.record("batch2.ffn_reduce_finish", position: position,
-                        since: localStart)
                     let outB = try moeFFN.finish(
                         routedLatentReduced: routedLatentB,
                         sharedHidden: sharedB, weights: moeWeights)
@@ -254,15 +223,13 @@ public final class Mistral5NanoBatch2BlockExecutor {
         } else {
             ffnUpdate = nil
         }
-        let result = try decoder.forwardBatch(
+        return try decoder.forwardBatch(
             streams: streams,
             attention: weights.wide.attention,
             ffn: weights.wide.ffn,
             shortcut: weights.wide.shortcut,
             attentionUpdate: attentionUpdate,
             ffnUpdate: ffnUpdate)
-        trace.record("batch2.block", position: position, since: blockStart)
-        return result
     }
 
     /// Single-token prefix step on the same stateful attention caches used by
