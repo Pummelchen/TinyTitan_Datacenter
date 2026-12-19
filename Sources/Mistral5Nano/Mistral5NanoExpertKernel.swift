@@ -807,8 +807,7 @@ public final class Mistral5NanoExpertKernel {
             const uint groupLane = lane % 6u;
             const uint rowInWarp = lane / 6u;
             const uint row = tgid * 20u + warp * 5u + rowInWarp;
-            threadgroup float groupValues[20 * 6];
-            const uint sharedBase = warp * 30u + rowInWarp * 6u;
+            float group = 0.0f;
             if (lane < 30u) {
                 const uint slot = row / 1024u;
                 const uint localRow = row % 1024u;
@@ -839,16 +838,16 @@ public final class Mistral5NanoExpertKernel {
                 }
                 const float s01 = precise::fma(1.0f, blockAcc[0], blockAcc[1]);
                 const float s23 = precise::fma(1.0f, blockAcc[2], blockAcc[3]);
-                groupValues[sharedBase + groupLane] = precise::fma(1.0f, s01, s23);
+                group = precise::fma(1.0f, s01, s23);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint shuffleBase = min(rowInWarp, 4u) * 6u;
+            const float g0 = simd_shuffle(group, shuffleBase + 0u);
+            const float g1 = simd_shuffle(group, shuffleBase + 1u);
+            const float g2 = simd_shuffle(group, shuffleBase + 2u);
+            const float g3 = simd_shuffle(group, shuffleBase + 3u);
+            const float g4 = simd_shuffle(group, shuffleBase + 4u);
+            const float g5 = simd_shuffle(group, shuffleBase + 5u);
             if (lane < 30u && groupLane == 0u) {
-                const float g0 = groupValues[sharedBase + 0u];
-                const float g1 = groupValues[sharedBase + 1u];
-                const float g2 = groupValues[sharedBase + 2u];
-                const float g3 = groupValues[sharedBase + 3u];
-                const float g4 = groupValues[sharedBase + 4u];
-                const float g5 = groupValues[sharedBase + 5u];
                 const float u0 = precise::fma(1.0f, g0, g1);
                 const float u1 = precise::fma(1.0f, g2, g3);
                 const float u2 = precise::fma(1.0f, g4, g5);
