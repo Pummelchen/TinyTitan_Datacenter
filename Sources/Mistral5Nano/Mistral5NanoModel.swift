@@ -258,6 +258,75 @@ public final class Mistral5NanoModel {
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
+    /// Target hidden state at the next position (before LM head) for the MTP
+    /// draft head. Returns the final-normalized hidden state and the sampled
+    /// next token.
+    public func forwardGreedyWithHidden(
+        token: Int
+    ) throws -> (token: Int, hidden: [Float]) {
+        let streams = try advanceStreams(token: token)
+        let local = try localLogits(streams: streams)
+        let next = try collectives.globalArgmax(localLogits: local)
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        return (next, hidden)
+    }
+
+    /// Prefill while retaining the target final hidden state for every prompt
+    /// position. Returns the first greedy token and hidden states for the prompt
+    /// positions in order.
+    public func prefillWithHiddens(
+        tokens: [Int]
+    ) throws -> (token: Int, hiddens: [[Float]]) {
+        let batchTokens = embeddingBatchTokens
+        guard tokens.count <= contextLimit - processedTokens else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "prefill exceeds model context length")
+        }
+        var streams = Data()
+        var hiddens: [[Float]] = []
+        hiddens.reserveCapacity(tokens.count)
+        var start = 0
+        while start < tokens.count {
+            let end = min(start + batchTokens, tokens.count)
+            let count = end - start
+            var local = [Float]()
+            local.reserveCapacity(count * Mistral5NanoModelGeometry.hiddenSize)
+            for token in tokens[start..<end] {
+                local.append(contentsOf: try Mistral5NanoEmbedding.localEmbedding(
+                    token: token, weights: topLevel.embedding))
+            }
+            let embeddings = try collectives.allReduce(
+                local, layer: 0xFF, phase: .attention)
+            guard embeddings.count == local.count else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batched embedding all-reduce changed payload size")
+            }
+            for offset in 0..<count {
+                let base = offset * Mistral5NanoModelGeometry.hiddenSize
+                let embedding = Array(
+                    embeddings[base..<(base + Mistral5NanoModelGeometry.hiddenSize)])
+                streams = try advanceStreams(embedding: embedding)
+                hiddens.append(try finalReadout.read(
+                    streams: streams, readLogit: topLevel.finalReadLogit,
+                    normWeight: topLevel.finalNorm))
+            }
+            start = end
+        }
+        let local = try localLogits(streams: streams)
+        let first = try collectives.globalArgmax(localLogits: local)
+        return (first, hiddens)
+    }
+
+    /// Full target embedding for one token, after the distributed embedding
+    /// reduction. Used by the MTP draft head, which shares target embeddings.
+    public func fullEmbeddingForToken(_ token: Int) throws -> [Float] {
+        let local = try Mistral5NanoEmbedding.localEmbedding(
+            token: token, weights: topLevel.embedding)
+        return try collectives.allReduce(local, layer: 252, phase: .attention)
+    }
+
     /// Batch-2 prototypes need the final streams without the per-model logits
     /// path; the shared LM head consumes both streams together.
     public func prefillStreamsForBatch(tokens: [Int]) throws -> Data {
