@@ -13,6 +13,7 @@ public struct Mistral5NanoMTPEvalReport: Codable, Sendable {
         public let target: [Int]
         public let drafts: [Int]
         public let matches: [Bool]
+        public let draftSeconds: Double
     }
     public let rank: Int
     public let promptTokens: Int
@@ -329,7 +330,7 @@ public enum Mistral5NanoRunCommand {
             let promptCount = promptTokens.count
             let positions: [Int] = {
                 var result: [Int] = []
-                for offset in [0, 8, 16] {
+                for offset in [0, 4, 8, 16, 24, 32, 40, 48, 56] {
                     let j = offset
                     guard j + mtpEvalDrafts < generated.count else { continue }
                     result.append(promptCount - 1 + j)
@@ -348,6 +349,7 @@ public enum Mistral5NanoRunCommand {
                             try mtpCache.record(block: 0, expert: expert)
                         })
                 }
+                let draftStart = Date()
                 var draftTokens: [Int] = []
                 var mtpHidden = try mtpBlock.forward(
                     embedding: try model.fullEmbeddingForToken(
@@ -377,9 +379,11 @@ public enum Mistral5NanoRunCommand {
                 let target = (0..<mtpEvalDrafts).map {
                     allTokens[position + 2 + $0]
                 }
+                let draftSeconds = Date().timeIntervalSince(draftStart)
                 evaluations.append(Mistral5NanoMTPEvalReport.Evaluation(
                     position: position, target: target, drafts: draftTokens,
-                    matches: zip(target, draftTokens).map { $0 == $1 }))
+                    matches: zip(target, draftTokens).map { $0 == $1 },
+                    draftSeconds: draftSeconds))
             }
             let report = Mistral5NanoMTPEvalReport(
                 rank: Int(rank.rawValue), promptTokens: promptCount,
