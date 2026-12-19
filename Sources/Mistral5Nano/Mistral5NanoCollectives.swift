@@ -140,11 +140,29 @@ enum Mistral5NanoCollectiveWire {
 public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
     public let worldSize = Mistral5NanoDCP.worldSize
     private let transport: BidirectionalRingTransport
+    private let profileRing =
+        ProcessInfo.processInfo.environment["MISTRAL5NANO_PROFILE_RING"] == "1"
+    private var ringProfileSeconds: [Mistral5NanoReductionPhase: Double] = [:]
+    private var ringProfileCalls: [Mistral5NanoReductionPhase: Int] = [:]
+    private var ringProfileBytes: [Mistral5NanoReductionPhase: Int] = [:]
 
     public var rank: Int { Int(transport.rank.rawValue) }
 
     public init(transport: BidirectionalRingTransport) {
         self.transport = transport
+    }
+
+    deinit {
+        guard profileRing, !ringProfileCalls.isEmpty else { return }
+        let parts = ringProfileCalls.keys.sorted {
+            $0.rawValue < $1.rawValue
+        }.map { phase in
+            let calls = ringProfileCalls[phase] ?? 0
+            let seconds = ringProfileSeconds[phase] ?? 0
+            let bytes = ringProfileBytes[phase] ?? 0
+            return "\(phase)=\(calls)calls/\(seconds)s/\(bytes)bytes"
+        }
+        print("MISTRAL_RING_PROFILE " + parts.joined(separator: " "))
     }
 
     public func allReduce(
@@ -155,6 +173,7 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         }
         var result = values
         let count = result.count
+        let started = profileRing ? Date() : nil
         let flags = phase == .ffn
             ? CausalEventFlags.ringPhaseMoE
             : CausalEventFlags.ringPhaseAttn
@@ -167,6 +186,12 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
                 count: count,
                 layer: UInt8(clamping: layer),
                 causalPhaseFlags: flags)
+        }
+        if let started {
+            let elapsed = Date().timeIntervalSince(started)
+            ringProfileSeconds[phase, default: 0] += elapsed
+            ringProfileCalls[phase, default: 0] += 1
+            ringProfileBytes[phase, default: 0] += count * MemoryLayout<Float>.stride
         }
         return result
     }
