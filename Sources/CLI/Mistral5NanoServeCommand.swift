@@ -121,12 +121,13 @@ public enum Mistral5NanoServeCommand {
                         "prompt plus max tokens exceeds context")
                 }
                 let sampling = samplingBox.current
-                guard sampling.topP == 1, sampling.minP == 0,
+                guard sampling.minP == 0,
                     sampling.presencePenalty == 0,
                     sampling.repetitionPenalty == 1,
                     sampling.frequencyPenalty == 0,
                     sampling.logitBias.isEmpty,
-                    !sampling.captureLogprobs
+                    !sampling.captureLogprobs,
+                    sampling.temperature == 0 || sampling.topP == 1
                 else {
                     throw OpenAIServerError.invalidRequest(
                         "Mistral 5 Nano serving supports greedy/temperature/top-k/seed sampling only")
