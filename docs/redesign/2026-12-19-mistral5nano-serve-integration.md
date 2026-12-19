@@ -180,3 +180,29 @@ So sustained concurrent serving is token-exact, but swap grows under repeated
 batches and is not production-qualified. Cache size alone does not bound it;
 the batch64 serving path still has unresolved memory retention/pressure and
 decode throughput far below the 9.16 tok/s single-stream reference.
+
+## Memory working-set analysis
+
+`footprint` explains the swap growth; `ps` RSS is misleading because pages are
+swapped.
+
+Fresh cache=64 server, before any request:
+
+- process footprint 3.03 GB
+- Malloc Large 2.86 GB, IOAccelerator 72 MB
+- node1 swap 362 MB
+
+After batches (cache=64):
+
+- process footprint 6.66 GB
+- IOAccelerator 3.48 GB, Malloc Large 2.86 GB, Malloc Small 290 MB
+- node2 footprint 6.56 GB (IOAccelerator 3.48 GB)
+
+The retained expert cache itself is cleared per block; the jump is the lazy
+Metal weight/workspace working set created by the first batched forward. The
+production budget therefore needs roughly **6.7 GB process footprint per 8 GB
+node** plus OS/other processes, which forces swap under sustained batches. This
+is a hardware/working-set constraint, not a cache-clear leak. A zero-swap
+production configuration needs a larger per-node RAM budget or a smaller
+resident working set (for example mapped/evictable weights or fewer concurrent
+sequences).
