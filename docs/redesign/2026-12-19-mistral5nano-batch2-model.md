@@ -92,3 +92,24 @@ This is the first integrated batch2 speedup on the physical model path. The
 logits are exactly equal (max diff 0 on all ranks). It is not yet a
 single-stream speculative throughput number: MTP drafting, verification,
 rejection/rollback, and prefix maintenance still need to be wired together.
+
+## Target state snapshot/rollback
+
+`Mistral5NanoBatch2Model.snapshotState` / `restoreState` checkpoint the
+processed-token count and every block's state:
+
+- GDP: q/k/v convolution and recurrent buffers
+- Sparse MQA: replicated all-visible KV, position, and local key count
+- Batch2 block model: per-block snapshot aggregation
+
+Validation with full weights and stub collectives:
+
+- Build prefix with tokens 34 and 1073
+- Snapshot
+- Process token 2731 (provisional)
+- Restore snapshot
+- Process token 2731 again
+- `rollbackDiff = 0.0` over 65,536 logits
+
+This is the target rollback primitive needed for speculative rejection. The
+MTP draft/verify loop remains to be wired to it.
