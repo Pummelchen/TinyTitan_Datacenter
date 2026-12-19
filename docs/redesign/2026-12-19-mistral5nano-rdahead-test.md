@@ -33,3 +33,15 @@ Physical 64-token runs with all TTDD ranks verified zero:
 
 Four workers remain the best setting; one worker is much slower and two is
 below the default. No change.
+
+## Current expert-cache capacity A/B
+
+Canonical 64-token physical A/B/A with all ranks verified stopped:
+
+| Cache slots/block | Decode | Hits/misses |
+|---:|---:|---:|
+| 1 | 9.6942 tok/s | 115 / 24,805 |
+| 16 | 9.6532 tok/s | 9,555 / 15,365 |
+| 1 | 9.8289 tok/s | 123 / 24,797 |
+
+Cache-16 does not help physically and remains non-default.
