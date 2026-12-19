@@ -148,8 +148,7 @@ public final class Mistral5NanoBatch8BlockExecutor {
                 for token in 0..<8 {
                     prefetches[token].start(
                         ids: prepared.routing[token].expertIDs,
-                        recordAt: records[token],
-                        workerLimitOverride: 2)
+                        recordAt: records[token])
                 }
                 preparedMoE = prepared
                 var recordClosures: [() throws -> [Data]] = []
