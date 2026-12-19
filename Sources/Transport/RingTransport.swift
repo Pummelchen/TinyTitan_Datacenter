@@ -280,6 +280,13 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     /// Two independent inline allreduces interleaved in one two-hop exchange.
     /// This is a batched-transport prototype: each payload stays below the
     /// inline limit, unlike concatenating both payloads into one bulk message.
+    /// Whether two same-sized all-reduce payloads fit the inline paired path.
+    public static func supportsPairedAllReduce(count: Int) -> Bool {
+        guard count > 0 else { return false }
+        let fp16Bytes = count * MemoryLayout<Float16>.size
+        return fp16Bytes <= inlinePayloadLimit
+    }
+
     public func allReduceFP32Pair(
         inPlaceA ptrA: UnsafeMutablePointer<Float>,
         inPlaceB ptrB: UnsafeMutablePointer<Float>,
