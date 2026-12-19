@@ -392,13 +392,10 @@ public final class Mistral5NanoBatch64Model {
             let record: Mistral5NanoExpertRecordProvider = { expert in
                 try self.expertRecordAt(blockIndex, expert)
             }
-            for sequence in 0..<sequenceCount {
-                streamsBySequence[sequence] = try executor.forwardSingle(
-                    streams: streamsBySequence[sequence],
-                    position: basePositions[sequence],
-                    sequence: sequence, weights: weights[index],
-                    collectives: collectives, recordAt: record)
-            }
+            streamsBySequence = try executor.forwardIndependentOneToken(
+                streams: streamsBySequence, positions: basePositions,
+                weights: weights[index], collectives: collectives,
+                records: Array(repeating: record, count: sequenceCount))
             resetExpertCache?()
         }
         for sequence in 0..<sequenceCount {

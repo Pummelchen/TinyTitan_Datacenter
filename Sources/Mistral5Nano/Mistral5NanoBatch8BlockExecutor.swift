@@ -381,6 +381,158 @@ public final class Mistral5NanoBatch8BlockExecutor {
             ffnUpdate: ffnUpdate)
     }
 
+    public func forwardIndependentOneToken(
+        streams: [Data], positions: [Int],
+        weights: Mistral5NanoLoadedBlockWeights,
+        collectives: Mistral5NanoCollectives,
+        records: [Mistral5NanoExpertRecordProvider]
+    ) throws -> [Data] {
+        guard streams.count == 8, positions.count == 8 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 independent block requires eight streams and positions")
+        }
+        guard weights.block == block.block,
+            collectives.rank == rank, collectives.worldSize == worldSize
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block weights or collectives do not match")
+        }
+        guard records.count == 8 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block requires eight expert record providers")
+        }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let combinedStreams = streams.reduce(into: Data()) {
+            $0.append($1)
+        }
+        var prefetches: [Mistral5NanoExpertPrefetch] = []
+        for _ in 0..<8 { prefetches.append(Mistral5NanoExpertPrefetch()) }
+        let unionExperts = ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_EXPERT_UNION"] == "1"
+        let serialExpertReads = ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_SERIAL_EXPERT_READS"] == "1"
+        var preparedMoE: Mistral5NanoBatch8MoEPrepared?
+        var pendingMoE: Mistral5NanoBatch8PendingExperts?
+        let attentionUpdate: ([Float], [Float]?) throws -> [Float] = {
+            [self] input, _ in
+            guard input.count == 8 * hidden else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batch8 independent attention input must contain eight tokens")
+            }
+            let inputs = (0..<8).map {
+                Array(input[($0 * hidden)..<(($0 + 1) * hidden)])
+            }
+            var outputs: [[Float]] = []
+            outputs.reserveCapacity(8)
+            for token in 0..<8 {
+                let local: [Float]
+                switch weights.attention {
+                case .gdp(let attentionWeights):
+                    guard let gdpAttentions else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "GDP weights loaded into a non-GDP block")
+                    }
+                    local = try gdpAttentions[token].decode(
+                        input: inputs[token], weights: attentionWeights)
+                case .sparse(let attentionWeights):
+                    guard let sparseAttentions else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "sparse weights loaded into a non-sparse block")
+                    }
+                    let position = positions[token]
+                    guard position + 1 <= 2048 else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch8 independent decode requires all-visible context")
+                    }
+                    let stage = try sparseAttentions[token].stage(
+                        input: inputs[token], position: position, topK: 2048,
+                        weights: attentionWeights, allVisible: true)
+                    let partial = try sparseAttentions[token]
+                        .finalizeAllVisible(stage: stage)
+                    local = try sparseAttentions[token]
+                        .applyLocalOutputProjection(
+                            attended: partial.attended,
+                            weights: attentionWeights)
+                }
+                outputs.append(local)
+            }
+            return try reduce8(
+                outputs, layer: block.block, phase: .attention,
+                collectives: collectives).flatMap { $0 }
+        }
+        let ffnUpdate: (([Float], [Float]?) throws -> [Float])?
+        if let ffnWeights = weights.ffn {
+            ffnUpdate = { [self] input, shortcut in
+                guard input.count == 8 * hidden else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "batch8 FFN input must contain eight tokens")
+                }
+                let ffnInputs = (0..<8).map {
+                    Array(input[($0 * hidden)..<(($0 + 1) * hidden)])
+                }
+                switch ffnWeights {
+                case .dense(let denseWeights):
+                    guard let denseFFN else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "dense weights loaded into a non-dense batch8 block")
+                    }
+                    let local = try denseFFN.forward(
+                        inputs: ffnInputs, weights: denseWeights)
+                    return try reduce8(
+                        local, layer: block.block, phase: .ffn,
+                        collectives: collectives).flatMap { $0 }
+                case .moe(let moeWeights):
+                    guard let moeFFN, let moeFFNBatch, let shortcut,
+                        shortcut.count == 8 * hidden
+                    else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch8 MoE requires eight shortcut inputs")
+                    }
+                    guard let prepared = preparedMoE, let pending = pendingMoE else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "batch8 MoE expert work was not prepared")
+                    }
+                    let local = try moeFFNBatch.localWithPending(
+                        ffnInputs: ffnInputs, weights: moeWeights,
+                        prepared: prepared, pending: pending)
+                    let combined = (0..<8).map {
+                        local.routedLatent[$0] + local.sharedHidden[$0]
+                    }
+                    let reduced = try reduce8(
+                        combined, layer: block.block, phase: .ffn,
+                        collectives: collectives)
+                    let latentCount = local.routedLatent[0].count
+                    var outputs: [[Float]] = []
+                    for token in 0..<8 {
+                        let routedLatent = Array(reduced[token][0..<latentCount])
+                        let shared = Array(reduced[token][latentCount...])
+                        outputs.append(try moeFFN.finish(
+                            routedLatentReduced: routedLatent,
+                            sharedHidden: shared, weights: moeWeights))
+                    }
+                    return outputs.flatMap { $0 }
+                }
+            }
+        } else {
+            ffnUpdate = nil
+        }
+        let combined = try decoder.forwardBatch(
+            streams: combinedStreams,
+            attention: weights.wide.attention,
+            ffn: weights.wide.ffn,
+            shortcut: weights.wide.shortcut,
+            attentionUpdate: attentionUpdate,
+            ffnUpdate: ffnUpdate)
+        guard combined.count % 8 == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 independent residual stream size is not divisible by eight")
+        }
+        let streamBytes = combined.count / 8
+        return (0..<8).map {
+            Data(combined[($0 * streamBytes)..<(($0 + 1) * streamBytes)])
+        }
+    }
+
     public func forwardSingle(
         streams: Data, position: Int, sequence: Int = 0,
         weights: Mistral5NanoLoadedBlockWeights,
