@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano shared-sequence batch-2 GDP (2026-12-19)](2026-12-19-mistral5nano-batch2-gdp.md)** — two-position GDP decode is bit-exact and 1.94× faster (0.814 vs 1.583 ms); projection/output GEMVs batched, recurrence sequential; fixed shared norm-buffer aliasing.
 - **[Mistral 5 Nano shared-sequence batch-2 MoE (2026-12-19)](2026-12-19-mistral5nano-batch2-moe.md)** — bit-exact two-position local MoE (gate/down/shared batched, routed experts per token) is 1.22× faster (3.24 vs 3.95 ms); batch attention/MoE-union/forward still open.
 - **[Mistral 5 Nano shared-sequence batch-2 dense FFN (2026-12-19)](2026-12-19-mistral5nano-batch2-ffn.md)** — two-position clamped dense FFN is bit-exact and 1.73× faster than two single FFNs (0.748 vs 1.292 ms); Track A kernel prototype, not yet wired into batch forward.
 - **[Mistral 5 Nano MTP acceptance (2026-12-19)](2026-12-19-mistral5nano-mtp-acceptance.md)** — real depth-3 MTP head matched 22/27 draft tokens (81.5%) at nine positions; early positions 18/18; draft cost 45–56 ms per three tokens; prefix prefill and batched verification remain.
