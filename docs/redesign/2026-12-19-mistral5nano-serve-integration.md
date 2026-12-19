@@ -44,3 +44,14 @@ Model-level per-sequence prefill is now available in
 `Mistral5NanoBatch64Model.prefill(sequence:tokens:)`; prefill chunk batching
 can use `forwardBatchedSequences` when 8 sequences each have an 8-token chunk.
 No Mistral `ttdd serve` path or independent-token decode kernel exists yet.
+
+## Independent one-token-per-sequence decode
+
+Added `Mistral5NanoBatch64Model.forwardIndependentTokens(_:)`: each active
+sequence advances one token per call with its own attention/GDP/sparse state;
+FFN/MoE weight kernels and the shared expert cache are shared. It uses the
+existing single-token attention path per sequence (no batch8 attention across
+independent one-token states yet), plus the shared expert cache.
+
+This is the first decode-capable serving path. It is not yet wired to HTTP and
+does not yet have a batched independent-token attention/GDP/MoE kernel.

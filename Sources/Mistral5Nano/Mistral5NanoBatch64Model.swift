@@ -335,4 +335,94 @@ public final class Mistral5NanoBatch64Model {
         }
         return last
     }
+
+    /// Advance every active sequence by exactly one token. Attention/GDP/sparse
+    /// state is per sequence; FFN/MoE weights are shared. This is the real
+    /// one-token-per-sequence serving decode path. It currently uses the
+    /// single-token attention path per sequence, with a shared expert cache.
+    public func forwardIndependentTokens(
+        _ tokens: [Int]
+    ) throws -> (logits: [[Float]], hidden: [[Float]]) {
+        guard tokens.count == sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch64 independent decode requires one token per sequence")
+        }
+        for sequence in 0..<sequenceCount {
+            guard processedTokensBySequence[sequence] + 1
+                <= Mistral5NanoModelGeometry.contextLength
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "batch64 independent decode context length exceeded")
+            }
+        }
+        let locals = try tokens.map {
+            try Mistral5NanoEmbedding.localEmbedding(
+                token: $0, weights: topLevel.embedding)
+        }
+        var embeddings: [[Float]] = []
+        var pair = 0
+        while pair < sequenceCount {
+            if pair + 1 < sequenceCount {
+                let reduced = try collectives.allReducePair(
+                    locals[pair], locals[pair + 1],
+                    layer: 0xFF, phase: .attention)
+                embeddings.append(reduced.first)
+                embeddings.append(reduced.second)
+            } else {
+                embeddings.append(
+                    try collectives.allReduce(
+                        locals[pair], layer: 0xFF, phase: .attention))
+            }
+            pair += 2
+        }
+        func bf16Data(_ values: [Float]) -> Data {
+            values.map { BF16.fromFloat($0) }.withUnsafeBytes { Data($0) }
+        }
+        var streamsBySequence: [Data] = []
+        streamsBySequence.reserveCapacity(sequenceCount)
+        for embedding in embeddings {
+            streamsBySequence.append(
+                try Mistral5NanoResidualInitialization.initialStreams(
+                    embeddingBF16: bf16Data(embedding)))
+        }
+        let basePositions = processedTokensBySequence
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            let record: Mistral5NanoExpertRecordProvider = { expert in
+                try self.expertRecordAt(blockIndex, expert)
+            }
+            for sequence in 0..<sequenceCount {
+                streamsBySequence[sequence] = try executor.forwardSingle(
+                    streams: streamsBySequence[sequence],
+                    position: basePositions[sequence],
+                    sequence: sequence, weights: weights[index],
+                    collectives: collectives, recordAt: record)
+            }
+            resetExpertCache?()
+        }
+        for sequence in 0..<sequenceCount {
+            processedTokensBySequence[sequence] += 1
+        }
+        processedTokens = processedTokensBySequence.reduce(0, +)
+        let streams = streamsBySequence.reduce(into: Data()) { result, value in
+            result.append(value)
+        }
+        let hidden = try finalReadout.read(
+            streams: streams, readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        var hiddenStates: [[Float]] = []
+        hiddenStates.reserveCapacity(sequenceCount)
+        for sequence in 0..<sequenceCount {
+            hiddenStates.append(
+                Array(hidden[(sequence * width)..<((sequence + 1) * width)]))
+        }
+        var logits: [[Float]] = []
+        logits.reserveCapacity(sequenceCount)
+        for state in hiddenStates {
+            logits.append(try lmHead.localLogits(
+                hidden: state, weights: topLevel.lmHead))
+        }
+        return (logits, hiddenStates)
+    }
 }
