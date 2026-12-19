@@ -26,9 +26,6 @@ public protocol Mistral5NanoCollectives: AnyObject {
     ) throws -> [Mistral5NanoSparsePartial]
     func allGatherLogits(_ local: [Float]) throws -> [Float]
     func globalArgmax(localLogits: [Float]) throws -> Int
-    func embeddingVector(
-        _ local: [Float], token: Int, owner: Int
-    ) throws -> [Float]
 }
 
 public extension Mistral5NanoCollectives {
@@ -44,12 +41,6 @@ public extension Mistral5NanoCollectives {
     func globalArgmax(localLogits: [Float]) throws -> Int {
         let logits = try allGatherLogits(localLogits)
         return try Mistral5NanoSampler.greedy(logits: logits)
-    }
-
-    func embeddingVector(
-        _ local: [Float], token: Int, owner: Int
-    ) throws -> [Float] {
-        try allReduce(local, layer: 0xFF, phase: .attention)
     }
 }
 
@@ -204,27 +195,6 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
             ringProfileSeconds[phase, default: 0] += elapsed
             ringProfileCalls[phase, default: 0] += 1
             ringProfileBytes[phase, default: 0] += count * MemoryLayout<Float>.stride
-        }
-        return result
-    }
-
-    public func embeddingVector(
-        _ local: [Float], token: Int, owner: Int
-    ) throws -> [Float] {
-        let byteCount = local.count * MemoryLayout<Float>.stride
-        guard local.count == Mistral5NanoModelGeometry.hiddenSize,
-            let root = Rank(rawValue: UInt8(owner))
-        else {
-            return try allReduce(local, layer: 0xFF, phase: .attention)
-        }
-        var result = local
-        try result.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "nil embedding broadcast buffer")
-            }
-            try transport.broadcastFast(
-                root: root, buffer: base, byteCount: byteCount, layer: 0xFF)
         }
         return result
     }
