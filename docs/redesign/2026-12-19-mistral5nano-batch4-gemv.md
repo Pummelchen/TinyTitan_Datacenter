@@ -68,3 +68,20 @@ Real GDP block 0:
 - One batch4 decode: **1.170 ms**
 - Speedup: **2.29×**
 - Max diff: **0.0**
+
+## Batch-4 sparse MQA
+
+`Mistral5NanoSparseMQADCP.forwardBatchAllVisible4` adds four-input q/k/v
+projection, then finalizes attention, appends KV, and finalizes each position
+in causal order. It requires sequential all-visible positions (<2048).
+
+Real sparse block 3, four positions from position 0:
+
+- Four sequential single sparse steps: **1.786 ms**
+- One batch4 sparse step: **1.387 ms**
+- Speedup: **1.29×**
+- Max attended/LSE diff: **0.0**
+
+With the batch4 sparse stage, all individual batch4 primitives are present:
+GEMV, dense FFN, MoE local, GDP, and sparse MQA. The batch4 block executor and
+model forward are next.
