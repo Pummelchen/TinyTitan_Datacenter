@@ -101,7 +101,10 @@ private final class MistralServeScheduler: @unchecked Sendable {
             while queue.isEmpty {
                 condition.wait()
             }
-            let deadline = Date().addingTimeInterval(0.005)
+            let windowMs = Double(ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_SERVE_BATCH_WINDOW_MS"] ?? "20") ?? 20
+            let deadline = Date().addingTimeInterval(
+                max(0, windowMs) / 1000.0)
             while queue.count < Mistral5NanoServeControl.maximumSequences,
                 Date() < deadline
             {
@@ -158,7 +161,10 @@ public enum Mistral5NanoServeCommand {
         let loader = Mistral5NanoModelLoader(reader: reader)
         let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 512) {
+        let cacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "512") ?? 512)
+        let cache = Mistral5NanoExpertRecordCache(
+            capacityPerBlock: cacheSlots) {
             block, expert in
             try reader.readExpertRecord(
                 kind: .routed, block: block, expert: expert)
