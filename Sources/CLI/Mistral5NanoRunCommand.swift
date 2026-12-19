@@ -750,7 +750,7 @@ public enum Mistral5NanoRunCommand {
                     generated.append(token)
                 }
                 let mtpRestoreStart = Date()
-                try mtpBlock.restoreAllVisibleState(mtpSnapshot!)
+                try mtpBlock.restoreAllVisibleState(mtpSnapshot)
                 prefixSeconds += Date().timeIntervalSince(mtpRestoreStart)
                 if acceptedCount < 7 {
                     let rollbackStart = Date()
