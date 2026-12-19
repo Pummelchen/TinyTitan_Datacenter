@@ -67,6 +67,17 @@ final class Mistral5NanoActualBlockTests: XCTestCase {
         if localTokens > 2 {
             print("MISTRAL_LOCAL_MULTI tokens=\(localTokens) extraSeconds=\(extraSeconds) hits=\(statistics.hits) misses=\(statistics.misses)")
         }
+        if ProcessInfo.processInfo.environment["MISTRAL5NANO_LOCAL_REPEAT"] == "1" {
+            let firstPassSeconds = firstSeconds + secondSeconds + extraSeconds
+            model.reset()
+            let repeatStart = Date()
+            for token in 0..<max(2, localTokens) {
+                _ = try model.forward(token: token)
+            }
+            let repeatSeconds = Date().timeIntervalSince(repeatStart)
+            let repeatStatistics = cache.statistics
+            print("MISTRAL_LOCAL_REPEAT tokens=\(localTokens) firstPassSeconds=\(firstPassSeconds) secondPassSeconds=\(repeatSeconds) hits=\(repeatStatistics.hits) misses=\(repeatStatistics.misses)")
+        }
         XCTAssertGreaterThan(firstSeconds, 0)
         XCTAssertGreaterThan(secondSeconds, 0)
     }
