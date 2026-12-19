@@ -189,8 +189,6 @@ public final class Mistral5NanoBatch2BlockExecutor {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE requires two shortcut inputs")
                     }
-                    let shortcutA = Array(shortcut[0..<hidden])
-                    let shortcutB = Array(shortcut[hidden..<(2 * hidden)])
                     guard let prepared = preparedMoE else {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "batch2 MoE expert prefetch was not prepared")
