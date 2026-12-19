@@ -247,3 +247,36 @@ Prompt prefill now dominates the request; decode is within ~15% of the 9.16
 tok/s single-stream decode baseline. Lowering the mmap threshold to 64 KB did
 not change the footprint (fresh 1.11 GB, one-batch 3.45 GB, 967 MB residual
 Malloc Large), so the remaining resident heap is not those small tensors.
+
+## Serving integration attainment audit
+
+1. **Real per-sequence prompt prefill** — implemented. Each sequence has its
+   own attention/GDP/sparse state; batch64 target prefill runs for full 8-token
+   prompt chunks when all 8 sequences are active, with single-token prefill for
+   leftovers and smaller batches. Physical timing: 208 prompt positions in
+   19.12 s (10.9 positions/s).
+2. **Request scheduling and decoder-state ownership** — implemented. Rank 0
+   coalesces concurrent HTTP requests into batches of up to 8, broadcasts
+   prompts and per-sequence sampling/max-token fields, and all ranks run the
+   same batch. Trace showed `MISTRAL_SERVE_BATCH n=8`.
+3. **Token-exact validation against the single-stream reference** — verified on
+   the physical four-rank ring. Single and concurrent requests both generated
+   `[34,1073,2731,14852,1376,3236,1058,1418]`; full-model independent-decode
+   test reported maxDiff 0 and hiddenDiff 0.
+4. **Live sustained batched throughput and latency** — measured. Eight
+   concurrent requests per round; all responses correct; sustained rounds and
+   phase timing recorded. Decode phase: 64 tokens in 8.23 s (7.8 tok/s
+   aggregate); total batch 27.35 s including 19.12 s prefill.
+5. **Memory/swap budget for the shared-cache design** — measured. Expert cache
+   clears per block; mapped weights cut fresh footprint to 1.11 GB, one-batch
+   footprint to 3.45 GB, sustained footprint to ~4.74 GB per node. On 8 GB
+   nodes sustained batches still use ~1.1 GB swap on node1 and ~0.5 GB on
+   node2. The verified budget is ~4.8 GB process footprint per node plus
+   temporary swap; zero-swap production requires more RAM or a smaller resident
+   working set.
+
+Remaining production gaps: prompt prefill dominates latency; generated
+throughput is below the single-stream decode rate once prefill is included;
+zero-swap is not achieved on 8 GB nodes; Mistral serving supports greedy /
+temperature / top-k / seed sampling only, no tools or media; there is no
+graceful cancel/shutdown protocol yet.
