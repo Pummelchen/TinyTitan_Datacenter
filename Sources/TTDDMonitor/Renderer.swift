@@ -182,7 +182,7 @@ enum MonitorRenderer {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
-        let headerHeight = 2
+        let headerHeight = 3
         let footerHeight = 6
         let panelArea = max(0, rows - headerHeight - footerHeight)
         let maximumCardHeight = 14
@@ -203,8 +203,9 @@ enum MonitorRenderer {
         }
         let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
+            + " ·"
             + (servedLabel.map {
-                "  " + MonitorANSI.paint("SERVING \($0)", MonitorPalette.green)
+                " " + MonitorANSI.paint("SERVING \($0)", MonitorPalette.green)
             } ?? "")
         let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
         let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
@@ -253,6 +254,7 @@ enum MonitorRenderer {
         var lines: [String] = [
             title,
             rule,
+            "",
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
