@@ -52,3 +52,25 @@ blocks.
 
 Still to do: initialize batch2 prefix state for verification, run the MTP
 draft/verify loop with rejection and rollback, and measure single-stream speed.
+
+## Batch2 prefix-state path
+
+`Mistral5NanoBatch2Model.forwardSingleToken` builds the model's prefix state
+one token at a time using the same attention caches as the two-token path;
+`Mistral5NanoBatch2BlockExecutor.forwardSingle` uses the single GDP/sparse-MQA,
+dense-FFN, and MoE stages while retaining the batch2 kernel state buffers.
+
+Validation with full weights and stub collectives, tokens 34 then 1073 at
+positions 0 and 1:
+
+- Two-token batch vs two single forwards: `diffA = 0.0`, `diffB = 0.0`
+- Sequential prefix path vs single-token model: `prefixDiffA = 0.0`,
+  `prefixDiffB = 0.0`
+
+During this test a real wide-residual bug was found: `wide.read` returned the
+reusable scratch buffer's full capacity rather than `tokens * width * 2`, so a
+one-token read after a two-token read included stale bytes and produced 6,144
+values instead of 3,072. The reader now returns the exact token byte count.
+
+This gives the target batch2 path prefix state; the MTP draft/verify loop with
+rejection and rollback is the next integration step.
