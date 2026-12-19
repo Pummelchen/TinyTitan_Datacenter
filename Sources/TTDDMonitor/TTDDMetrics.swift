@@ -4,6 +4,7 @@ import Foundation
 struct TTDDMetricsFile: Codable, Sendable {
     let rank: Int
     let pid: Int32
+    let model: String?
     let state: String
     let promptTokens: Int
     let maxTokens: Int
@@ -73,6 +74,17 @@ final class TTDDMetricsReader {
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
                 .appending(path: "run", directoryHint: .isDirectory))
         self.searchDirectories = directories
+    }
+
+    func currentModel() -> String? {
+        let path = explicitPath ?? latestMetricsFile()
+        guard let path,
+            let data = try? Data(contentsOf: path),
+            let file = try? decoder().decode(TTDDMetricsFile.self, from: data)
+        else {
+            return nil
+        }
+        return file.model
     }
 
     func current() -> TTDDMetricsSnapshot? {

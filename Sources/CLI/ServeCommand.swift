@@ -1680,6 +1680,7 @@ public enum ServeCommand {
                 )
                 router.applyConstraint = { constraintBox.set($0) }
                 router.supportsTokenConstraints = grammarEngine != nil
+                liveMetrics.setModel(router.modelID)
                 router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
                 router.countPromptTokens = { tokenizer.encode($0).count }
                 router.applyPromptCache = { promptCacheBox.set($0) }

@@ -174,6 +174,7 @@ enum MonitorRenderer {
         nodes: [NodeDisplay],
         histories: [NodeHistory],
         monthlyUsage: TTDDMonthlyUsage?,
+        servedModel: String?,
         columns: Int,
         rows: Int,
         options: MonitorRenderOptions
@@ -193,8 +194,18 @@ enum MonitorRenderer {
         let online = nodes.filter { $0.hardware != nil || $0.metrics != nil }.count
 
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
+        let servedLabel: String? = servedModel.map { model in
+            let normalized = model.lowercased()
+            if normalized.contains("mistral") || normalized.contains("nemochonk") {
+                return "Mistral 5 Nano"
+            }
+            return "Qwen 3.8"
+        }
         let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
+            + (servedLabel.map {
+                "  " + MonitorANSI.paint("SERVING \($0)", MonitorPalette.green)
+            } ?? "")
         let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
         let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
             + " " + MonitorANSI.paint("LIVE", MonitorPalette.green, bold: true)
@@ -254,7 +265,8 @@ enum MonitorRenderer {
             height: bottomHeight
         ))
         lines.append("")
-        lines.append(contentsOf: monthlyUsageLines(usage: monthlyUsage, width: width))
+        lines.append(contentsOf: monthlyUsageLines(
+            usage: monthlyUsage, servedModel: servedModel, width: width))
         let footerPadding = max(0, targetRows - (lines.count + 2))
         lines.append(contentsOf: Array(repeating: "", count: footerPadding))
         lines.append(rule)
@@ -361,7 +373,7 @@ enum MonitorRenderer {
     }
 
     private static func monthlyUsageLines(
-        usage: TTDDMonthlyUsage?, width: Int
+        usage: TTDDMonthlyUsage?, servedModel: String?, width: Int
     ) -> [String] {
         let tokenPrefix = "TOKENS (1 Month)"
         let qwenPrefix = TTDDUsageModel.qwen38Flash.costPrefix
@@ -398,6 +410,7 @@ enum MonitorRenderer {
             "\(label) \(value)"
         }
         let usageByModel = usage.modelUsageByModel()
+        let activeModel = servedModel.map { TTDDUsageModel.classify($0) }
         let costRows = TTDDUsageModel.allCases.map { model in
             let modelUsage = usageByModel[model] ?? TTDDModelUsage(model: model)
             let cost = modelUsage.allocatedCostCents()
@@ -410,7 +423,9 @@ enum MonitorRenderer {
                 guard let value else { return "" }
                 return "\(label) \(value)"
             }
-            return (prefix: model.costPrefix, groups: groups)
+            let prefix = model == activeModel
+                ? "\(model.costPrefix)  [served]" : model.costPrefix
+            return (prefix: prefix, groups: groups)
         }
         let rows = [(prefix: tokenPrefix, groups: tokenGroups)] + costRows
         let prefixWidth = (rows.map { visibleWidth($0.prefix) }.max() ?? 0) + 2

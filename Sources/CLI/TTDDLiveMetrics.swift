@@ -4,6 +4,7 @@ import Foundation
 struct TTDDLiveMetricsSnapshot: Codable, Sendable {
     let rank: Int
     let pid: Int32
+    let model: String?
     let state: String
     let promptTokens: Int
     let maxTokens: Int
@@ -25,6 +26,7 @@ struct TTDDLiveMetricsSnapshot: Codable, Sendable {
 final class TTDDLiveMetrics: @unchecked Sendable {
     private struct State {
         var state = "idle"
+        var model: String?
         var promptTokens = 0
         var maxTokens = 0
         var prefillTokens = 0
@@ -63,6 +65,12 @@ final class TTDDLiveMetrics: @unchecked Sendable {
         timer?.cancel()
     }
 
+    func setModel(_ model: String) {
+        lock.lock()
+        state.model = model
+        lock.unlock()
+    }
+
     func beginAttempt(
         promptTokens: Int, maxTokens: Int, attempt: Int, maxAttempts: Int
     ) {
@@ -70,6 +78,7 @@ final class TTDDLiveMetrics: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         state = State(
             state: "prefill",
+            model: state.model,
             promptTokens: promptTokens,
             maxTokens: maxTokens,
             attempt: attempt,
@@ -172,6 +181,7 @@ final class TTDDLiveMetrics: @unchecked Sendable {
         return TTDDLiveMetricsSnapshot(
             rank: rank,
             pid: getpid(),
+            model: current.model,
             state: current.state,
             promptTokens: current.promptTokens,
             maxTokens: current.maxTokens,

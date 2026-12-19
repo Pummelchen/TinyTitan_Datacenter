@@ -273,6 +273,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
         let localMetrics = localReader.current()
+        let servedModel = localReader.currentModel()
         var monthlyUsage = usageReader.current()
         if usageReader.isResetPending() {
             monthlyUsage = .zero()
@@ -327,6 +328,7 @@ func runMonitor(_ options: MonitorOptions) throws {
             nodes: displays,
             histories: histories,
             monthlyUsage: monthlyUsage,
+            servedModel: servedModel,
             columns: size.columns,
             rows: size.rows,
             options: MonitorRenderOptions(

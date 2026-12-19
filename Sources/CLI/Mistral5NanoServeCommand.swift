@@ -241,6 +241,7 @@ public enum Mistral5NanoServeCommand {
         }
         let liveMetrics = TTDDLiveMetrics(
             rank: Int(options.rank.rawValue), directory: metricsDirectory)
+        liveMetrics.setModel("mistral-5-nano")
         if options.rank.rawValue != 0 {
             while true {
                 guard let request = try control.broadcast(request: nil) else {
