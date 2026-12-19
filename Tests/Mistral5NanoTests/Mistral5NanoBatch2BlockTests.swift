@@ -55,7 +55,7 @@ final class Mistral5NanoBatch2BlockTests: XCTestCase {
             let values = (0..<hidden).map {
                 Float(($0 % 97 + seed) - 48) * 0.001
             }
-            return Mistral5NanoResidualInitialization.initialStreams(
+            return try Mistral5NanoResidualInitialization.initialStreams(
                 embeddingBF16: values.map { BF16.fromFloat($0) }
                     .withUnsafeBytes { Data($0) })
         }
