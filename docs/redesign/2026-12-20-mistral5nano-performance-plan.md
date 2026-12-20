@@ -319,3 +319,17 @@ and decodes. Measured on the short request:
   per-request construction/transfer overhead and the short 32-token window.
 - Model construction now happens outside `prefill_tok_per_sec`; TTFT must
   include it, especially for short prompts.
+
+## Long-context decode baseline (2026-12-20)
+
+Batch prefill + full-state transfer + single decoder, 2,415 synthetic prompt
+tokens, 8 generated tokens:
+
+- Prefill: **10.59 tok/s**
+- Decode: **4.60 tok/s**
+- Peak swap: ~5 GB; settled ~0.5 GB
+
+This is the first long-context decode measurement. It is worse than the
+short-context single decode (6.02 tok/s) and far from the 9–11 target. The
+long-context DCP sparse decode path is now the dominant gap. The exact 11k
+owner prompt and parity validation remain open.
