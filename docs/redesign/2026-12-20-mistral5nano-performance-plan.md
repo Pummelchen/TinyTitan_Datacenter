@@ -365,3 +365,13 @@ single decoder:
 Cache-1 with 8 prefetch workers and sorted reads is the best measured decode
 configuration. The 9–11 target remains open; the decode trace points at
 expert/FFN wait rather than the sampler.
+
+## 1,024-position prefill test (2026-12-20)
+
+- First 1,024-token chunk: **13.38 tok/s**
+- Final 2,415-token rate: **11.60 tok/s** (slower than 256-position 11.90)
+- Swap grew to ~3.8 GB by the second chunk
+
+The larger chunk's first-chunk speed does not survive the memory pressure;
+256 positions remains the best measured prefill setting. The exact 11k prompt
+and parity validation remain open.
