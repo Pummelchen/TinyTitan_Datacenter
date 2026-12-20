@@ -277,3 +277,24 @@ expert-union read pattern.
   - 512 slots: 2.06 tok/s, swap pressure
 - The decode gap is model/host/expert-work bound, not sampler bound. Larger
   caches are counterproductive on the 8 GB nodes.
+
+## State transfer — batch prefill to single decoder (2026-12-20)
+
+Added full-state snapshot/restore for GDP, local DCP sparse KV, replicated
+sparse KV and indexer keys, and an import path into `Mistral5NanoModel`.
+
+Verified:
+
+- Short request: batch prefill → state export/import → single decoder ran
+  coherently; decode **4.95 tok/s** (single-only 6.02, batch decoder 4.14).
+- 2,415-token request crossing position 2,048: prefill **11.15 tok/s**,
+  state transfer completed, decoded one token without error.
+- Peak swap reached ~6 GB during the 2,415-token dual-model run; clearing the
+  batch expert cache after export did not reduce memory enough.
+- Both models remain resident (batch prefill model + single decode model). The
+  decode remains below the single-only 6.02 because of that dual residency;
+  releasing the batch model or avoiding dual residency is the next memory and
+  decode task.
+
+State transfer is correct enough to continue, but decode at the 11k context and
+token parity still need explicit validation.
