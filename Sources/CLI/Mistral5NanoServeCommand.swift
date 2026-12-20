@@ -635,6 +635,10 @@ public enum Mistral5NanoServeCommand {
             liveMetrics.prefillProgress(completed: index)
         }
         let states = try model.exportSingleSequenceState()
+        // The batch model's large prefill cache is not needed while the
+        // single decoder runs (it has its own 64-slot cache). Release it
+        // before importing the prompt state to reduce swap pressure.
+        cache.clear()
         decodeModel.reset()
         try decodeModel.importBlockStates(
             states, processedTokens: prompt.count)
