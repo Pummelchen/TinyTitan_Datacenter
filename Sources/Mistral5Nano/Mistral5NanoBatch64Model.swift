@@ -111,7 +111,9 @@ public final class Mistral5NanoBatch64Model {
                 recordAt: { expert in
                     try self.expertRecordAt(blockIndex, expert)
                 })
-            resetExpertCache?()
+            // Decode keeps the expert cache across tokens (the single-stream
+            // model's behavior). Batched prompt prefill resets it once per
+            // block in forwardPromptPositions to bound the union footprint.
         }
         processedTokensBySequence[sequence] += 1
         processedTokens = processedTokensBySequence.reduce(0, +)
