@@ -172,6 +172,7 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
     private let lock = NSLock()
     private var descriptors: [String: Int32] = [:]
     private var buffers: [BufferEntry] = []
+    private var mappings: [String: (pointer: UnsafeMutableRawPointer, length: Int)] = [:]
     private let pageSize: Int
     private let maximumBuffers: Int
 
@@ -184,14 +185,19 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
         lock.lock()
         let openDescriptors = Array(descriptors.values)
         let pooledBuffers = buffers
+        let openMappings = Array(mappings.values)
         descriptors.removeAll()
         buffers.removeAll()
+        mappings.removeAll()
         lock.unlock()
         for descriptor in openDescriptors {
             close(descriptor)
         }
         for buffer in pooledBuffers {
             free(buffer.pointer)
+        }
+        for mapping in openMappings {
+            munmap(mapping.pointer, mapping.length)
         }
     }
 
@@ -200,6 +206,11 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
     ) throws -> Data {
         guard length >= 0, offset <= UInt64(Int64.max) else {
             throw Mistral5NanoPackageError.invalidRange(context)
+        }
+        if ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_MMAP_EXPERTS"] == "1" {
+            return try mappedRead(
+                url: url, offset: offset, length: length, context: context)
         }
         let descriptor = try descriptor(for: url)
         let allocation = max(pageSize, ((length + pageSize - 1) / pageSize) * pageSize)
@@ -230,6 +241,51 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
             deallocator: .custom { _, _ in
                 self.recycle(pointer, capacity: capacity)
             })
+    }
+
+
+    private func mappedRead(
+        url: URL, offset: UInt64, length: Int, context: String
+    ) throws -> Data {
+        let key = url.path
+        lock.lock()
+        var mapping = mappings[key]
+        lock.unlock()
+        if mapping == nil {
+            let descriptor = try descriptor(for: url)
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_size > 0,
+                let size = Int(exactly: info.st_size)
+            else {
+                throw Mistral5NanoPackageError.invalidFile(
+                    "\(context): cannot stat expert file")
+            }
+            guard let pointer = mmap(
+                nil, size, PROT_READ, MAP_PRIVATE, descriptor, 0),
+                pointer != UnsafeMutableRawPointer(bitPattern: -1)
+            else {
+                throw Mistral5NanoPackageError.shortRead(
+                    "\(context): mmap failed")
+            }
+            lock.lock()
+            if mappings[key] == nil {
+                mappings[key] = (pointer, size)
+            } else {
+                munmap(pointer, size)
+            }
+            mapping = mappings[key]
+            lock.unlock()
+        }
+        guard let mapping, offset <= UInt64(mapping.length),
+            let start = Int(exactly: offset),
+            start + length <= mapping.length
+        else {
+            throw Mistral5NanoPackageError.shortRead(
+                "\(context): mmap read out of range")
+        }
+        return Data(
+            bytesNoCopy: mapping.pointer.advanced(by: start), count: length,
+            deallocator: .none)
     }
 
     private func descriptor(for url: URL) throws -> Int32 {
