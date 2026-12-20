@@ -333,3 +333,21 @@ This is the first long-context decode measurement. It is worse than the
 short-context single decode (6.02 tok/s) and far from the 9–11 target. The
 long-context DCP sparse decode path is now the dominant gap. The exact 11k
 owner prompt and parity validation remain open.
+
+## Decode trace and cache-1 result (2026-12-20)
+
+Decode trace at 2,415-token context, 8 tokens (single decoder after transfer):
+
+- `block.total`: 1.504 s
+- `block.ffn`: 0.940 s
+- `block.mixer`: 0.409 s
+- `block.fetch_wait`: 0.722 s
+- `expert.background`: 0.954 s
+- `block.allreduce_ffn`: 0.279 s
+
+FFN/expert I/O, not the DCP attention itself, is the dominant long-context
+decode cost. A 1-slot decode expert cache (the historical decode-12 setup)
+measured **7.68 tok/s sustained over 256 tokens** with ~0.55 GB swap, versus
+6.02 tok/s with the default 64-slot cache. Cache-1 plus mmap weights did not
+improve further. The 9–11 decode target remains open; next work must reduce
+expert wait / FFN time.
