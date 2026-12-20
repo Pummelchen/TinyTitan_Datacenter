@@ -400,3 +400,11 @@ The server path (`7.88 tok/s` sustained with cache-1) is therefore faster than
 the standalone run-mistral setup, and the historical 9.6 tok/s result is not
 reproduced by the current code/state. The remaining decode gap is model
 execution (expert/FFN wait), not server/state-transfer overhead.
+
+## Mmap expert records — rejected (2026-12-20)
+
+An opt-in `MISTRAL5NANO_MMAP_EXPERTS=1` path mapped the 12 GB expert file
+and returned zero-copy Data slices. It caused heavy swap pressure: short
+decode fell to **1.31 tok/s**, prefill to **1.00 tok/s**, and a 256-token
+request timed out after 110 tokens. The path stays opt-in/off and is not a
+production candidate. Pooled-buffer pread remains the decode path.
