@@ -605,10 +605,12 @@ public enum Mistral5NanoServeCommand {
             index += chunk
             liveMetrics.prefillProgress(completed: index)
         }
-        while index + 8 <= prompt.count {
+        let remainder = prompt.count - index
+        if remainder >= 8 {
+            let tail = (remainder / 8) * 8
             localLogits = try model.forwardPromptPositions(
-                Array(prompt[index..<(index + 8)]))
-            index += 8
+                Array(prompt[index..<(index + tail)]))
+            index += tail
             liveMetrics.prefillProgress(completed: index)
         }
         while index < prompt.count {
