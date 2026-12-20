@@ -389,12 +389,32 @@ public enum Mistral5NanoRunCommand {
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoModelLoader(reader: reader)
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
-        let promptTokens = auditSeedPosition == nil
-            ? try tokenizer.encodeChat(
+        let fixturePromptTokens: [Int]? = {
+            guard auditSeedPosition == nil,
+                let path = ProcessInfo.processInfo.environment[
+                    "MISTRAL5NANO_PROMPT_IDS_FILE"], !path.isEmpty,
+                let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            else { return nil }
+            if let object = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+                let ids = object["promptIDs"] as? [Int]
+            {
+                return ids
+            }
+            if let ids = try? JSONSerialization.jsonObject(with: data) as? [Int] {
+                return ids
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            let parsed = text.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " })
+                .compactMap { Int($0) }
+            return parsed.isEmpty ? nil : parsed
+        }()
+        let promptTokens = auditSeedPosition != nil
+            ? []
+            : (fixturePromptTokens ?? (try tokenizer.encodeChat(
                 messages: [
                     Mistral5NanoChatMessage(role: .user, content: prompt),
-                ], reasoningEffort: reasoningEffort)
-            : []
+                ], reasoningEffort: reasoningEffort)))
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let expertCache = loader.makeExpertCache(
