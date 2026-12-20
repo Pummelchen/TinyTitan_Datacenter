@@ -231,3 +231,21 @@ stored prompt plus client system/tool context) prefilled at ~9.25–9.4 tok/s.
 It completed with 8 output tokens, but OpenCode immediately issued a
 5,900-token follow-up, so the server's overwritten metrics did not preserve the
 decode rate. This remains a long-context baseline, not the 11k acceptance run.
+
+## P1b — larger prefill chunks (2026-12-20)
+
+Generalized the block-major driver to `forwardPromptPositions`, so each block
+retains its 512-expert cache across an arbitrary multiple-of-eight prompt chunk.
+A 2,415-token synthetic prompt measured:
+
+| Chunk positions | Prefill | Notes |
+|---:|---:|---|
+| 64 | 9.68 tok/s | union + 8 workers |
+| 256 | **11.90 tok/s** | after tail-chunk fix |
+| 512 | 9.40 tok/s at 1,024 tokens | slower; reverted to 256 |
+
+The 256-position path is the current best. Peak swap approached ~4.6 GB during
+the test and settled at 1.57 GB after completion, so memory/zero-swap
+qualification is still open. These are repeated-text synthetic results; the
+exact 11k owner prompt is still required for acceptance and for a real
+expert-union read pattern.
