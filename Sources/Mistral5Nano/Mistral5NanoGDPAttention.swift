@@ -81,6 +81,10 @@ public final class Mistral5NanoGDPAttention {
     private let batch4GEMV: Mistral5NanoBatch4GEMV
     private let batch8GEMV: Mistral5NanoBatch8GEMV
     private let weightCache: Mistral5NanoGDPWeightCache
+    private var batch8InputScratch: [MTLBuffer] = []
+    private var batch8FusedScratch: [MTLBuffer] = []
+    private var batch8NormedScratch: [MTLBuffer] = []
+    private var batch8OutputScratch: [MTLBuffer] = []
     private let qConvState: MTLBuffer
     private let kConvState: MTLBuffer
     private let vConvState: MTLBuffer
@@ -441,6 +445,43 @@ public final class Mistral5NanoGDPAttention {
         }
     }
 
+    private func ensureBatch8Scratch(totalRows: Int, outDim: Int) throws {
+        if batch8InputScratch.count == 8 { return }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        var inputs: [MTLBuffer] = []
+        var fused: [MTLBuffer] = []
+        var normed: [MTLBuffer] = []
+        var outputs: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let input = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared),
+                let fusedBuffer = context.device.makeBuffer(
+                    length: totalRows * 4, options: .storageModeShared),
+                let normedBuffer = context.device.makeBuffer(
+                    length: outDim * 4, options: .storageModeShared),
+                let output = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate persistent GDP batch-8 scratch")
+            }
+            inputs.append(input)
+            fused.append(fusedBuffer)
+            normed.append(normedBuffer)
+            outputs.append(output)
+        }
+        batch8InputScratch = inputs
+        batch8FusedScratch = fused
+        batch8NormedScratch = normed
+        batch8OutputScratch = outputs
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
+    }
+
     public func decodeBatch8(
         inputs: [[Float]],
         weights: Mistral5NanoGDPAttentionWeights
@@ -469,24 +510,17 @@ public final class Mistral5NanoGDPAttention {
         let decayRow = gateRow + outDim
         let betaRow = decayRow + localValueHeads
         let command = try linear.makeCommandBuffer()
-        let inputBuffers = try inputs.map { try batch8GEMV.makeFloatBuffer($0) }
-        var fusedBuffers: [MTLBuffer] = []
-        for _ in 0..<8 {
-            guard let fused = context.device.makeBuffer(
-                    length: totalRows * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 GDP fused buffer")
-            }
-            fusedBuffers.append(fused)
-        }
+        try ensureBatch8Scratch(totalRows: totalRows, outDim: outDim)
+        let inputBuffers = batch8InputScratch
+        let fusedBuffers = batch8FusedScratch
+        for index in 0..<8 { upload(inputs[index], into: inputBuffers[index]) }
         let projectionWeights = try batch8Weight(
             "projection", data: weights.projection)
         try batch8GEMV.encodeGEMV(
             weights: projectionWeights, inputs: inputBuffers,
             outputs: fusedBuffers, rows: totalRows, columns: hidden,
             command: command)
-        var normedBuffers: [MTLBuffer] = []
+        let normedBuffers = batch8NormedScratch
         for token in 0..<8 {
             let fused = fusedBuffers[token]
             let convolutions = try convolveBatch(
@@ -501,30 +535,14 @@ public final class Mistral5NanoGDPAttention {
                 aLogBF16: weights.aLog, dtBiasBF16: weights.dtBias,
                 state: recurrentState, command: command,
                 decayOffset: decayRow * 4, betaOffset: betaRow * 4)
-            guard let normed = context.device.makeBuffer(
-                    length: outDim * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 GDP norm buffer")
-            }
             _ = try gdp.encodeGatedNorm(
                 yBuffer: delta, gateBuffer: fused,
                 weightBF16: weights.oNorm,
                 eps: Float(Mistral5NanoModelGeometry.rmsNormEps),
                 command: command, gateOffset: gateRow * 4,
-                outputBuffer: normed)
-            normedBuffers.append(normed)
+                outputBuffer: normedBuffers[token])
         }
-        var outputBuffers: [MTLBuffer] = []
-        for _ in 0..<8 {
-            guard let output = context.device.makeBuffer(
-                    length: hidden * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 GDP output")
-            }
-            outputBuffers.append(output)
-        }
+        let outputBuffers = batch8OutputScratch
         let woWeights = try batch8Weight("wo", data: weights.wo)
         try batch8GEMV.encodeGEMV(
             weights: woWeights, inputs: normedBuffers, outputs: outputBuffers,

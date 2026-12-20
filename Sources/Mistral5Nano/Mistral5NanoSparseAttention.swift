@@ -47,6 +47,10 @@ public final class Mistral5NanoSparseAttention {
     private let batch4GEMV: Mistral5NanoBatch4GEMV
     private let batch8GEMV: Mistral5NanoBatch8GEMV
     private let weightCache: Mistral5NanoSparseWeightCache
+    private var batch8InputScratch: [MTLBuffer] = []
+    private var batch8QueryScratch: [MTLBuffer] = []
+    private var batch8KeyScratch: [MTLBuffer] = []
+    private var batch8ValueScratch: [MTLBuffer] = []
     private let scorePipeline: MTLComputePipelineState
     private let allScorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
@@ -284,6 +288,43 @@ public final class Mistral5NanoSparseAttention {
         }
     }
 
+    private func ensureBatch8Scratch() throws {
+        if batch8InputScratch.count == 8 { return }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        var inputs: [MTLBuffer] = []
+        var queries: [MTLBuffer] = []
+        var keys: [MTLBuffer] = []
+        var values: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let input = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared),
+                let query = context.device.makeBuffer(
+                    length: 1024 * 4, options: .storageModeShared),
+                let key = context.device.makeBuffer(
+                    length: 256 * 4, options: .storageModeShared),
+                let value = context.device.makeBuffer(
+                    length: 256 * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate persistent sparse batch-8 scratch")
+            }
+            inputs.append(input)
+            queries.append(query)
+            keys.append(key)
+            values.append(value)
+        }
+        batch8InputScratch = inputs
+        batch8QueryScratch = queries
+        batch8KeyScratch = keys
+        batch8ValueScratch = values
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
+    }
+
     public func encodeProjectBatch8(
         inputs: [[Float]],
         weights: Mistral5NanoSparseAttentionWeights,
@@ -294,25 +335,12 @@ public final class Mistral5NanoSparseAttention {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "sparse batch-8 inputs must each have 3072 elements")
         }
-        let inputBuffers = try inputs.map { try batch8GEMV.makeFloatBuffer($0) }
-        func outputBuffer(_ count: Int) throws -> MTLBuffer {
-            guard let buffer = context.device.makeBuffer(
-                length: count * MemoryLayout<Float>.stride,
-                options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate sparse batch-8 projection")
-            }
-            return buffer
-        }
-        var queries: [MTLBuffer] = []
-        var keys: [MTLBuffer] = []
-        var values: [MTLBuffer] = []
-        for _ in 0..<8 {
-            queries.append(try outputBuffer(1024))
-            keys.append(try outputBuffer(256))
-            values.append(try outputBuffer(256))
-        }
+        try ensureBatch8Scratch()
+        let inputBuffers = batch8InputScratch
+        let queries = batch8QueryScratch
+        let keys = batch8KeyScratch
+        let values = batch8ValueScratch
+        for index in 0..<8 { upload(inputs[index], into: inputBuffers[index]) }
         try batch8GEMV.encodeGEMV(
             weights: try batch8Weight("wq", data: weights.wq),
             inputs: inputBuffers, outputs: queries,
