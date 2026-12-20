@@ -374,6 +374,12 @@ public enum Mistral5NanoServeCommand {
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 if let scheduler {
+                    let captureRequest = Mistral5NanoServeRequest(
+                        requestID: 1, prompts: [promptIDs], maxTokens: [limit],
+                        samplings: [serviceSampling],
+                        eosID: tokenizer.eosID)
+                    capturePromptIfRequested(
+                        promptIDs: promptIDs, request: captureRequest)
                     output = try scheduler.submit(
                         prompt: promptIDs, maxTokens: limit,
                         sampling: serviceSampling, eosID: tokenizer.eosID)
@@ -382,6 +388,8 @@ public enum Mistral5NanoServeCommand {
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID)
+                    capturePromptIfRequested(
+                        promptIDs: promptIDs, request: request)
                     _ = try control.broadcast(request: request)
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
@@ -465,6 +473,36 @@ public enum Mistral5NanoServeCommand {
         }
         let data = try JSONEncoder().encode(wire)
         return chatPrefix + data.base64EncodedString()
+    }
+
+    private static func capturePromptIfRequested(
+        promptIDs: [Int], request: Mistral5NanoServeRequest
+    ) {
+        guard let path = ProcessInfo.processInfo.environment[
+            "MISTRAL_SERVE_CAPTURE_PROMPT"], !path.isEmpty else { return }
+        let payload: [String: Any] = [
+            "model": "mistral-5-nano",
+            "promptTokens": promptIDs.count,
+            "promptIDs": promptIDs,
+            "maxTokens": request.maxTokens,
+            "samplings": request.samplings.map {
+                [
+                    "temperature": $0.temperature,
+                    "topK": $0.topK ?? -1,
+                    "topP": $0.topP,
+                    "minP": $0.minP,
+                    "seed": String($0.seed),
+                ] as [String: Any]
+            },
+            "capturedAt": Date().timeIntervalSince1970,
+        ]
+        if let data = try? JSONSerialization.data(
+            withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        {
+            try? data.write(to: URL(fileURLWithPath: path), options: [.atomic])
+            FileHandle.standardError.write(Data(
+                "MISTRAL_SERVE_CAPTURED promptTokens=\(promptIDs.count) path=\(path)\n".utf8))
+        }
     }
 
     private static func tokenizePrompt(
