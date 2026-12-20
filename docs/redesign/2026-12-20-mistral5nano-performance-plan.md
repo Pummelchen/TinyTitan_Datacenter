@@ -416,3 +416,13 @@ production candidate. Pooled-buffer pread remains the decode path.
 - 16 workers: 7.68 tok/s
 
 Eight workers remains the optimum for the single-token decoder.
+
+## Ticket sync and default-config verification (2026-12-20)
+
+- Ticket-buffer sync (`TTDD_TICKET_SYNC=1`): 7.06 tok/s, no gain; disabled.
+- Promoted the best measured decode settings to defaults: decode cache-1,
+  8 prefetch workers, sorted expert reads, 8 union workers.
+- With the new defaults and no explicit decode env, two 256-token runs
+  measured 7.06 and 7.08 tok/s. The earlier 7.88 tok/s result therefore sits
+  at the optimistic end of a ~7.1–7.9 tok/s observed range, not a stable
+  baseline. The 9–11 target remains open.
