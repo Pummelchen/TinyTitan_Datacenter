@@ -265,3 +265,15 @@ expert-union read pattern.
   reverted. The default single-model path is the faster decoder, but the batch
   prefill and single decode models do not share attention/expert state.
 - Decode at the real 11k context and token parity remain open.
+
+## P3b — decode ceiling and cache sweep (2026-12-20)
+
+- Diagnostic greedy decode (env-only, not the production sampling contract):
+  **5.98 tok/s** for 32 tokens, versus **6.02 tok/s** with fixed sampling.
+  Sampling/all-gather is therefore not the decode bottleneck.
+- Single-model 32-token decode across expert-cache sizes:
+  - 32 slots: 5.35 tok/s, swap ~0.37 GB
+  - 64 slots: 6.02 tok/s (best measured)
+  - 512 slots: 2.06 tok/s, swap pressure
+- The decode gap is model/host/expert-work bound, not sampler bound. Larger
+  caches are counterproductive on the 8 GB nodes.
