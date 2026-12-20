@@ -594,13 +594,21 @@ public enum Mistral5NanoServeCommand {
             promptTokens: prompt.count, maxTokens: maximum,
             attempt: 1, maxAttempts: 1)
         defer { liveMetrics.finish(error: nil) }
+        let requestedChunk = Int(ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_PREFILL_POSITIONS"] ?? "256") ?? 256
+        let chunk = max(8, (requestedChunk / 8) * 8)
         var localLogits: [Float] = []
         var index = 0
-        while index + 64 <= prompt.count {
-            let (chunkLogits, _) = try model.forwardSixtyFourTokens(
-                Array(prompt[index..<(index + 64)]))
-            if let last = chunkLogits.last { localLogits = last }
-            index += 64
+        while index + chunk <= prompt.count {
+            localLogits = try model.forwardPromptPositions(
+                Array(prompt[index..<(index + chunk)]))
+            index += chunk
+            liveMetrics.prefillProgress(completed: index)
+        }
+        while index + 8 <= prompt.count {
+            localLogits = try model.forwardPromptPositions(
+                Array(prompt[index..<(index + 8)]))
+            index += 8
             liveMetrics.prefillProgress(completed: index)
         }
         while index < prompt.count {

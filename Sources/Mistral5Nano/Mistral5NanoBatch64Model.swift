@@ -314,6 +314,78 @@ public final class Mistral5NanoBatch64Model {
         return (logits, hiddenStates)
     }
 
+    /// Process a multiple of eight known prompt positions block-major, using
+    /// the shared expert cache across the whole chunk, and return only the
+    /// last position's local logits. This is the prefill counterpart of
+    /// `forwardSixtyFourTokens`; the caller must provide a cache large enough
+    /// for the block's routed-expert union.
+    public func forwardPromptPositions(
+        _ tokens: [Int]
+    ) throws -> [Float] {
+        guard sequenceCount == 1, !tokens.isEmpty,
+            tokens.count % 8 == 0,
+            processedTokensBySequence[0] + tokens.count
+                <= Mistral5NanoModelGeometry.contextLength
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch prefill requires a positive multiple of eight tokens in context")
+        }
+        let locals = try tokens.map {
+            try Mistral5NanoEmbedding.localEmbedding(
+                token: $0, weights: topLevel.embedding)
+        }
+        var embeddings: [[Float]] = []
+        embeddings.reserveCapacity(tokens.count)
+        for pair in 0..<(tokens.count / 2) {
+            let reduced = try collectives.allReducePair(
+                locals[pair * 2], locals[pair * 2 + 1],
+                layer: 0xFF, phase: .attention)
+            embeddings.append(reduced.first)
+            embeddings.append(reduced.second)
+        }
+        func bf16Data(_ values: [Float]) -> Data {
+            values.map { BF16.fromFloat($0) }.withUnsafeBytes { Data($0) }
+        }
+        let chunkCount = tokens.count / 8
+        var chunkStreams: [Data] = []
+        chunkStreams.reserveCapacity(chunkCount)
+        for chunk in 0..<chunkCount {
+            var streams = Data()
+            for offset in 0..<8 {
+                streams.append(
+                    try Mistral5NanoResidualInitialization.initialStreams(
+                        embeddingBF16: bf16Data(embeddings[chunk * 8 + offset])))
+            }
+            chunkStreams.append(streams)
+        }
+        let basePosition = processedTokensBySequence[0]
+        for (index, executor) in executors.enumerated() {
+            let blockIndex = executor.block.block
+            let record: Mistral5NanoExpertRecordProvider = { expert in
+                try self.expertRecordAt(blockIndex, expert)
+            }
+            for chunk in 0..<chunkCount {
+                chunkStreams[chunk] = try executor.forward(
+                    streams: chunkStreams[chunk],
+                    position: basePosition + chunk * 8,
+                    sequence: 0,
+                    weights: weights[index], collectives: collectives,
+                    records: Array(repeating: record, count: 8))
+            }
+            resetExpertCache?()
+        }
+        processedTokensBySequence[0] += tokens.count
+        processedTokens = processedTokensBySequence.reduce(0, +)
+        let hidden = try finalReadout.read(
+            streams: chunkStreams[chunkCount - 1],
+            readLogit: topLevel.finalReadLogit,
+            normWeight: topLevel.finalNorm)
+        let width = Mistral5NanoModelGeometry.hiddenSize
+        let last = Array(hidden[(7 * width)..<(8 * width)])
+        return try lmHead.localLogits(
+            hidden: last, weights: topLevel.lmHead)
+    }
+
     /// Prefill an arbitrary prompt for one independent sequence. Returns the
     /// final position's logits and hidden state. This is the request-ingress
     /// path for batched serving; it uses per-sequence attention state and can
