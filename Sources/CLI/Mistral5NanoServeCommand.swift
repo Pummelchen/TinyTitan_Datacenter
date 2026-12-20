@@ -382,9 +382,13 @@ public enum Mistral5NanoServeCommand {
                 // Mistral serving keeps the recommended sampling fixed. Client
                 // overrides are intentionally ignored internally; only the seed
                 // is carried through for reproducibility.
+                let diagnosticGreedy = ProcessInfo.processInfo.environment[
+                    "MISTRAL_SERVE_DIAGNOSTIC_GREEDY"] == "1"
                 let serviceSampling = Mistral5NanoServeSampling(
-                    temperature: 1.0, topK: nil,
-                    topP: 1.0, minP: 0.005, seed: sampling.seed)
+                    temperature: diagnosticGreedy ? 0 : 1.0, topK: nil,
+                    topP: diagnosticGreedy ? 1.0 : 1.0,
+                    minP: diagnosticGreedy ? 0 : 0.005,
+                    seed: sampling.seed)
                 if sampling.temperature != 1.0 || sampling.topP != 1.0
                     || sampling.minP != 0.005 || sampling.topK != 0
                 {
