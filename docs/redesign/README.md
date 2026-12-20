@@ -8,6 +8,7 @@ Current state: `main` as of 2026-12-12 (the promoted-bf16 dispatch layer landed 
 
 ## Current (V3 — 2026-11-29)
 
+- **[Mistral 5 Nano theoretical decode ceiling (2026-12-20)](2026-12-20-mistral5nano-theoretical-decode-ceiling.md)** — hardware-roofline calculation for the 4× M2 8 GB cluster: 2.811 GB/node active weight traffic, 74 serial ring exchanges, and ~0.96 ms GPU compute give a serial single-stream ceiling of ~26.4 tok/s best case (~22–25 sustained), versus ~35.6 tok/s SoC-only, ~7.4 tok/s cold all-miss SSD, and ~9.6–10.1 tok/s measured short-context.
 - **[TTDD theoretical decode ceiling (2026-12-20)](2026-12-20-ttdd-theoretical-decode-ceiling.md)** — hardware-roofline calculation for the 4× M2 8 GB cluster: 2.196 GB/node active weight traffic, 96 × 177 µs raw-L2 all-reduces, and ~1.25 ms GPU compute give a serial single-stream ceiling of ~25.7 tok/s best case (~21–24 measured), versus ~46 tok/s SoC-only, ~31 tok/s fully overlapped with the 8 GB miss stream, and ~11 tok/s measured.
 - **[Mistral 5 Nano batch8 GEMV (2026-12-19)](2026-12-19-mistral5nano-batch8-gemv.md)** — batch8 GEMV exact, 10.03 ms vs 35.70 ms for eight singles (3.56×); per-token slower than batch4; batch8 FFN/MoE/GDP/sparse/block/model and verification-waste work pending.
 - **[Mistral 5 Nano batch-4 BF16 GEMV (2026-12-19)](2026-12-19-mistral5nano-batch4-gemv.md)** — one weight read across four inputs, exact vs four single GEMVs, 4.72 ms vs 17.75 ms (3.76×); first batch4+ primitive.
