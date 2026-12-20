@@ -331,11 +331,11 @@ final class Mistral5NanoExpertPrefetch: @unchecked Sendable {
             let results = ReadResults(count: ids.count)
             let configuredWorkerLimit = workerLimitOverride ?? Int(
                 ProcessInfo.processInfo.environment[
-                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "4") ?? 4
+                    "MISTRAL5NANO_PREFETCH_WORKERS"] ?? "8") ?? 8
             let workerLimit = max(1, configuredWorkerLimit)
             let workers = DispatchSemaphore(value: workerLimit)
             let sorted = ProcessInfo.processInfo.environment[
-                "MISTRAL5NANO_SORTED_EXPERT_READS"] == "1"
+                "MISTRAL5NANO_SORTED_EXPERT_READS"] != "0"
             let order: [Int]
             if sorted {
                 order = ids.indices.sorted { ids[$0] < ids[$1] }

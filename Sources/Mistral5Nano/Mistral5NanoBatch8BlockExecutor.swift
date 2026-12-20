@@ -289,7 +289,7 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     let orderedIDs = uniqueIDs.sorted()
                     let unionWorkerLimit = Int(
                         ProcessInfo.processInfo.environment[
-                            "MISTRAL5NANO_UNION_WORKERS"] ?? "32") ?? 32
+                            "MISTRAL5NANO_UNION_WORKERS"] ?? "8") ?? 8
                     let unionPrefetch = Mistral5NanoUnionExpertPrefetch(
                         ids: orderedIDs, recordAt: { try records[0]($0) },
                         workerLimit: unionWorkerLimit)
@@ -526,7 +526,7 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     let orderedIDs = uniqueIDs.sorted()
                     let unionWorkerLimit = Int(
                         ProcessInfo.processInfo.environment[
-                            "MISTRAL5NANO_UNION_WORKERS"] ?? "32") ?? 32
+                            "MISTRAL5NANO_UNION_WORKERS"] ?? "8") ?? 8
                     let unionPrefetch = Mistral5NanoUnionExpertPrefetch(
                         ids: orderedIDs, recordAt: { try records[0]($0) },
                         workerLimit: unionWorkerLimit)

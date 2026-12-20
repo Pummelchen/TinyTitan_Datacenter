@@ -242,7 +242,7 @@ public enum Mistral5NanoServeCommand {
                 }, resetExpertCache: { cache.clear() })
             : nil
         let decodeCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_DECODE_CACHE_SLOTS"] ?? "64") ?? 64)
+            "MISTRAL5NANO_DECODE_CACHE_SLOTS"] ?? "1") ?? 1)
         let decodeCache = Mistral5NanoExpertRecordCache(
             capacityPerBlock: decodeCacheSlots) {
             block, expert in
