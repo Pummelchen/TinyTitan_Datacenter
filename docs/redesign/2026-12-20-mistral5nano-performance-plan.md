@@ -249,3 +249,19 @@ the test and settled at 1.57 GB after completion, so memory/zero-swap
 qualification is still open. These are repeated-text synthetic results; the
 exact 11k owner prompt is still required for acceptance and for a real
 expert-union read pattern.
+
+## P3 decode baseline and sampler work (2026-12-20)
+
+- Added an exact min-p sampler fast path for the fixed `top_p=1, top_k=nil`
+  serving case; it skips full-vocabulary exp for logits below the min-p cutoff.
+  A new test compares it against the legacy algorithm over 4,096 logits and 20
+  seeds; all sampling tests pass.
+- No decode speedup was measurable from that change alone.
+- Short-request decode (32 tokens):
+  - batch64-model decode: **4.14 tok/s** (4.14 with per-block reset)
+  - default single-model decode: **6.02 tok/s**
+- Keeping the expert cache across batch decode tokens regressed to **2.95 tok/s**
+  because the persistent cache increased swap pressure; that change was
+  reverted. The default single-model path is the faster decoder, but the batch
+  prefill and single decode models do not share attention/expert state.
+- Decode at the real 11k context and token parity remain open.
