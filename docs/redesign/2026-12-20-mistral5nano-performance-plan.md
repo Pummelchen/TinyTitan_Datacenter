@@ -306,3 +306,16 @@ decoder's 64-slot cache at request boundaries. Short decode remained **4.86
 tok/s**; swap stayed ~2.2 GB. The cost is dual model residency itself, not stale
 cache contents. Releasing the batch model before constructing/running the
 single decoder is the remaining memory/decode step.
+
+## Releasing the batch model before decode (2026-12-20)
+
+The batch path now constructs the prefill model per request, exports full
+state, drops the prefill model, constructs the single decoder, imports state,
+and decodes. Measured on the short request:
+
+- Decode improved from **4.86 to 5.36 tok/s**.
+- Swap settled at **~0.49 GB** instead of ~2.2 GB.
+- The base single decoder measured 6.02 tok/s; the remaining difference is
+  per-request construction/transfer overhead and the short 32-token window.
+- Model construction now happens outside `prefill_tok_per_sec`; TTFT must
+  include it, especially for short prompts.
