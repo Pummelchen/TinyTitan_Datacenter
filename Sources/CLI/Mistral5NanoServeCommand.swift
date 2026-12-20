@@ -371,7 +371,7 @@ public enum Mistral5NanoServeCommand {
                     throw OpenAIServerError.invalidRequest(
                         "Mistral 5 Nano text serving does not support media")
                 }
-                let promptIDs: [Int]
+                var promptIDs: [Int]
                 do {
                     promptIDs = try tokenizePrompt(prompt, tokenizer: tokenizer)
                 } catch {
@@ -379,6 +379,20 @@ public enum Mistral5NanoServeCommand {
                         "MISTRAL_SERVE_TOKENIZE_ERROR \(error)\n".utf8))
                     throw OpenAIServerError.invalidRequest(
                         "invalid Mistral prompt")
+                }
+                if let replayPath = ProcessInfo.processInfo.environment[
+                    "MISTRAL_SERVE_REPLAY_PROMPT_IDS_FILE"],
+                    !replayPath.isEmpty
+                {
+                    let data = try Data(contentsOf: URL(fileURLWithPath: replayPath))
+                    guard let object = try? JSONSerialization.jsonObject(with: data)
+                        as? [String: Any],
+                        let ids = object["promptIDs"] as? [Int]
+                    else {
+                        throw OpenAIServerError.invalidRequest(
+                            "invalid replay prompt fixture")
+                    }
+                    promptIDs = ids
                 }
                 guard !promptIDs.isEmpty else {
                     throw OpenAIServerError.invalidRequest(
