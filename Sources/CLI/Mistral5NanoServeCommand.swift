@@ -241,8 +241,10 @@ public enum Mistral5NanoServeCommand {
                     try cache.record(block: block, expert: expert)
                 }, resetExpertCache: { cache.clear() })
             : nil
+        let decodeCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
+            "MISTRAL5NANO_DECODE_CACHE_SLOTS"] ?? "64") ?? 64)
         let decodeCache = Mistral5NanoExpertRecordCache(
-            capacityPerBlock: 64) {
+            capacityPerBlock: decodeCacheSlots) {
             block, expert in
             try reader.readExpertRecord(
                 kind: .routed, block: block, expert: expert)
