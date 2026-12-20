@@ -149,6 +149,23 @@ public final class Mistral5NanoModel {
         for executor in executors { executor.reset() }
     }
 
+    /// Restore a prompt state produced by the batch-prefill executor. Token
+    /// count and every block's GDP/sparse KV/indexer state must match.
+    public func importBlockStates(
+        _ states: [Mistral5NanoBlockStateSnapshot], processedTokens: Int
+    ) throws {
+        guard states.count == executors.count, processedTokens >= 0,
+            processedTokens <= contextLimit
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "imported block state does not match the model")
+        }
+        for (executor, state) in zip(executors, states) {
+            try executor.restoreFullState(state)
+        }
+        self.processedTokens = processedTokens
+    }
+
     public func seedContextForAudit(position: Int) throws {
         guard position >= 0, position < contextLimit else {
             throw Mistral5NanoMetalError.invalidBuffer(

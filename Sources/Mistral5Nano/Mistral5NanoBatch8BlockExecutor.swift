@@ -181,6 +181,41 @@ public final class Mistral5NanoBatch8BlockExecutor {
         }
     }
 
+    public func snapshotFullState(
+        sequence: Int = 0
+    ) throws -> Mistral5NanoBlockStateSnapshot {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block snapshot sequence out of range")
+        }
+        return Mistral5NanoBlockStateSnapshot(
+            gdp: gdpAttentions?[sequence].snapshotState(),
+            sparse: try sparseAttentions?[sequence].snapshotFullState())
+    }
+
+    public func restoreFullState(
+        _ snapshot: Mistral5NanoBlockStateSnapshot, sequence: Int = 0
+    ) throws {
+        guard sequence >= 0, sequence < sequenceCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "batch8 block restore sequence out of range")
+        }
+        if let gdp = snapshot.gdp {
+            guard let gdpAttentions else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "GDP snapshot restored into a non-GDP batch8 block")
+            }
+            try gdpAttentions[sequence].restoreState(gdp)
+        }
+        if let sparse = snapshot.sparse {
+            guard let sparseAttentions else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sparse snapshot restored into a non-sparse batch8 block")
+            }
+            try sparseAttentions[sequence].restoreFullState(sparse)
+        }
+    }
+
     private func reduce8(
         _ values: [[Float]], layer: Int, phase: Mistral5NanoReductionPhase,
         collectives: Mistral5NanoCollectives

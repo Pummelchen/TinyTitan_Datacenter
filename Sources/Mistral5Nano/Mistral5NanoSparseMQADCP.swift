@@ -17,6 +17,21 @@ public struct Mistral5NanoSparseMQADCPAllVisibleSnapshot: Sendable {
     public let localKeyCount: Int
 }
 
+/// Complete rank-local sparse state for transferring a prompt between the
+/// batch-prefill and single-token-decoder executors.
+public struct Mistral5NanoSparseMQADCPFullSnapshot: Sendable {
+    public let localKeys: Data
+    public let localValues: Data
+    public let localRowCount: Int
+    public let replicatedKeys: Data
+    public let replicatedValues: Data
+    public let replicatedRowCount: Int
+    public let indexerKeys: Data
+    public let indexerCount: Int
+    public let nextPosition: Int
+    public let localKeyCount: Int
+}
+
 /// Rank-local sparse-MQA state for the token-interleaved DCP layout.
 ///
 /// `stage` must be called for every global position on every rank. Only the
@@ -85,6 +100,40 @@ public final class Mistral5NanoSparseMQADCP {
         try replicatedAttention.restoreAllRows(
             keys: snapshot.keys, values: snapshot.values,
             rowCount: snapshot.rowCount)
+        nextPosition = snapshot.nextPosition
+        localKeyCount = snapshot.localKeyCount
+    }
+
+    public func snapshotFullState() throws -> Mistral5NanoSparseMQADCPFullSnapshot {
+        let local = try attention.snapshotAllRows()
+        let replicated = try replicatedAttention.snapshotAllRows()
+        let keys = indexerKeys.snapshotRows()
+        return Mistral5NanoSparseMQADCPFullSnapshot(
+            localKeys: local.keys, localValues: local.values,
+            localRowCount: local.rowCount,
+            replicatedKeys: replicated.keys, replicatedValues: replicated.values,
+            replicatedRowCount: replicated.rowCount,
+            indexerKeys: keys.data, indexerCount: keys.count,
+            nextPosition: nextPosition, localKeyCount: localKeyCount)
+    }
+
+    public func restoreFullState(
+        _ snapshot: Mistral5NanoSparseMQADCPFullSnapshot
+    ) throws {
+        guard snapshot.localRowCount == snapshot.localKeyCount,
+            snapshot.nextPosition >= snapshot.localRowCount
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "inconsistent sparse full-state snapshot")
+        }
+        try attention.restoreAllRows(
+            keys: snapshot.localKeys, values: snapshot.localValues,
+            rowCount: snapshot.localRowCount)
+        try replicatedAttention.restoreAllRows(
+            keys: snapshot.replicatedKeys, values: snapshot.replicatedValues,
+            rowCount: snapshot.replicatedRowCount)
+        try indexerKeys.restoreRows(
+            snapshot.indexerKeys, count: snapshot.indexerCount)
         nextPosition = snapshot.nextPosition
         localKeyCount = snapshot.localKeyCount
     }

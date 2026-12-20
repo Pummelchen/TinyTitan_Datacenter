@@ -101,4 +101,22 @@ public final class Mistral5NanoIndexerKeyStorage {
     public func reset() {
         count = 0
     }
+
+    public func snapshotRows() -> (data: Data, count: Int) {
+        Data(bytes: buffer.contents(), count: count * 128 * 2)
+    }
+
+    public func restoreRows(_ data: Data, count: Int) throws {
+        guard count >= 0, count <= maximumRows,
+            data.count == count * 128 * 2
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid indexer key snapshot")
+        }
+        while self.count < count { _ = try reserveSlot() }
+        self.count = count
+        if count > 0 {
+            data.copyBytes(to: buffer.contents(), count: count * 128 * 2)
+        }
+    }
 }

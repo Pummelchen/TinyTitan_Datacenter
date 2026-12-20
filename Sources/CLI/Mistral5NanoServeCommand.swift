@@ -250,8 +250,15 @@ public enum Mistral5NanoServeCommand {
                     try cache.record(block: block, expert: expert)
                 }, resetExpertCache: { cache.clear() })
             : nil
+        let decodeCache = Mistral5NanoExpertRecordCache(
+            capacityPerBlock: 64) {
+            block, expert in
+            try reader.readExpertRecord(
+                kind: .routed, block: block, expert: expert)
+        }
+        let singleCache = batchPrefill ? decodeCache : cache
         let singleModel: Mistral5NanoModel? =
-            servingPath == .singleStream && !batchPrefill
+            servingPath == .singleStream
             ? try Mistral5NanoModel(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -260,7 +267,7 @@ public enum Mistral5NanoServeCommand {
                     Mistral5NanoModelGeometry.contextLength,
                     options.maxContextLength),
                 expertRecordAt: { block, expert in
-                    try cache.record(block: block, expert: expert)
+                    try singleCache.record(block: block, expert: expert)
                 })
             : nil
         let control = Mistral5NanoServeControl(
@@ -290,6 +297,7 @@ public enum Mistral5NanoServeCommand {
                     } else if let singleBatchModel {
                         _ = try generateSingleBatched(
                             request: request, model: singleBatchModel,
+                            decodeModel: singleModel!,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics)
                     } else {
@@ -420,6 +428,7 @@ public enum Mistral5NanoServeCommand {
                     if let singleBatchModel {
                         output = try generateSingleBatched(
                             request: request, model: singleBatchModel,
+                            decodeModel: singleModel!,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics,
                             onToken: { tokens in
@@ -574,6 +583,7 @@ public enum Mistral5NanoServeCommand {
     static func generateSingleBatched(
         request: Mistral5NanoServeRequest,
         model: Mistral5NanoBatch64Model,
+        decodeModel: Mistral5NanoModel,
         collectives: Mistral5NanoCollectives,
         cache: Mistral5NanoExpertRecordCache,
         liveMetrics: TTDDLiveMetrics,
@@ -624,18 +634,21 @@ public enum Mistral5NanoServeCommand {
             index += 1
             liveMetrics.prefillProgress(completed: index)
         }
+        let states = try model.exportSingleSequenceState()
+        decodeModel.reset()
+        try decodeModel.importBlockStates(
+            states, processedTokens: prompt.count)
+        var logits = try collectives.allGatherLogits(localLogits)
         var generated: [Int] = []
         var stopped = false
         let sampling = request.samplings[0]
         for step in 0..<maximum {
             let token: Int
             if sampling.temperature == 0 {
-                token = try collectives.globalArgmax(
-                    localLogits: localLogits)
+                token = try Mistral5NanoSampler.greedy(logits: logits)
             } else {
-                let all = try collectives.allGatherLogits(localLogits)
                 token = try Mistral5NanoSampler.sample(
-                    logits: all, temperature: sampling.temperature,
+                    logits: logits, temperature: sampling.temperature,
                     topK: sampling.topK, topP: sampling.topP,
                     minP: sampling.minP,
                     seed: sampling.seed &+ UInt64(step))
@@ -648,8 +661,7 @@ public enum Mistral5NanoServeCommand {
             liveMetrics.decodeProgress(generated: generated.count)
             if let onToken { try onToken(generated) }
             if step + 1 < maximum {
-                localLogits = try model.forwardSingleTokenWithHidden(
-                    token: token, sequence: 0).logits
+                logits = try decodeModel.forward(token: token)
             }
         }
         return (generated, stopped)

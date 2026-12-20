@@ -314,6 +314,16 @@ public final class Mistral5NanoBatch64Model {
         return (logits, hiddenStates)
     }
 
+    /// Export the complete sequence-0 state after batched prompt prefill so
+    /// another executor can decode from it without recomputing the prompt.
+    public func exportSingleSequenceState() throws -> [Mistral5NanoBlockStateSnapshot] {
+        guard sequenceCount == 1 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "state export requires a single-sequence batch model")
+        }
+        return try executors.map { try $0.snapshotFullState(sequence: 0) }
+    }
+
     /// Process a multiple of eight known prompt positions block-major, using
     /// the shared expert cache across the whole chunk, and return only the
     /// last position's local logits. This is the prefill counterpart of

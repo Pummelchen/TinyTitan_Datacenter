@@ -71,6 +71,31 @@ public final class Mistral5NanoBlockExecutor {
         }
     }
 
+    public func snapshotFullState() throws -> Mistral5NanoBlockStateSnapshot {
+        let gdp = gdpAttention?.snapshotState()
+        let sparse = try sparseAttention?.snapshotFullState()
+        return Mistral5NanoBlockStateSnapshot(gdp: gdp, sparse: sparse)
+    }
+
+    public func restoreFullState(
+        _ snapshot: Mistral5NanoBlockStateSnapshot
+    ) throws {
+        if let gdp = snapshot.gdp {
+            guard let gdpAttention else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "GDP snapshot restored into a non-GDP block")
+            }
+            try gdpAttention.restoreState(gdp)
+        }
+        if let sparse = snapshot.sparse {
+            guard let sparseAttention else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sparse snapshot restored into a non-sparse block")
+            }
+            try sparseAttention.restoreFullState(sparse)
+        }
+    }
+
     public func reset() {
         gdpAttention?.resetState()
         sparseAttention?.reset()
