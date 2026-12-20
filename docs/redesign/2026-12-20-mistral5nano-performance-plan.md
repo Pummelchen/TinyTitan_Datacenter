@@ -217,3 +217,17 @@ stored long OpenCode prompt through the installed client produced a 2,242-token
 request (both outside and inside the repository), so the missing context is
 client-session-specific. The synthetic repeated-text results remain optimistic
 because they reuse experts; they are not the owner-prompt acceptance gate.
+
+## Compression check (2026-12-20)
+
+Native MXFP4 expert records are already high-entropy. Three 835,584-byte
+records compressed with zstd -3 to 800,755–806,196 bytes (~3.5–4.2%) and LZ4
+produced no reduction. Lossless general compression is not a lever for the
+expert-I/O bound prefill path; LZMESH-style domain compression would need a
+different representation and was not assumed.
+
+A realistic 2,242-token OpenCode request (captured from the installed client,
+stored prompt plus client system/tool context) prefilled at ~9.25–9.4 tok/s.
+It completed with 8 output tokens, but OpenCode immediately issued a
+5,900-token follow-up, so the server's overwritten metrics did not preserve the
+decode rate. This remains a long-context baseline, not the 11k acceptance run.
