@@ -51,6 +51,11 @@ public final class Mistral5NanoSparseAttention {
     private var batch8QueryScratch: [MTLBuffer] = []
     private var batch8KeyScratch: [MTLBuffer] = []
     private var batch8ValueScratch: [MTLBuffer] = []
+    private var singleInputScratch: MTLBuffer?
+    private var singleQueryScratch: MTLBuffer?
+    private var singleKeyScratch: MTLBuffer?
+    private var singleValueScratch: MTLBuffer?
+    private var partialScratch: [String: MTLBuffer] = [:]
     private let scorePipeline: MTLComputePipelineState
     private let allScorePipeline: MTLComputePipelineState
     private let softmaxPipeline: MTLComputePipelineState
@@ -157,6 +162,53 @@ public final class Mistral5NanoSparseAttention {
             query: buffers.query, key: buffers.key, value: buffers.value)
     }
 
+    private func ensureSingleProjectionScratch() throws {
+        if singleInputScratch != nil { return }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard let input = context.device.makeBuffer(
+                length: hidden * 4, options: .storageModeShared),
+            let query = context.device.makeBuffer(
+                length: 1024 * 4, options: .storageModeShared),
+            let key = context.device.makeBuffer(
+                length: 256 * 4, options: .storageModeShared),
+            let value = context.device.makeBuffer(
+                length: 256 * 4, options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate persistent sparse single-token scratch")
+        }
+        singleInputScratch = input
+        singleQueryScratch = query
+        singleKeyScratch = key
+        singleValueScratch = value
+    }
+
+    private func partialBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let cached = partialScratch[key], cached.length >= length {
+            return cached
+        }
+        guard let buffer = context.device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate persistent sparse attention scratch")
+        }
+        partialScratch[key] = buffer
+        return buffer
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
+    }
+
+    private func upload(_ data: Data, into buffer: MTLBuffer) {
+        _ = data.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, data.count)
+        }
+    }
+
     public func encodeProject(
         input: [Float], weights: Mistral5NanoSparseAttentionWeights,
         command: MTLCommandBuffer
@@ -165,13 +217,12 @@ public final class Mistral5NanoSparseAttention {
         guard input.count == hidden else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse attention input must be 3072")
         }
-        let inputBuffer = try linear.makeFloatBuffer(input)
-        let queryBuffer = try linear.makeSharedBuffer(
-            length: 1024 * MemoryLayout<Float>.stride)
-        let keyBuffer = try linear.makeSharedBuffer(
-            length: 256 * MemoryLayout<Float>.stride)
-        let valueBuffer = try linear.makeSharedBuffer(
-            length: 256 * MemoryLayout<Float>.stride)
+        try ensureSingleProjectionScratch()
+        let inputBuffer = singleInputScratch!
+        let queryBuffer = singleQueryScratch!
+        let keyBuffer = singleKeyScratch!
+        let valueBuffer = singleValueScratch!
+        upload(input, into: inputBuffer)
         try linear.encodeGEMV(
             weights: weights.wq, inputBuffer: inputBuffer,
             outputBuffer: queryBuffer, rows: 1024, columns: hidden,
@@ -427,17 +478,23 @@ public final class Mistral5NanoSparseAttention {
         else {
             throw Mistral5NanoMetalError.invalidBuffer("sparse KV row read size mismatch")
         }
-        let qBuffer = makeBuffer(query)
-        let keyBuffer = makeBuffer(rows.keys)
-        let valueBuffer = makeBuffer(rows.values)
-        let indicesBuffer = makeBuffer((0..<count).map { Int32($0) })
-        guard let scoresBuffer = context.device.makeBuffer(
-            length: headCount * count * 4, options: .storageModeShared),
-            let lseBuffer = context.device.makeBuffer(
-                length: headCount * 4, options: .storageModeShared),
-            let outputBuffer = context.device.makeBuffer(
-                length: headCount * 256 * 4, options: .storageModeShared),
-            let command = context.commandQueue.makeCommandBuffer(),
+        let qBuffer = try partialBuffer("q", length: query.count * 4)
+        let keyBuffer = try partialBuffer("k", length: rows.keys.count)
+        let valueBuffer = try partialBuffer("v", length: rows.values.count)
+        let indicesBuffer = try partialBuffer("indices", length: count * 4)
+        let scoresBuffer = try partialBuffer(
+            "scores", length: headCount * count * 4)
+        let lseBuffer = try partialBuffer("lse", length: headCount * 4)
+        let outputBuffer = try partialBuffer(
+            "output", length: headCount * 256 * 4)
+        upload(query, into: qBuffer)
+        upload(rows.keys, into: keyBuffer)
+        upload(rows.values, into: valueBuffer)
+        let indexValues = (0..<count).map { Int32($0) }
+        _ = indexValues.withUnsafeBytes { raw in
+            memcpy(indicesBuffer.contents(), raw.baseAddress!, count * 4)
+        }
+        guard let command = context.commandQueue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate sparse attention buffers")
@@ -512,16 +569,18 @@ public final class Mistral5NanoSparseAttention {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "all-visible sparse KV snapshot size mismatch")
         }
-        let qBuffer = makeBuffer(query)
-        let keyBuffer = makeBuffer(rows.keys)
-        let valueBuffer = makeBuffer(rows.values)
-        guard let scoresBuffer = context.device.makeBuffer(
-                length: headCount * count * 4, options: .storageModeShared),
-            let lseBuffer = context.device.makeBuffer(
-                length: headCount * 4, options: .storageModeShared),
-            let outputBuffer = context.device.makeBuffer(
-                length: headCount * 256 * 4, options: .storageModeShared),
-            let command = context.commandQueue.makeCommandBuffer(),
+        let qBuffer = try partialBuffer("q", length: query.count * 4)
+        let keyBuffer = try partialBuffer("k", length: rows.keys.count)
+        let valueBuffer = try partialBuffer("v", length: rows.values.count)
+        let scoresBuffer = try partialBuffer(
+            "scores", length: headCount * count * 4)
+        let lseBuffer = try partialBuffer("lse", length: headCount * 4)
+        let outputBuffer = try partialBuffer(
+            "output", length: headCount * 256 * 4)
+        upload(query, into: qBuffer)
+        upload(rows.keys, into: keyBuffer)
+        upload(rows.values, into: valueBuffer)
+        guard let command = context.commandQueue.makeCommandBuffer(),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(

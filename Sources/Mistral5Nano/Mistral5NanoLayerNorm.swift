@@ -8,6 +8,8 @@ public final class Mistral5NanoLayerNormKernel {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
+    private var outputScratch: [Int: MTLBuffer] = [:]
+    private var weightScratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -72,15 +74,26 @@ public final class Mistral5NanoLayerNormKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "LayerNorm weight/bias must have \(dimension) BF16 values")
         }
-        let weightBuffer = makeBuffer(weightBF16)
-        let biasBuffer = makeBuffer(biasBF16)
+        let weightBuffer = weightBuffer(weightBF16)
+        let biasBuffer = weightBuffer(biasBF16)
         guard inputBuffer.length >= dimension * MemoryLayout<Float>.stride else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "LayerNorm input buffer is too small")
         }
-        guard let outputBuffer = device.makeBuffer(
-            length: dimension * 4, options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let outputBuffer: MTLBuffer
+        if let cached = outputScratch[dimension] {
+            outputBuffer = cached
+        } else {
+            guard let allocated = device.makeBuffer(
+                length: dimension * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate LayerNorm output")
+            }
+            outputScratch[dimension] = allocated
+            outputBuffer = allocated
+        }
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot allocate LayerNorm buffers")
         }
@@ -98,6 +111,14 @@ public final class Mistral5NanoLayerNormKernel {
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
         return outputBuffer
+    }
+
+    private func weightBuffer(_ data: Data) -> MTLBuffer {
+        let key = "\(data.count)-\(data.withUnsafeBytes { $0.baseAddress.map { Int(bitPattern: $0) } ?? 0 })"
+        if let cached = weightScratch[key] { return cached }
+        let buffer = makeBuffer(data)
+        weightScratch[key] = buffer
+        return buffer
     }
 
     private func makeBuffer(_ data: Data) -> MTLBuffer {

@@ -43,6 +43,7 @@ public final class Mistral5NanoIndexer {
     private let layerNorm: Mistral5NanoLayerNormKernel
     private let bf16Round: Mistral5NanoBF16RoundKernel
     private let scorePipeline: MTLComputePipelineState
+    private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
         let resolved: MetalContext
@@ -86,6 +87,24 @@ public final class Mistral5NanoIndexer {
             weights: buffers.weights)
     }
 
+    private func scratchBuffer(_ key: String, length: Int) throws -> MTLBuffer {
+        if let cached = scratch[key], cached.length >= length { return cached }
+        guard let buffer = context.device.makeBuffer(
+            length: max(16, length), options: .storageModeShared)
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate persistent indexer scratch")
+        }
+        scratch[key] = buffer
+        return buffer
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
+    }
+
     public func encodePrepare(
         hidden: [Float], weights: Mistral5NanoIndexerWeights,
         command: MTLCommandBuffer
@@ -94,47 +113,49 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let hiddenBuffer = try linear.makeFloatBuffer(hidden)
+        let hiddenBuffer = try scratchBuffer(
+            "prepare.hidden", length: hidden.count * 4)
+        upload(hidden, into: hiddenBuffer)
         let normalizedBuffer = try layerNorm.encodeNorm(
             inputBuffer: hiddenBuffer, dimension: hidden.count,
             weightBF16: weights.qInputNormWeight,
             biasBF16: weights.qInputNormBias, eps: 1e-6,
             command: command)
-        let queryBuffer = try linear.makeSharedBuffer(
-            length: 512 * MemoryLayout<Float>.stride)
+        let queryBuffer = try scratchBuffer(
+            "prepare.query", length: 512 * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.wqB, inputBuffer: normalizedBuffer,
             outputBuffer: queryBuffer, rows: 512, columns: hidden.count,
             command: command)
-        let keyBuffer = try linear.makeSharedBuffer(
-            length: 128 * MemoryLayout<Float>.stride)
+        let keyBuffer = try scratchBuffer(
+            "prepare.key", length: 128 * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.wk, inputBuffer: hiddenBuffer,
             outputBuffer: keyBuffer, rows: 128, columns: hidden.count,
             command: command)
-        let rawWeightsBuffer = try linear.makeSharedBuffer(
-            length: 4 * MemoryLayout<Float>.stride)
+        let rawWeightsBuffer = try scratchBuffer(
+            "prepare.rawWeights", length: 4 * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.weightsProj, inputBuffer: hiddenBuffer,
             outputBuffer: rawWeightsBuffer, rows: 4, columns: hidden.count,
             command: command)
-        let queryRoundedBuffer = try linear.makeSharedBuffer(
-            length: 512 * MemoryLayout<Float>.stride)
+        let queryRoundedBuffer = try scratchBuffer(
+            "prepare.queryRounded", length: 512 * MemoryLayout<Float>.stride)
         try bf16Round.encode(
             input: queryBuffer, output: queryRoundedBuffer,
             count: 512, command: command)
-        let keyRoundedBuffer = try linear.makeSharedBuffer(
-            length: 128 * MemoryLayout<Float>.stride)
+        let keyRoundedBuffer = try scratchBuffer(
+            "prepare.keyRounded", length: 128 * MemoryLayout<Float>.stride)
         try bf16Round.encode(
             input: keyBuffer, output: keyRoundedBuffer,
             count: 128, command: command)
-        let weightsRoundedBuffer = try linear.makeSharedBuffer(
-            length: 4 * MemoryLayout<Float>.stride)
+        let weightsRoundedBuffer = try scratchBuffer(
+            "prepare.weightsRounded", length: 4 * MemoryLayout<Float>.stride)
         try bf16Round.encode(
             input: rawWeightsBuffer, output: weightsRoundedBuffer,
             count: 4, command: command)
-        let scaledWeightsBuffer = try linear.makeSharedBuffer(
-            length: 4 * MemoryLayout<Float>.stride)
+        let scaledWeightsBuffer = try scratchBuffer(
+            "prepare.scaledWeights", length: 4 * MemoryLayout<Float>.stride)
         try bf16Round.encodeScale(
             input: weightsRoundedBuffer, output: scaledWeightsBuffer,
             scale: Float(1.0 / (128.0 * 4.0).squareRoot()),
@@ -179,15 +200,17 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer input must have 3072 elements")
         }
-        let hiddenBuffer = try linear.makeFloatBuffer(hidden)
-        let keyBuffer = try linear.makeSharedBuffer(
-            length: 128 * MemoryLayout<Float>.stride)
+        let hiddenBuffer = try scratchBuffer(
+            "key.hidden", length: hidden.count * 4)
+        upload(hidden, into: hiddenBuffer)
+        let keyBuffer = try scratchBuffer(
+            "key.key", length: 128 * MemoryLayout<Float>.stride)
         try linear.encodeGEMV(
             weights: weights.wk, inputBuffer: hiddenBuffer,
             outputBuffer: keyBuffer, rows: 128, columns: hidden.count,
             command: command)
-        let roundedKeyBuffer = try linear.makeSharedBuffer(
-            length: 128 * MemoryLayout<Float>.stride)
+        let roundedKeyBuffer = try scratchBuffer(
+            "key.rounded", length: 128 * MemoryLayout<Float>.stride)
         try bf16Round.encode(
             input: keyBuffer, output: roundedKeyBuffer,
             count: 128, command: command)
@@ -395,12 +418,11 @@ public final class Mistral5NanoIndexer {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "invalid encoded indexer candidate inputs")
         }
-        guard let scoresBuffer = context.device.makeBuffer(
-            length: keyCount * MemoryLayout<Float>.stride,
-            options: .storageModeShared),
-            let keepBuffer = context.device.makeBuffer(
-                length: keyCount, options: .storageModeShared),
-            let encoder = command.makeComputeCommandEncoder()
+        let scoresBuffer = try scratchBuffer(
+            "candidates.scores", length: keyCount * MemoryLayout<Float>.stride)
+        let keepBuffer = try scratchBuffer(
+            "candidates.keep", length: keyCount)
+        guard let encoder = command.makeComputeCommandEncoder()
         else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate encoded candidate buffers")
