@@ -55,6 +55,9 @@ public final class Mistral5NanoMoEFFNBatch8 {
     private let routed: Mistral5NanoRoutedMoE
     private let sharedFFN: Mistral5NanoClampedFFNBatch8
     private var weightCache: [String: MTLBuffer] = [:]
+    private var inputScratch: [MTLBuffer] = []
+    private var gateScratch: [MTLBuffer] = []
+    private var downScratch: [MTLBuffer] = []
 
     public init(context: MetalContext? = nil) throws {
         let resolved = try context ?? MetalContext()
@@ -62,6 +65,40 @@ public final class Mistral5NanoMoEFFNBatch8 {
         self.gemv = try Mistral5NanoBatch8GEMV(context: resolved)
         self.routed = try Mistral5NanoRoutedMoE(context: resolved)
         self.sharedFFN = try Mistral5NanoClampedFFNBatch8(context: resolved)
+    }
+
+    private func ensureScratch() throws {
+        if inputScratch.count == 8 { return }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let latentSize = Mistral5NanoModelGeometry.expertLatentSize
+        var inputs: [MTLBuffer] = []
+        var gates: [MTLBuffer] = []
+        var downs: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let input = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared),
+                let gate = context.device.makeBuffer(
+                    length: expertCount * 4, options: .storageModeShared),
+                let down = context.device.makeBuffer(
+                    length: latentSize * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate persistent batch-8 MoE scratch")
+            }
+            inputs.append(input)
+            gates.append(gate)
+            downs.append(down)
+        }
+        inputScratch = inputs
+        gateScratch = gates
+        downScratch = downs
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
     }
 
     public func prepare(
@@ -80,21 +117,11 @@ public final class Mistral5NanoMoEFFNBatch8 {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot create batch-8 MoE prepare command")
         }
-        let inputBuffers = try shortcuts.map { try gemv.makeFloatBuffer($0) }
-        var gateBuffers: [MTLBuffer] = []
-        var downBuffers: [MTLBuffer] = []
-        for _ in 0..<8 {
-            guard let gate = context.device.makeBuffer(
-                    length: expertCount * 4, options: .storageModeShared),
-                let down = context.device.makeBuffer(
-                    length: latentSize * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 MoE prepare buffers")
-            }
-            gateBuffers.append(gate)
-            downBuffers.append(down)
-        }
+        try ensureScratch()
+        let inputBuffers = inputScratch
+        let gateBuffers = gateScratch
+        let downBuffers = downScratch
+        for index in 0..<8 { upload(shortcuts[index], into: inputBuffers[index]) }
         try gemv.encodeGEMV(
             weights: try weightBuffer("gate", data: weights.routed.gate),
             inputs: inputBuffers, outputs: gateBuffers,
@@ -176,21 +203,11 @@ public final class Mistral5NanoMoEFFNBatch8 {
         guard let command = context.commandQueue.makeCommandBuffer() else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot create batch-8 MoE command")
         }
-        let inputBuffers = try shortcuts.map { try gemv.makeFloatBuffer($0) }
-        var gateBuffers: [MTLBuffer] = []
-        var downBuffers: [MTLBuffer] = []
-        for _ in 0..<8 {
-            guard let gate = context.device.makeBuffer(
-                    length: expertCount * 4, options: .storageModeShared),
-                let down = context.device.makeBuffer(
-                    length: latentSize * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 MoE buffers")
-            }
-            gateBuffers.append(gate)
-            downBuffers.append(down)
-        }
+        try ensureScratch()
+        let inputBuffers = inputScratch
+        let gateBuffers = gateScratch
+        let downBuffers = downScratch
+        for index in 0..<8 { upload(shortcuts[index], into: inputBuffers[index]) }
         let gateWeights = try weightBuffer("gate", data: weights.routed.gate)
         let downWeights = try weightBuffer("down", data: weights.routed.down)
         try gemv.encodeGEMV(

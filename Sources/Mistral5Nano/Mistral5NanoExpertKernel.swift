@@ -53,6 +53,7 @@ public final class Mistral5NanoExpertKernel {
     private let intermediateBuffer: MTLBuffer
     private let expertOutputBuffer: MTLBuffer
     private let outputBuffer: MTLBuffer
+    private let recordSlotBuffers: [MTLBuffer]
     private struct RecordBufferEntry {
         let address: Int
         let length: Int
@@ -129,11 +130,23 @@ public final class Mistral5NanoExpertKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "cannot allocate persistent expert scratch buffers")
         }
+        let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
+        var slots: [MTLBuffer] = []
+        for _ in 0..<topK {
+            guard let slot = device.makeBuffer(
+                length: recordBytes, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate persistent expert record slots")
+            }
+            slots.append(slot)
+        }
         self.inputBuffer = inputBuffer
         self.weightsBuffer = weightsBuffer
         self.intermediateBuffer = intermediateBuffer
         self.expertOutputBuffer = expertOutputBuffer
         self.outputBuffer = outputBuffer
+        self.recordSlotBuffers = slots
     }
 
     public func forward(record: Data, input: [Float]) throws -> [Float] {
@@ -229,12 +242,16 @@ public final class Mistral5NanoExpertKernel {
                 "input has \(input.count) elements")
         }
         let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes)
-        let recordBuffers = try records.map { record -> MTLBuffer in
+        let recordBuffers = try records.enumerated().map { index, record -> MTLBuffer in
             guard record.count == recordBytes else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "expert record has \(record.count) bytes, expected \(recordBytes)")
             }
-            return cachedRecordBuffer(record)
+            let slot = recordSlotBuffers[index]
+            _ = record.withUnsafeBytes { raw in
+                memcpy(slot.contents(), raw.baseAddress!, recordBytes)
+            }
+            return slot
         }
         copy(input, into: inputBuffer)
         copy(weights, into: weightsBuffer)

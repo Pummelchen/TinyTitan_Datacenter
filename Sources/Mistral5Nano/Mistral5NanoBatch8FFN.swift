@@ -9,12 +9,53 @@ public final class Mistral5NanoClampedFFNBatch8 {
     private let gemv: Mistral5NanoBatch8GEMV
     private let activation: Mistral5NanoClampedReLU2Kernel
     private var weightCache: [String: MTLBuffer] = [:]
+    private var inputScratch: [MTLBuffer] = []
+    private var intermediateScratch: [MTLBuffer] = []
+    private var activatedScratch: [MTLBuffer] = []
+    private var outputScratch: [MTLBuffer] = []
 
     public init(context: MetalContext? = nil) throws {
         let resolved = try context ?? MetalContext()
         self.context = resolved
         self.gemv = try Mistral5NanoBatch8GEMV(context: resolved)
         self.activation = try Mistral5NanoClampedReLU2Kernel(context: resolved)
+    }
+
+    private func ensureScratch(intermediate: Int) throws {
+        if inputScratch.count == 8 { return }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        var inputs: [MTLBuffer] = []
+        var intermediateBuffers: [MTLBuffer] = []
+        var activated: [MTLBuffer] = []
+        var outputs: [MTLBuffer] = []
+        for _ in 0..<8 {
+            guard let input = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared),
+                let mid = context.device.makeBuffer(
+                    length: intermediate * 4, options: .storageModeShared),
+                let act = context.device.makeBuffer(
+                    length: intermediate * 4, options: .storageModeShared),
+                let output = context.device.makeBuffer(
+                    length: hidden * 4, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate persistent batch-8 FFN scratch")
+            }
+            inputs.append(input)
+            intermediateBuffers.append(mid)
+            activated.append(act)
+            outputs.append(output)
+        }
+        inputScratch = inputs
+        intermediateScratch = intermediateBuffers
+        activatedScratch = activated
+        outputScratch = outputs
+    }
+
+    private func upload(_ values: [Float], into buffer: MTLBuffer) {
+        _ = values.withUnsafeBytes { raw in
+            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
+        }
     }
 
     public func forward(
@@ -30,25 +71,12 @@ public final class Mistral5NanoClampedFFNBatch8 {
         guard let command = context.commandQueue.makeCommandBuffer() else {
             throw Mistral5NanoMetalError.invalidBuffer("cannot create batch-8 FFN command")
         }
-        let inputBuffers = try inputs.map { try gemv.makeFloatBuffer($0) }
-        var intermediateBuffers: [MTLBuffer] = []
-        var activatedBuffers: [MTLBuffer] = []
-        var outputBuffers: [MTLBuffer] = []
-        for _ in 0..<8 {
-            guard let intermediateBuffer = context.device.makeBuffer(
-                    length: intermediate * 4, options: .storageModeShared),
-                let activatedBuffer = context.device.makeBuffer(
-                    length: intermediate * 4, options: .storageModeShared),
-                let outputBuffer = context.device.makeBuffer(
-                    length: hidden * 4, options: .storageModeShared)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot allocate batch-8 FFN buffers")
-            }
-            intermediateBuffers.append(intermediateBuffer)
-            activatedBuffers.append(activatedBuffer)
-            outputBuffers.append(outputBuffer)
-        }
+        try ensureScratch(intermediate: intermediate)
+        let inputBuffers = inputScratch
+        let intermediateBuffers = intermediateScratch
+        let activatedBuffers = activatedScratch
+        let outputBuffers = outputScratch
+        for index in 0..<8 { upload(inputs[index], into: inputBuffers[index]) }
         let w1 = try weightBuffer("w1", data: weights.w1)
         let w2 = try weightBuffer("w2", data: weights.w2)
         try gemv.encodeGEMV(
