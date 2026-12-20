@@ -203,3 +203,17 @@ throughput after the 11k context. Those remain required before rollout.
 The exact 11,191-token prompt from the owner still needs to be captured through
 `MISTRAL_SERVE_CAPTURE_PROMPT`; the current capture file holds synthetic test
 prompts.
+
+## P2 checkpoint — union expert prefetch (2026-12-20)
+
+With `MISTRAL5NANO_EXPERT_UNION=1` and `MISTRAL5NANO_UNION_WORKERS=8`, the
+same 2,415-token synthetic repeated-text prompt measured **9.68 tok/s**
+prefill, versus 9.43 without the union path. That is ~2.6% and does not change
+the conclusion: the batch64 target floor is an expert-I/O/latency problem, and
+compression or deeper overlap is still needed for 15–17 tok/s.
+
+The exact 11,191-token owner prompt has not yet been captured. Reproducing the
+stored long OpenCode prompt through the installed client produced a 2,242-token
+request (both outside and inside the repository), so the missing context is
+client-session-specific. The synthetic repeated-text results remain optimistic
+because they reuse experts; they are not the owner-prompt acceptance gate.
