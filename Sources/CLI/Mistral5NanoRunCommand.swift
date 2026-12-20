@@ -388,7 +388,7 @@ public enum Mistral5NanoRunCommand {
             rank: Int(rank.rawValue))
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoModelLoader(reader: reader)
-        let tokenizer = try Mistral5NanoTokenizer(reader: reader)
+        let initialTokenizer: Mistral5NanoTokenizer? = (rank == .zero) ? try Mistral5NanoTokenizer(reader: reader) : nil
         let fixturePromptTokens: [Int]? = {
             guard auditSeedPosition == nil,
                 let path = ProcessInfo.processInfo.environment[
@@ -409,17 +409,6 @@ public enum Mistral5NanoRunCommand {
                 .compactMap { Int($0) }
             return parsed.isEmpty ? nil : parsed
         }()
-        let promptTokens: [Int]
-        if auditSeedPosition != nil {
-            promptTokens = []
-        } else if let fixturePromptTokens {
-            promptTokens = fixturePromptTokens
-        } else {
-            promptTokens = try tokenizer.encodeChat(
-                messages: [
-                    Mistral5NanoChatMessage(role: .user, content: prompt),
-                ], reasoningEffort: reasoningEffort)
-        }
         let isStandardUnifiedRun =
             ProcessInfo.processInfo.environment["TTDD_NANO_LEGACY_ENGINE"] != "1"
             && auditSeedPosition == nil
@@ -448,6 +437,36 @@ public enum Mistral5NanoRunCommand {
                 timeoutSeconds: timeoutSeconds,
                 forceFP32Wire: false)
             defer { ring.close() }
+            let control = Mistral5NanoServeControl(transport: ring, rank: Int(rank.rawValue))
+            let rank0Req: Mistral5NanoServeRequest?
+            if let initialTokenizer {
+                let pToks: [Int]
+                if let fixturePromptTokens {
+                    pToks = fixturePromptTokens
+                } else {
+                    pToks = try initialTokenizer.encodeChat(
+                        messages: [Mistral5NanoChatMessage(role: .user, content: prompt)],
+                        reasoningEffort: reasoningEffort
+                    )
+                }
+                rank0Req = Mistral5NanoServeRequest(
+                    requestID: 1,
+                    prompts: [pToks],
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    topK: topK,
+                    seed: seed,
+                    eosID: initialTokenizer.eosID
+                )
+            } else {
+                rank0Req = nil
+            }
+            guard let syncedReq = try control.broadcast(request: rank0Req),
+                let promptTokens = syncedReq.prompts.first
+            else {
+                throw RunModelCLIError.invalidOptionValue("run-mistral", "failed to broadcast prompt tokens")
+            }
+            let eosID = syncedReq.eosID
             let collectives = Mistral5NanoRingCollectives(transport: ring)
             let kvDir = kvCacheDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
             let backend = try NanoDistributedBackend(
@@ -467,6 +486,7 @@ public enum Mistral5NanoRunCommand {
                 let prefillSeconds = Date().timeIntervalSince(prefillStart)
 
                 backend.experts.resetTelemetry()
+                backend.resetProfile()
                 let decodeStart = Date()
                 var generated: [Int] = []
                 generated.reserveCapacity(maxTokens)
@@ -480,10 +500,11 @@ public enum Mistral5NanoRunCommand {
                     )
                     let token = try backend.sampleNextToken(sampling: sampling)
                     generated.append(token)
-                    if token == tokenizer.eosID || step + 1 == maxTokens { break }
+                    if token == eosID || step + 1 == maxTokens { break }
                     try backend.advanceSingleToken(token: token)
                 }
                 let decodeSeconds = Date().timeIntervalSince(decodeStart)
+                backend.emitProfileIfEnabled(label: "req\(requestIndex)")
                 let memory = currentMemory()
                 let hits = Int(backend.experts.l1HitCount + backend.experts.l2HitCount + backend.experts.prefetchHitCount)
                 let misses = Int(backend.experts.nvmeDemandCount)
@@ -498,7 +519,7 @@ public enum Mistral5NanoRunCommand {
                         decodeSeconds: decodeSeconds,
                         decodeTokensPerSecond: decodeSeconds > 0
                             ? Double(generated.count) / decodeSeconds : 0,
-                        generatedText: try tokenizer.decode(ids: generated),
+                        generatedText: try initialTokenizer?.decode(ids: generated) ?? "",
                         generatedTokenIDs: generated,
                         residentBytes: memory.current,
                         maxResidentBytes: memory.maximum,
@@ -515,6 +536,19 @@ public enum Mistral5NanoRunCommand {
                 print(String(decoding: try encoder.encode(reports), as: UTF8.self))
             }
             return
+        }
+
+        let tokenizer = try initialTokenizer ?? Mistral5NanoTokenizer(reader: reader)
+        let promptTokens: [Int]
+        if auditSeedPosition != nil {
+            promptTokens = []
+        } else if let fixturePromptTokens {
+            promptTokens = fixturePromptTokens
+        } else {
+            promptTokens = try tokenizer.encodeChat(
+                messages: [
+                    Mistral5NanoChatMessage(role: .user, content: prompt),
+                ], reasoningEffort: reasoningEffort)
         }
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)

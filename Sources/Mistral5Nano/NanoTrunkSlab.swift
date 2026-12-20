@@ -120,7 +120,8 @@ public final class NanoTrunkSlab: @unchecked Sendable {
     public init(
         reader: Mistral5NanoPackageReader,
         geometry: Mistral5NanoModelGeometry,
-        device: MTLDevice
+        device: MTLDevice,
+        context: MetalContext? = nil
     ) throws {
         var planOffset = 0
         func align16(_ value: Int) -> Int {
@@ -339,9 +340,15 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         )
 
         let alignedTotal = (max(16, planOffset) + 16_383) & ~16_383
-        guard let slab = device.makeBuffer(length: alignedTotal, options: .storageModeShared) else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "cannot allocate Nano trunkSlab (\(alignedTotal) bytes)")
+        let slab: MTLBuffer
+        if let context {
+            slab = try context.makeSharedBuffer(byteCount: alignedTotal, pinResident: false, allowHeap: false)
+        } else {
+            guard let raw = device.makeBuffer(length: alignedTotal, options: .storageModeShared) else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "cannot allocate Nano trunkSlab (\(alignedTotal) bytes)")
+            }
+            slab = raw
         }
 
         // Load every scheduled trunk slice via F_NOCACHE pread sorted by physical file offset.

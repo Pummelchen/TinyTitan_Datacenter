@@ -32,6 +32,10 @@ public struct Mistral5NanoChatMessage: Sendable {
 }
 
 /// Mistral Tekken tokenizer (byte-level BPE with special tokens at IDs 0..<1000).
+///
+/// Backed by a flat contiguous UTF-8 byte slab (`vocabBytes` + `vocabOffsets`) and an open-addressed
+/// FNV-1a rank table (`hashSlots`, `~6 MiB` total heap vs `~155 MiB` for `[Data: Int]`), keeping
+/// Rank-0 `DefaultMallocZone` lean on 8 GB Apple Silicon nodes.
 public final class Mistral5NanoTokenizer {
     private struct File: Decodable {
         struct Config: Decodable {
@@ -85,8 +89,11 @@ public final class Mistral5NanoTokenizer {
     public let eosID: Int
 
     private let pattern: NSRegularExpression
-    private let mergeRanks: [Data: Int]
-    private let tokenBytes: [Data]
+    private let innerVocabCount: Int
+    private let vocabBytes: [UInt8]
+    private let vocabOffsets: [UInt32] // count == innerVocabCount + 1
+    private let hashSlots: [Int32] // power-of-two open-addressed rank table (-1 == empty)
+    private let hashMask: Int
     private let specialTokens: [String]
     private let specialTokenIDs: [String: Int]
 
@@ -101,71 +108,136 @@ public final class Mistral5NanoTokenizer {
     }
 
     public init(data: Data) throws {
-        let file: File
-        do {
-            file = try JSONDecoder().decode(File.self, from: data)
-        } catch {
-            throw Mistral5NanoTokenizerError.invalidFile("JSON decode failed: \(error)")
-        }
-        let specialCount = file.config.defaultNumSpecialTokens
-        let innerVocab = file.config.defaultVocabSize - specialCount
-        guard specialCount > 0,
-            innerVocab > 0,
-            file.vocab.count >= innerVocab,
-            file.config.numVocabTokens >= innerVocab
-        else {
-            throw Mistral5NanoTokenizerError.invalidFile("inconsistent vocabulary geometry")
-        }
-        var ranks: [Data: Int] = [:]
-        ranks.reserveCapacity(innerVocab)
-        var bytes = [Data](repeating: Data(), count: innerVocab)
-        for entry in file.vocab where entry.rank < innerVocab {
-            guard let decoded = Data(base64Encoded: entry.tokenBytes) else {
-                throw Mistral5NanoTokenizerError.invalidFile(
-                    "invalid base64 at rank \(entry.rank)")
+        var parsedPattern = ""
+        var parsedVocabSize = 0
+        var parsedSpecialCount = 0
+        var parsedInnerVocab = 0
+        var flatBytes: [UInt8] = []
+        var offsets: [UInt32] = []
+        var slots: [Int32] = []
+        var mask = 0
+        var specialsList: [String] = []
+        var reverseMap: [String: Int] = [:]
+        var bosVal = 0
+        var eosVal = 0
+
+        try autoreleasepool {
+            let file: File
+            do {
+                file = try JSONDecoder().decode(File.self, from: data)
+            } catch {
+                throw Mistral5NanoTokenizerError.invalidFile("JSON decode failed: \(error)")
             }
-            guard ranks[decoded] == nil else {
-                throw Mistral5NanoTokenizerError.invalidFile(
-                    "duplicate token bytes at rank \(entry.rank)")
+            let specialCount = file.config.defaultNumSpecialTokens
+            let innerVocab = file.config.defaultVocabSize - specialCount
+            guard specialCount > 0,
+                innerVocab > 0,
+                file.vocab.count >= innerVocab,
+                file.config.numVocabTokens >= innerVocab
+            else {
+                throw Mistral5NanoTokenizerError.invalidFile("inconsistent vocabulary geometry")
             }
-            ranks[decoded] = entry.rank
-            bytes[entry.rank] = decoded
-        }
-        for rank in 0..<innerVocab where ranks[bytes[rank]] == nil {
-            throw Mistral5NanoTokenizerError.invalidFile("missing rank \(rank)")
+
+            // Stage decoded byte lengths/slices by rank inside this autoreleasepool, then flatten into 2 arrays.
+            var stagedBytes = [[UInt8]?](repeating: nil, count: innerVocab)
+            var totalBytes = 0
+            for entry in file.vocab where entry.rank < innerVocab {
+                guard entry.rank >= 0, stagedBytes[entry.rank] == nil else {
+                    throw Mistral5NanoTokenizerError.invalidFile(
+                        "duplicate or negative rank \(entry.rank)")
+                }
+                guard let decoded = Data(base64Encoded: entry.tokenBytes) else {
+                    throw Mistral5NanoTokenizerError.invalidFile(
+                        "invalid base64 at rank \(entry.rank)")
+                }
+                let arr = [UInt8](decoded)
+                stagedBytes[entry.rank] = arr
+                totalBytes += arr.count
+            }
+
+            flatBytes.reserveCapacity(totalBytes)
+            offsets = [UInt32](repeating: 0, count: innerVocab + 1)
+
+            var tableCap = 1
+            while tableCap < innerVocab * 2 {
+                tableCap <<= 1
+            }
+            mask = tableCap - 1
+            slots = [Int32](repeating: -1, count: tableCap)
+
+            for rank in 0..<innerVocab {
+                guard let arr = stagedBytes[rank] else {
+                    throw Mistral5NanoTokenizerError.invalidFile("missing rank \(rank)")
+                }
+                offsets[rank] = UInt32(flatBytes.count)
+                flatBytes.append(contentsOf: arr)
+                let endOff = UInt32(flatBytes.count)
+                offsets[rank + 1] = endOff
+
+                let h = Self.fnv1a(arr, start: 0, count: arr.count)
+                var idx = Int(truncatingIfNeeded: h) & mask
+                while true {
+                    let existing = Int(slots[idx])
+                    if existing < 0 {
+                        slots[idx] = Int32(rank)
+                        break
+                    }
+                    let exStart = Int(offsets[existing])
+                    let exLen = Int(offsets[existing + 1]) - exStart
+                    if exLen == arr.count && Self.equalSlice(flatBytes, exStart, arr, 0, exLen) {
+                        throw Mistral5NanoTokenizerError.invalidFile(
+                            "duplicate token bytes at rank \(rank)")
+                    }
+                    idx = (idx + 1) & mask
+                }
+            }
+
+            var specials = [String?](repeating: nil, count: specialCount)
+            var reverse: [String: Int] = [:]
+            for entry in file.specialTokens ?? [] where entry.rank < specialCount {
+                guard entry.rank >= 0, specials[entry.rank] == nil else {
+                    throw Mistral5NanoTokenizerError.invalidFile(
+                        "duplicate special rank \(entry.rank)")
+                }
+                specials[entry.rank] = entry.tokenStr
+            }
+            for rank in 0..<specialCount {
+                let tokStr = specials[rank] ?? "<SPECIAL_\(rank)>"
+                specials[rank] = tokStr
+                reverse[tokStr] = rank
+            }
+            guard let bos = reverse["<s>"], let eos = reverse["</s>"] else {
+                throw Mistral5NanoTokenizerError.invalidFile("missing <s> or </s>")
+            }
+
+            parsedPattern = file.config.pattern
+            parsedVocabSize = file.config.defaultVocabSize
+            parsedSpecialCount = specialCount
+            parsedInnerVocab = innerVocab
+            specialsList = specials.compactMap { $0 }
+            reverseMap = reverse
+            bosVal = bos
+            eosVal = eos
         }
 
-        var specials = [String?](repeating: nil, count: specialCount)
-        var reverse: [String: Int] = [:]
-        for entry in file.specialTokens ?? [] where entry.rank < specialCount {
-            guard specials[entry.rank] == nil else {
-                throw Mistral5NanoTokenizerError.invalidFile(
-                    "duplicate special rank \(entry.rank)")
-            }
-            specials[entry.rank] = entry.tokenStr
-        }
-        for rank in 0..<specialCount {
-            if specials[rank] == nil { specials[rank] = "<SPECIAL_\(rank)>" }
-            reverse[specials[rank]!] = rank
-        }
-        guard let bos = reverse["<s>"], let eos = reverse["</s>"] else {
-            throw Mistral5NanoTokenizerError.invalidFile("missing <s> or </s>")
-        }
         let regex: NSRegularExpression
         do {
-            regex = try NSRegularExpression(pattern: file.config.pattern, options: [])
+            regex = try NSRegularExpression(pattern: parsedPattern, options: [])
         } catch {
             throw Mistral5NanoTokenizerError.invalidFile("invalid tokenizer regex: \(error)")
         }
         self.pattern = regex
-        self.mergeRanks = ranks
-        self.tokenBytes = bytes
-        self.specialTokens = specials.map { $0! }
-        self.specialTokenIDs = reverse
-        self.specialTokenCount = specialCount
-        self.vocabularySize = file.config.defaultVocabSize
-        self.bosID = bos
-        self.eosID = eos
+        self.innerVocabCount = parsedInnerVocab
+        self.vocabBytes = flatBytes
+        self.vocabOffsets = offsets
+        self.hashSlots = slots
+        self.hashMask = mask
+        self.specialTokens = specialsList
+        self.specialTokenIDs = reverseMap
+        self.specialTokenCount = parsedSpecialCount
+        self.vocabularySize = parsedVocabSize
+        self.bosID = bosVal
+        self.eosID = eosVal
     }
 
     public func specialTokenID(_ token: String) -> Int? {
@@ -251,7 +323,7 @@ public final class Mistral5NanoTokenizer {
         ids: [Int], keepSpecialTokens: Bool = false
     ) throws -> String {
         var output = ""
-        var pending = Data()
+        var pending: [UInt8] = []
         func flush() {
             if !pending.isEmpty {
                 output += String(decoding: pending, as: UTF8.self)
@@ -266,10 +338,14 @@ public final class Mistral5NanoTokenizer {
                 }
             } else if token >= specialTokenCount, token < vocabularySize {
                 let rank = token - specialTokenCount
-                guard rank >= 0, rank < tokenBytes.count else {
+                guard rank >= 0, rank < innerVocabCount else {
                     throw Mistral5NanoTokenizerError.invalidToken(token)
                 }
-                pending.append(tokenBytes[rank])
+                let start = Int(vocabOffsets[rank])
+                let end = Int(vocabOffsets[rank + 1])
+                if end > start {
+                    pending.append(contentsOf: vocabBytes[start..<end])
+                }
             } else {
                 throw Mistral5NanoTokenizerError.invalidToken(token)
             }
@@ -279,29 +355,92 @@ public final class Mistral5NanoTokenizer {
     }
 
     public func encodeChunk(_ chunk: String) -> [Int] {
-        var pieces = chunk.utf8.map { Data([$0]) }
-        if pieces.count > 1 {
-            while pieces.count > 1 {
-                var bestIndex = -1
-                var bestRank = Int.max
-                var bestBytes = Data()
-                for index in 0..<(pieces.count - 1) {
-                    var merged = pieces[index]
-                    merged.append(pieces[index + 1])
-                    if let rank = mergeRanks[merged], rank < bestRank {
-                        bestRank = rank
-                        bestIndex = index
-                        bestBytes = merged
-                    }
+        let utf8 = Array(chunk.utf8)
+        if utf8.isEmpty { return [] }
+        if utf8.count == 1 {
+            if let r = lookupRank(bytes: utf8, start: 0, count: 1) {
+                return [r + specialTokenCount]
+            }
+            return []
+        }
+
+        // Represent contiguous UTF-8 byte spans `(start, len)` into `utf8` with zero heap `Data` allocations!
+        var spans = [(start: Int, count: Int)]()
+        spans.reserveCapacity(utf8.count)
+        for i in 0..<utf8.count {
+            spans.append((i, 1))
+        }
+
+        while spans.count > 1 {
+            var bestIndex = -1
+            var bestRank = Int.max
+            for index in 0..<(spans.count - 1) {
+                let mergedStart = spans[index].start
+                let mergedCount = spans[index].count + spans[index + 1].count
+                if let rank = lookupRank(bytes: utf8, start: mergedStart, count: mergedCount),
+                    rank < bestRank
+                {
+                    bestRank = rank
+                    bestIndex = index
                 }
-                guard bestIndex >= 0 else { break }
-                pieces[bestIndex] = bestBytes
-                pieces.remove(at: bestIndex + 1)
+            }
+            guard bestIndex >= 0 else { break }
+            spans[bestIndex].count += spans[bestIndex + 1].count
+            spans.remove(at: bestIndex + 1)
+        }
+
+        var ids: [Int] = []
+        ids.reserveCapacity(spans.count)
+        for span in spans {
+            if let rank = lookupRank(bytes: utf8, start: span.start, count: span.count) {
+                ids.append(rank + specialTokenCount)
             }
         }
-        return pieces.compactMap { piece in
-            mergeRanks[piece].map { $0 + specialTokenCount }
+        return ids
+    }
+
+    private func lookupRank(bytes: [UInt8], start: Int, count: Int) -> Int? {
+        let h = Self.fnv1a(bytes, start: start, count: count)
+        var idx = Int(truncatingIfNeeded: h) & hashMask
+        while true {
+            let candidate = Int(hashSlots[idx])
+            if candidate < 0 {
+                return nil
+            }
+            let cStart = Int(vocabOffsets[candidate])
+            let cLen = Int(vocabOffsets[candidate + 1]) - cStart
+            if cLen == count && Self.equalSlice(vocabBytes, cStart, bytes, start, count) {
+                return candidate
+            }
+            idx = (idx + 1) & hashMask
         }
+    }
+
+    private static func fnv1a(_ bytes: [UInt8], start: Int, count: Int) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let end = start + count
+        var i = start
+        while i < end {
+            hash ^= UInt64(bytes[i])
+            hash &*= 1_099_511_628_211
+            i += 1
+        }
+        return hash
+    }
+
+    private static func equalSlice(
+        _ a: [UInt8], _ aStart: Int,
+        _ b: [UInt8], _ bStart: Int,
+        _ count: Int
+    ) -> Bool {
+        var i = 0
+        while i < count {
+            if a[aStart + i] != b[bStart + i] {
+                return false
+            }
+            i += 1
+        }
+        return true
     }
 
     private func requiredSpecial(_ token: String) throws -> Int {

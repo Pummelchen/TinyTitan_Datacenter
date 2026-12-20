@@ -178,14 +178,14 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBuffer(hidBuf, offset: 0, index: 3)
         enc.setBytes(&xStride, length: 4, index: 4)
         enc.setBytes(&descCount10, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: 10_240 / 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(MTLSize(width: 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(pipelines.mxfp4SlabW2ReducePSO)
         enc.setBuffer(slab, offset: 0, index: 0)
         enc.setBuffer(descBuf, offset: 0, index: 1)
         enc.setBuffer(hidBuf, offset: 0, index: 2)
         enc.setBuffer(outBuf, offset: 0, index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: 768 / 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(MTLSize(width: 768 / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
@@ -230,7 +230,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         encSplit.setBytes(&xStride, length: 4, index: 4)
         encSplit.setBytes(&c1, length: 4, index: 5)
         encSplit.dispatchThreadgroups(
-            MTLSize(width: wave1.count * 1_024 / 4, height: 1, depth: 1),
+            MTLSize(width: 64, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         encSplit.setComputePipelineState(pipelines.mxfp4SlabW1PSO)
@@ -241,7 +241,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         encSplit.setBytes(&xStride, length: 4, index: 4)
         encSplit.setBytes(&c2, length: 4, index: 5)
         encSplit.dispatchThreadgroups(
-            MTLSize(width: wave2.count * 1_024 / 4, height: 1, depth: 1),
+            MTLSize(width: 64, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         encSplit.setComputePipelineState(pipelines.mxfp4SlabW2ReducePSO)
@@ -250,7 +250,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         encSplit.setBuffer(hidBuf, offset: 0, index: 2)
         encSplit.setBuffer(outBuf, offset: 0, index: 3)
         encSplit.dispatchThreadgroups(
-            MTLSize(width: 768 / 4, height: 1, depth: 1),
+            MTLSize(width: 48, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         encSplit.endEncoding()
@@ -572,7 +572,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBytes(&numSlicesU, length: 4, index: 5)
         enc.setBytes(&stride1280, length: 4, index: 6)
         enc.dispatchThreadgroups(
-            MTLSize(width: 1_024 / 4, height: sliceCount, depth: 1),
+            MTLSize(width: 64, height: sliceCount, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
         enc.setComputePipelineState(pipelines.mxfp4PrefillW2ByExpertPSO)
@@ -626,7 +626,7 @@ final class NanoDistributedBackendTests: XCTestCase {
             sEnc.setBytes(&stride1280, length: 4, index: 4)
             sEnc.setBytes(&descCount10, length: 4, index: 5)
             sEnc.dispatchThreadgroups(
-                MTLSize(width: 10_240 / 4, height: 1, depth: 1),
+                MTLSize(width: 64, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
             sEnc.setComputePipelineState(pipelines.mxfp4SlabW2ReducePSO)
@@ -635,7 +635,7 @@ final class NanoDistributedBackendTests: XCTestCase {
             sEnc.setBuffer(singleHidBuf, offset: 0, index: 2)
             sEnc.setBuffer(singleOutBuf, offset: 0, index: 3)
             sEnc.dispatchThreadgroups(
-                MTLSize(width: 768 / 4, height: 1, depth: 1),
+                MTLSize(width: 48, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
             sEnc.endEncoding()

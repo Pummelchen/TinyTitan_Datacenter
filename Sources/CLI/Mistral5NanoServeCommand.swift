@@ -760,6 +760,7 @@ public enum Mistral5NanoServeCommand {
         let cacheWriteTokens = prefixCacheEnabled ? max(0, prompt.count - 1 - restored) : 0
 
         backend.experts.resetTelemetry()
+        backend.resetProfile()
         let decodeStart = Date()
         var generated: [Int] = []
         generated.reserveCapacity(maximum)
@@ -787,6 +788,7 @@ public enum Mistral5NanoServeCommand {
         }
         let decodeDone = Date()
         let decodeSec = decodeDone.timeIntervalSince(decodeStart)
+        backend.emitProfileIfEnabled(label: "serve")
         if traceTiming {
             let pfRate = prefillSec > 0 ? Double(prefillNewTokens) / prefillSec : 0
             let decRate = decodeSec > 0 ? Double(generated.count) / decodeSec : 0

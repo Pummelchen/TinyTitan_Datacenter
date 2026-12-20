@@ -1041,6 +1041,52 @@ public final class MetalContext: @unchecked Sendable {
         return fallbackCommandBuffer.status == .completed
     }
 
+    /// Fast Nano completion wait: spins on `asyncMainCompletionEvent` / `specCompletionEvent` with an ARM64
+    /// acquire fence and returns immediately without calling `waitUntilCompleted()` unless an error or timeout occurs.
+    @discardableResult
+    @inline(__always)
+    public func waitCompletionTicketFast(
+        _ ticket: UInt64,
+        fallbackCommandBuffer: MTLCommandBuffer,
+        spinNanoseconds: UInt64 = 16_000_000
+    ) -> Bool {
+        if syncMode == .statusSpin || (ticket >> 56) == 0 {
+            return waitCompletionTicket(
+                ticket,
+                fallbackCommandBuffer: fallbackCommandBuffer,
+                spinNanoseconds: spinNanoseconds
+            )
+        }
+        sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
+        let tag = ticket >> 56
+        let ev: MTLSharedEvent = (tag == 0xFD) ? asyncMainCompletionEvent : specCompletionEvent
+        let rawTicket = (tag == 0xFD || tag == 0xFE) ? (ticket & 0x00FF_FFFF_FFFF_FFFF) : ticket
+        if ev.signaledValue >= rawTicket {
+            memoryAcquireFence()
+            return fallbackCommandBuffer.status != .error
+        }
+        if spinNanoseconds == 0 {
+            timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+            fallbackCommandBuffer.waitUntilCompleted()
+            return fallbackCommandBuffer.status == .completed
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
+        var iter = 0
+        while ev.signaledValue < rawTicket {
+            if fallbackCommandBuffer.status == .error {
+                return false
+            }
+            iter &+= 1
+            if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
+                timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                fallbackCommandBuffer.waitUntilCompleted()
+                return fallbackCommandBuffer.status == .completed
+            }
+        }
+        memoryAcquireFence()
+        return fallbackCommandBuffer.status != .error
+    }
+
     /// Commits `commandBuffer` and spin-waits with an ARM64 acquire fence.
     @inline(__always)
     public func commitAndSpinWait(

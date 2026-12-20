@@ -62,6 +62,102 @@ public enum Mistral5NanoRouterCPU {
     public static func sigmoid(_ value: Float) -> Float {
         1.0 / (1.0 + exp(-value))
     }
+
+    /// Zero-intermediate-buffer pointer router (`512` floats directly from shared `MTLBuffer` -> top-10 result).
+    /// Bit-identical to `route(logits:biases:)` while eliminating 3 per-call `512`-element heap array allocations.
+    public static func routeFromPointer(
+        logitsPtr: UnsafePointer<Float>,
+        biases: [Float]
+    ) throws -> Mistral5NanoRouterResult {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let topK = Mistral5NanoModelGeometry.topKExperts
+        guard biases.count == expertCount else {
+            throw Mistral5NanoMetalError.invalidBuffer("router expects \(expertCount) biases")
+        }
+        return try withUnsafeTemporaryAllocation(of: Float.self, capacity: expertCount * 2) { tmp in
+            guard let base = tmp.baseAddress else {
+                throw Mistral5NanoMetalError.invalidBuffer("router scratch failed")
+            }
+            let scores = base
+            let keys = base.advanced(by: expertCount)
+            biases.withUnsafeBufferPointer { bBuf in
+                guard let bPtr = bBuf.baseAddress else { return }
+                for e in 0..<expertCount {
+                    let s = 1.0 / (1.0 + exp(-logitsPtr[e]))
+                    scores[e] = s
+                    var k = s + bPtr[e]
+                    if k.isNaN { k = .infinity }
+                    keys[e] = k
+                }
+            }
+            var ids = [Int](repeating: 0, count: topK)
+            var weights = [Float](repeating: 0, count: topK)
+            var sum: Float = 0
+            for k in 0..<topK {
+                var bestIndex = -1
+                var bestKey = -Float.infinity
+                for e in 0..<expertCount {
+                    let key = keys[e]
+                    if bestIndex < 0 || key > bestKey || (key == bestKey && e < bestIndex) {
+                        bestIndex = e
+                        bestKey = key
+                    }
+                }
+                guard bestIndex >= 0 else {
+                    throw Mistral5NanoMetalError.invalidBuffer("router could not select top-k")
+                }
+                ids[k] = bestIndex
+                let rawW = scores[bestIndex]
+                weights[k] = rawW
+                sum += rawW
+                keys[bestIndex] = -.infinity // mark selected (keys are finite or +inf before selection)
+            }
+            let scale = Float(Mistral5NanoModelGeometry.routedScale)
+            for k in 0..<topK {
+                weights[k] = (weights[k] / sum) * scale
+            }
+            return Mistral5NanoRouterResult(expertIDs: ids, weights: weights)
+        }
+    }
+
+    /// Selects the top-`count` (`<= 32`) candidate expert IDs in rank order from `logitsPtr` + `biases`
+    /// without allocating intermediate score/selection heap arrays (used for speculative L2 + NVMe staging).
+    public static func topCandidateIDsFromPointer(
+        logitsPtr: UnsafePointer<Float>,
+        biases: [Float],
+        count: Int
+    ) -> [Int] {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let target = min(max(0, count), expertCount)
+        guard target > 0, biases.count == expertCount else { return [] }
+        return withUnsafeTemporaryAllocation(of: Float.self, capacity: expertCount) { keys in
+            guard let kPtr = keys.baseAddress else { return [] }
+            biases.withUnsafeBufferPointer { bBuf in
+                guard let bPtr = bBuf.baseAddress else { return }
+                for e in 0..<expertCount {
+                    let s = 1.0 / (1.0 + exp(-logitsPtr[e]))
+                    var k = s + bPtr[e]
+                    if k.isNaN { k = .infinity }
+                    kPtr[e] = k
+                }
+            }
+            var out = [Int](repeating: 0, count: target)
+            for k in 0..<target {
+                var bestIndex = 0
+                var bestKey = kPtr[0]
+                for e in 1..<expertCount {
+                    let v = kPtr[e]
+                    if v > bestKey {
+                        bestIndex = e
+                        bestKey = v
+                    }
+                }
+                out[k] = bestIndex
+                kPtr[bestIndex] = -.infinity
+            }
+            return out
+        }
+    }
 }
 
 public final class Mistral5NanoRouterKernel {
@@ -99,8 +195,8 @@ public final class Mistral5NanoRouterKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "router expects \(expertCount) logits and biases")
         }
-        let logitsBuffer = makeBuffer(logits)
-        let biasesBuffer = makeBuffer(biases)
+        let logitsBuffer = try makeBuffer(logits)
+        let biasesBuffer = try makeBuffer(biases)
         guard let idsBuffer = device.makeBuffer(
             length: topK * MemoryLayout<Int32>.stride, options: .storageModeShared),
             let weightsBuffer = device.makeBuffer(
@@ -132,10 +228,15 @@ public final class Mistral5NanoRouterKernel {
             weights: (0..<topK).map { weightsPointer[$0] })
     }
 
-    private func makeBuffer(_ values: [Float]) -> MTLBuffer {
-        values.withUnsafeBytes { raw in
-            device.makeBuffer(
-                bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+    private func makeBuffer(_ values: [Float]) throws -> MTLBuffer {
+        try values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress,
+                let buf = device.makeBuffer(
+                    bytes: base, length: raw.count, options: .storageModeShared)
+            else {
+                throw Mistral5NanoMetalError.invalidBuffer("cannot allocate router input buffer")
+            }
+            return buf
         }
     }
 

@@ -270,18 +270,23 @@ final class TelemetryAgent: @unchecked Sendable {
 
     private func readLoop(_ index: Int) {
         while true {
-            do {
-                if let frame = try transport.receive(
-                    on: index, timeoutMilliseconds: 250) {
-                    handle(frame, ingress: index)
+            let shouldStop: Bool = autoreleasepool {
+                do {
+                    if let frame = try transport.receive(
+                        on: index, timeoutMilliseconds: 250)
+                    {
+                        handle(frame, ingress: index)
+                    }
+                } catch BPFChannelError.timeout {
+                    return false
+                } catch BPFChannelError.closed {
+                    return true
+                } catch {
+                    Thread.sleep(forTimeInterval: 0.1)
                 }
-            } catch BPFChannelError.timeout {
-                continue
-            } catch BPFChannelError.closed {
-                return
-            } catch {
-                Thread.sleep(forTimeInterval: 0.1)
+                return false
             }
+            if shouldStop { return }
         }
     }
 
@@ -306,10 +311,12 @@ final class TelemetryAgent: @unchecked Sendable {
 
     private func sampleLoop() {
         while true {
-            let sample = sampler?.sample() ?? HardwareSample()
-            hardwareLock.lock()
-            latestHardware = sample
-            hardwareLock.unlock()
+            autoreleasepool {
+                let sample = sampler?.sample() ?? HardwareSample()
+                hardwareLock.lock()
+                latestHardware = sample
+                hardwareLock.unlock()
+            }
             Thread.sleep(forTimeInterval: 1.0)
         }
     }
@@ -423,24 +430,29 @@ final class TelemetryCollector: @unchecked Sendable {
 
     private func readLoop(_ index: Int) {
         while true {
-            lock.lock()
-            let shouldRun = running
-            lock.unlock()
-            if !shouldRun {
-                return
-            }
-            do {
-                if let frame = try transport.receive(
-                    on: index, timeoutMilliseconds: 250) {
-                    handle(frame)
+            let shouldStop: Bool = autoreleasepool {
+                lock.lock()
+                let shouldRun = running
+                lock.unlock()
+                if !shouldRun {
+                    return true
                 }
-            } catch BPFChannelError.timeout {
-                continue
-            } catch BPFChannelError.closed {
-                return
-            } catch {
-                Thread.sleep(forTimeInterval: 0.1)
+                do {
+                    if let frame = try transport.receive(
+                        on: index, timeoutMilliseconds: 250)
+                    {
+                        handle(frame)
+                    }
+                } catch BPFChannelError.timeout {
+                    return false
+                } catch BPFChannelError.closed {
+                    return true
+                } catch {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                return false
             }
+            if shouldStop { return }
         }
     }
 

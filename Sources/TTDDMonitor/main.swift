@@ -270,119 +270,122 @@ func runMonitor(_ options: MonitorOptions) throws {
     var view = options.view
     var historyMetric = options.historyMetric
     while true {
-        let tickStart = Date()
-        let localHardware = localSampler?.sample()
-        let localMetrics = localReader.current()
-        let modelDetection = localReader.currentModel()
-        let servedModel = modelDetection.isLive ? modelDetection.model : nil
-        let billingModel = modelDetection.model ?? monthlyUsageModelHint(usageReader)
-        var monthlyUsage = usageReader.current()
-        if usageReader.isResetPending() {
-            monthlyUsage = .zero()
-        }
-        collector.poll(sequence: sequence)
-        sequence = sequence == UInt32.max ? 1 : sequence + 1
-        Thread.sleep(forTimeInterval: 0.2)
-        let now = Date()
-        let localLatencyMilliseconds = localLatency.sampleMilliseconds()
-        var displays: [NodeDisplay] = [
-            NodeDisplay(
-                rank: 0,
-                hardware: localHardware,
-                metrics: localMetrics,
-                linkAge: 0,
-                latencyMilliseconds: localLatencyMilliseconds,
-                isLocal: true
-            )
-        ]
-        for rank in 1...3 {
-            if let latest = collector.latest(rank: rank), latest.age <= remoteStaleAfter {
-                let metrics = latest.telemetry.ttdd.flatMap { file -> TTDDMetricsSnapshot? in
-                    let snapshot = TTDDMetricsSnapshot(
-                        file: file,
-                        ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
-                    )
-                    // The agent checked PID liveness on its own node. A PID
-                    // from a remote node is not meaningful on node1, so only
-                    // validate freshness and active state here.
-                    return snapshot.isFreshActive ? snapshot : nil
-                }
-                displays.append(
-                    NodeDisplay(
-                        rank: rank,
-                        hardware: latest.telemetry.hardware,
-                        metrics: metrics,
-                        linkAge: latest.age,
-                        latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
-                        isLocal: false
-                    ))
-            } else {
-                displays.append(
-                    NodeDisplay(
-                        rank: rank, hardware: nil, metrics: nil, linkAge: nil,
-                        latencyMilliseconds: nil, isLocal: false))
+        let shouldExit: Bool = autoreleasepool {
+            let tickStart = Date()
+            let localHardware = localSampler?.sample()
+            let localMetrics = localReader.current()
+            let modelDetection = localReader.currentModel()
+            let servedModel = modelDetection.isLive ? modelDetection.model : nil
+            let billingModel = modelDetection.model ?? monthlyUsageModelHint(usageReader)
+            var monthlyUsage = usageReader.current()
+            if usageReader.isResetPending() {
+                monthlyUsage = .zero()
             }
-        }
-        updateHistories(displays: displays, histories: &histories, options: options)
+            collector.poll(sequence: sequence)
+            sequence = sequence == UInt32.max ? 1 : sequence + 1
+            Thread.sleep(forTimeInterval: 0.2)
+            let now = Date()
+            let localLatencyMilliseconds = localLatency.sampleMilliseconds()
+            var displays: [NodeDisplay] = [
+                NodeDisplay(
+                    rank: 0,
+                    hardware: localHardware,
+                    metrics: localMetrics,
+                    linkAge: 0,
+                    latencyMilliseconds: localLatencyMilliseconds,
+                    isLocal: true
+                )
+            ]
+            for rank in 1...3 {
+                if let latest = collector.latest(rank: rank), latest.age <= remoteStaleAfter {
+                    let metrics = latest.telemetry.ttdd.flatMap { file -> TTDDMetricsSnapshot? in
+                        let snapshot = TTDDMetricsSnapshot(
+                            file: file,
+                            ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
+                        )
+                        // The agent checked PID liveness on its own node. A PID
+                        // from a remote node is not meaningful on node1, so only
+                        // validate freshness and active state here.
+                        return snapshot.isFreshActive ? snapshot : nil
+                    }
+                    displays.append(
+                        NodeDisplay(
+                            rank: rank,
+                            hardware: latest.telemetry.hardware,
+                            metrics: metrics,
+                            linkAge: latest.age,
+                            latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
+                            isLocal: false
+                        ))
+                } else {
+                    displays.append(
+                        NodeDisplay(
+                            rank: rank, hardware: nil, metrics: nil, linkAge: nil,
+                            latencyMilliseconds: nil, isLocal: false))
+                }
+            }
+            updateHistories(displays: displays, histories: &histories, options: options)
 
-        let size = terminal.size()
-        let lines = MonitorRenderer.render(
-            nodes: displays,
-            histories: histories,
-            monthlyUsage: monthlyUsage,
-            servedModel: servedModel,
-            billingModel: billingModel,
-            columns: size.columns,
-            rows: size.rows,
-            options: MonitorRenderOptions(
-                tb4MaxBytesPerSecond: options.tb4MaxBytesPerSecond,
-                ssdMaxBytesPerSecond: options.ssdMaxBytesPerSecond,
-                pollIntervalSeconds: options.intervalSeconds,
-                historySeconds: options.historySeconds,
-                color: !options.noColor,
-                view: view,
-                historyMetric: historyMetric,
-                aneMaxGBs: options.aneMaxGBs,
-                theme: theme
+            let size = terminal.size()
+            let lines = MonitorRenderer.render(
+                nodes: displays,
+                histories: histories,
+                monthlyUsage: monthlyUsage,
+                servedModel: servedModel,
+                billingModel: billingModel,
+                columns: size.columns,
+                rows: size.rows,
+                options: MonitorRenderOptions(
+                    tb4MaxBytesPerSecond: options.tb4MaxBytesPerSecond,
+                    ssdMaxBytesPerSecond: options.ssdMaxBytesPerSecond,
+                    pollIntervalSeconds: options.intervalSeconds,
+                    historySeconds: options.historySeconds,
+                    color: !options.noColor,
+                    view: view,
+                    historyMetric: historyMetric,
+                    aneMaxGBs: options.aneMaxGBs,
+                    theme: theme
+                )
             )
-        )
-        if options.once {
-            print(lines.joined(separator: "\n"))
-            return
-        }
-        terminal.draw(lines: lines)
-        let elapsed = Date().timeIntervalSince(tickStart)
-        let remaining = max(0, options.intervalSeconds - elapsed)
-        if let key = terminal.wait(seconds: remaining) {
-            switch key {
-            case 113, 3, 27:
-                return
-            case 110, 78:
-                view = .now
-            case 104, 72:
-                view = .history
-            case 49...55:
-                let index = Int(key - 49)
-                let metrics = HistoryMetric.allCases
-                if index < metrics.count {
-                    historyMetric = metrics[index]
-                    view = .history
-                }
-            case 114:
-                for index in histories.indices {
-                    histories[index].reset()
-                }
-                usageReader.requestReset()
-            case 116, 84:
-                theme = theme == .color ? .neonGreen : .color
-                terminal.setBackground(
-                    backgroundColor: theme.terminalBackgroundEscape,
-                    windowBackground: theme.terminalWindowBackgroundEscape)
-            default:
-                break
+            if options.once {
+                print(lines.joined(separator: "\n"))
+                return true
             }
+            terminal.draw(lines: lines)
+            let elapsed = Date().timeIntervalSince(tickStart)
+            let remaining = max(0, options.intervalSeconds - elapsed)
+            if let key = terminal.wait(seconds: remaining) {
+                switch key {
+                case 113, 3, 27:
+                    return true
+                case 110, 78:
+                    view = .now
+                case 104, 72:
+                    view = .history
+                case 49...55:
+                    let index = Int(key - 49)
+                    let metrics = HistoryMetric.allCases
+                    if index < metrics.count {
+                        historyMetric = metrics[index]
+                        view = .history
+                    }
+                case 114:
+                    for index in histories.indices {
+                        histories[index].reset()
+                    }
+                    usageReader.requestReset()
+                case 116, 84:
+                    theme = theme == .color ? .neonGreen : .color
+                    terminal.setBackground(
+                        backgroundColor: theme.terminalBackgroundEscape,
+                        windowBackground: theme.terminalWindowBackgroundEscape)
+                default:
+                    break
+                }
+            }
+            return !interactive
         }
-        if !interactive {
+        if shouldExit {
             return
         }
     }
