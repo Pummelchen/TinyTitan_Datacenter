@@ -46,6 +46,51 @@ public enum Mistral5NanoSampler {
                 "min-p sampling requires a threshold in [0, 1]")
         }
         let values = logits.map { $0.isNaN ? -Float.infinity : $0 }
+        // Fixed serving uses top_p=1, top_k=nil and min_p>0. In that case the
+        // min-p filter is a logit threshold against the maximum; avoid the
+        // full-vocabulary exp and its temporary arrays, which are otherwise
+        // paid on every decode token. The arithmetic for retained elements
+        // is unchanged and the order is retained.
+        if topK == nil, topP == 1, minP > 0 {
+            var maximum = -Float.infinity
+            for value in values where value.isFinite && value > maximum {
+                maximum = value
+            }
+            guard maximum.isFinite else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sampling found no finite logits")
+            }
+            let logMinP = log(Double(minP))
+            let cutoff = Double(maximum)
+                + Double(temperature) * logMinP - 1e-4
+            let threshold = Float(minP)
+            var keptIndices: [Int] = []
+            var keptWeights: [Float] = []
+            keptIndices.reserveCapacity(256)
+            keptWeights.reserveCapacity(256)
+            var total: Double = 0
+            for index in values.indices {
+                let value = values[index]
+                guard value.isFinite, Double(value) >= cutoff else { continue }
+                let weight = Float(exp(
+                    Double((value - maximum) / temperature)))
+                guard weight >= threshold else { continue }
+                keptIndices.append(index)
+                keptWeights.append(weight)
+                total += Double(weight)
+            }
+            guard total.isFinite, total > 0 else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "sampling produced an invalid probability total")
+            }
+            var rng = SplitMix64(seed: seed)
+            var target = rng.nextUnit() * total
+            for (position, index) in keptIndices.enumerated() {
+                target -= Double(keptWeights[position])
+                if target <= 0 { return index }
+            }
+            return keptIndices[keptIndices.count - 1]
+        }
         var indices = Array(values.indices).filter { values[$0].isFinite }
         guard !indices.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer(

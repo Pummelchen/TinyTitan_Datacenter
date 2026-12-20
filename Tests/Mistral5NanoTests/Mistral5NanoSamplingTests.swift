@@ -30,4 +30,61 @@ final class Mistral5NanoSamplingTests: XCTestCase {
         XCTAssertThrowsError(try Mistral5NanoSampler.sample(
             logits: logits, temperature: 1, topK: 0, seed: 1))
     }
+
+    func testMinPFastPathMatchesLegacy() throws {
+        var logits: [Float] = []
+        for i in 0..<4096 {
+            let x = Double(i)
+            logits.append(Float(sin(x * 0.37) * 4 + cos(x * 0.11)))
+        }
+        logits[13] = -Float.infinity
+        logits[777] = Float.nan
+        let temperature: Float = 1
+        let minP: Float = 0.005
+        let values = logits.map { $0.isNaN ? -Float.infinity : $0 }
+        let finite = values.filter { $0.isFinite }
+        let maximum = finite.max()!
+        var allWeights: [Float] = []
+        allWeights.reserveCapacity(finite.count)
+        for value in finite {
+            allWeights.append(Float(exp(
+                Double((value - maximum) / temperature))))
+        }
+        let threshold = allWeights.max()! * minP
+        var keptIndices: [Int] = []
+        var keptWeights: [Float] = []
+        for index in values.indices where values[index].isFinite {
+            let weight = Float(exp(
+                Double((values[index] - maximum) / temperature)))
+            if weight >= threshold {
+                keptIndices.append(index)
+                keptWeights.append(weight)
+            }
+        }
+        let total = keptWeights.reduce(0.0) { $0 + Double($1) }
+        for seed in UInt64(1)...UInt64(20) {
+            var state = seed
+            func next() -> UInt64 {
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var v = state
+                v = (v ^ (v >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                v = (v ^ (v >> 27)) &* 0x94D0_49BB_1331_11EB
+                return v ^ (v >> 31)
+            }
+            let unit = Double(next() >> 11) * 0x1.0p-53
+            var target = unit * total
+            var expected = keptIndices.last!
+            for (position, index) in keptIndices.enumerated() {
+                target -= Double(keptWeights[position])
+                if target <= 0 {
+                    expected = index
+                    break
+                }
+            }
+            let actual = try Mistral5NanoSampler.sample(
+                logits: logits, temperature: temperature,
+                topK: nil, topP: 1, minP: minP, seed: seed)
+            XCTAssertEqual(actual, expected, "seed \(seed)")
+        }
+    }
 }
