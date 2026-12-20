@@ -663,7 +663,13 @@ public enum Mistral5NanoServeCommand {
         decodeModel = try makeDecodeModel()
         try decodeModel!.importBlockStates(
             states, processedTokens: prompt.count)
+        Mistral5NanoDecodeTrace.shared.setDecodeStart(
+            position: prompt.count)
+        defer { Mistral5NanoDecodeTrace.shared.report() }
         var logits = try collectives.allGatherLogits(localLogits)
+        Mistral5NanoDecodeTrace.shared.setDecodeStart(
+            position: prompt.count)
+        defer { Mistral5NanoDecodeTrace.shared.report() }
         var generated: [Int] = []
         var stopped = false
         let sampling = request.samplings[0]
