@@ -386,3 +386,17 @@ and parity validation remain open.
 
 Cache-1 improves long-context decode materially but remains below 9–11. The
 same run shows prefill variability under memory pressure.
+
+## Standalone decode comparison (2026-12-20)
+
+Four-rank `run-mistral`, canonical 26-token prompt, 64 tokens, cache-1,
+greedy, 8 workers/sorted:
+
+- Decode: **6.69 tok/s**
+- Prefill: 6.24 tok/s
+- Max resident: ~1.85 GB
+
+The server path (`7.88 tok/s` sustained with cache-1) is therefore faster than
+the standalone run-mistral setup, and the historical 9.6 tok/s result is not
+reproduced by the current code/state. The remaining decode gap is model
+execution (expert/FFN wait), not server/state-transfer overhead.
