@@ -103,7 +103,7 @@ public final class Mistral5NanoIndexerKeyStorage {
     }
 
     public func snapshotRows() -> (data: Data, count: Int) {
-        Data(bytes: buffer.contents(), count: count * 128 * 2)
+        (Data(bytes: buffer.contents(), count: count * 128 * 2), count)
     }
 
     public func restoreRows(_ data: Data, count: Int) throws {
@@ -116,7 +116,11 @@ public final class Mistral5NanoIndexerKeyStorage {
         while self.count < count { _ = try reserveSlot() }
         self.count = count
         if count > 0 {
-            data.copyBytes(to: buffer.contents(), count: count * 128 * 2)
+            _ = data.withUnsafeBytes { raw in
+                memcpy(
+                    buffer.contents(), raw.baseAddress!,
+                    count * 128 * 2)
+            }
         }
     }
 }
