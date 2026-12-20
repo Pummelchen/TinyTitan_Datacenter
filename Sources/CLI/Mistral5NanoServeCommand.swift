@@ -298,6 +298,7 @@ public enum Mistral5NanoServeCommand {
                         _ = try generateSingleBatched(
                             request: request, model: singleBatchModel,
                             decodeModel: singleModel!,
+                            decodeCache: decodeCache,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics)
                     } else {
@@ -429,6 +430,7 @@ public enum Mistral5NanoServeCommand {
                         output = try generateSingleBatched(
                             request: request, model: singleBatchModel,
                             decodeModel: singleModel!,
+                            decodeCache: decodeCache,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics,
                             onToken: { tokens in
@@ -584,6 +586,7 @@ public enum Mistral5NanoServeCommand {
         request: Mistral5NanoServeRequest,
         model: Mistral5NanoBatch64Model,
         decodeModel: Mistral5NanoModel,
+        decodeCache: Mistral5NanoExpertRecordCache,
         collectives: Mistral5NanoCollectives,
         cache: Mistral5NanoExpertRecordCache,
         liveMetrics: TTDDLiveMetrics,
@@ -594,9 +597,13 @@ public enum Mistral5NanoServeCommand {
         }
         model.reset()
         cache.clear()
+        decodeCache.clear()
+        decodeModel.reset()
         defer {
             model.reset()
             cache.clear()
+            decodeCache.clear()
+            decodeModel.reset()
         }
         let maximum = min(
             request.maxTokens[0],
@@ -639,6 +646,7 @@ public enum Mistral5NanoServeCommand {
         // single decoder runs (it has its own 64-slot cache). Release it
         // before importing the prompt state to reduce swap pressure.
         cache.clear()
+        model.reset()
         decodeModel.reset()
         try decodeModel.importBlockStates(
             states, processedTokens: prompt.count)
