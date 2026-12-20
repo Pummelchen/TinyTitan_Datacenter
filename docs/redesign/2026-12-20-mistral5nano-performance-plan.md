@@ -426,3 +426,10 @@ Eight workers remains the optimum for the single-token decoder.
   measured 7.06 and 7.08 tok/s. The earlier 7.88 tok/s result therefore sits
   at the optimistic end of a ~7.1–7.9 tok/s observed range, not a stable
   baseline. The 9–11 target remains open.
+
+## Union worker count for prefill (2026-12-20)
+
+- 8 union workers: **11.90 tok/s** (best, 2,415-token prompt)
+- 32 union workers: 9.15 tok/s
+
+Eight remains the best union-worker setting; 32 is not a prefill win.
