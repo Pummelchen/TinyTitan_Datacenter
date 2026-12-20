@@ -370,12 +370,6 @@ public final class Mistral5NanoSparseAttention {
         batch8ValueScratch = values
     }
 
-    private func upload(_ values: [Float], into buffer: MTLBuffer) {
-        _ = values.withUnsafeBytes { raw in
-            memcpy(buffer.contents(), raw.baseAddress!, values.count * 4)
-        }
-    }
-
     public func encodeProjectBatch8(
         inputs: [[Float]],
         weights: Mistral5NanoSparseAttentionWeights,

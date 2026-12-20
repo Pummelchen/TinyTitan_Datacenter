@@ -74,8 +74,8 @@ public final class Mistral5NanoLayerNormKernel {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "LayerNorm weight/bias must have \(dimension) BF16 values")
         }
-        let weightBuffer = weightBuffer(weightBF16)
-        let biasBuffer = weightBuffer(biasBF16)
+        let weightBuffer = cachedWeightBuffer(weightBF16)
+        let biasBuffer = cachedWeightBuffer(biasBF16)
         guard inputBuffer.length >= dimension * MemoryLayout<Float>.stride else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "LayerNorm input buffer is too small")
@@ -113,7 +113,7 @@ public final class Mistral5NanoLayerNormKernel {
         return outputBuffer
     }
 
-    private func weightBuffer(_ data: Data) -> MTLBuffer {
+    private func cachedWeightBuffer(_ data: Data) -> MTLBuffer {
         let key = "\(data.count)-\(data.withUnsafeBytes { $0.baseAddress.map { Int(bitPattern: $0) } ?? 0 })"
         if let cached = weightScratch[key] { return cached }
         let buffer = makeBuffer(data)
