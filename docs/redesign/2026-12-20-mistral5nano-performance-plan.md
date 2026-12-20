@@ -408,3 +408,11 @@ and returned zero-copy Data slices. It caused heavy swap pressure: short
 decode fell to **1.31 tok/s**, prefill to **1.00 tok/s**, and a 256-token
 request timed out after 110 tokens. The path stays opt-in/off and is not a
 production candidate. Pooled-buffer pread remains the decode path.
+
+## Prefetch worker count (2026-12-20)
+
+- 8 workers: **7.88 tok/s** (best)
+- 10 workers: 7.15 tok/s
+- 16 workers: 7.68 tok/s
+
+Eight workers remains the optimum for the single-token decoder.
