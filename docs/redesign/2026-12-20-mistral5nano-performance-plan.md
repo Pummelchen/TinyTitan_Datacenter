@@ -173,3 +173,33 @@ path remains the fallback.
    verify exactness before timing.
 3. If exact, A/B the 11k prefill against ~6 tok/s; then add the 64-position
    expert union/cache and measure the next bottleneck.
+
+## P1 checkpoint — batch64 prompt prefill (2026-12-20)
+
+Implemented and physically tested on four ranks, opt-in through
+`MISTRAL_SERVE_BATCH_PREFILL=1` with a 512-slot expert cache:
+
+- `Mistral5NanoBatch8BlockExecutor` now has a long-context DCP fallback for
+  positions above 2,048; batch FFN/MoE work remains batch-8.
+- `Mistral5NanoServeCommand` uses `Mistral5NanoBatch64Model` sequence 1 for
+  batched prompt chunks, then decodes one token at a time.
+- `Mistral5NanoRunCommand` can replay captured token-ID fixtures through
+  `MISTRAL5NANO_PROMPT_IDS_FILE`.
+
+Measured (synthetic repeated-text prompts, not the owner's 11k fixture):
+
+| Prompt tokens | Path | Prefill |
+|---:|---|---:|
+| 26 | single fallback (batch model) | 3.96 tok/s |
+| 975 | batch64 prefill | 10.01 tok/s |
+| 2,415 (crosses 2,048) | batch64 + DCP fallback | 9.43 tok/s |
+| ~11k (owner fixture) | pending capture | — |
+
+The current default single-token path was ~6 tok/s. The batch path is a real
+improvement, but it has not reached 15–17 tok/s, has not been validated for
+token/logit parity against the single reference, and has not measured decode
+throughput after the 11k context. Those remain required before rollout.
+
+The exact 11,191-token prompt from the owner still needs to be captured through
+`MISTRAL_SERVE_CAPTURE_PROMPT`; the current capture file holds synthetic test
+prompts.
