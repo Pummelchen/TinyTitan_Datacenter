@@ -241,15 +241,6 @@ public enum Mistral5NanoServeCommand {
                     try cache.record(block: block, expert: expert)
                 }, resetExpertCache: { cache.clear() })
             : nil
-        let singleBatchModel: Mistral5NanoBatch64Model? = batchPrefill
-            ? try Mistral5NanoBatch64Model(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
-                sequenceCount: 1, context: context,
-                expertRecordAt: { block, expert in
-                    try cache.record(block: block, expert: expert)
-                }, resetExpertCache: { cache.clear() })
-            : nil
         let decodeCache = Mistral5NanoExpertRecordCache(
             capacityPerBlock: 64) {
             block, expert in
@@ -258,7 +249,7 @@ public enum Mistral5NanoServeCommand {
         }
         let singleCache = batchPrefill ? decodeCache : cache
         let singleModel: Mistral5NanoModel? =
-            servingPath == .singleStream
+            servingPath == .singleStream && !batchPrefill
             ? try Mistral5NanoModel(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -270,6 +261,27 @@ public enum Mistral5NanoServeCommand {
                     try singleCache.record(block: block, expert: expert)
                 })
             : nil
+        let makePrefillModel: () throws -> Mistral5NanoBatch64Model = {
+            try Mistral5NanoBatch64Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                sequenceCount: 1, context: context,
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                }, resetExpertCache: { cache.clear() })
+        }
+        let makeDecodeModel: () throws -> Mistral5NanoModel = {
+            try Mistral5NanoModel(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                context: context,
+                contextLimit: min(
+                    Mistral5NanoModelGeometry.contextLength,
+                    options.maxContextLength),
+                expertRecordAt: { block, expert in
+                    try decodeCache.record(block: block, expert: expert)
+                })
+        }
         let control = Mistral5NanoServeControl(
             transport: ring, rank: Int(options.rank.rawValue))
         _ = try collectives.allReduce([0], layer: 0, phase: .attention)
@@ -294,12 +306,13 @@ public enum Mistral5NanoServeCommand {
                             request: request, model: batchModel!,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics)
-                    } else if let singleBatchModel {
+                    } else if batchPrefill {
                         _ = try generateSingleBatched(
-                            request: request, model: singleBatchModel,
-                            decodeModel: singleModel!,
-                            decodeCache: decodeCache,
+                            request: request,
+                            makePrefillModel: makePrefillModel,
+                            makeDecodeModel: makeDecodeModel,
                             collectives: collectives, cache: cache,
+                            decodeCache: decodeCache,
                             liveMetrics: liveMetrics)
                     } else {
                         _ = try generateSingle(
@@ -426,12 +439,13 @@ public enum Mistral5NanoServeCommand {
                     _ = try control.broadcast(request: request)
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
-                    if let singleBatchModel {
+                    if batchPrefill {
                         output = try generateSingleBatched(
-                            request: request, model: singleBatchModel,
-                            decodeModel: singleModel!,
-                            decodeCache: decodeCache,
+                            request: request,
+                            makePrefillModel: makePrefillModel,
+                            makeDecodeModel: makeDecodeModel,
                             collectives: collectives, cache: cache,
+                            decodeCache: decodeCache,
                             liveMetrics: liveMetrics,
                             onToken: { tokens in
                                 try streamEmitter.accept(
@@ -584,26 +598,26 @@ public enum Mistral5NanoServeCommand {
     /// token at a time.
     static func generateSingleBatched(
         request: Mistral5NanoServeRequest,
-        model: Mistral5NanoBatch64Model,
-        decodeModel: Mistral5NanoModel,
-        decodeCache: Mistral5NanoExpertRecordCache,
+        makePrefillModel: () throws -> Mistral5NanoBatch64Model,
+        makeDecodeModel: () throws -> Mistral5NanoModel,
         collectives: Mistral5NanoCollectives,
         cache: Mistral5NanoExpertRecordCache,
+        decodeCache: Mistral5NanoExpertRecordCache,
         liveMetrics: TTDDLiveMetrics,
         onToken: (([Int]) throws -> Void)? = nil
     ) throws -> (tokens: [Int], stopped: Bool) {
         guard let prompt = request.prompts.first, !prompt.isEmpty else {
             throw MistralServeError.unsupported("empty single-stream prompt")
         }
-        model.reset()
+        var prefillModel: Mistral5NanoBatch64Model? = try makePrefillModel()
+        var decodeModel: Mistral5NanoModel?
         cache.clear()
         decodeCache.clear()
-        decodeModel.reset()
         defer {
-            model.reset()
+            prefillModel?.reset()
+            decodeModel?.reset()
             cache.clear()
             decodeCache.clear()
-            decodeModel.reset()
         }
         let maximum = min(
             request.maxTokens[0],
@@ -621,7 +635,7 @@ public enum Mistral5NanoServeCommand {
         var localLogits: [Float] = []
         var index = 0
         while index + chunk <= prompt.count {
-            localLogits = try model.forwardPromptPositions(
+            localLogits = try prefillModel!.forwardPromptPositions(
                 Array(prompt[index..<(index + chunk)]))
             index += chunk
             liveMetrics.prefillProgress(completed: index)
@@ -629,26 +643,25 @@ public enum Mistral5NanoServeCommand {
         let remainder = prompt.count - index
         if remainder >= 8 {
             let tail = (remainder / 8) * 8
-            localLogits = try model.forwardPromptPositions(
+            localLogits = try prefillModel!.forwardPromptPositions(
                 Array(prompt[index..<(index + tail)]))
             index += tail
             liveMetrics.prefillProgress(completed: index)
         }
         while index < prompt.count {
-            let result = try model.forwardSingleTokenWithHidden(
+            let result = try prefillModel!.forwardSingleTokenWithHidden(
                 token: prompt[index], sequence: 0)
             localLogits = result.logits
             index += 1
             liveMetrics.prefillProgress(completed: index)
         }
-        let states = try model.exportSingleSequenceState()
-        // The batch model's large prefill cache is not needed while the
-        // single decoder runs (it has its own 64-slot cache). Release it
-        // before importing the prompt state to reduce swap pressure.
+        let states = try prefillModel!.exportSingleSequenceState()
+        // Drop the batched model before constructing the decoder so its
+        // executors and KV buffers are not resident alongside the single model.
+        prefillModel = nil
         cache.clear()
-        model.reset()
-        decodeModel.reset()
-        try decodeModel.importBlockStates(
+        decodeModel = try makeDecodeModel()
+        try decodeModel!.importBlockStates(
             states, processedTokens: prompt.count)
         var logits = try collectives.allGatherLogits(localLogits)
         var generated: [Int] = []
@@ -673,7 +686,7 @@ public enum Mistral5NanoServeCommand {
             liveMetrics.decodeProgress(generated: generated.count)
             if let onToken { try onToken(generated) }
             if step + 1 < maximum {
-                logits = try decodeModel.forward(token: token)
+                logits = try decodeModel!.forward(token: token)
             }
         }
         return (generated, stopped)
