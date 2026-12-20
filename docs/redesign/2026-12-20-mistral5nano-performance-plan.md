@@ -351,3 +351,17 @@ measured **7.68 tok/s sustained over 256 tokens** with ~0.55 GB swap, versus
 6.02 tok/s with the default 64-slot cache. Cache-1 plus mmap weights did not
 improve further. The 9–11 decode target remains open; next work must reduce
 expert wait / FFN time.
+
+## Decode cache and prefetch sweep (2026-12-20)
+
+Sustained 256-token short-prompt decode, batch prefill → state transfer →
+single decoder:
+
+| Decode cache | Workers/sorted | Decode |
+|---:|---|---:|
+| 1 | 8 / sorted | **7.88 tok/s** |
+| 2 | 8 / sorted | 7.55 tok/s |
+
+Cache-1 with 8 prefetch workers and sorted reads is the best measured decode
+configuration. The 9–11 target remains open; the decode trace points at
+expert/FFN wait rather than the sampler.
