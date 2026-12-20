@@ -76,15 +76,67 @@ final class TTDDMetricsReader {
         self.searchDirectories = directories
     }
 
-    func currentModel() -> String? {
+    /// Detects the model currently served by TTDD:
+    /// 1) Live fresh `ttdd-rank*.metrics.json` whose writing PID is alive;
+    /// 2) Active `ttdd serve` process command line (`--engine mistral` / `mistral5nano` -> `"mistral-5-nano"`,
+    ///    otherwise `"qwen3.8-flash-next"`);
+    /// 3) `run/ttdd-watchdog-service` (`mistral` or `qwen`) if a live `ttdd` process is running;
+    /// 4) Last recorded `file.model` in `metrics.json` when offline so smart cost selection stays consistent.
+    func currentModel() -> (model: String?, isLive: Bool) {
         let path = explicitPath ?? latestMetricsFile()
-        guard let path,
+        if let path,
             let data = try? Data(contentsOf: path),
             let file = try? decoder().decode(TTDDMetricsFile.self, from: data)
-        else {
+        {
+            let snapshot = TTDDMetricsSnapshot(
+                file: file,
+                ageSeconds: max(0, Date().timeIntervalSince1970 - file.updatedAt)
+            )
+            if snapshot.isFresh && snapshot.isProcessAlive, let model = file.model, !model.isEmpty {
+                return (model, true)
+            }
+            if let detected = detectRunningServeModel() {
+                return (detected, true)
+            }
+            return (file.model, false)
+        }
+        if let detected = detectRunningServeModel() {
+            return (detected, true)
+        }
+        return (nil, false)
+    }
+
+    private func detectRunningServeModel() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-fl", "ttdd serve"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                let output = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            let lower = output.lowercased()
+            if lower.contains("--engine mistral")
+                || lower.contains("mistral-run/ttdd")
+                || lower.contains("mistral5nano")
+                || lower.contains("nemochonk")
+            {
+                return "mistral-5-nano"
+            }
+            if lower.contains("ttdd serve") {
+                return "qwen3.8-flash-next"
+            }
+        } catch {
             return nil
         }
-        return file.model
+        return nil
     }
 
     func current() -> TTDDMetricsSnapshot? {

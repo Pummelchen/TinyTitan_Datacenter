@@ -13,7 +13,8 @@ struct TTDDMonthlyUsage: Codable, Sendable {
     let cacheWriteTokens: Int
     let totalInputTokens: Int
     let totalTokens: Int
-    var modelUsage: [TTDDModelUsage]? = nil
+    var modelUsage: [TTDDModelUsage]?
+    var latestModel: String?
 }
 
 struct TTDDUsagePricing: Sendable {
@@ -213,6 +214,12 @@ extension TTDDMonthlyUsage {
             + cacheWriteCost(pricing)
     }
 
+    static func allocateCombinedCostCents(
+        _ costs: [Double]
+    ) -> (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int) {
+        allocateCostCents(costs)
+    }
+
     /// Returns input, output, cache-read, cache-write, and total cents. Each
     /// component is rounded independently, then the remaining cents are
     /// assigned by largest remainder so the displayed components sum to the
@@ -226,10 +233,14 @@ extension TTDDMonthlyUsage {
         ])
     }
 
-    /// Model totals from the per-request ledger. If an old/copied summary has
-    /// no sibling ledger, preserve the previous behavior by billing the
-    /// aggregate summary as the configured Qwen 3.8 model.
-    func modelUsageByModel() -> [TTDDUsageModel: TTDDModelUsage] {
+    /// Model totals from the per-request ledger.
+    /// - `modelUsage == nil`: sibling `ttdd-usage.jsonl` is absent (e.g. a copied summary-only file);
+    ///   bill the summary total under `fallbackModel` (the active served model, or Qwen 3.8 if unknown).
+    /// - `modelUsage == []`: sibling `ttdd-usage.jsonl` exists and is empty (e.g. after reset);
+    ///   all per-model costs are zero!
+    func modelUsageByModel(
+        fallbackModel: TTDDUsageModel = .qwen38Flash
+    ) -> [TTDDUsageModel: TTDDModelUsage] {
         var result: [TTDDUsageModel: TTDDModelUsage] = [:]
         if let modelUsage {
             for entry in modelUsage {
@@ -237,10 +248,9 @@ extension TTDDMonthlyUsage {
                 aggregate.merge(entry)
                 result[entry.model] = aggregate
             }
-        }
-        if result.isEmpty {
-            result[.qwen38Flash] = TTDDModelUsage(
-                model: .qwen38Flash,
+        } else {
+            result[fallbackModel] = TTDDModelUsage(
+                model: fallbackModel,
                 requestCount: requestCount,
                 inputTokens: inputTokens,
                 outputTokens: outputTokens,
@@ -284,6 +294,7 @@ final class TTDDUsageReader {
             var usage = try? decoder().decode(TTDDMonthlyUsage.self, from: data)
         else { return nil }
         usage.modelUsage = modelUsage(for: path, windowStart: usage.windowStart)
+        usage.latestModel = latestRecordedModel(for: path, windowStart: usage.windowStart)
         return usage
     }
 
@@ -336,6 +347,15 @@ final class TTDDUsageReader {
             }
         }
         return best?.0
+    }
+
+    private func latestRecordedModel(
+        for summaryPath: URL, windowStart: Double
+    ) -> String? {
+        let recordsPath = summaryPath.deletingLastPathComponent()
+            .appendingPathComponent("ttdd-usage.jsonl")
+        guard let records = records(at: recordsPath) else { return nil }
+        return records.last(where: { Double($0.createdAt) >= windowStart })?.model
     }
 
     private func modelUsage(

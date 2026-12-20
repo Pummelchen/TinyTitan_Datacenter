@@ -175,6 +175,7 @@ enum MonitorRenderer {
         histories: [NodeHistory],
         monthlyUsage: TTDDMonthlyUsage?,
         servedModel: String?,
+        billingModel: String? = nil,
         columns: Int,
         rows: Int,
         options: MonitorRenderOptions
@@ -268,7 +269,9 @@ enum MonitorRenderer {
         ))
         lines.append("")
         lines.append(contentsOf: monthlyUsageLines(
-            usage: monthlyUsage, servedModel: servedModel, width: width))
+            usage: monthlyUsage,
+            servedModel: servedModel ?? billingModel ?? monthlyUsage?.latestModel,
+            width: width))
         let footerPadding = max(0, targetRows - (lines.count + 2))
         lines.append(contentsOf: Array(repeating: "", count: footerPadding))
         lines.append(rule)
@@ -378,60 +381,89 @@ enum MonitorRenderer {
         usage: TTDDMonthlyUsage?, servedModel: String?, width: Int
     ) -> [String] {
         let tokenPrefix = "TOKENS (1 Month)"
-        let activeModel = servedModel.map { TTDDUsageModel.classify($0) }
-        let costModels: [TTDDUsageModel] = activeModel.map { [$0] }
-            ?? TTDDUsageModel.allCases
+        let costPrefix = "Cost USD"
         guard let usage else {
-            var lines = [
+            return [
                 fit(
                     MonitorANSI.paint(
                         "\(tokenPrefix) unavailable", MonitorPalette.secondary),
-                    width: width)
-            ]
-            for model in costModels {
-                lines.append(fit(
+                    width: width),
+                fit(
                     MonitorANSI.paint(
-                        "\(model.costPrefix) unavailable",
-                        MonitorPalette.secondary),
-                    width: width))
-            }
-            return lines
+                        "\(costPrefix) unavailable", MonitorPalette.secondary),
+                    width: width),
+            ]
         }
-        let totalInput = max(0, usage.totalInputTokens)
+        let selectedModel = (servedModel ?? usage.latestModel).map {
+            TTDDUsageModel.classify($0)
+        }
+        let usageByModel = usage.modelUsageByModel(
+            fallbackModel: selectedModel ?? .qwen38Flash)
+        let displayedTokens: (
+            totalTokens: Int, totalInputTokens: Int, inputTokens: Int,
+            outputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int
+        )
+        let cost: (input: Int, output: Int, cacheRead: Int, cacheWrite: Int, total: Int)
+        if let selectedModel, let activeUsage = usageByModel[selectedModel] {
+            displayedTokens = (
+                totalTokens: activeUsage.totalTokens,
+                totalInputTokens: activeUsage.totalInputTokens,
+                inputTokens: activeUsage.inputTokens,
+                outputTokens: activeUsage.outputTokens,
+                cacheReadTokens: activeUsage.cacheReadTokens,
+                cacheWriteTokens: activeUsage.cacheWriteTokens
+            )
+            cost = activeUsage.allocatedCostCents()
+        } else {
+            displayedTokens = (
+                totalTokens: usage.totalTokens,
+                totalInputTokens: usage.totalInputTokens,
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                cacheReadTokens: usage.cacheReadTokens,
+                cacheWriteTokens: usage.cacheWriteTokens
+            )
+            let combinedCosts = TTDDUsageModel.allCases.reduce(
+                into: [0.0, 0.0, 0.0, 0.0]
+            ) { acc, model in
+                let m = usageByModel[model] ?? TTDDModelUsage(model: model)
+                acc[0] += m.inputCost()
+                acc[1] += m.outputCost()
+                acc[2] += m.cacheReadCost()
+                acc[3] += m.cacheWriteCost()
+            }
+            cost = TTDDMonthlyUsage.allocateCombinedCostCents(combinedCosts)
+        }
+        let totalInput = max(0, displayedTokens.totalInputTokens)
         let cacheHitPercent =
             totalInput > 0
-            ? Int((Double(usage.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
+            ? Int((Double(displayedTokens.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
         let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
         let tokenValues = [
-            compactInteger(usage.totalTokens),
+            compactInteger(displayedTokens.totalTokens),
             "\(cacheHitPercent)%",
-            compactInteger(usage.inputTokens),
-            compactInteger(usage.outputTokens),
-            compactInteger(usage.cacheReadTokens),
-            compactInteger(usage.cacheWriteTokens),
+            compactInteger(displayedTokens.inputTokens),
+            compactInteger(displayedTokens.outputTokens),
+            compactInteger(displayedTokens.cacheReadTokens),
+            compactInteger(displayedTokens.cacheWriteTokens),
         ]
         let tokenGroups = zip(labels, tokenValues).map { label, value in
             "\(label) \(value)"
         }
-        let usageByModel = usage.modelUsageByModel()
-        let costRows = costModels.map { model in
-            let modelUsage = usageByModel[model] ?? TTDDModelUsage(model: model)
-            let cost = modelUsage.allocatedCostCents()
-            let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
-            let costValues: [String?] = costCents.map { cents in
-                guard let cents else { return nil }
-                return String(format: "$%.2f", Double(cents) / 100.0)
-            }
-            let groups = zip(labels, costValues).map { label, value in
-                guard let value else { return "" }
-                return "\(label) \(value)"
-            }
-            let prefix = model == activeModel
-                ? "\(model.costPrefix)  [served]" : model.costPrefix
-            return (prefix: prefix, groups: groups)
+        let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
+        let costValues: [String?] = costCents.map { cents in
+            guard let cents else { return nil }
+            return String(format: "$%.2f", Double(cents) / 100.0)
         }
-        let rows = [(prefix: tokenPrefix, groups: tokenGroups)] + costRows
+        let costGroups = zip(labels, costValues).map { label, value in
+            guard let value else { return "" }
+            return "\(label) \(value)"
+        }
+        let rows = [
+            (prefix: tokenPrefix, groups: tokenGroups),
+            (prefix: costPrefix, groups: costGroups),
+        ]
         let prefixWidth = (rows.map { visibleWidth($0.prefix) }.max() ?? 0) + 2
         let widths = labels.indices.map { index in
             rows.map { visibleWidth($0.groups[index]) }.max() ?? 0

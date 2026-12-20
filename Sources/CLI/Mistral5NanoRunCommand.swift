@@ -420,6 +420,102 @@ public enum Mistral5NanoRunCommand {
                     Mistral5NanoChatMessage(role: .user, content: prompt),
                 ], reasoningEffort: reasoningEffort)
         }
+        let isStandardUnifiedRun =
+            ProcessInfo.processInfo.environment["TTDD_NANO_LEGACY_ENGINE"] != "1"
+            && auditSeedPosition == nil
+            && !pairedRequests
+            && mtpEvalDrafts == 0
+            && !batch2Check && !batch2Bench && !batch4Check && !batch8Check
+            && !mtpSpeculate && !mtpSpeculate3 && !batch4Speculate && !batch8Speculate
+            && batch8AdaptiveMargin == nil
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_SERVE_CONTROL_CHECK"] != "1"
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_BATCH_SERVING_CHECK"] != "1"
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_BATCH_SERVING_BENCH"] != "1"
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_BATCH64_CHECK"] != "1"
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_BATCH64_TARGET_BENCH"] != "1"
+            && ProcessInfo.processInfo.environment["MISTRAL5NANO_BATCH8_TARGET_BENCH"] != "1"
+
+        if isStandardUnifiedRun {
+            let digest = Digest.sha256(Data("TTDD-Mistral5Nano-run-v1".utf8))
+            if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
+                setenv("TTDD_RING_FP16_ANY", "1", 1)
+            }
+            let ring = try BidirectionalRingTransport.connect(
+                rank: rank,
+                topology: .productionThunderbolt(),
+                clusterDigest: digest,
+                maxPayloadBytes: 4 * 1024 * 1024,
+                timeoutSeconds: timeoutSeconds,
+                forceFP32Wire: false)
+            defer { ring.close() }
+            let collectives = Mistral5NanoRingCollectives(transport: ring)
+            let kvDir = kvCacheDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let backend = try NanoDistributedBackend(
+                reader: reader,
+                collectives: collectives,
+                kvDirectory: kvDir
+            )
+            var reports: [Mistral5NanoRunReport] = []
+            reports.reserveCapacity(requestCount)
+            for requestIndex in 0..<requestCount {
+                if requestIndex > 0 {
+                    backend.resetSequence(clearPrefixCache: false)
+                }
+                backend.experts.resetTelemetry()
+                let prefillStart = Date()
+                _ = try backend.prefill(tokens: promptTokens, allowPrefixCache: true)
+                let prefillSeconds = Date().timeIntervalSince(prefillStart)
+
+                backend.experts.resetTelemetry()
+                let decodeStart = Date()
+                var generated: [Int] = []
+                generated.reserveCapacity(maxTokens)
+                for step in 0..<maxTokens {
+                    let sampling = Mistral5NanoServeSampling(
+                        temperature: temperature,
+                        topK: topK,
+                        topP: 1.0,
+                        minP: 0.0,
+                        seed: seed &+ UInt64(step)
+                    )
+                    let token = try backend.sampleNextToken(sampling: sampling)
+                    generated.append(token)
+                    if token == tokenizer.eosID || step + 1 == maxTokens { break }
+                    try backend.advanceSingleToken(token: token)
+                }
+                let decodeSeconds = Date().timeIntervalSince(decodeStart)
+                let memory = currentMemory()
+                let hits = Int(backend.experts.l1HitCount + backend.experts.l2HitCount + backend.experts.prefetchHitCount)
+                let misses = Int(backend.experts.nvmeDemandCount)
+                reports.append(
+                    Mistral5NanoRunReport(
+                        rank: Int(rank.rawValue),
+                        promptTokens: promptTokens.count,
+                        prefillSeconds: prefillSeconds,
+                        prefillTokensPerSecond: prefillSeconds > 0
+                            ? Double(promptTokens.count) / prefillSeconds : 0,
+                        generatedTokens: generated.count,
+                        decodeSeconds: decodeSeconds,
+                        decodeTokensPerSecond: decodeSeconds > 0
+                            ? Double(generated.count) / decodeSeconds : 0,
+                        generatedText: try tokenizer.decode(ids: generated),
+                        generatedTokenIDs: generated,
+                        residentBytes: memory.current,
+                        maxResidentBytes: memory.maximum,
+                        expertCacheHits: hits,
+                        expertCacheMisses: misses,
+                        auditSeedPosition: nil
+                    ))
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if reports.count == 1 {
+                print(String(decoding: try encoder.encode(reports[0]), as: UTF8.self))
+            } else {
+                print(String(decoding: try encoder.encode(reports), as: UTF8.self))
+            }
+            return
+        }
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let expertCache = loader.makeExpertCache(
@@ -768,8 +864,7 @@ public enum Mistral5NanoRunCommand {
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_BATCH64_TARGET_BENCH"] == "1"
         {
-            let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 512) {
-                block, expert in
+            let cache = Mistral5NanoExpertRecordCache(capacityPerBlock: 512) { block, expert in
                 try reader.readExpertRecord(
                     kind: .routed, block: block, expert: expert)
             }
@@ -850,13 +945,13 @@ public enum Mistral5NanoRunCommand {
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
             return
         }
-        var model: Mistral5NanoModel!
+        var optionalModel: Mistral5NanoModel?
         if !mtpSpeculate && !mtpSpeculate3 && !batch4Speculate
             && !batch8Speculate && batch8AdaptiveMargin == nil
             && ProcessInfo.processInfo.environment[
                 "MISTRAL5NANO_BATCH8_TARGET_BENCH"] != "1"
         {
-            model = try Mistral5NanoModel(
+            optionalModel = try Mistral5NanoModel(
                 blocks: geometry.blocks,
                 weights: blockWeights,
                 topLevel: topLevel,
@@ -872,6 +967,9 @@ public enum Mistral5NanoRunCommand {
         }
 
         if batch8Check {
+            guard let model = optionalModel else {
+                throw RunModelCLIError.invalidOptionValue("run-mistral", "legacy model was not initialized")
+            }
             let batchModel = try Mistral5NanoBatch8Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -909,6 +1007,9 @@ public enum Mistral5NanoRunCommand {
             return
         }
         if batch4Check {
+            guard let model = optionalModel else {
+                throw RunModelCLIError.invalidOptionValue("run-mistral", "legacy model was not initialized")
+            }
             let batchModel = try Mistral5NanoBatch4Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -939,6 +1040,9 @@ public enum Mistral5NanoRunCommand {
             return
         }
         if batch2Check {
+            guard let model = optionalModel else {
+                throw RunModelCLIError.invalidOptionValue("run-mistral", "legacy model was not initialized")
+            }
             let batchModel = try Mistral5NanoBatch2Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -969,6 +1073,9 @@ public enum Mistral5NanoRunCommand {
             return
         }
         if batch2Bench {
+            guard let model = optionalModel else {
+                throw RunModelCLIError.invalidOptionValue("run-mistral", "legacy model was not initialized")
+            }
             let batchModel = try Mistral5NanoBatch2Model(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -1066,8 +1173,7 @@ public enum Mistral5NanoRunCommand {
                     return data
                 })
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) { _, expert in
                 try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
             }
             let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
@@ -1278,8 +1384,7 @@ public enum Mistral5NanoRunCommand {
                     try expertCache.record(block: block, expert: expert)
                 })
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) { _, expert in
                 try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
             }
             let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
@@ -1460,8 +1565,7 @@ public enum Mistral5NanoRunCommand {
                     try expertCache.record(block: block, expert: expert)
                 })
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) { _, expert in
                 try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
             }
             let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
@@ -1539,10 +1643,11 @@ public enum Mistral5NanoRunCommand {
                         acceptedCount = 1
                     } else {
                         pair2Snapshot = try batchModel.snapshotState()
-                        pair2 = try batchModel.forwardTwoTokensWithHidden(
+                        let p2 = try batchModel.forwardTwoTokensWithHidden(
                             tokenA: d2, tokenB: d3)
+                        pair2 = p2
                         let actual3 = try collectives.globalArgmax(
-                            localLogits: pair2!.a)
+                            localLogits: p2.a)
                         acceptedCount = actual3 == d3 ? 3 : 2
                     }
                 }
@@ -1556,7 +1661,9 @@ public enum Mistral5NanoRunCommand {
                 try mtpBlock.restoreAllVisibleState(mtpSnapshot)
                 switch acceptedCount {
                 case 0:
-                    try batchModel.restoreState(pair1Snapshot!)
+                    if let p1Snap = pair1Snapshot {
+                        try batchModel.restoreState(p1Snap)
+                    }
                     let single = try batchModel.forwardSingleTokenWithHidden(
                         token: bonus)
                     bonus = try collectives.globalArgmax(localLogits: single.logits)
@@ -1574,7 +1681,9 @@ public enum Mistral5NanoRunCommand {
                         })
                     position += 2
                 case 2:
-                    try batchModel.restoreState(pair2Snapshot!)
+                    if let p2Snap = pair2Snapshot {
+                        try batchModel.restoreState(p2Snap)
+                    }
                     let single = try batchModel.forwardSingleTokenWithHidden(
                         token: d2)
                     bonus = try collectives.globalArgmax(localLogits: single.logits)
@@ -1595,8 +1704,9 @@ public enum Mistral5NanoRunCommand {
                         })
                     position += 3
                 default:
-                    bonus = try collectives.globalArgmax(localLogits: pair2!.b)
-                    lastHidden = pair2!.hiddenB
+                    guard let p2 = pair2 else { break }
+                    bonus = try collectives.globalArgmax(localLogits: p2.b)
+                    lastHidden = p2.hiddenB
                     _ = try mtpBlock.forward(
                         embedding: try batchModel.fullEmbeddingForToken(d1),
                         hidden: pair1.hiddenA, position: position,
@@ -1613,7 +1723,7 @@ public enum Mistral5NanoRunCommand {
                         })
                     _ = try mtpBlock.forward(
                         embedding: try batchModel.fullEmbeddingForToken(d3),
-                        hidden: pair2!.hiddenA, position: position + 2,
+                        hidden: p2.hiddenA, position: position + 2,
                         weights: mtpWeights, collectives: collectives,
                         expertRecordAt: { expert in
                             try mtpCache.record(block: 0, expert: expert)
@@ -1648,8 +1758,7 @@ public enum Mistral5NanoRunCommand {
                     try expertCache.record(block: block, expert: expert)
                 })
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) { _, expert in
                 try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
             }
             let mtpBlock = try Mistral5NanoMTPBlock(rank: Int(rank.rawValue))
@@ -1760,10 +1869,12 @@ public enum Mistral5NanoRunCommand {
             print(String(decoding: try encoder.encode(report), as: UTF8.self))
             return
         }
+        guard let model = optionalModel else {
+            throw RunModelCLIError.invalidOptionValue("run-mistral", "legacy model was not initialized")
+        }
         if mtpEvalDrafts > 0 {
             let mtpWeights = try Mistral5NanoMTPLoader(reader: reader).load()
-            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) {
-                _, expert in
+            let mtpCache = Mistral5NanoExpertRecordCache(capacityPerBlock: 4) { _, expert in
                 try reader.readExpertRecord(kind: .mtp, block: 0, expert: expert)
             }
             let targetPrefill = try model.prefillWithHiddens(tokens: promptTokens)

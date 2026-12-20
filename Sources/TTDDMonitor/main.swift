@@ -273,7 +273,9 @@ func runMonitor(_ options: MonitorOptions) throws {
         let tickStart = Date()
         let localHardware = localSampler?.sample()
         let localMetrics = localReader.current()
-        let servedModel = localReader.currentModel()
+        let modelDetection = localReader.currentModel()
+        let servedModel = modelDetection.isLive ? modelDetection.model : nil
+        let billingModel = modelDetection.model ?? monthlyUsageModelHint(usageReader)
         var monthlyUsage = usageReader.current()
         if usageReader.isResetPending() {
             monthlyUsage = .zero()
@@ -329,6 +331,7 @@ func runMonitor(_ options: MonitorOptions) throws {
             histories: histories,
             monthlyUsage: monthlyUsage,
             servedModel: servedModel,
+            billingModel: billingModel,
             columns: size.columns,
             rows: size.rows,
             options: MonitorRenderOptions(
@@ -383,6 +386,10 @@ func runMonitor(_ options: MonitorOptions) throws {
             return
         }
     }
+}
+
+func monthlyUsageModelHint(_ reader: TTDDUsageReader) -> String? {
+    reader.current()?.latestModel
 }
 
 do {

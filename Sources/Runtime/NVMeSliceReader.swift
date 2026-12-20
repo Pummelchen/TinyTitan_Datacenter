@@ -70,11 +70,9 @@ public struct SliceReadRequest: @unchecked Sendable {
 public final class NVMeSliceReader: @unchecked Sendable {
     private static let lzmeshAlgorithm = compression_algorithm(rawValue: 0xE05)
     private static let compStagingStride = 835_584
-    private static let demandPriorityEnabled =
-        ProcessInfo.processInfo.environment["TTDD_DEMAND_IO_PRIORITY"] != "0"
-
     private let fd: Int32
     private let fileSize: UInt64
+    private let demandPriorityEnabled: Bool
     private let activeDemandReads = Atomic<Int32>(0)
     internal let workers: [DispatchQueue]
     private let prefetchWorkers: [DispatchQueue]
@@ -148,7 +146,9 @@ public final class NVMeSliceReader: @unchecked Sendable {
         workerCount: Int = 4,
         useNoCache: Bool = false,
         metalDevice: (any MTLDevice)? = nil,
-        enableLZMESHDecompression: Bool = false
+        enableLZMESHDecompression: Bool = false,
+        defaultPrefetchQoS: DispatchQoS? = nil,
+        defaultDemandPriority: Bool = true
     ) throws {
         precondition(workerCount >= 1 && workerCount <= 8)
         let descriptor = Darwin.open(fileURL.path, O_RDONLY)
@@ -177,14 +177,23 @@ public final class NVMeSliceReader: @unchecked Sendable {
         self.workers = (0..<workerCount).map {
             DispatchQueue(label: "ttdd.nvme.worker.\($0)", qos: .userInteractive)
         }
-        let pfQoSName = ProcessInfo.processInfo.environment["TTDD_PREFETCH_QOS"] ?? "utility"
-        let pfQoS: DispatchQoS =
-            switch pfQoSName {
-            case "userInteractive": .userInteractive
-            case "userInitiated": .userInitiated
-            case "default": .default
-            default: .utility
-            }
+        if let envDemandPrio = ProcessInfo.processInfo.environment["TTDD_DEMAND_IO_PRIORITY"] {
+            self.demandPriorityEnabled = envDemandPrio != "0"
+        } else {
+            self.demandPriorityEnabled = defaultDemandPriority
+        }
+        let pfQoS: DispatchQoS
+        if let pfQoSName = ProcessInfo.processInfo.environment["TTDD_PREFETCH_QOS"] {
+            pfQoS =
+                switch pfQoSName {
+                case "userInteractive": .userInteractive
+                case "userInitiated": .userInitiated
+                case "default": .default
+                default: .utility
+                }
+        } else {
+            pfQoS = defaultPrefetchQoS ?? .utility
+        }
         let pfWorkerCount = min(
             8, max(1, Int(ProcessInfo.processInfo.environment["TTDD_PREFETCH_WORKERS"] ?? "\(workerCount)") ?? workerCount))
         self.prefetchWorkers = (0..<pfWorkerCount).map {
@@ -697,7 +706,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
             defer { self.endFileOperation() }
-            if Self.demandPriorityEnabled {
+            if self.demandPriorityEnabled {
                 var yielded = 0
                 while activeDemandReads.load(ordering: .acquiring) > 0 && yielded < 60 {
                     if handle.isCancelledBeforeStart {

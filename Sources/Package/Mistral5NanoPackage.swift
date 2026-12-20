@@ -523,6 +523,22 @@ public struct Mistral5NanoPackageReader: Sendable {
             url: url, offset: shard.offset, length: shard.length, context: name)
     }
 
+    public func tensorLocation(
+        named name: String
+    ) throws -> (url: URL, offset: UInt64, length: Int, shard: Mistral5NanoTensorShard) {
+        guard let shard = tensorShards[name] else {
+            throw Mistral5NanoPackageError.invalidManifest("unknown tensor \(name)")
+        }
+        guard let url = fileURLs[shard.file] else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "unknown file \(shard.file) for \(name)")
+        }
+        guard let length = Int(exactly: shard.length) else {
+            throw Mistral5NanoPackageError.invalidRange(name)
+        }
+        return (url, shard.offset, length, shard)
+    }
+
     public func readMetadataFile(
         named name: String, maximumBytes: UInt64 = 16 * 1024 * 1024
     ) throws -> Data {
@@ -958,8 +974,7 @@ public struct Mistral5NanoPackageReader: Sendable {
         relativePath: String, under root: URL, maximumBytes: UInt64
     ) throws -> Data {
         let path = try packagePath(relativePath, context: "metadata path")
-        return try PathContainment.withContainedFile(relativePath: path, under: root) {
-            _, url, size in
+        return try PathContainment.withContainedFile(relativePath: path, under: root) { _, url, size in
             guard size <= maximumBytes else {
                 throw Mistral5NanoPackageError.invalidManifest(
                     "\(relativePath) is too large (\(size) bytes)")
@@ -971,8 +986,7 @@ public struct Mistral5NanoPackageReader: Sendable {
     private static func resolveFile(
         _ path: PackagePath, under nodeDirectory: URL
     ) throws -> (url: URL, size: UInt64) {
-        try PathContainment.withContainedFile(relativePath: path, under: nodeDirectory) {
-            _, url, size in
+        try PathContainment.withContainedFile(relativePath: path, under: nodeDirectory) { _, url, size in
             (url, size)
         }
     }

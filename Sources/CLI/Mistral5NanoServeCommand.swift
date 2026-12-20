@@ -182,35 +182,18 @@ public enum Mistral5NanoServeCommand {
 
     public static func run(options: ServeOptions) async throws {
         let servingPath = options.mistralServingPath
+        let useLegacySingle = ProcessInfo.processInfo.environment["TTDD_NANO_LEGACY_ENGINE"] == "1"
         let pathLabel = servingPath == .parallelEight
-            ? "eight-parallel sessions (new batch scheduler)" : "single-stream peak (default; previous path)"
+            ? "eight-parallel sessions (new batch scheduler)"
+            : (useLegacySingle
+                ? "single-stream legacy (deprecated)"
+                : "single-stream Qwen-residency unified engine (default; zero-swap)")
         FileHandle.standardError.write(Data(
             "TTDD Mistral 5 Nano serving path: \(pathLabel)\n".utf8))
-        if ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_MMAP_WEIGHTS"] == nil
-        {
-            setenv("MISTRAL5NANO_MMAP_WEIGHTS", "1", 1)
-        }
         let packageRoot = options.packagesDirectory
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: packageRoot, rank: Int(options.rank.rawValue))
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
-        let loader = Mistral5NanoModelLoader(reader: reader)
-        let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
-        let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let batchPrefill = servingPath == .singleStream
-            && ProcessInfo.processInfo.environment[
-                "MISTRAL_SERVE_BATCH_PREFILL"] == "1"
-        let requestedCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "64") ?? 64)
-        let cacheSlots = batchPrefill
-            ? max(requestedCacheSlots, 512) : requestedCacheSlots
-        let cache = Mistral5NanoExpertRecordCache(
-            capacityPerBlock: cacheSlots) {
-            block, expert in
-            try reader.readExpertRecord(
-                kind: .routed, block: block, expert: expert)
-        }
         if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
             setenv("TTDD_RING_FP16_ANY", "1", 1)
         }
@@ -220,10 +203,6 @@ public enum Mistral5NanoServeCommand {
             topology: .productionThunderbolt(),
             clusterDigest: digest,
             maxPayloadBytes: 4 * 1024 * 1024,
-            // Long idle periods are normal for an API server. Workers sit in
-            // the control all-gather between requests; a short ring timeout
-            // would retire them and hang the next request. Keep the control
-            // wait alive for weeks rather than minutes.
             timeoutSeconds: max(
                 options.timeoutSeconds > 0
                     ? Int(options.timeoutSeconds.rounded(.up)) : 300,
@@ -232,57 +211,58 @@ public enum Mistral5NanoServeCommand {
         defer { ring.close() }
         let collectives = Mistral5NanoRingCollectives(transport: ring)
         let context = try MetalContext()
-        let batchModel: Mistral5NanoBatch64Model? = servingPath == .parallelEight
-            ? try Mistral5NanoBatch64Model(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
-                sequenceCount: 8, context: context,
-                expertRecordAt: { block, expert in
-                    try cache.record(block: block, expert: expert)
-                }, resetExpertCache: { cache.clear() })
-            : nil
-        let decodeCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
-            "MISTRAL5NANO_DECODE_CACHE_SLOTS"] ?? "1") ?? 1)
-        let decodeCache = Mistral5NanoExpertRecordCache(
-            capacityPerBlock: decodeCacheSlots) {
-            block, expert in
-            try reader.readExpertRecord(
-                kind: .routed, block: block, expert: expert)
-        }
-        let singleCache = batchPrefill ? decodeCache : cache
-        let singleModel: Mistral5NanoModel? =
-            servingPath == .singleStream && !batchPrefill
-            ? try Mistral5NanoModel(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
+
+        // Default single-stream serving uses ONE persistent `NanoDistributedBackend` (Qwen residency:
+        // single trunkSlab + SynchronizedGlobalExpertCache + POSIXExpertVictimCache + F_NOCACHE NVMeSliceReader
+        // + F_NOCACHE SSD DCP KV with 4,096-row hot ring). Zero full-package load, zero per-request model churn!
+        let unifiedBackend: NanoDistributedBackend?
+        let batchModel: Mistral5NanoBatch64Model?
+        let cache: Mistral5NanoExpertRecordCache?
+        let singleModel: Mistral5NanoModel?
+        if servingPath == .singleStream && !useLegacySingle {
+            unifiedBackend = try NanoDistributedBackend(
+                reader: reader,
+                collectives: collectives,
                 context: context,
-                contextLimit: min(
-                    Mistral5NanoModelGeometry.contextLength,
-                    options.maxContextLength),
-                expertRecordAt: { block, expert in
-                    try singleCache.record(block: block, expert: expert)
-                })
-            : nil
-        let makePrefillModel: () throws -> Mistral5NanoBatch64Model = {
-            try Mistral5NanoBatch64Model(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
-                sequenceCount: 1, context: context,
-                expertRecordAt: { block, expert in
-                    try cache.record(block: block, expert: expert)
-                }, resetExpertCache: { cache.clear() })
-        }
-        let makeDecodeModel: () throws -> Mistral5NanoModel = {
-            try Mistral5NanoModel(
-                blocks: geometry.blocks, weights: blockWeights,
-                topLevel: topLevel, collectives: collectives,
-                context: context,
-                contextLimit: min(
-                    Mistral5NanoModelGeometry.contextLength,
-                    options.maxContextLength),
-                expertRecordAt: { block, expert in
-                    try decodeCache.record(block: block, expert: expert)
-                })
+                contextLimit: min(Mistral5NanoModelGeometry.contextLength, options.maxContextLength)
+            )
+            batchModel = nil
+            cache = nil
+            singleModel = nil
+        } else {
+            unifiedBackend = nil
+            if ProcessInfo.processInfo.environment["MISTRAL5NANO_MMAP_WEIGHTS"] == nil {
+                setenv("MISTRAL5NANO_MMAP_WEIGHTS", "1", 1)
+            }
+            let loader = Mistral5NanoModelLoader(reader: reader)
+            let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
+            let blockWeights = try loader.loadAllBlocks(geometry: geometry)
+            let requestedCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
+                "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "64") ?? 64)
+            let legacyCache = Mistral5NanoExpertRecordCache(capacityPerBlock: requestedCacheSlots) { block, expert in
+                try reader.readExpertRecord(kind: .routed, block: block, expert: expert)
+            }
+            cache = legacyCache
+            if servingPath == .parallelEight {
+                batchModel = try Mistral5NanoBatch64Model(
+                    blocks: geometry.blocks, weights: blockWeights,
+                    topLevel: topLevel, collectives: collectives,
+                    sequenceCount: 8, context: context,
+                    expertRecordAt: { block, expert in
+                        try legacyCache.record(block: block, expert: expert)
+                    }, resetExpertCache: { legacyCache.clear() })
+                singleModel = nil
+            } else {
+                batchModel = nil
+                singleModel = try Mistral5NanoModel(
+                    blocks: geometry.blocks, weights: blockWeights,
+                    topLevel: topLevel, collectives: collectives,
+                    context: context,
+                    contextLimit: min(Mistral5NanoModelGeometry.contextLength, options.maxContextLength),
+                    expertRecordAt: { block, expert in
+                        try legacyCache.record(block: block, expert: expert)
+                    })
+            }
         }
         let control = Mistral5NanoServeControl(
             transport: ring, rank: Int(options.rank.rawValue))
@@ -303,23 +283,21 @@ public enum Mistral5NanoServeCommand {
                     return
                 }
                 do {
-                    if servingPath == .parallelEight {
-                        _ = try generateBatch(
-                            request: request, model: batchModel!,
-                            collectives: collectives, cache: cache,
-                            liveMetrics: liveMetrics)
-                    } else if batchPrefill {
-                        _ = try generateSingleBatched(
+                    if let backend = unifiedBackend {
+                        _ = try generateUnifiedSingle(
                             request: request,
-                            makePrefillModel: makePrefillModel,
-                            makeDecodeModel: makeDecodeModel,
-                            collectives: collectives, cache: cache,
-                            decodeCache: decodeCache,
+                            backend: backend,
+                            liveMetrics: liveMetrics
+                        )
+                    } else if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
+                        _ = try generateBatch(
+                            request: request, model: bModel,
+                            collectives: collectives, cache: lCache,
                             liveMetrics: liveMetrics)
-                    } else {
+                    } else if let sModel = singleModel, let lCache = cache {
                         _ = try generateSingle(
-                            request: request, model: singleModel!,
-                            cache: cache, liveMetrics: liveMetrics)
+                            request: request, model: sModel,
+                            cache: lCache, liveMetrics: liveMetrics)
                     }
                 } catch {
                     FileHandle.standardError.write(Data(
@@ -330,9 +308,9 @@ public enum Mistral5NanoServeCommand {
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         var scheduler: MistralServeScheduler?
-        if servingPath == .parallelEight {
+        if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
             let parallelScheduler = MistralServeScheduler(
-                model: batchModel!, collectives: collectives, cache: cache,
+                model: bModel, collectives: collectives, cache: lCache,
                 control: control, liveMetrics: liveMetrics)
             parallelScheduler.start()
             scheduler = parallelScheduler
@@ -433,6 +411,8 @@ public enum Mistral5NanoServeCommand {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_SAMPLING_FIXED requested temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP); enforced temp=1.0 topP=1.0 topK=nil minP=0.005\n".utf8))
                 }
+                var cacheReadTokens = 0
+                var cacheWriteTokens = 0
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 if let scheduler {
@@ -455,26 +435,28 @@ public enum Mistral5NanoServeCommand {
                     _ = try control.broadcast(request: request)
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
-                    if batchPrefill {
-                        output = try generateSingleBatched(
+                    if let backend = unifiedBackend {
+                        let unifiedOut = try generateUnifiedSingle(
                             request: request,
-                            makePrefillModel: makePrefillModel,
-                            makeDecodeModel: makeDecodeModel,
-                            collectives: collectives, cache: cache,
-                            decodeCache: decodeCache,
+                            backend: backend,
                             liveMetrics: liveMetrics,
+                            onToken: { tokens in
+                                try streamEmitter.accept(tokens: tokens, emit: emit)
+                            }
+                        )
+                        output = (tokens: unifiedOut.tokens, stopped: unifiedOut.stopped)
+                        cacheReadTokens = unifiedOut.cacheReadTokens
+                        cacheWriteTokens = unifiedOut.cacheWriteTokens
+                    } else if let sModel = singleModel, let lCache = cache {
+                        output = try generateSingle(
+                            request: request, model: sModel,
+                            cache: lCache, liveMetrics: liveMetrics,
                             onToken: { tokens in
                                 try streamEmitter.accept(
                                     tokens: tokens, emit: emit)
                             })
                     } else {
-                        output = try generateSingle(
-                            request: request, model: singleModel!,
-                            cache: cache, liveMetrics: liveMetrics,
-                            onToken: { tokens in
-                                try streamEmitter.accept(
-                                    tokens: tokens, emit: emit)
-                            })
+                        throw MistralServeError.unsupported("no active Mistral serving model")
                     }
                     streamedSingle = true
                 }
@@ -509,9 +491,12 @@ public enum Mistral5NanoServeCommand {
                 let finalText = try tokenizer.decode(
                     ids: output.tokens, keepSpecialTokens: false)
                 return OpenAIGenerationResult(
-                    text: finalText, promptTokens: promptIDs.count,
+                    text: finalText,
+                    promptTokens: promptIDs.count,
                     completionTokens: output.tokens.count,
-                    finishReason: output.stopped ? .stop : .length)
+                    finishReason: output.stopped ? .stop : .length,
+                    cacheReadTokens: cacheReadTokens,
+                    cacheWriteTokens: cacheWriteTokens)
             })
         router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
         router.serializeGeneration = servingPath != .parallelEight
@@ -625,7 +610,8 @@ public enum Mistral5NanoServeCommand {
         guard let prompt = request.prompts.first, !prompt.isEmpty else {
             throw MistralServeError.unsupported("empty single-stream prompt")
         }
-        var prefillModel: Mistral5NanoBatch64Model? = try makePrefillModel()
+        let activePrefill = try makePrefillModel()
+        var prefillModel: Mistral5NanoBatch64Model? = activePrefill
         var decodeModel: Mistral5NanoModel?
         cache.clear()
         decodeCache.clear()
@@ -651,7 +637,7 @@ public enum Mistral5NanoServeCommand {
         var localLogits: [Float] = []
         var index = 0
         while index + chunk <= prompt.count {
-            localLogits = try prefillModel!.forwardPromptPositions(
+            localLogits = try activePrefill.forwardPromptPositions(
                 Array(prompt[index..<(index + chunk)]))
             index += chunk
             liveMetrics.prefillProgress(completed: index)
@@ -659,25 +645,26 @@ public enum Mistral5NanoServeCommand {
         let remainder = prompt.count - index
         if remainder >= 8 {
             let tail = (remainder / 8) * 8
-            localLogits = try prefillModel!.forwardPromptPositions(
+            localLogits = try activePrefill.forwardPromptPositions(
                 Array(prompt[index..<(index + tail)]))
             index += tail
             liveMetrics.prefillProgress(completed: index)
         }
         while index < prompt.count {
-            let result = try prefillModel!.forwardSingleTokenWithHidden(
+            let result = try activePrefill.forwardSingleTokenWithHidden(
                 token: prompt[index], sequence: 0)
             localLogits = result.logits
             index += 1
             liveMetrics.prefillProgress(completed: index)
         }
-        let states = try prefillModel!.exportSingleSequenceState()
+        let states = try activePrefill.exportSingleSequenceState()
         // Drop the batched model before constructing the decoder so its
         // executors and KV buffers are not resident alongside the single model.
         prefillModel = nil
         cache.clear()
-        decodeModel = try makeDecodeModel()
-        try decodeModel!.importBlockStates(
+        let activeDecode = try makeDecodeModel()
+        decodeModel = activeDecode
+        try activeDecode.importBlockStates(
             states, processedTokens: prompt.count)
         Mistral5NanoDecodeTrace.shared.setDecodeStart(
             position: prompt.count)
@@ -708,10 +695,120 @@ public enum Mistral5NanoServeCommand {
             liveMetrics.decodeProgress(generated: generated.count)
             if let onToken { try onToken(generated) }
             if step + 1 < maximum {
-                logits = try decodeModel!.forward(token: token)
+                logits = try activeDecode.forward(token: token)
             }
         }
         return (generated, stopped)
+    }
+
+    /// Unified persistent zero-swap serving path on `NanoDistributedBackend` (Qwen residency:
+    /// `trunkSlab` + `SynchronizedGlobalExpertCache` L1 + `POSIXExpertVictimCache` L2 + `NVMeSliceReader`
+    /// `F_NOCACHE` + `NanoSparseKVStore` + prefix cache). Zero per-request model or `MTLBuffer` allocation,
+    /// and L1+L2 expert caches stay warm across requests!
+    static func generateUnifiedSingle(
+        request: Mistral5NanoServeRequest,
+        backend: NanoDistributedBackend,
+        liveMetrics: TTDDLiveMetrics,
+        onToken: (([Int]) throws -> Void)? = nil
+    ) throws -> (tokens: [Int], stopped: Bool, cacheReadTokens: Int, cacheWriteTokens: Int) {
+        guard let prompt = request.prompts.first, !prompt.isEmpty else {
+            throw MistralServeError.unsupported("empty single-stream prompt")
+        }
+        let maximum = min(
+            request.maxTokens[0],
+            max(0, backend.state.contextLimit - prompt.count))
+        guard maximum > 0 else {
+            throw MistralServeError.unsupported("single-stream context exceeded")
+        }
+        let traceTiming = ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_TIMING"] == "1"
+            && backend.rank == 0
+        backend.experts.resetTelemetry()
+        let prefillStart = Date()
+        var startedMetrics = false
+        let restored = try backend.prefill(tokens: prompt, allowPrefixCache: true) { completed in
+            if !startedMetrics {
+                startedMetrics = true
+                liveMetrics.beginAttempt(
+                    promptTokens: prompt.count,
+                    maxTokens: maximum,
+                    attempt: 1,
+                    maxAttempts: 1
+                )
+            }
+            // Wait until `completed > restored` so the initial restore callback does not inflate `prefillTokPerSec`!
+            if completed > 0 {
+                liveMetrics.prefillProgress(completed: completed)
+            }
+        }
+        let prefillNewTokens = max(1, prompt.count - restored)
+        if !startedMetrics {
+            liveMetrics.beginAttempt(
+                promptTokens: prefillNewTokens,
+                maxTokens: maximum,
+                attempt: 1,
+                maxAttempts: 1
+            )
+        }
+        liveMetrics.prefillProgress(completed: prefillNewTokens)
+        defer { liveMetrics.finish(error: nil) }
+
+        let prefillDone = Date()
+        let prefillSec = prefillDone.timeIntervalSince(prefillStart)
+        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
+            && prompt.count > 16
+        let cacheReadTokens = restored
+        let cacheWriteTokens = prefixCacheEnabled ? max(0, prompt.count - 1 - restored) : 0
+
+        backend.experts.resetTelemetry()
+        let decodeStart = Date()
+        var generated: [Int] = []
+        generated.reserveCapacity(maximum)
+        var stopped = false
+        let baseSampling = request.samplings[0]
+        for step in 0..<maximum {
+            let stepSampling = Mistral5NanoServeSampling(
+                temperature: baseSampling.temperature,
+                topK: baseSampling.topK,
+                topP: baseSampling.topP,
+                minP: baseSampling.minP,
+                seed: baseSampling.seed &+ UInt64(step)
+            )
+            let token = try backend.sampleNextToken(sampling: stepSampling)
+            if token == request.eosID {
+                stopped = true
+                break
+            }
+            generated.append(token)
+            liveMetrics.decodeProgress(generated: generated.count)
+            if let onToken { try onToken(generated) }
+            if step + 1 < maximum {
+                try backend.advanceSingleToken(token: token)
+            }
+        }
+        let decodeDone = Date()
+        let decodeSec = decodeDone.timeIntervalSince(decodeStart)
+        if traceTiming {
+            let pfRate = prefillSec > 0 ? Double(prefillNewTokens) / prefillSec : 0
+            let decRate = decodeSec > 0 ? Double(generated.count) / decodeSec : 0
+            let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / 1_048_576.0
+            FileHandle.standardError.write(
+                Data(
+                    String(
+                        format:
+                            "NANO_SERVE_TIMING prompt=%d restored=%d prefillNew=%d prefill=%.3fs(%.2ftok/s) gen=%d decode=%.3fs(%.2ftok/s) L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu IOGPU=%.1fMiB\n",
+                        prompt.count, restored, prefillNewTokens, prefillSec, pfRate,
+                        generated.count, decodeSec, decRate,
+                        backend.experts.l1HitCount, backend.experts.l2HitCount,
+                        backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
+                        iogpuMiB
+                    ).utf8))
+        }
+        return (
+            tokens: generated,
+            stopped: stopped,
+            cacheReadTokens: cacheReadTokens,
+            cacheWriteTokens: cacheWriteTokens
+        )
     }
 
     /// Previous single-stream serving path (default): one request, sequence 0,

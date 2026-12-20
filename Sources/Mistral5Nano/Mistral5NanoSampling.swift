@@ -159,18 +159,18 @@ public enum Mistral5NanoSampler {
                 return index
             }
         }
-        return indices.last!
+        return indices[indices.count - 1]
     }
 }
 
-private struct SplitMix64 {
-    var state: UInt64
+public struct NanoSplitMix64: Sendable {
+    public var state: UInt64
 
-    init(seed: UInt64) {
+    public init(seed: UInt64) {
         state = seed
     }
 
-    mutating func next() -> UInt64 {
+    public mutating func next() -> UInt64 {
         state &+= 0x9E37_79B9_7F4A_7C15
         var value = state
         value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
@@ -178,7 +178,9 @@ private struct SplitMix64 {
         return value ^ (value >> 31)
     }
 
-    mutating func nextUnit() -> Double {
+    public mutating func nextUnit() -> Double {
         Double(next() >> 11) * 0x1.0p-53
     }
 }
+
+private typealias SplitMix64 = NanoSplitMix64

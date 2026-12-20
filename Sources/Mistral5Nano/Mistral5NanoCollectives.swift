@@ -186,6 +186,45 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         FileHandle.standardError.write(Data(line.utf8))
     }
 
+    public func allReduceInPlace(
+        pointer: UnsafeMutablePointer<Float>,
+        count: Int,
+        layer: Int,
+        phase: Mistral5NanoReductionPhase
+    ) throws {
+        guard count > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty in-place all-reduce payload")
+        }
+        if skipAllGather
+            || (phase == .attention && skipAttentionRing)
+            || (phase == .ffn && skipFFNRing)
+        {
+            return
+        }
+        let started = profileRing ? Date() : nil
+        let flags = phase == .ffn
+            ? CausalEventFlags.ringPhaseMoE
+            : CausalEventFlags.ringPhaseAttn
+        let maxFloatsPerChunk = 524_288 // 2 MiB FP32 / 1 MiB FP16 wire (safely within 4 MiB ring frame)
+        var offset = 0
+        while offset < count {
+            let chunk = min(maxFloatsPerChunk, count - offset)
+            try transport.allReduceFP32(
+                inPlace: pointer.advanced(by: offset),
+                count: chunk,
+                layer: UInt8(clamping: layer),
+                causalPhaseFlags: flags
+            )
+            offset += chunk
+        }
+        if let started {
+            let elapsed = Date().timeIntervalSince(started)
+            ringProfileSeconds[phase, default: 0] += elapsed
+            ringProfileCalls[phase, default: 0] += 1
+            ringProfileBytes[phase, default: 0] += count * MemoryLayout<Float>.stride
+        }
+    }
+
     public func allReduce(
         _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
     ) throws -> [Float] {
@@ -406,6 +445,53 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
                 raw.loadUnaligned(
                     fromByteOffset: index * 4, as: Float.self)
             }
+        }
+    }
+
+    /// Raw zero-copy all-gather across the 4-rank ring (`output` must have capacity `4 * chunkBytes`).
+    /// Chunks large payloads automatically if `chunkBytes > transport.maxPayloadBytes`.
+    public func allGatherRaw(
+        local: UnsafeRawPointer,
+        output: UnsafeMutableRawPointer,
+        chunkBytes: Int,
+        layer: UInt8 = 0xFF
+    ) throws {
+        guard chunkBytes > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty raw all-gather")
+        }
+        if skipAllGather {
+            for r in 0..<worldSize {
+                memcpy(output.advanced(by: r * chunkBytes), local, chunkBytes)
+            }
+            return
+        }
+        if chunkBytes <= transport.maxPayloadBytes {
+            try transport.allGather(local: local, output: output, chunkBytes: chunkBytes, layer: layer)
+            return
+        }
+        // Chunked all-gather reassembled into rank-major `[worldSize, chunkBytes]` layout:
+        let stepMax = transport.maxPayloadBytes
+        var temp = [UInt8](repeating: 0, count: worldSize * stepMax)
+        var offset = 0
+        while offset < chunkBytes {
+            let sub = min(stepMax, chunkBytes - offset)
+            try temp.withUnsafeMutableBytes { raw in
+                guard let dst = raw.baseAddress else { return }
+                try transport.allGather(
+                    local: local.advanced(by: offset),
+                    output: dst,
+                    chunkBytes: sub,
+                    layer: layer
+                )
+                for r in 0..<worldSize {
+                    memcpy(
+                        output.advanced(by: r * chunkBytes + offset),
+                        dst.advanced(by: r * sub),
+                        sub
+                    )
+                }
+            }
+            offset += sub
         }
     }
 

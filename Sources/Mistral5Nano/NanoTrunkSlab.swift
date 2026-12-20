@@ -1,0 +1,512 @@
+import Core
+import Darwin
+import Foundation
+import Metal
+import MetalBackend
+import Package
+import Runtime
+
+/// Byte range of a BF16/FP32 weight slice inside `NanoTrunkSlab.buffer`.
+/// Every offset is 16-byte aligned so Metal GEMV/GEMM and vector kernels bind it directly.
+public struct NanoSlabSlice: Equatable, Sendable {
+    public let offset: Int
+    public let byteCount: Int
+
+    public init(offset: Int, byteCount: Int) {
+        self.offset = offset
+        self.byteCount = byteCount
+    }
+}
+
+public struct NanoWideReadHandles: Equatable, Sendable {
+    public let readLogit: NanoSlabSlice
+    public let normWeight: NanoSlabSlice
+}
+
+public struct NanoWideConnectionHandles: Equatable, Sendable {
+    public let read: NanoWideReadHandles
+    public let writeLogit: NanoSlabSlice
+    public let retentionLogit: NanoSlabSlice
+}
+
+public struct NanoGDPHandles: Equatable, Sendable {
+    /// Fused `[wq | wk | wv | wo_gate | w_decay | w_beta]` (`7,752 x 3,072` BF16).
+    public let fusedProjection: NanoSlabSlice
+    public let wo: NanoSlabSlice
+    public let qConv: NanoSlabSlice
+    public let kConv: NanoSlabSlice
+    public let vConv: NanoSlabSlice
+    public let aLog: NanoSlabSlice
+    public let dtBias: NanoSlabSlice
+    public let oNorm: NanoSlabSlice
+}
+
+public struct NanoSparseHandles: Equatable, Sendable {
+    /// Fused `[wq (1024) | wk (256) | wv (256) | indexer.wk (128) | indexer.weights_proj (4)]` (`1,668 x 3,072` BF16).
+    public let fusedQKVIndexerKW: NanoSlabSlice
+    public let wqOffset: Int
+    public let wkOffset: Int
+    public let wvOffset: Int
+    public let indexerWKOffset: Int
+    public let indexerWeightsProjOffset: Int
+    public let wo: NanoSlabSlice
+    public let qInputNormWeight: NanoSlabSlice
+    public let qInputNormBias: NanoSlabSlice
+    public let indexerWQB: NanoSlabSlice
+    public let kNormWeight: NanoSlabSlice
+    public let kNormBias: NanoSlabSlice
+}
+
+public struct NanoDenseFFNHandles: Equatable, Sendable {
+    public let w1: NanoSlabSlice
+    public let w2: NanoSlabSlice
+    public let localIntermediateSize: Int
+}
+
+public struct NanoMoEFFNHandles: Equatable, Sendable {
+    /// Fused `[down (768) | gate (512)]` (`1,280 x 3,072` BF16) consuming the pre-attention shortcut stream.
+    public let fusedDownGate: NanoSlabSlice
+    public let downOffset: Int
+    public let gateOffset: Int
+    /// Pre-converted FP32 router bias (`512 x 4` bytes) inside `trunkSlab`.
+    public let routerBiasesF32: NanoSlabSlice
+    public let routerBiasesCPU: [Float]
+    public let latentNorm: NanoSlabSlice
+    public let up: NanoSlabSlice
+    public let sharedW1: NanoSlabSlice
+    public let sharedW2: NanoSlabSlice
+    public let sharedIntermediateSize: Int
+    public let expertBlockIndex: Int
+    public let expertFileOffsetBase: UInt64
+}
+
+public enum NanoBlockAttentionHandles: Equatable, Sendable {
+    case gdp(NanoGDPHandles)
+    case sparse(NanoSparseHandles)
+}
+
+public enum NanoBlockFFNHandles: Equatable, Sendable {
+    case dense(NanoDenseFFNHandles)
+    case moe(NanoMoEFFNHandles)
+}
+
+public struct NanoBlockHandles: Equatable, Sendable {
+    public let block: Int
+    public let attentionWide: NanoWideConnectionHandles
+    public let ffnWide: NanoWideConnectionHandles?
+    public let shortcutWide: NanoWideReadHandles?
+    public let attention: NanoBlockAttentionHandles
+    public let ffn: NanoBlockFFNHandles?
+}
+
+public struct NanoTopLevelHandles: Equatable, Sendable {
+    public let lmHead: NanoSlabSlice
+    public let lmHeadLocalStart: Int
+    public let lmHeadLocalRows: Int
+    public let finalNorm: NanoSlabSlice
+    public let finalReadLogit: NanoSlabSlice
+}
+
+/// Single contiguous `.storageModeShared` `MTLBuffer` holding all resident text-trunk weights
+/// for Mistral 5 Nano (~2,331 MiB/node), loaded once via `F_NOCACHE` `pread` so `trunk.bin`
+/// never pollutes the macOS UBC page cache and zero duplicate `MTLBuffer` copies exist.
+/// Excludes `tok_embeddings.weight` (streamed via `NanoEmbeddingStreamer`), `vision_*`, and `mtp_*`.
+public final class NanoTrunkSlab: @unchecked Sendable {
+    public let buffer: MTLBuffer
+    public let totalBytes: Int
+    public let blocks: [NanoBlockHandles]
+    public let topLevel: NanoTopLevelHandles
+
+    public init(
+        reader: Mistral5NanoPackageReader,
+        geometry: Mistral5NanoModelGeometry,
+        device: MTLDevice
+    ) throws {
+        var planOffset = 0
+        func align16(_ value: Int) -> Int {
+            (value + 15) & ~15
+        }
+        func reserve(_ bytes: Int) -> NanoSlabSlice {
+            planOffset = align16(planOffset)
+            let slice = NanoSlabSlice(offset: planOffset, byteCount: bytes)
+            planOffset += bytes
+            return slice
+        }
+
+        struct CopyOp {
+            let fileURL: URL
+            let fileOffset: UInt64
+            let dstOffset: Int
+            let length: Int
+        }
+        var copyOps: [CopyOp] = []
+        copyOps.reserveCapacity(1_100)
+
+        func scheduleTensor(_ name: String) throws -> NanoSlabSlice {
+            let loc = try reader.tensorLocation(named: name)
+            let slice = reserve(loc.length)
+            copyOps.append(
+                CopyOp(
+                    fileURL: loc.url,
+                    fileOffset: loc.offset,
+                    dstOffset: slice.offset,
+                    length: loc.length
+                ))
+            return slice
+        }
+
+        func scheduleConcat(_ names: [String]) throws -> (total: NanoSlabSlice, parts: [NanoSlabSlice]) {
+            var totalLen = 0
+            var locs: [(url: URL, offset: UInt64, length: Int)] = []
+            locs.reserveCapacity(names.count)
+            for name in names {
+                let loc = try reader.tensorLocation(named: name)
+                locs.append((loc.url, loc.offset, loc.length))
+                totalLen += loc.length
+            }
+            planOffset = align16(planOffset)
+            let base = planOffset
+            var cursor = base
+            var parts: [NanoSlabSlice] = []
+            parts.reserveCapacity(names.count)
+            for loc in locs {
+                let part = NanoSlabSlice(offset: cursor, byteCount: loc.length)
+                parts.append(part)
+                copyOps.append(
+                    CopyOp(
+                        fileURL: loc.url,
+                        fileOffset: loc.offset,
+                        dstOffset: cursor,
+                        length: loc.length
+                    ))
+                cursor += loc.length
+            }
+            planOffset = cursor
+            return (NanoSlabSlice(offset: base, byteCount: totalLen), parts)
+        }
+
+        struct BiasFixup {
+            let dstOffset: Int
+            let values: [Float]
+        }
+        var biasFixups: [BiasFixup] = []
+
+        var blockHandles: [NanoBlockHandles] = []
+        blockHandles.reserveCapacity(geometry.blocks.count)
+
+        for block in geometry.blocks {
+            let mixerLayer = block.mixerLayer
+            let attnPrefix = "layers.\(mixerLayer).attention"
+            let attnConn = "layers.\(mixerLayer).attention_connection"
+            let attentionWide = NanoWideConnectionHandles(
+                read: NanoWideReadHandles(
+                    readLogit: try scheduleTensor("\(attnConn).reader.read_logit"),
+                    normWeight: try scheduleTensor("layers.\(mixerLayer).attention_norm.weight")
+                ),
+                writeLogit: try scheduleTensor("\(attnConn).writer.write_logit"),
+                retentionLogit: try scheduleTensor("\(attnConn).writer.discount.retention_logit")
+            )
+
+            let attention: NanoBlockAttentionHandles
+            switch block.mixer {
+            case .gdp:
+                let fused = try scheduleConcat([
+                    "\(attnPrefix).wq.weight",
+                    "\(attnPrefix).wk.weight",
+                    "\(attnPrefix).wv.weight",
+                    "\(attnPrefix).wo_gate.weight",
+                    "\(attnPrefix).w_decay.weight",
+                    "\(attnPrefix).w_beta.weight",
+                ])
+                attention = .gdp(
+                    NanoGDPHandles(
+                        fusedProjection: fused.total,
+                        wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                        qConv: try scheduleTensor("\(attnPrefix).q_conv1d.weight"),
+                        kConv: try scheduleTensor("\(attnPrefix).k_conv1d.weight"),
+                        vConv: try scheduleTensor("\(attnPrefix).v_conv1d.weight"),
+                        aLog: try scheduleTensor("\(attnPrefix).decay.A_log"),
+                        dtBias: try scheduleTensor("\(attnPrefix).decay.dt_bias"),
+                        oNorm: try scheduleTensor("\(attnPrefix).o_norm.weight")
+                    ))
+            case .sparseMQA:
+                let idxPrefix = "\(attnPrefix).indexer"
+                let fused = try scheduleConcat([
+                    "\(attnPrefix).wq.weight",
+                    "\(attnPrefix).wk.weight",
+                    "\(attnPrefix).wv.weight",
+                    "\(idxPrefix).wk.weight",
+                    "\(idxPrefix).weights_proj.weight",
+                ])
+                attention = .sparse(
+                    NanoSparseHandles(
+                        fusedQKVIndexerKW: fused.total,
+                        wqOffset: fused.parts[0].offset,
+                        wkOffset: fused.parts[1].offset,
+                        wvOffset: fused.parts[2].offset,
+                        indexerWKOffset: fused.parts[3].offset,
+                        indexerWeightsProjOffset: fused.parts[4].offset,
+                        wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                        qInputNormWeight: try scheduleTensor("\(idxPrefix).q_input_norm.weight"),
+                        qInputNormBias: try scheduleTensor("\(idxPrefix).q_input_norm.bias"),
+                        indexerWQB: try scheduleTensor("\(idxPrefix).wq_b.weight"),
+                        kNormWeight: try scheduleTensor("\(idxPrefix).k_norm.weight"),
+                        kNormBias: try scheduleTensor("\(idxPrefix).k_norm.bias")
+                    ))
+            }
+
+            var ffnWide: NanoWideConnectionHandles?
+            var shortcutWide: NanoWideReadHandles?
+            var ffnHandles: NanoBlockFFNHandles?
+            if let ffnLayer = block.ffnLayer {
+                let connPrefix = "layers.\(ffnLayer).ffn_connection"
+                ffnWide = NanoWideConnectionHandles(
+                    read: NanoWideReadHandles(
+                        readLogit: try scheduleTensor("\(connPrefix).reader.read_logit"),
+                        normWeight: try scheduleTensor("layers.\(ffnLayer).ffn_norm.weight")
+                    ),
+                    writeLogit: try scheduleTensor("\(connPrefix).writer.write_logit"),
+                    retentionLogit: try scheduleTensor("\(connPrefix).writer.discount.retention_logit")
+                )
+                switch block.ffn {
+                case .dense:
+                    ffnHandles = .dense(
+                        NanoDenseFFNHandles(
+                            w1: try scheduleTensor("layers.\(ffnLayer).ffn.ffn.w1.weight"),
+                            w2: try scheduleTensor("layers.\(ffnLayer).ffn.ffn.w2.weight"),
+                            localIntermediateSize: Mistral5NanoModelGeometry.denseFFNIntermediateSize
+                                / Mistral5NanoModelGeometry.ranks
+                        ))
+                case .moe:
+                    let fusedDG = try scheduleConcat([
+                        "layers.\(ffnLayer).routed_expert_down_proj.weight",
+                        "layers.\(ffnLayer).gate.weight",
+                    ])
+                    let biasBytes = try reader.readTensorBytes(named: "layers.\(ffnLayer).router_biases")
+                    let biasFloats = try Self.decodeFloat32Array(
+                        biasBytes, expectedCount: Mistral5NanoModelGeometry.routedExperts)
+                    let biasSlice = reserve(biasFloats.count * MemoryLayout<Float>.stride)
+                    biasFixups.append(BiasFixup(dstOffset: biasSlice.offset, values: biasFloats))
+
+                    guard let expertBlock = geometry.routedExpertBlocksByBlock[block.block] else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "missing routed expert block metadata for block \(block.block)")
+                    }
+                    ffnHandles = .moe(
+                        NanoMoEFFNHandles(
+                            fusedDownGate: fusedDG.total,
+                            downOffset: fusedDG.parts[0].offset,
+                            gateOffset: fusedDG.parts[1].offset,
+                            routerBiasesF32: biasSlice,
+                            routerBiasesCPU: biasFloats,
+                            latentNorm: try scheduleTensor("layers.\(ffnLayer).routed_expert_norm.weight"),
+                            up: try scheduleTensor("layers.\(ffnLayer).routed_expert_up_proj.weight"),
+                            sharedW1: try scheduleTensor("layers.\(ffnLayer).shared_experts.w1.weight"),
+                            sharedW2: try scheduleTensor("layers.\(ffnLayer).shared_experts.w2.weight"),
+                            sharedIntermediateSize: Mistral5NanoModelGeometry.expertHiddenSize
+                                / Mistral5NanoModelGeometry.ranks,
+                            expertBlockIndex: expertBlock.index,
+                            expertFileOffsetBase: expertBlock.offset
+                        ))
+                    shortcutWide = NanoWideReadHandles(
+                        readLogit: try scheduleTensor("layers.\(ffnLayer).shortcut_moe_reader.read_logit"),
+                        normWeight: try scheduleTensor("layers.\(ffnLayer).shortcut_moe_pre_norm.weight")
+                    )
+                case .none:
+                    break
+                }
+            }
+
+            blockHandles.append(
+                NanoBlockHandles(
+                    block: block.block,
+                    attentionWide: attentionWide,
+                    ffnWide: ffnWide,
+                    shortcutWide: shortcutWide,
+                    attention: attention,
+                    ffn: ffnHandles
+                ))
+        }
+
+        let localRows = Mistral5NanoModelGeometry.vocabularySize / Mistral5NanoModelGeometry.ranks
+        let localStart = reader.rank * localRows
+        let topHandles = NanoTopLevelHandles(
+            lmHead: try scheduleTensor(Mistral5NanoGlobalTensorNames.output),
+            lmHeadLocalStart: localStart,
+            lmHeadLocalRows: localRows,
+            finalNorm: try scheduleTensor(Mistral5NanoGlobalTensorNames.finalNorm),
+            finalReadLogit: try scheduleTensor(Mistral5NanoGlobalTensorNames.finalReadLogit)
+        )
+
+        let alignedTotal = (max(16, planOffset) + 16_383) & ~16_383
+        guard let slab = device.makeBuffer(length: alignedTotal, options: .storageModeShared) else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate Nano trunkSlab (\(alignedTotal) bytes)")
+        }
+
+        // Load every scheduled trunk slice via F_NOCACHE pread sorted by physical file offset.
+        let basePtr = slab.contents()
+        var fdsByPath: [String: Int32] = [:]
+        defer {
+            for fd in fdsByPath.values {
+                Darwin.close(fd)
+            }
+        }
+        let sortedOps = copyOps.sorted {
+            if $0.fileURL.path != $1.fileURL.path { return $0.fileURL.path < $1.fileURL.path }
+            return $0.fileOffset < $1.fileOffset
+        }
+        for op in sortedOps {
+            let path = op.fileURL.path
+            let fd: Int32
+            if let existing = fdsByPath[path] {
+                fd = existing
+            } else {
+                let opened = Darwin.open(path, O_RDONLY)
+                guard opened >= 0 else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "failed to open trunk file \(path): errno \(errno)")
+                }
+                _ = Darwin.fcntl(opened, F_NOCACHE, 1)
+                fdsByPath[path] = opened
+                fd = opened
+            }
+            try Self.preadExact(
+                fd: fd,
+                destination: basePtr.advanced(by: op.dstOffset),
+                byteCount: op.length,
+                fileOffset: op.fileOffset
+            )
+        }
+
+        for fix in biasFixups {
+            fix.values.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress, !raw.isEmpty else { return }
+                memcpy(basePtr.advanced(by: fix.dstOffset), src, raw.count)
+            }
+        }
+
+        self.buffer = slab
+        self.totalBytes = alignedTotal
+        self.blocks = blockHandles
+        self.topLevel = topHandles
+    }
+
+    private static func decodeFloat32Array(_ data: Data, expectedCount: Int) throws -> [Float] {
+        guard data.count == expectedCount * 4 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "router_biases has \(data.count) bytes, expected \(expectedCount * 4)")
+        }
+        return data.withUnsafeBytes { raw in
+            (0..<expectedCount).map { idx in
+                let bits = raw.loadUnaligned(fromByteOffset: idx * 4, as: UInt32.self)
+                return Float(bitPattern: UInt32(littleEndian: bits))
+            }
+        }
+    }
+
+    fileprivate static func preadExact(
+        fd: Int32,
+        destination: UnsafeMutableRawPointer,
+        byteCount: Int,
+        fileOffset: UInt64
+    ) throws {
+        var completed = 0
+        while completed < byteCount {
+            let n = Darwin.pread(
+                fd,
+                destination.advanced(by: completed),
+                byteCount - completed,
+                off_t(fileOffset) + off_t(completed)
+            )
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "F_NOCACHE trunk pread failed at offset \(fileOffset): errno \(errno)")
+            }
+            if n == 0 { break }
+            completed += n
+        }
+        guard completed == byteCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "short trunk pread at offset \(fileOffset): expected \(byteCount), got \(completed)")
+        }
+    }
+}
+
+/// Qwen-style `F_NOCACHE` `pread` vocab-parallel embedding streamer with a direct-mapped
+/// 1,024-row BF16 RAM cache (`~6 MiB`), saving `378 MiB/node` vs keeping `tok_embeddings.weight` resident.
+public final class NanoEmbeddingStreamer: @unchecked Sendable {
+    private static let cacheSlots = 1_024
+    private let fd: Int32
+    private let baseOffset: UInt64
+    private let localStart: Int
+    private let localRows: Int
+    private let hiddenSize: Int
+    private let rowBytes: Int
+    private var cacheKeys: [Int]
+    private var cacheBF16: [UInt16]
+    private var ioScratch: [UInt16]
+
+    public init(reader: Mistral5NanoPackageReader) throws {
+        let loc = try reader.tensorLocation(named: Mistral5NanoGlobalTensorNames.embedding)
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let localRows = Mistral5NanoModelGeometry.vocabularySize / Mistral5NanoModelGeometry.ranks
+        guard loc.length == localRows * hidden * 2 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "tok_embeddings shard has \(loc.length) bytes, expected \(localRows * hidden * 2)")
+        }
+        let fd = Darwin.open(loc.url.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "failed to open \(loc.url.path) for embedding streamer: errno \(errno)")
+        }
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        self.fd = fd
+        self.baseOffset = loc.offset
+        self.localStart = reader.rank * localRows
+        self.localRows = localRows
+        self.hiddenSize = hidden
+        self.rowBytes = hidden * 2
+        self.cacheKeys = [Int](repeating: -1, count: Self.cacheSlots)
+        self.cacheBF16 = [UInt16](repeating: 0, count: Self.cacheSlots * hidden)
+        self.ioScratch = [UInt16](repeating: 0, count: hidden)
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+
+    /// Writes `hiddenSize` FP32 local embedding values for `token` into `destination`
+    /// (zeros when `token` belongs to another rank's vocabulary shard).
+    public func writeLocalEmbedding(
+        token: Int,
+        into destination: UnsafeMutablePointer<Float>
+    ) throws {
+        guard token >= localStart, token < localStart + localRows else {
+            memset(destination, 0, hiddenSize * MemoryLayout<Float>.stride)
+            return
+        }
+        let localRow = token - localStart
+        let slot = localRow & (Self.cacheSlots - 1)
+        let slotBase = slot * hiddenSize
+        if cacheKeys[slot] != localRow {
+            let fileOffset = baseOffset + UInt64(localRow) * UInt64(rowBytes)
+            try cacheBF16.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                try NanoTrunkSlab.preadExact(
+                    fd: fd,
+                    destination: base.advanced(by: slotBase * 2),
+                    byteCount: rowBytes,
+                    fileOffset: fileOffset
+                )
+            }
+            cacheKeys[slot] = localRow
+        }
+        for col in 0..<hiddenSize {
+            destination[col] = BF16.toFloat(cacheBF16[slotBase + col])
+        }
+    }
+}

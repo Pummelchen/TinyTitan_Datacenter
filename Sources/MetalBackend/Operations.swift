@@ -1712,6 +1712,7 @@ public enum MetalOps {
         xOffset: Int = 0,
         state: MTLBuffer,
         weightBF16: MTLBuffer,
+        weightOffset: Int = 0,
         out: MTLBuffer,
         outOffset: Int = 0,
         channels: Int,
@@ -1722,7 +1723,7 @@ public enum MetalOps {
         enc.setComputePipelineState(context.gdnConvDecodePSO)
         enc.setBuffer(x, offset: xOffset, index: 0)
         enc.setBuffer(state, offset: 0, index: 1)
-        enc.setBuffer(weightBF16, offset: 0, index: 2)
+        enc.setBuffer(weightBF16, offset: weightOffset, index: 2)
         enc.setBuffer(out, offset: outOffset, index: 3)
         enc.setBytes(&cU, length: 4, index: 4)
         enc.setBytes(&roundFlag, length: 4, index: 5)
@@ -2297,13 +2298,15 @@ public enum MetalOps {
         context: MetalContext,
         encoder enc: MTLComputeCommandEncoder,
         dst: MTLBuffer,
+        dstOffset: Int = 0,
         src: MTLBuffer,
+        srcOffset: Int = 0,
         count: Int
     ) {
         var nU = UInt32(count)
         enc.setComputePipelineState(context.addInplaceF32PSO)
-        enc.setBuffer(dst, offset: 0, index: 0)
-        enc.setBuffer(src, offset: 0, index: 1)
+        enc.setBuffer(dst, offset: dstOffset, index: 0)
+        enc.setBuffer(src, offset: srcOffset, index: 1)
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
