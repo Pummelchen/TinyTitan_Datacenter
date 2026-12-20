@@ -2,10 +2,11 @@
 
 You are continuing TTDD work in `/Users/andreborchert/Downloads/TinyTitan_Datacenter`
 on branch `audit/2026-12-14`. The source HEAD at handover is `98d9de1d`.
-The goal is active (`goal-38d6b4fd-05a7-443b-8b2f-baf82e0e57d0`) unless paused
-by the session: eliminate Mistral memory pressure so the real serving load
-runs with **0 MB swap on all four 8 GB nodes**, by reusing Qwen's residency
-path. Keep Mistral's GDP/sparse-MQA/MoE compute kernels.
+The zero-swap goal is `goal-38d6b4fd-05a7-443b-8b2f-baf82e0e57d0`. If the
+goal is not active in your session, resume it first: eliminate Mistral memory
+pressure so the real serving load runs with **0 MB swap on all four 8 GB
+nodes**, by reusing Qwen's residency path. Keep Mistral's GDP/sparse-MQA/MoE
+compute kernels.
 
 ## Current owner fixture
 
