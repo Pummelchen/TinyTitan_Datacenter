@@ -198,8 +198,13 @@ public enum Mistral5NanoServeCommand {
         let loader = Mistral5NanoModelLoader(reader: reader)
         let topLevel = try loader.loadTopLevel(rank: Int(options.rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
-        let cacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
+        let batchPrefill = servingPath == .singleStream
+            && ProcessInfo.processInfo.environment[
+                "MISTRAL_SERVE_BATCH_PREFILL"] == "1"
+        let requestedCacheSlots = max(1, Int(ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_SERVE_CACHE_SLOTS"] ?? "64") ?? 64)
+        let cacheSlots = batchPrefill
+            ? max(requestedCacheSlots, 512) : requestedCacheSlots
         let cache = Mistral5NanoExpertRecordCache(
             capacityPerBlock: cacheSlots) {
             block, expert in
@@ -236,7 +241,17 @@ public enum Mistral5NanoServeCommand {
                     try cache.record(block: block, expert: expert)
                 }, resetExpertCache: { cache.clear() })
             : nil
-        let singleModel: Mistral5NanoModel? = servingPath == .singleStream
+        let singleBatchModel: Mistral5NanoBatch64Model? = batchPrefill
+            ? try Mistral5NanoBatch64Model(
+                blocks: geometry.blocks, weights: blockWeights,
+                topLevel: topLevel, collectives: collectives,
+                sequenceCount: 1, context: context,
+                expertRecordAt: { block, expert in
+                    try cache.record(block: block, expert: expert)
+                }, resetExpertCache: { cache.clear() })
+            : nil
+        let singleModel: Mistral5NanoModel? =
+            servingPath == .singleStream && !batchPrefill
             ? try Mistral5NanoModel(
                 blocks: geometry.blocks, weights: blockWeights,
                 topLevel: topLevel, collectives: collectives,
@@ -270,6 +285,11 @@ public enum Mistral5NanoServeCommand {
                     if servingPath == .parallelEight {
                         _ = try generateBatch(
                             request: request, model: batchModel!,
+                            collectives: collectives, cache: cache,
+                            liveMetrics: liveMetrics)
+                    } else if let singleBatchModel {
+                        _ = try generateSingleBatched(
+                            request: request, model: singleBatchModel,
                             collectives: collectives, cache: cache,
                             liveMetrics: liveMetrics)
                     } else {
@@ -393,13 +413,24 @@ public enum Mistral5NanoServeCommand {
                     _ = try control.broadcast(request: request)
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
-                    output = try generateSingle(
-                        request: request, model: singleModel!,
-                        cache: cache, liveMetrics: liveMetrics,
-                        onToken: { tokens in
-                            try streamEmitter.accept(
-                                tokens: tokens, emit: emit)
-                        })
+                    if let singleBatchModel {
+                        output = try generateSingleBatched(
+                            request: request, model: singleBatchModel,
+                            collectives: collectives, cache: cache,
+                            liveMetrics: liveMetrics,
+                            onToken: { tokens in
+                                try streamEmitter.accept(
+                                    tokens: tokens, emit: emit)
+                            })
+                    } else {
+                        output = try generateSingle(
+                            request: request, model: singleModel!,
+                            cache: cache, liveMetrics: liveMetrics,
+                            onToken: { tokens in
+                                try streamEmitter.accept(
+                                    tokens: tokens, emit: emit)
+                            })
+                    }
                     streamedSingle = true
                 }
                 if ProcessInfo.processInfo.environment[
@@ -529,6 +560,85 @@ public enum Mistral5NanoServeCommand {
                 messages: messages, reasoningEffort: "high")
         }
         return tokenizer.encode(prompt, bos: true)
+    }
+
+    /// Batched prompt-prefill single-stream path. The model advances prompt
+    /// positions in block-major 64-token chunks, sharing expert reads across
+    /// each chunk; long-context attention beyond 2048 positions uses the
+    /// sequential DCP fallback inside the batch8 block. Decode remains one
+    /// token at a time.
+    static func generateSingleBatched(
+        request: Mistral5NanoServeRequest,
+        model: Mistral5NanoBatch64Model,
+        collectives: Mistral5NanoCollectives,
+        cache: Mistral5NanoExpertRecordCache,
+        liveMetrics: TTDDLiveMetrics,
+        onToken: (([Int]) throws -> Void)? = nil
+    ) throws -> (tokens: [Int], stopped: Bool) {
+        guard let prompt = request.prompts.first, !prompt.isEmpty else {
+            throw MistralServeError.unsupported("empty single-stream prompt")
+        }
+        model.reset()
+        cache.clear()
+        defer {
+            model.reset()
+            cache.clear()
+        }
+        let maximum = min(
+            request.maxTokens[0],
+            max(0, Mistral5NanoModelGeometry.contextLength - prompt.count))
+        guard maximum > 0 else {
+            throw MistralServeError.unsupported("single-stream context exceeded")
+        }
+        liveMetrics.beginAttempt(
+            promptTokens: prompt.count, maxTokens: maximum,
+            attempt: 1, maxAttempts: 1)
+        defer { liveMetrics.finish(error: nil) }
+        var localLogits: [Float] = []
+        var index = 0
+        while index + 64 <= prompt.count {
+            let (chunkLogits, _) = try model.forwardSixtyFourTokens(
+                Array(prompt[index..<(index + 64)]))
+            if let last = chunkLogits.last { localLogits = last }
+            index += 64
+            liveMetrics.prefillProgress(completed: index)
+        }
+        while index < prompt.count {
+            let result = try model.forwardSingleTokenWithHidden(
+                token: prompt[index], sequence: 0)
+            localLogits = result.logits
+            index += 1
+            liveMetrics.prefillProgress(completed: index)
+        }
+        var generated: [Int] = []
+        var stopped = false
+        let sampling = request.samplings[0]
+        for step in 0..<maximum {
+            let token: Int
+            if sampling.temperature == 0 {
+                token = try collectives.globalArgmax(
+                    localLogits: localLogits)
+            } else {
+                let all = try collectives.allGatherLogits(localLogits)
+                token = try Mistral5NanoSampler.sample(
+                    logits: all, temperature: sampling.temperature,
+                    topK: sampling.topK, topP: sampling.topP,
+                    minP: sampling.minP,
+                    seed: sampling.seed &+ UInt64(step))
+            }
+            if token == request.eosID {
+                stopped = true
+                break
+            }
+            generated.append(token)
+            liveMetrics.decodeProgress(generated: generated.count)
+            if let onToken { try onToken(generated) }
+            if step + 1 < maximum {
+                localLogits = try model.forwardSingleTokenWithHidden(
+                    token: token, sequence: 0).logits
+            }
+        }
+        return (generated, stopped)
     }
 
     /// Previous single-stream serving path (default): one request, sequence 0,

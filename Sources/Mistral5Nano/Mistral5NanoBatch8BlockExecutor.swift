@@ -303,13 +303,63 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     throw Mistral5NanoMetalError.invalidBuffer(
                         "sparse weights loaded into a non-sparse block")
                 }
-                let partials = try sparseAttentions[sequence]
-                    .forwardBatchAllVisible8(
-                        inputs: inputs, position: position,
-                        weights: attentionWeights)
-                outputs = try partials.map {
-                    try sparseAttentions[sequence].applyLocalOutputProjection(
-                        attended: $0.attended, weights: attentionWeights)
+                if position + 8 <= 2048 {
+                    let partials = try sparseAttentions[sequence]
+                        .forwardBatchAllVisible8(
+                            inputs: inputs, position: position,
+                            weights: attentionWeights)
+                    outputs = try partials.map {
+                        try sparseAttentions[sequence]
+                            .applyLocalOutputProjection(
+                                attended: $0.attended, weights: attentionWeights)
+                    }
+                } else {
+                    // Long context: the batch8 attention kernel supports only
+                    // all-visible positions. Advance the eight sequential
+                    // positions through the DCP path, while retaining the
+                    // batch-8 FFN/MoE and expert-union work in this block.
+                    var longOutputs: [[Float]] = []
+                    longOutputs.reserveCapacity(8)
+                    for offset in 0..<8 {
+                        let currentPosition = position + offset
+                        let stage = try sparseAttentions[sequence].stage(
+                            input: inputs[offset], position: currentPosition,
+                            topK: 2048, weights: attentionWeights,
+                            allVisible: currentPosition + 1 <= 2048)
+                        let local: [Float]
+                        if currentPosition + 1 <= 2048,
+                            sparseAttentions[sequence].replicatedReady(
+                                for: currentPosition + 1)
+                        {
+                            let partial = try sparseAttentions[sequence]
+                                .finalizeAllVisible(stage: stage)
+                            local = try sparseAttentions[sequence]
+                                .applyLocalOutputProjection(
+                                    attended: partial.attended,
+                                    weights: attentionWeights)
+                        } else {
+                            let gathered = try collectives.gatherSparseStage(
+                                localCandidates: stage.candidates,
+                                localQuery: stage.attentionQuery, topK: 2048)
+                            let partial = try sparseAttentions[sequence]
+                                .finalize(
+                                    stage: stage,
+                                    globalTopK: gathered.globalTopK,
+                                    allQueries: gathered.allQueries)
+                            let partials = try collectives
+                                .allGatherSparsePartials(partial)
+                            let combined = try Mistral5NanoLSECombine.combine(
+                                outputs: partials.map(\.attended),
+                                lseValues: partials.map(\.lse),
+                                headDim: 256)
+                            local = try sparseAttentions[sequence]
+                                .applyOutputProjection(
+                                    attended: combined,
+                                    weights: attentionWeights)
+                        }
+                        longOutputs.append(local)
+                    }
+                    outputs = longOutputs
                 }
             }
             return try reduce8(
@@ -623,15 +673,30 @@ public final class Mistral5NanoBatch8BlockExecutor {
                     input: input, position: position, topK: 2048,
                     weights: attentionWeights,
                     allVisible: position + 1 <= 2048)
-                guard position + 1 <= 2048 else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "batch8 single prefix requires all-visible context")
+                if position + 1 <= 2048,
+                    sparseAttentions[sequence].replicatedReady(
+                        for: position + 1)
+                {
+                    let partial = try sparseAttentions[sequence]
+                        .finalizeAllVisible(stage: stage)
+                    local = try sparseAttentions[sequence]
+                        .applyLocalOutputProjection(
+                            attended: partial.attended,
+                            weights: attentionWeights)
+                } else {
+                    let gathered = try collectives.gatherSparseStage(
+                        localCandidates: stage.candidates,
+                        localQuery: stage.attentionQuery, topK: 2048)
+                    let partial = try sparseAttentions[sequence].finalize(
+                        stage: stage, globalTopK: gathered.globalTopK,
+                        allQueries: gathered.allQueries)
+                    let partials = try collectives.allGatherSparsePartials(partial)
+                    let combined = try Mistral5NanoLSECombine.combine(
+                        outputs: partials.map(\.attended),
+                        lseValues: partials.map(\.lse), headDim: 256)
+                    local = try sparseAttentions[sequence].applyOutputProjection(
+                        attended: combined, weights: attentionWeights)
                 }
-                let partial = try sparseAttentions[sequence]
-                    .finalizeAllVisible(stage: stage)
-                local = try sparseAttentions[sequence]
-                    .applyLocalOutputProjection(
-                        attended: partial.attended, weights: attentionWeights)
             }
             return try collectives.allReduce(
                 local, layer: block.block, phase: .attention)
