@@ -409,12 +409,17 @@ public enum Mistral5NanoRunCommand {
                 .compactMap { Int($0) }
             return parsed.isEmpty ? nil : parsed
         }()
-        let promptTokens = auditSeedPosition != nil
-            ? []
-            : (fixturePromptTokens ?? (try tokenizer.encodeChat(
+        let promptTokens: [Int]
+        if auditSeedPosition != nil {
+            promptTokens = []
+        } else if let fixturePromptTokens {
+            promptTokens = fixturePromptTokens
+        } else {
+            promptTokens = try tokenizer.encodeChat(
                 messages: [
                     Mistral5NanoChatMessage(role: .user, content: prompt),
-                ], reasoningEffort: reasoningEffort)))
+                ], reasoningEffort: reasoningEffort)
+        }
         let topLevel = try loader.loadTopLevel(rank: Int(rank.rawValue))
         let blockWeights = try loader.loadAllBlocks(geometry: geometry)
         let expertCache = loader.makeExpertCache(
