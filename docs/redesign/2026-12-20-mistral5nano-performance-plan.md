@@ -375,3 +375,14 @@ expert/FFN wait rather than the sampler.
 The larger chunk's first-chunk speed does not survive the memory pressure;
 256 positions remains the best measured prefill setting. The exact 11k prompt
 and parity validation remain open.
+
+## Long-context decode with cache-1 (2026-12-20)
+
+2,415-token prompt, 8 decoded tokens, cache-1 + 8 workers + sorted reads:
+
+- Prefill: **9.10 tok/s** in this run (swap pressure; earlier 10.59–11.15)
+- Decode: **6.48 tok/s** (up from 4.60 with cache-64)
+- Swap settled ~0.5 GB; peak reached ~3.5 GB
+
+Cache-1 improves long-context decode materially but remains below 9–11. The
+same run shows prefill variability under memory pressure.
