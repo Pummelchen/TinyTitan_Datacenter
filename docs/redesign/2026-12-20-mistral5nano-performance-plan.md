@@ -298,3 +298,11 @@ Verified:
 
 State transfer is correct enough to continue, but decode at the 11k context and
 token parity still need explicit validation.
+
+## Per-request state/cache reset (2026-12-20)
+
+Tried resetting the batch model immediately after state export and clearing the
+decoder's 64-slot cache at request boundaries. Short decode remained **4.86
+tok/s**; swap stayed ~2.2 GB. The cost is dual model residency itself, not stale
+cache contents. Releasing the batch model before constructing/running the
+single decoder is the remaining memory/decode step.
