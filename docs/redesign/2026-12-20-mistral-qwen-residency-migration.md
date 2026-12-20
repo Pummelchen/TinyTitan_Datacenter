@@ -71,3 +71,22 @@ Refactor Mistral's expert path to use Qwen's expert slab/L1-L2 cache and
 direct NVMe-to-MTLBuffer reads; keep the existing compute kernels and verify
 byte-exact records. Do not rerun long prefill benchmark until the model
 lifecycle is persistent and the residency path is Qwen's.
+
+## Clean-state experiments (2026-12-20)
+
+After rebooting all four nodes (swap returned to 0), exact 11,497-token fixture:
+
+- `MISTRAL5NANO_MMAP_WEIGHTS=1` alone: ~2.9 GB swap at 1,792 tokens.
+- Add `MISTRAL5NANO_F_NOCACHE=1`: prefill ~12.1 tok/s, but swap still
+  **3.67 GB at 2,304 tokens**, with ~3.0 GB wired and ~0.9 GB file-backed.
+- Reboot alone clears swap but does not fix the residency design.
+
+Qwen comparison (node1): dense.bin 1.8 GB, embed_tokens 182 MB, PLE ngram
+24 GB, routed_experts 16 GB; Qwen runs at zero swap through its slab/L1-L2
+and paged-weight residency. Mistral node1: trunk 3.5 GB, routed experts 11 GB,
+MTP 0.4 GB.
+
+The no-cache reader prevents unbounded expert-file page cache, but the
+remaining resident/wired load is the Mistral trunk/GPU path and per-request
+batch model, outside Qwen's bounded cache/lifecycle. Therefore the Qwen
+slab/L1-L2 and persistent-model port is required before zero swap is claimed.
