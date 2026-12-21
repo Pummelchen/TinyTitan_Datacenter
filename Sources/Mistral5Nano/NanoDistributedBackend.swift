@@ -403,6 +403,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public private(set) var processedTokens: Int = 0
     private var processedTokenHistory: [Int] = []
     private var prefixSnapshots: [NanoPrefixCacheSnapshot] = []
+    public private(set) var tokenMaskActive = false
+    public var tokenMaskSource: (any DistributedTokenMaskSource)?
+    public private(set) var lastTokenLogprob: Double?
+    public private(set) var lastTopLogprobs: [(token: Int, logprob: Double)] = []
+    private var tokenMaskLocalBuf: [UInt8] = []
+    private var tokenMaskRecvBuf: [UInt8] = []
+    private var tokenMaskWords: [UInt32] = []
 
     public init(
         reader: Mistral5NanoPackageReader,
@@ -1109,6 +1116,61 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 to: Float.self, capacity: trunk.topLevel.lmHeadLocalRows))
     }
 
+    /// Arm or clear token-level grammar masking for the next request. Rank 0
+    /// owns the grammar source; worker ranks only set `active` and receive the
+    /// same per-token bitmask from rank 0 before sampling.
+    public func beginTokenMasking(
+        active: Bool, source: (any DistributedTokenMaskSource)? = nil
+    ) {
+        tokenMaskActive = active
+        tokenMaskSource = active ? source : nil
+    }
+
+    private func nextTokenMaskWords() throws -> [UInt32] {
+        guard tokenMaskActive else { return [] }
+        guard let ringColl = collectives as? Mistral5NanoRingCollectives else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "token masking requires ring collectives")
+        }
+        let vocabularySize = trunk.topLevel.lmHeadLocalRows * worldSize
+        let wordCount = (vocabularySize + 31) / 32
+        let maskBytes = wordCount * MemoryLayout<UInt32>.stride
+        if tokenMaskLocalBuf.count != maskBytes {
+            tokenMaskLocalBuf = [UInt8](repeating: 0, count: maskBytes)
+            tokenMaskRecvBuf = [UInt8](repeating: 0, count: worldSize * maskBytes)
+            tokenMaskWords = [UInt32](repeating: 0, count: wordCount)
+        }
+        tokenMaskLocalBuf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memset(base, 0, maskBytes)
+            guard rank == 0, let source = tokenMaskSource else { return }
+            let words = source.nextTokenMask()
+            guard words.count == wordCount else { return }
+            for index in 0..<wordCount {
+                base.storeBytes(
+                    of: words[index], toByteOffset: index * 4, as: UInt32.self)
+            }
+        }
+        try tokenMaskLocalBuf.withUnsafeBytes { source in
+            try tokenMaskRecvBuf.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress,
+                    let destinationBase = destination.baseAddress
+                else { return }
+                try ringColl.allGatherRaw(
+                    local: sourceBase, output: destinationBase,
+                    chunkBytes: maskBytes, layer: 0xFB)
+            }
+        }
+        tokenMaskRecvBuf.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for index in 0..<wordCount {
+                tokenMaskWords[index] = base.loadUnaligned(
+                    fromByteOffset: index * 4, as: UInt32.self)
+            }
+        }
+        return tokenMaskWords
+    }
+
     public func sampleNextToken(
         sampling: Mistral5NanoServeSampling,
         tokenSlot: Int = 0,
@@ -1121,47 +1183,77 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 stageProfile.sampleARNs &+= DispatchTime.now().uptimeNanoseconds &- tS0
             }
         }
+        lastTokenLogprob = nil
+        lastTopLogprobs = []
         let localCount = trunk.topLevel.lmHeadLocalRows
         let localCancel = (rank == 0 && cancelRequested)
-        if sampling.temperature == 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
-            return try Self.fastRingArgmax(
-                localPtr: localPtr,
-                localCount: localCount,
-                ringColl: ringColl,
-                cancelRequested: localCancel
-            )
-        }
-        if sampling.temperature > 0,
-            sampling.topK == nil,
-            sampling.topP == 1,
-            sampling.minP > 0,
-            let ringColl = collectives as? Mistral5NanoRingCollectives,
-            let token = try fastRingMinPSample(
-                localPtr: localPtr,
-                localCount: localCount,
-                sampling: sampling,
-                ringColl: ringColl,
-                cancelRequested: localCancel
-            )
-        {
-            return token
+        let needsMask = tokenMaskActive
+        let captureLogprobs = sampling.captureLogprobs
+        if !needsMask && !captureLogprobs {
+            if sampling.temperature == 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
+                return try Self.fastRingArgmax(
+                    localPtr: localPtr,
+                    localCount: localCount,
+                    ringColl: ringColl,
+                    cancelRequested: localCancel
+                )
+            }
+            if sampling.temperature > 0,
+                sampling.topK == nil,
+                sampling.topP == 1,
+                sampling.minP > 0,
+                let ringColl = collectives as? Mistral5NanoRingCollectives,
+                let token = try fastRingMinPSample(
+                    localPtr: localPtr,
+                    localCount: localCount,
+                    sampling: sampling,
+                    ringColl: ringColl,
+                    cancelRequested: localCancel
+                )
+            {
+                return token
+            }
         }
         if cancelRequested && !(collectives is Mistral5NanoRingCollectives) {
             throw NanoGenerationControlError.cancelled
         }
+        if needsMask && !(collectives is Mistral5NanoRingCollectives) {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "token masking requires ring collectives")
+        }
         let localSlice = Array(UnsafeBufferPointer(start: localPtr, count: localCount))
-        if sampling.temperature == 0 {
+        if !needsMask, !captureLogprobs, sampling.temperature == 0 {
             return try collectives.globalArgmax(localLogits: localSlice)
         }
-        let full = try collectives.allGatherLogits(localSlice)
-        return try Mistral5NanoSampler.sample(
-            logits: full,
-            temperature: sampling.temperature,
-            topK: sampling.topK,
-            topP: sampling.topP,
-            minP: sampling.minP,
-            seed: sampling.seed
-        )
+        var logits = try collectives.allGatherLogits(localSlice)
+        if needsMask {
+            let words = try nextTokenMaskWords()
+            Mistral5NanoSampler.applyMask(words, to: &logits)
+        }
+        let token: Int
+        if sampling.temperature == 0 {
+            token = try Mistral5NanoSampler.greedy(logits: logits)
+        } else {
+            token = try Mistral5NanoSampler.sample(
+                logits: logits,
+                temperature: sampling.temperature,
+                topK: sampling.topK,
+                topP: sampling.topP,
+                minP: sampling.minP,
+                seed: sampling.seed
+            )
+        }
+        if needsMask, rank == 0, let source = tokenMaskSource {
+            source.acceptToken(token)
+        }
+        if captureLogprobs, rank == 0,
+            let info = Mistral5NanoSampler.logprobs(
+                logits: logits, for: token, topK: sampling.topLogprobs)
+        {
+            lastTokenLogprob = info.logprob
+            lastTopLogprobs = info.top
+        }
+        return token
     }
 
     private static let cancelWireBit: UInt32 = 0x8000_0000

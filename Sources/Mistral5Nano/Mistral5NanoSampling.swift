@@ -1,6 +1,60 @@
 import Foundation
 
 public enum Mistral5NanoSampler {
+    /// Apply a vocabulary-wide grammar bitmask to logits. `tokenOffset` is the
+    /// global token ID of `logits[0]` (nonzero for a rank-local logit shard).
+    public static func applyMask(
+        _ maskWords: [UInt32], to logits: inout [Float], tokenOffset: Int = 0
+    ) {
+        for index in logits.indices {
+            let token = tokenOffset + index
+            let wordIndex = token >> 5
+            let allowed =
+                wordIndex < maskWords.count
+                && (maskWords[wordIndex] & (UInt32(1) << UInt32(token & 31))) != 0
+            if !allowed { logits[index] = -.infinity }
+        }
+    }
+
+    /// Compute the chosen token's log probability and optional top alternatives
+    /// from a full-vocabulary logit vector. Returns nil when the chosen token
+    /// has no finite logit.
+    public static func logprobs(
+        logits: [Float], for token: Int, topK: Int
+    ) -> (logprob: Double, top: [(token: Int, logprob: Double)])? {
+        guard logits.indices.contains(token), logits[token].isFinite else {
+            return nil
+        }
+        var maximum = -Float.infinity
+        for value in logits where value.isFinite && value > maximum {
+            maximum = value
+        }
+        guard maximum.isFinite else { return nil }
+        var sum = 0.0
+        for value in logits where value.isFinite {
+            sum += exp(Double(value - maximum))
+        }
+        guard sum.isFinite, sum > 0 else { return nil }
+        let denominator = Double(maximum) + log(sum)
+        let chosen = Double(logits[token]) - denominator
+        var top: [(token: Int, logprob: Double)] = []
+        if topK > 0 {
+            var indexed: [(token: Int, value: Float)] = []
+            indexed.reserveCapacity(logits.count)
+            for (index, value) in logits.enumerated() where value.isFinite {
+                indexed.append((index, value))
+            }
+            indexed.sort { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.token < rhs.token
+            }
+            let limit = min(topK, indexed.count)
+            top = indexed[0..<limit].map { entry in
+                (entry.token, Double(entry.value) - denominator)
+            }
+        }
+        return (chosen, top)
+    }
     /// Deterministic greedy argmax. NaN is treated as negative infinity and
     /// equal logits choose the lower token id.
     public static func greedy(logits: [Float]) throws -> Int {

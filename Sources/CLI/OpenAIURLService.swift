@@ -22,6 +22,7 @@ struct OpenAIURLModelAdapter {
     var tokenizePrompt: ((String) -> [Int])?
     var countPromptTokens: ((String) -> Int)?
     var toolCallPrefill: (ToolChoicePlan) -> String? = { $0.toolCallPrefill }
+    var embedsToolCallPrefillInPrompt = false
     var applyConstraint: ((GenerationConstraint?) -> Void)?
     var supportsTokenConstraints = false
     var applyPromptCache: ((Bool?) -> Void)?
@@ -44,6 +45,7 @@ struct OpenAIURLModelAdapter {
         tokenizePrompt: ((String) -> [Int])? = nil,
         countPromptTokens: ((String) -> Int)? = nil,
         toolCallPrefill: @escaping (ToolChoicePlan) -> String? = { $0.toolCallPrefill },
+        embedsToolCallPrefillInPrompt: Bool = false,
         applyConstraint: ((GenerationConstraint?) -> Void)? = nil,
         supportsTokenConstraints: Bool = false,
         applyPromptCache: ((Bool?) -> Void)? = nil,
@@ -62,6 +64,7 @@ struct OpenAIURLModelAdapter {
         self.tokenizePrompt = tokenizePrompt
         self.countPromptTokens = countPromptTokens
         self.toolCallPrefill = toolCallPrefill
+        self.embedsToolCallPrefillInPrompt = embedsToolCallPrefillInPrompt
         self.applyConstraint = applyConstraint
         self.supportsTokenConstraints = supportsTokenConstraints
         self.applyPromptCache = applyPromptCache
@@ -94,6 +97,7 @@ enum OpenAIURLService {
         }
         router.supportsTokenConstraints = adapter.supportsTokenConstraints
         router.toolCallPrefill = adapter.toolCallPrefill
+        router.embedsToolCallPrefillInPrompt = adapter.embedsToolCallPrefillInPrompt
         router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
         router.countPromptTokens = adapter.countPromptTokens
         router.tokenizePrompt = adapter.tokenizePrompt

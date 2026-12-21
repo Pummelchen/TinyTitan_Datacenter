@@ -8,16 +8,22 @@ public struct Mistral5NanoServeSampling: Sendable {
     public let topP: Float
     public let minP: Float
     public let seed: UInt64
+    /// Capture the chosen token's log probability and optional top alternatives.
+    public let captureLogprobs: Bool
+    public let topLogprobs: Int
 
     public init(
         temperature: Float, topK: Int?, topP: Float = 1,
-        minP: Float = 0, seed: UInt64
+        minP: Float = 0, seed: UInt64,
+        captureLogprobs: Bool = false, topLogprobs: Int = 0
     ) {
         self.temperature = temperature
         self.topK = topK
         self.topP = topP
         self.minP = minP
         self.seed = seed
+        self.captureLogprobs = captureLogprobs
+        self.topLogprobs = topLogprobs
     }
 }
 
@@ -31,11 +37,13 @@ public struct Mistral5NanoServeRequest: Sendable {
     /// Request-level prefix-cache switch mirrored from the URL API's
     /// `prompt_cache_options` / Anthropic `cache_control` policy.
     public let allowPrefixCache: Bool
+    /// True when rank 0 armed a token-level grammar mask for this request.
+    public let constraintActive: Bool
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: [Int],
         samplings: [Mistral5NanoServeSampling], eosID: Int,
-        allowPrefixCache: Bool = true
+        allowPrefixCache: Bool = true, constraintActive: Bool = false
     ) {
         self.requestID = requestID
         self.prompts = prompts
@@ -43,12 +51,13 @@ public struct Mistral5NanoServeRequest: Sendable {
         self.samplings = samplings
         self.eosID = eosID
         self.allowPrefixCache = allowPrefixCache
+        self.constraintActive = constraintActive
     }
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: Int,
         temperature: Float, topK: Int?, seed: UInt64, eosID: Int,
-        allowPrefixCache: Bool = true
+        allowPrefixCache: Bool = true, constraintActive: Bool = false
     ) {
         self.requestID = requestID
         self.prompts = prompts
@@ -60,6 +69,7 @@ public struct Mistral5NanoServeRequest: Sendable {
             count: prompts.count)
         self.eosID = eosID
         self.allowPrefixCache = allowPrefixCache
+        self.constraintActive = constraintActive
     }
 }
 
@@ -68,7 +78,7 @@ public struct Mistral5NanoServeRequest: Sendable {
 /// and receive rank 0's request. Prompts follow the header in fixed-size
 /// all-gather chunks.
 public final class Mistral5NanoServeControl: @unchecked Sendable {
-    public static let headerWords = 72
+    public static let headerWords = 88
     public static let maximumSequences = 8
     public static let defaultPromptChunkTokens = 4_096
 
@@ -130,10 +140,14 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     request.samplings[index].topP.bitPattern)
                 header[61 + index] = Float(bitPattern:
                     request.samplings[index].minP.bitPattern)
+                header[72 + index] = request.samplings[index].captureLogprobs ? 1 : 0
+                header[80 + index] = Float(bitPattern:
+                    UInt32(clamping: request.samplings[index].topLogprobs))
                 total += prompt.count
             }
             header[4] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
             header[69] = request.allowPrefixCache ? 1 : 0
+            header[70] = request.constraintActive ? 1 : 0
         }
         let headerData = header.withUnsafeBytes { Data($0) }
         var gatheredHeader = Data(count: worldSize * headerData.count)
@@ -186,6 +200,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 | UInt64(rootHeader[45 + index].bitPattern)
             let topP = Float(bitPattern: rootHeader[53 + index].bitPattern)
             let minP = Float(bitPattern: rootHeader[61 + index].bitPattern)
+            let captureLogprobs = rootHeader[72 + index].bitPattern != 0
+            let topLogprobs = Int(rootHeader[80 + index].bitPattern)
             guard count > 0, limit > 0 else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "Mistral serve prompt/max-token count must be positive")
@@ -194,7 +210,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             maxTokens.append(limit)
             samplings.append(Mistral5NanoServeSampling(
                 temperature: temperature, topK: topK, topP: topP,
-                minP: minP, seed: seed))
+                minP: minP, seed: seed,
+                captureLogprobs: captureLogprobs, topLogprobs: topLogprobs))
         }
         guard promptCounts.reduce(0, +) == totalPrompt else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -246,6 +263,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             requestID: Int(rootHeader[1].bitPattern),
             prompts: prompts, maxTokens: maxTokens,
             samplings: samplings, eosID: eosID,
-            allowPrefixCache: Int(rootHeader[69].bitPattern) != 0)
+            allowPrefixCache: Int(rootHeader[69].bitPattern) != 0,
+            constraintActive: Int(rootHeader[70].bitPattern) != 0)
     }
 }

@@ -244,6 +244,59 @@ public final class Mistral5NanoTokenizer {
         specialTokenIDs[token]
     }
 
+    /// GPT-2/Tekken byte-level alphabet used by XGrammar's `.byteLevel`
+    /// tokenizer encoding: printable bytes map to themselves; the remaining
+    /// byte values map to consecutive Unicode scalars starting at U+0100.
+    private static let byteLevelTable: [String] = {
+        var direct = Set<Int>()
+        for value in 33...126 { direct.insert(value) }
+        for value in 161...172 { direct.insert(value) }
+        for value in 174...255 { direct.insert(value) }
+        var table = [String](repeating: "?", count: 256)
+        var extra = 256
+        for byte in 0..<256 {
+            let scalarValue = direct.contains(byte) ? byte : extra
+            if !direct.contains(byte) { extra += 1 }
+            if let scalar = UnicodeScalar(scalarValue) {
+                table[byte] = String(scalar)
+            }
+        }
+        return table
+    }()
+
+    /// Model-vocabulary strings for XGrammar constrained decoding. Tekken stores
+    /// raw token bytes; XGrammar expects the byte-level encoded representation.
+    /// Special tokens keep their literal markers and unused/padded IDs receive a
+    /// unique placeholder no grammar accepts.
+    public func grammarVocabulary(size: Int) -> [String] {
+        guard size > 0 else { return [] }
+        var result = [String](repeating: "", count: size)
+        for id in 0..<size {
+            if id < specialTokenCount {
+                result[id] = id < specialTokens.count
+                    ? specialTokens[id] : "<SPECIAL_\(id)>"
+            } else if id < vocabularySize {
+                let rank = id - specialTokenCount
+                if rank >= 0, rank < innerVocabCount {
+                    let start = Int(vocabOffsets[rank])
+                    let end = Int(vocabOffsets[rank + 1])
+                    var encoded = ""
+                    if end > start {
+                        for index in start..<end {
+                            encoded += Self.byteLevelTable[Int(vocabBytes[index])]
+                        }
+                    }
+                    result[id] = encoded
+                } else {
+                    result[id] = "<|unused_\(id)|>"
+                }
+            } else {
+                result[id] = "<|unused_\(id)|>"
+            }
+        }
+        return result
+    }
+
     public func encodeChat(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],

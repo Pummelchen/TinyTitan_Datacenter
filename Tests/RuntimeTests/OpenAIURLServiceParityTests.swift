@@ -66,7 +66,10 @@ final class OpenAIURLServiceParityTests: XCTestCase {
             countPromptTokens: countPromptTokens ?? { prompt in
                 max(1, (prompt.count + 3) / 4)
             },
-            toolCallPrefill: { _ in nil }
+            toolCallPrefill: { plan in
+                plan.requiresToolCall ? "<tool_call>\n" : nil
+            },
+            embedsToolCallPrefillInPrompt: true
         )
     }
 
@@ -97,7 +100,9 @@ final class OpenAIURLServiceParityTests: XCTestCase {
 
     func testMistralForcedToolChoiceKeepsWirePromptAndRecoversCall() throws {
         let box = PromptBox()
-        let router = textRouter(bareCall, box: box)
+        let continuedCall =
+            "{\"name\":\"shell\",\"arguments\":{\"command\":\"echo hi\"}}\n</tool_call>"
+        let router = textRouter(continuedCall, box: box)
         let body = Data(
             """
             {"model":"mistral-5-nano","messages":[{"role":"user","content":"run"}],
@@ -110,7 +115,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         let choice = try XCTUnwrap((root["choices"] as? [[String: Any]])?.first)
         XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
         let message = try XCTUnwrap(choice["message"] as? [String: Any])
-        XCTAssertEqual(message["content"] as? String, "I'll run it.")
+        XCTAssertEqual(message["content"] as? String, "")
         let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
         let function = try XCTUnwrap(calls.first?["function"] as? [String: Any])
         XCTAssertEqual(function["name"] as? String, "shell")
@@ -124,6 +129,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         XCTAssertEqual(payload.messages.first?.role, "system")
         XCTAssertTrue(
             payload.messages.first?.content.contains("You must call one of the available tools") ?? false)
+        XCTAssertEqual(payload.assistantPrefill, "<tool_call>\n")
         XCTAssertFalse(suffix.contains("<function="), suffix)
     }
 
@@ -286,7 +292,8 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         let tool = try toolDefinition()
         let requiredPlan = try ToolChoicePlan.openAI(
             .string("required"), tools: [tool], parallel: nil)
-        XCTAssertNil(router.toolCallPrefill(requiredPlan))
+        XCTAssertEqual(router.toolCallPrefill(requiredPlan), "<tool_call>\n")
+        XCTAssertTrue(router.embedsToolCallPrefillInPrompt)
 
         let qwenAdapter = OpenAIURLModelAdapter(
             modelID: OpenAIModelIdentity.current,

@@ -15,6 +15,9 @@ internal struct MistralServeChatMessage: Codable, Equatable {
 internal struct MistralServeChatPayload: Codable, Equatable {
     let reasoningEffort: String
     let messages: [MistralServeChatMessage]
+    /// Forced assistant prefix for required/specific tool choice, appended after
+    /// the rendered chat turn by `tokenizePrompt`.
+    let assistantPrefill: String?
 }
 
 private enum MistralServeError: Error, CustomStringConvertible {
@@ -51,6 +54,23 @@ private enum MistralServePromptCacheTLS {
     }
 }
 
+private final class MistralServeConstraintBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: GenerationConstraint?
+
+    func set(_ newValue: GenerationConstraint?) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    var current: GenerationConstraint? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 private final class MistralServeStreamEmitter {
     private let tokenizer: Mistral5NanoTokenizer
     private var emitted = ""
@@ -59,7 +79,13 @@ private final class MistralServeStreamEmitter {
         self.tokenizer = tokenizer
     }
 
-    func accept(tokens: [Int], emit: @escaping (OpenAIGeneratedDelta) throws -> Void) throws {
+    func accept(
+        tokens: [Int],
+        logprob: Double?,
+        topLogprobs: [(token: Int, logprob: Double)],
+        emit: @escaping (OpenAIGeneratedDelta) throws -> Void,
+        record: ((OpenAITokenLogprob) -> Void)? = nil
+    ) throws {
         let full = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
             ids: tokens, tokenizer: tokenizer)
         let prefix = String(full.prefix(emitted.count))
@@ -68,10 +94,20 @@ private final class MistralServeStreamEmitter {
             return
         }
         let delta = String(full.dropFirst(emitted.count))
-        if !delta.isEmpty {
-            try emit(OpenAIGeneratedDelta(text: delta))
-            emitted = full
+        guard !delta.isEmpty else { return }
+        var tokenLogprob: OpenAITokenLogprob?
+        if let logprob {
+            let top = topLogprobs.map { entry in
+                OpenAITopLogprob(
+                    token: (try? tokenizer.decode(ids: [entry.token])) ?? "",
+                    logprob: entry.logprob)
+            }
+            let entry = OpenAITokenLogprob(token: delta, logprob: logprob, top: top)
+            tokenLogprob = entry
+            record?(entry)
         }
+        try emit(OpenAIGeneratedDelta(text: delta, logprob: tokenLogprob))
+        emitted = full
     }
 }
 
@@ -362,6 +398,23 @@ public enum Mistral5NanoServeCommand {
             parallelScheduler.start()
             scheduler = parallelScheduler
         }
+        let grammarEngine: XGrammarConstraintEngine?
+        if unifiedBackend != nil, scheduler == nil {
+            do {
+                grammarEngine = try XGrammarConstraintEngine(
+                    tokenizer: tokenizer,
+                    vocabularySize: Mistral5NanoModelGeometry.vocabularySize,
+                    stopTokenIDs: [tokenizer.eosID],
+                    toolCallFormat: .mistralJSON)
+            } catch {
+                grammarEngine = nil
+                FileHandle.standardError.write(
+                    Data("constraint grammar engine unavailable: \(error)\n".utf8))
+            }
+        } else {
+            grammarEngine = nil
+        }
+        let constraintBox = MistralServeConstraintBox()
         let adapter = OpenAIURLModelAdapter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
@@ -432,22 +485,33 @@ public enum Mistral5NanoServeCommand {
                         "prompt plus max tokens exceeds context")
                 }
                 let sampling = MistralServeSamplingTLS.current()
-                guard !sampling.captureLogprobs else {
-                    FileHandle.standardError.write(Data(
-                        "MISTRAL_SERVE_SAMPLING_UNSUPPORTED captureLogprobs=true\n".utf8))
-                    throw OpenAIServerError.invalidRequest(
-                        "Mistral 5 Nano serving does not support logprobs")
+                if scheduler != nil || unifiedBackend == nil {
+                    guard !sampling.captureLogprobs else {
+                        FileHandle.standardError.write(Data(
+                            "MISTRAL_SERVE_SAMPLING_UNSUPPORTED captureLogprobs=true (requires unified single-stream)\n".utf8))
+                        throw OpenAIServerError.invalidRequest(
+                            "logprobs requires single-stream Mistral serving")
+                    }
+                }
+                let activeConstraint = constraintBox.current
+                let preparedConstraint: PreparedTokenConstraint?
+                if let activeConstraint, let grammarEngine {
+                    preparedConstraint = try grammarEngine.prepare(activeConstraint)
+                } else {
+                    preparedConstraint = nil
                 }
                 // Mistral serving keeps the recommended sampling fixed. Client
                 // overrides are intentionally ignored internally; only the seed
-                // is carried through for reproducibility.
+                // and logprob capture flags are carried through.
                 let diagnosticGreedy = ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_DIAGNOSTIC_GREEDY"] == "1"
                 let serviceSampling = Mistral5NanoServeSampling(
                     temperature: diagnosticGreedy ? 0 : 1.0, topK: nil,
                     topP: diagnosticGreedy ? 1.0 : 1.0,
                     minP: diagnosticGreedy ? 0 : 0.005,
-                    seed: sampling.seed)
+                    seed: sampling.seed,
+                    captureLogprobs: sampling.captureLogprobs,
+                    topLogprobs: sampling.topLogprobs)
                 if sampling.temperature != 1.0 || sampling.topP != 1.0
                     || sampling.minP != 0.005 || sampling.topK != 0
                     || sampling.presencePenalty != 0 || sampling.repetitionPenalty != 1
@@ -461,6 +525,7 @@ public enum Mistral5NanoServeCommand {
                 let allowPrefixCache = MistralServePromptCacheTLS.current()
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
+                var collectedLogprobs: [OpenAITokenLogprob] = []
                 if let scheduler {
                     let captureRequest = Mistral5NanoServeRequest(
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
@@ -476,7 +541,8 @@ public enum Mistral5NanoServeCommand {
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID,
-                        allowPrefixCache: allowPrefixCache)
+                        allowPrefixCache: allowPrefixCache,
+                        constraintActive: preparedConstraint != nil)
                     capturePromptIfRequested(
                         promptIDs: promptIDs, request: request)
                     let streamEmitter = MistralServeStreamEmitter(
@@ -489,9 +555,15 @@ public enum Mistral5NanoServeCommand {
                                     request: request,
                                     backend: backend,
                                     liveMetrics: liveMetrics,
+                                    preparedConstraint: preparedConstraint,
                                     shouldCancel: { cancellation?.isCancelled == true },
-                                    onToken: { tokens in
-                                        try streamEmitter.accept(tokens: tokens, emit: emit)
+                                    onToken: { tokens, logprob, topLogprobs in
+                                        try streamEmitter.accept(
+                                            tokens: tokens,
+                                            logprob: logprob,
+                                            topLogprobs: topLogprobs,
+                                            emit: emit,
+                                            record: { collectedLogprobs.append($0) })
                                     }
                                 )
                                 cacheReadTokens = unifiedOut.cacheReadTokens
@@ -503,7 +575,10 @@ public enum Mistral5NanoServeCommand {
                                     cache: lCache, liveMetrics: liveMetrics,
                                     onToken: { tokens in
                                         try streamEmitter.accept(
-                                            tokens: tokens, emit: emit)
+                                            tokens: tokens,
+                                            logprob: nil,
+                                            topLogprobs: [],
+                                            emit: emit)
                                     })
                             } else {
                                 throw MistralServeError.unsupported("no active Mistral serving model")
@@ -549,6 +624,8 @@ public enum Mistral5NanoServeCommand {
                     promptTokens: promptIDs.count,
                     completionTokens: output.tokens.count,
                     finishReason: output.stopped ? .stop : .length,
+                    tokenLogprobs: sampling.captureLogprobs
+                        ? collectedLogprobs : nil,
                     cacheReadTokens: cacheReadTokens,
                     cacheWriteTokens: cacheWriteTokens)
             },
@@ -558,10 +635,14 @@ public enum Mistral5NanoServeCommand {
             countPromptTokens: { prompt in
                 (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
             },
-            // Mistral's chat wire is a base64 payload; appending Qwen's raw XML
-            // tool-call opener would corrupt it. The tool-choice instruction and
-            // post-generation validation still enforce forced tool calls.
-            toolCallPrefill: { _ in nil },
+            // Mistral's chat wire is a base64 payload; the tool-call prefix is
+            // embedded in the wire payload and appended as tokens by tokenizePrompt.
+            toolCallPrefill: { plan in
+                plan.requiresToolCall ? "<tool_call>\n" : nil
+            },
+            embedsToolCallPrefillInPrompt: true,
+            applyConstraint: { constraintBox.set($0) },
+            supportsTokenConstraints: grammarEngine != nil,
             applyPromptCache: { MistralServePromptCacheTLS.set($0) },
             serializeGeneration: servingPath != .parallelEight,
             liveMetrics: liveMetrics)
@@ -761,7 +842,8 @@ public enum Mistral5NanoServeCommand {
         }
         let payload = MistralServeChatPayload(
             reasoningEffort: mapReasoningEffort(options),
-            messages: wire
+            messages: wire,
+            assistantPrefill: options.toolCallPrefill
         )
         let data = try JSONEncoder().encode(payload)
         return chatPrefix + data.base64EncodedString()
@@ -807,9 +889,11 @@ public enum Mistral5NanoServeCommand {
             }
             let wire: [MistralServeChatMessage]
             let effort: String
+            var assistantPrefill: String?
             if let payload = try? JSONDecoder().decode(MistralServeChatPayload.self, from: data) {
                 wire = payload.messages
                 effort = payload.reasoningEffort
+                assistantPrefill = payload.assistantPrefill
             } else {
                 wire = try JSONDecoder().decode([MistralServeChatMessage].self, from: data)
                 effort = "high"
@@ -824,8 +908,12 @@ public enum Mistral5NanoServeCommand {
                 return Mistral5NanoChatMessage(
                     role: role, content: message.content)
             }
-            return try tokenizer.encodeChat(
+            var ids = try tokenizer.encodeChat(
                 messages: messages, reasoningEffort: effort)
+            if let assistantPrefill, !assistantPrefill.isEmpty {
+                ids.append(contentsOf: tokenizer.encode(assistantPrefill))
+            }
+            return ids
         }
         return tokenizer.encode(prompt, bos: true)
     }
@@ -947,8 +1035,9 @@ public enum Mistral5NanoServeCommand {
         request: Mistral5NanoServeRequest,
         backend: NanoDistributedBackend,
         liveMetrics: TTDDLiveMetrics,
+        preparedConstraint: PreparedTokenConstraint? = nil,
         shouldCancel: (() -> Bool)? = nil,
-        onToken: (([Int]) throws -> Void)? = nil
+        onToken: (([Int], Double?, [(token: Int, logprob: Double)]) throws -> Void)? = nil
     ) throws -> (tokens: [Int], stopped: Bool, cacheReadTokens: Int, cacheWriteTokens: Int) {
         guard let prompt = request.prompts.first, !prompt.isEmpty else {
             throw MistralServeError.unsupported("empty single-stream prompt")
@@ -959,6 +1048,13 @@ public enum Mistral5NanoServeCommand {
         guard maximum > 0 else {
             throw MistralServeError.unsupported("single-stream context exceeded")
         }
+        if let preparedConstraint {
+            let maskSource = try preparedConstraint.makeSource()
+            backend.beginTokenMasking(active: true, source: maskSource)
+        } else {
+            backend.beginTokenMasking(active: request.constraintActive, source: nil)
+        }
+        defer { backend.beginTokenMasking(active: false) }
         let traceTiming = ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_TIMING"] == "1"
             && backend.rank == 0
         backend.experts.resetTelemetry()
@@ -1032,7 +1128,9 @@ public enum Mistral5NanoServeCommand {
                     topK: baseSampling.topK,
                     topP: baseSampling.topP,
                     minP: baseSampling.minP,
-                    seed: baseSampling.seed &+ UInt64(step)
+                    seed: baseSampling.seed &+ UInt64(step),
+                    captureLogprobs: baseSampling.captureLogprobs,
+                    topLogprobs: baseSampling.topLogprobs
                 )
                 let cancelNow = streamWriteCancelled || (shouldCancel?() == true)
                 let token = try backend.sampleNextToken(
@@ -1047,7 +1145,9 @@ public enum Mistral5NanoServeCommand {
                 liveMetrics.decodeProgress(generated: generated.count)
                 if let onToken, !streamWriteCancelled {
                     do {
-                        try onToken(generated)
+                        try onToken(
+                            generated, backend.lastTokenLogprob,
+                            backend.lastTopLogprobs)
                     } catch {
                         // Never exit `for step` unilaterally on rank 0: mark cancelled so the very next
                         // `sampleNextToken(..., cancelRequested: true)` stops all 4 ranks in lockstep!

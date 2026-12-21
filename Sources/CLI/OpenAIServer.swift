@@ -1000,6 +1000,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// adapters whose prompt wire cannot carry a raw suffix return nil and let
     /// the tool-choice instruction plus post-generation validation enforce it.
     var toolCallPrefill: (ToolChoicePlan) -> String? = { $0.toolCallPrefill }
+    /// True when the model's prompt formatter embeds `toolCallPrefill` in the
+    /// prompt wire itself (Mistral). False keeps the Qwen behavior of appending
+    /// the prefix to the rendered prompt string.
+    var embedsToolCallPrefillInPrompt = false
     /// Encodes the exact rendered prompt with the model tokenizer. Tests and
     /// standalone routers fall back to the character estimate.
     var countPromptTokens: ((String) -> Int)?
@@ -1472,6 +1476,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             maxToolCalls: toolPlan.maxToolCalls)
         var templateOptions = req.templateOptions
         templateOptions.tools = effectiveTools
+        templateOptions.toolCallPrefill = toolCallPrefill
         if toolCallPrefill != nil {
             templateOptions.enableThinking = false
         }
@@ -1499,7 +1504,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         var prompt: String
         do {
             prompt = try chatPromptFormatter(promptMessages, templateOptions)
-            if let toolCallPrefill { prompt += toolCallPrefill }
+            if let toolCallPrefill, !embedsToolCallPrefillInPrompt {
+                prompt += toolCallPrefill
+            }
         } catch {
             return errorResponse(400, "Bad Request", "unable to render chat prompt")
         }

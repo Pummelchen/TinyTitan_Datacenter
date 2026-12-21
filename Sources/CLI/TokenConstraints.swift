@@ -1,6 +1,15 @@
 import Foundation
+import Mistral5Nano
 import Runtime
 import XGrammar
+
+/// Tool-call grammar shape used by a served model. Qwen templates use XML
+/// function blocks; Mistral 5 Nano is prompted with JSON objects inside
+/// `<tool_call>` tags.
+enum XGrammarToolCallFormat: Sendable {
+    case qwenXML
+    case mistralJSON
+}
 
 struct GenerationToolCall: Equatable, Sendable {
     let name: String
@@ -312,15 +321,38 @@ final class ServeConstraintBox: @unchecked Sendable {
 final class XGrammarConstraintEngine: @unchecked Sendable {
     private let vocabularySize: Int
     private let stopTokenIDs: [Int32]
+    private let toolCallFormat: XGrammarToolCallFormat
     private let compiler: Grammar.Compiler
 
+    convenience init(
+        tokenizer: QwenRawTokenizer, vocabularySize: Int, stopTokenIDs: [Int],
+        toolCallFormat: XGrammarToolCallFormat = .qwenXML
+    ) throws {
+        try self.init(
+            encodedVocab: tokenizer.grammarVocabulary(size: vocabularySize),
+            vocabularySize: vocabularySize, stopTokenIDs: stopTokenIDs,
+            toolCallFormat: toolCallFormat)
+    }
+
+    convenience init(
+        tokenizer: Mistral5NanoTokenizer, vocabularySize: Int, stopTokenIDs: [Int],
+        toolCallFormat: XGrammarToolCallFormat = .mistralJSON
+    ) throws {
+        try self.init(
+            encodedVocab: tokenizer.grammarVocabulary(size: vocabularySize),
+            vocabularySize: vocabularySize, stopTokenIDs: stopTokenIDs,
+            toolCallFormat: toolCallFormat)
+    }
+
     init(
-        tokenizer: QwenRawTokenizer, vocabularySize: Int, stopTokenIDs: [Int]
+        encodedVocab: [String], vocabularySize: Int, stopTokenIDs: [Int],
+        toolCallFormat: XGrammarToolCallFormat = .qwenXML
     ) throws {
         self.vocabularySize = vocabularySize
         self.stopTokenIDs = stopTokenIDs.map { Int32($0) }
+        self.toolCallFormat = toolCallFormat
         let tokenizerInfo = try TokenizerInfo(
-            encodedVocab: tokenizer.grammarVocabulary(size: vocabularySize),
+            encodedVocab: encodedVocab,
             encoding: .byteLevel,
             vocabularySize: vocabularySize,
             stopTokenIDs: self.stopTokenIDs,
@@ -350,10 +382,10 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
                 formatting: .default,
                 strictMode: output.grammarStrictMode)
             grammar = try Grammar.anyOf(
-                [structured, try Self.toolCallGrammar(calls, maxCalls: maxCalls)])
+                [structured, try toolCallGrammar(calls, maxCalls: maxCalls)])
             prefill = ""
         case .toolCalls(let calls, let forcedPrefill, let maxCalls):
-            grammar = try Self.toolCallGrammar(calls, maxCalls: maxCalls)
+            grammar = try toolCallGrammar(calls, maxCalls: maxCalls)
             prefill = forcedPrefill
         }
         let compiled = try compileSync(grammar)
@@ -378,7 +410,7 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
         return compiled
     }
 
-    private static func toolCallGrammar(
+    private func toolCallGrammar(
         _ calls: [GenerationToolCall], maxCalls: Int
     ) throws -> Grammar {
         guard !calls.isEmpty else {
@@ -388,13 +420,14 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             try XGrammarSchemaPreflight.validate(
                 call.parameters, path: "tool \(call.name)")
         }
+        let formats = try calls.map { try toolCallFormat($0) }
         let tag: [String: Any] = [
             "type": "structural_tag",
-            "format": calls.count == 1
-                ? toolCallFormat(calls[0])
+            "format": formats.count == 1
+                ? formats[0]
                 : [
                     "type": "or",
-                    "elements": calls.map(toolCallFormat),
+                    "elements": formats,
                 ],
         ]
         let data = try JSONSerialization.data(withJSONObject: tag, options: [.sortedKeys])
@@ -411,7 +444,16 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
         return try Grammar.anyOf(alternatives)
     }
 
-    private static func toolCallFormat(_ call: GenerationToolCall) -> [String: Any] {
+    private func toolCallFormat(_ call: GenerationToolCall) throws -> [String: Any] {
+        switch toolCallFormat {
+        case .qwenXML:
+            return Self.qwenXMLToolCallFormat(call)
+        case .mistralJSON:
+            return try Self.mistralJSONToolCallFormat(call)
+        }
+    }
+
+    private static func qwenXMLToolCallFormat(_ call: GenerationToolCall) -> [String: Any] {
         let prefix = "<tool_call>\n<function=\(call.name)>\n"
         let suffix =
             "root ::= [ \\n\\t\\r]* \"</function>\" [ \\n\\t\\r]* \"</tool_call>\" [ \\n\\t\\r]*"
@@ -425,6 +467,36 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
         return [
             "type": "sequence",
             "elements": elements,
+        ]
+    }
+
+    /// Mistral 5 Nano's prompt instructs `<tool_call>{"name": ..., "arguments": ...}</tool_call>`.
+    /// Constrain the whole generated block so the function name, argument
+    /// object and closing tag are all token-level guaranteed.
+    private static func mistralJSONToolCallFormat(
+        _ call: GenerationToolCall
+    ) throws -> [String: Any] {
+        let objectSchema: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "name": .object([
+                    "type": .string("string"),
+                    "enum": .array([.string(call.name)]),
+                ]),
+                "arguments": call.parameters,
+            ]),
+            "required": .array([.string("name"), .string("arguments")]),
+            "additionalProperties": .bool(false),
+        ])
+        try XGrammarSchemaPreflight.validate(
+            objectSchema, path: "tool \(call.name)")
+        return [
+            "type": "sequence",
+            "elements": [
+                ["type": "const_string", "value": "<tool_call>\n"],
+                ["type": "json_schema", "json_schema": objectSchema.anyValue],
+                ["type": "const_string", "value": "\n</tool_call>"],
+            ],
         ]
     }
 }

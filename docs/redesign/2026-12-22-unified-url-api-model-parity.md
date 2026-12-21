@@ -45,11 +45,31 @@ All URL routing, request validation, tool catalogues, response schemas, SSE
 encoders, stored responses, conversations, files, vector stores and usage
 accounting remain in the shared `OpenAIClusterRouter`/`OpenAIHTTPServer`.
 
-Model-backend limits are unchanged: Mistral serving does not implement token
-logprobs or XGrammar token masking; structured outputs and forced tool choice
-use instructions plus response validation rather than token-level grammar
-constraints. Those limits are inside the generation backend, not separate URL
-surface implementations.
+## Mistral backend parity (token masking, grammar, logprobs)
+
+- `Mistral5NanoTokenizer.grammarVocabulary(size:)` exposes the Tekken raw-byte
+  vocabulary in XGrammar's byte-level alphabet, with literal special-token
+  markers and unused-ID placeholders.
+- `XGrammarConstraintEngine` accepts the Mistral tokenizer and a
+  `XGrammarToolCallFormat.mistralJSON` format. Structured outputs compile JSON
+  Schema grammars; forced tool choice compiles a full
+  `<tool_call>{"name": ..., "arguments": ...}</tool_call>` grammar with the
+  `arguments` object constrained by the tool schema.
+- Mistral's chat wire (`MistralServeChatPayload.assistantPrefill`) carries the
+  forced `<tool_call>\n` prefill inside the base64 prompt payload; `tokenizePrompt`
+  appends its token IDs after the rendered turn, so forced calls remain
+  token-level constrained without corrupting the prompt wire.
+- `NanoDistributedBackend` now has `beginTokenMasking(active:source:)`. Rank 0
+  obtains the grammar bitmask from `PreparedTokenConstraint` and broadcasts it
+  over the TB4 ring (`0xFB` layer); all ranks mask their logits before sampling,
+  and rank 0 advances the grammar state with the chosen token. Constrained
+  requests and logprob requests use the full-vocabulary gather path; ordinary
+  requests keep the fast ring argmax/min-p samplers.
+- Logprobs are captured from the masked full-vocabulary logits on rank 0
+  (`Mistral5NanoSampler.logprobs`) and surfaced as `OpenAIGeneratedDelta`
+  logprob data and `OpenAIGenerationResult.tokenLogprobs`, matching the Qwen
+  path. Sampling capture flags and constraint activation are propagated to all
+  four ranks through the serve control header.
 
 ## Verification
 
@@ -65,7 +85,12 @@ Mistral-backed router built by the unified factory:
 - factory wiring for prompt-cache/constraint hooks and the default Qwen XML
   tool-call prefill remains intact.
 
-Selected suites passed on node1: `OpenAIURLServiceParityTests` (6),
-`ToolCallParserTests` (14), `QwenStreamingToolCallParserTests` (11),
-`URLAPIToolCallRecoveryTests` (12), `ServeCommandTests` (17),
+Backend tests in `Mistral5NanoAPIEngineTests` cover byte-level grammar
+vocabulary, XGrammar JSON Schema masking, Mistral JSON tool-call grammar with
+prefill, chat-wire prefill tokenization, and mask/logprob helpers.
+
+Selected suites passed on node1: `Mistral5NanoAPIEngineTests` (5),
+`OpenAIURLServiceParityTests` (6), `ToolCallParserTests` (14),
+`QwenStreamingToolCallParserTests` (11), `URLAPIToolCallRecoveryTests` (12),
+`ServeCommandTests` (17), `OpenAIServiceTransportTests` (27),
 `OpenAIServerTests`, `APIFeaturesTests`, `URLAPIErrorBruteForceTests`.

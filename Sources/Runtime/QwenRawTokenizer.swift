@@ -97,6 +97,10 @@ public struct ChatTemplateOptions: Equatable, Sendable {
     public var preserveThinking: Bool?
     /// OpenAI-shaped `tools` to render into the system turn.
     public var tools: [SendableJSON]?
+    /// Forced assistant prefix for a required/specific tool call. Prompt
+    /// formatters whose wire format can carry an assistant prefill (Mistral)
+    /// embed it in the rendered prompt instead of relying on a raw suffix.
+    public var toolCallPrefill: String?
     /// Any other template variable, passed through verbatim.
     public var extra: [String: ChatTemplateValue]
 
@@ -105,12 +109,14 @@ public struct ChatTemplateOptions: Equatable, Sendable {
         reasoningEffort: String? = nil,
         preserveThinking: Bool? = nil,
         tools: [SendableJSON]? = nil,
+        toolCallPrefill: String? = nil,
         extra: [String: ChatTemplateValue] = [:]
     ) {
         self.enableThinking = enableThinking
         self.reasoningEffort = reasoningEffort
         self.preserveThinking = preserveThinking
         self.tools = tools
+        self.toolCallPrefill = toolCallPrefill
         self.extra = extra
     }
 
@@ -157,7 +163,7 @@ public struct ChatTemplateOptions: Equatable, Sendable {
 
     public var isEmpty: Bool {
         enableThinking == nil && reasoningEffort == nil && preserveThinking == nil
-            && extra.isEmpty
+            && tools == nil && toolCallPrefill == nil && extra.isEmpty
     }
 }
 

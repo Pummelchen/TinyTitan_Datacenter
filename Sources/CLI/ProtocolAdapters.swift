@@ -1350,7 +1350,9 @@ extension OpenAIClusterRouter {
         defer { applyPromptCacheBreakpointTTLs?(nil) }
         applyConstraint(constraint)
         defer { applyConstraint(nil) }
-        var prompt = try chatPromptFormatter(messages, templateOptions)
+        var formattedOptions = templateOptions
+        formattedOptions.toolCallPrefill = toolCallPrefill
+        var prompt = try chatPromptFormatter(messages, formattedOptions)
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         let attachments = messages.flatMap(\.attachments)
         if !attachments.isEmpty,
@@ -1375,7 +1377,7 @@ extension OpenAIClusterRouter {
         let placements: [PromptCacheBreakpointPlacement]
         if let tokenizePrompt {
             placements = Self.promptCacheBreakpointPlacements(
-                prompt: prompt, messages: messages, templateOptions: templateOptions,
+                prompt: prompt, messages: messages, templateOptions: formattedOptions,
                 specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
                 formatter: chatPromptFormatter, tokenize: tokenizePrompt)
         } else {
@@ -1387,7 +1389,9 @@ extension OpenAIClusterRouter {
             promptCacheBreakpointPositions.isEmpty ? nil : promptCacheBreakpointPositions)
         applyPromptCacheBreakpointTTLs?(
             promptCacheBreakpointTTLs.isEmpty ? nil : promptCacheBreakpointTTLs)
-        if let toolCallPrefill { prompt += toolCallPrefill }
+        if let toolCallPrefill, !embedsToolCallPrefillInPrompt {
+            prompt += toolCallPrefill
+        }
         let trace = ProcessInfo.processInfo.environment["TTDD_ADAPTER_TRACE"] == "1"
         if trace {
             FileHandle.standardError.write(
@@ -2626,6 +2630,7 @@ extension OpenAIClusterRouter {
             reasoningEffort: anthropicEffort(request.reasoning?.effort),
             preserveThinking: request.preserveThinking ?? true)
         templateOptions.tools = toolCatalog?.modelTools
+        templateOptions.toolCallPrefill = self.toolCallPrefill(toolPlan)
         if structuredOutput != nil {
             templateOptions.enableThinking = false
         }
@@ -5137,11 +5142,13 @@ extension OpenAIClusterRouter {
         }
         messages = OpenAILegacyFunctions.reorderToolResults(messages)
         let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
+        let toolCallPrefill = self.toolCallPrefill(toolPlan)
         var templateOptions = ChatTemplateOptions(
-            enableThinking: thinkingOff ? false : true,
+            enableThinking: thinkingOff || toolCallPrefill != nil ? false : true,
             reasoningEffort: anthropicEffort(request.outputConfig?.effort),
             preserveThinking: request.preserveThinking ?? true)
         templateOptions.tools = toolSpecs
+        templateOptions.toolCallPrefill = toolCallPrefill
         let prompt: String
         do {
             prompt = try chatPromptFormatter(messages, templateOptions)
