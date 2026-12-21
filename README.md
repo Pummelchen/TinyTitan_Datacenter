@@ -29,7 +29,7 @@ A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 ## Project Status
 
-- 10+ Decode tok/s over 4x Mac Mini M2 8GB
+- Mistral 5 Nano: 13-15 tok/s Decode over 4x Mac Mini M2 8GB
 
 ## Model modules and quantization
 
