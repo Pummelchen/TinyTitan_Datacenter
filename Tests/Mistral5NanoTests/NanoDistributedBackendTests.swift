@@ -727,4 +727,155 @@ final class NanoDistributedBackendTests: XCTestCase {
             XCTAssertEqual(actual, expected, "Distributed min_p mismatch on seed \(seed)")
         }
     }
+
+    func testNanoBF16WideK8MatchesBF16SXBitForBit() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        // Exercise non-multiple-of-32 rows (4,632 GDP fused projection) and exact multiples (1,280 / 3,072) across K=3,072 and K=1,536.
+        for (rows, cols) in [(33, 3_072), (1_280, 3_072), (4_632, 3_072), (512, 1_536)] {
+            guard
+                let wBuf = context.device.makeBuffer(length: rows * cols * 2, options: .storageModeShared),
+                let xBuf = context.device.makeBuffer(length: cols * 4, options: .storageModeShared),
+                let yRef = context.device.makeBuffer(length: rows * 4, options: .storageModeShared),
+                let yCand = context.device.makeBuffer(length: rows * 4, options: .storageModeShared),
+                let cb = context.commandQueue.makeCommandBuffer(),
+                let enc = context.makeDecodeComputeEncoder(cb)
+            else {
+                XCTFail("Buffer/encoder setup failed for \(rows)x\(cols)")
+                return
+            }
+            let wPtr = wBuf.contents().bindMemory(to: UInt16.self, capacity: rows * cols)
+            for i in 0..<(rows * cols) {
+                let v = Float(((i * 17 + 13) % 101) - 50) * 0.03125
+                wPtr[i] = BF16.fromFloat(v)
+            }
+            let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: cols)
+            for c in 0..<cols {
+                xPtr[c] = Float(((c * 29 + 7) % 83) - 41) * 0.0625
+            }
+            var rU = UInt32(rows)
+            var cU = UInt32(cols)
+            enc.setComputePipelineState(pipelines.gemvBF16SXPSO)
+            enc.setBuffer(wBuf, offset: 0, index: 0)
+            enc.setBuffer(xBuf, offset: 0, index: 1)
+            enc.setBuffer(yRef, offset: 0, index: 2)
+            enc.setBytes(&rU, length: 4, index: 3)
+            enc.setBytes(&cU, length: 4, index: 4)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (rows + 15) / 16, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            enc.setComputePipelineState(pipelines.gemvBF16WideK8PSO)
+            enc.setBuffer(wBuf, offset: 0, index: 0)
+            enc.setBuffer(xBuf, offset: 0, index: 1)
+            enc.setBuffer(yCand, offset: 0, index: 2)
+            enc.setBytes(&rU, length: 4, index: 3)
+            enc.setBytes(&cU, length: 4, index: 4)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+
+            let refPtr = yRef.contents().bindMemory(to: Float.self, capacity: rows)
+            let candPtr = yCand.contents().bindMemory(to: Float.self, capacity: rows)
+            var maxDiff: Float = 0
+            for r in 0..<rows {
+                maxDiff = max(maxDiff, abs(refPtr[r] - candPtr[r]))
+            }
+            XCTAssertEqual(maxDiff, 0, "nano_gemv_bf16_widek8 must match nano_gemv_bf16_sx bit-for-bit on \(rows)x\(cols)")
+        }
+    }
+
+    func testFastMXFP4W1AndW2MatchReferenceSlabKernelsBitForBit() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let recordBytes = NanoExpertResidency.recordBytes
+        let slotOrder = [7, 1, 10, 3, 9, 0, 11, 4, 8, 2]
+        guard
+            let slab = context.device.makeBuffer(length: 12 * recordBytes, options: .storageModeShared),
+            let descBuf = context.device.makeBuffer(
+                length: 10 * MemoryLayout<NanoMXFP4SliceDescriptor>.stride, options: .storageModeShared),
+            let xBuf = context.device.makeBuffer(length: 1_280 * 4, options: .storageModeShared),
+            let hidRef = context.device.makeBuffer(length: 10 * 1_024 * 4, options: .storageModeShared),
+            let hidFast = context.device.makeBuffer(length: 10 * 1_024 * 4, options: .storageModeShared),
+            let outRef = context.device.makeBuffer(length: 768 * 4, options: .storageModeShared),
+            let outFast = context.device.makeBuffer(length: 768 * 4, options: .storageModeShared),
+            let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Buffer/encoder allocation failed")
+            return
+        }
+        let weights: [Float] = [0.64, 0.51, 0.41, 0.35, 0.28, 0.25, 0.22, 0.19, 0.17, 0.14]
+        var descriptors: [NanoMXFP4SliceDescriptor] = []
+        for i in 0..<10 {
+            var bytes = [UInt8](repeating: 0, count: recordBytes)
+            for pos in 0..<recordBytes {
+                bytes[pos] = (pos % 17 == 16) ? UInt8(125 + ((pos + i) % 3)) : UInt8((pos * 13 + i * 29) & 0xFF)
+            }
+            let off = slotOrder[i] * recordBytes
+            memcpy(slab.contents().advanced(by: off), bytes, recordBytes)
+            descriptors.append(
+                NanoMXFP4SliceDescriptor(slabByteOffset: UInt64(off), routingWeight: weights[i], hiddenSlot: UInt32(i))
+            )
+        }
+        descriptors.withUnsafeBytes { raw in
+            if let base = raw.baseAddress { memcpy(descBuf.contents(), base, raw.count) }
+        }
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: 768)
+        for c in 0..<768 { xPtr[c] = Float(((c * 19 + 5) % 47) - 23) * 0.04 }
+
+        var xStride: UInt32 = 1_280
+        var descCount: UInt32 = 10
+        enc.setComputePipelineState(pipelines.mxfp4SlabW1PSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(descBuf, offset: 0, index: 1)
+        enc.setBuffer(xBuf, offset: 0, index: 2)
+        enc.setBuffer(hidRef, offset: 0, index: 3)
+        enc.setBytes(&xStride, length: 4, index: 4)
+        enc.setBytes(&descCount, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pipelines.mxfp4SlabW2ReducePSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(descBuf, offset: 0, index: 1)
+        enc.setBuffer(hidRef, offset: 0, index: 2)
+        enc.setBuffer(outRef, offset: 0, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 48, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pipelines.mxfp4SlabW1FastPSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(descBuf, offset: 0, index: 1)
+        enc.setBuffer(xBuf, offset: 0, index: 2)
+        enc.setBuffer(hidFast, offset: 0, index: 3)
+        enc.setBytes(&xStride, length: 4, index: 4)
+        enc.setBytes(&descCount, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: 128, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pipelines.mxfp4SlabW2FastPSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(descBuf, offset: 0, index: 1)
+        enc.setBuffer(hidFast, offset: 0, index: 2)
+        enc.setBuffer(outFast, offset: 0, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 96, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let hRef = hidRef.contents().bindMemory(to: Float.self, capacity: 10 * 1_024)
+        let hFast = hidFast.contents().bindMemory(to: Float.self, capacity: 10 * 1_024)
+        var maxHidDiff: Float = 0
+        for i in 0..<(10 * 1_024) { maxHidDiff = max(maxHidDiff, abs(hRef[i] - hFast[i])) }
+        XCTAssertEqual(maxHidDiff, 0, "nano_mxfp4_slab_w1_fast must match nano_mxfp4_slab_w1 bit-for-bit")
+
+        let oRef = outRef.contents().bindMemory(to: Float.self, capacity: 768)
+        let oFast = outFast.contents().bindMemory(to: Float.self, capacity: 768)
+        var maxOutDiff: Float = 0
+        for i in 0..<768 { maxOutDiff = max(maxOutDiff, abs(oRef[i] - oFast[i])) }
+        XCTAssertEqual(maxOutDiff, 0, "nano_mxfp4_slab_w2_fast must match nano_mxfp4_slab_w2_reduce bit-for-bit")
+    }
 }

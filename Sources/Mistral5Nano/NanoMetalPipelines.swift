@@ -41,13 +41,16 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let sparseOutputAllPSO: MTLComputePipelineState
     public let sparseRoundPackStoreKVPSO: MTLComputePipelineState
     public let gemmBF16Tiled32PSO: MTLComputePipelineState
-        public let gemvBF16SXPSO: MTLComputePipelineState
+    public let gemvBF16SXPSO: MTLComputePipelineState
+    public let gemvBF16WideK8PSO: MTLComputePipelineState
     public let gemvBF16SmallKPSO: MTLComputePipelineState
     public let gemvBF16DualXPSO: MTLComputePipelineState
     public let routerTopK1PSO: MTLComputePipelineState
     public let gemmBF16B16PSO: MTLComputePipelineState
     public let gdpRank3DeltaSRAM12PSO: MTLComputePipelineState
     public let fusedWideTransitionPSO: MTLComputePipelineState
+    public let mxfp4SlabW1FastPSO: MTLComputePipelineState
+    public let mxfp4SlabW2FastPSO: MTLComputePipelineState
 
     public init(device: MTLDevice) throws {
         let library: MTLLibrary
@@ -94,12 +97,15 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.sparseRoundPackStoreKVPSO = try pso("nano_sparse_round_pack_store_kv")
         self.gemmBF16Tiled32PSO = try pso("nano_gemm_bf16_tiled32")
         self.gemvBF16SXPSO = try pso("nano_gemv_bf16_sx")
+        self.gemvBF16WideK8PSO = try pso("nano_gemv_bf16_widek8")
         self.gemvBF16SmallKPSO = try pso("nano_gemv_bf16_smallk")
         self.gemvBF16DualXPSO = try pso("nano_gemv_bf16_dualx")
         self.routerTopK1PSO = try pso("nano_router_topk1_fast")
         self.gemmBF16B16PSO = try pso("nano_gemm_bf16_b16")
         self.gdpRank3DeltaSRAM12PSO = try pso("nano_gdp_rank3_delta_sram12")
         self.fusedWideTransitionPSO = try pso("nano_fused_wide_transition")
+        self.mxfp4SlabW1FastPSO = try pso("nano_mxfp4_slab_w1_fast")
+        self.mxfp4SlabW2FastPSO = try pso("nano_mxfp4_slab_w2_fast")
     }
 
     private static let shaderSource = """
@@ -1338,8 +1344,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         }
 
         // Decode W2 + canonical top-10 weighted latent reduction directly from `expertSlab`
-        // using 2-slot `hBatch[2048]` (`8.0 KiB`) + per-simdgroup coalesced `uint4` staging `wStage[4][136]` (`8.5 KiB` -> `16.5 KiB` total = 2 TGs/core!)
-        // + pure 3-cycle SIMD ALU `nano_mxfp4_byte_alu` (zero constant-cache serialization, 0.0-ULP bit-for-bit identical!).
+        // using 1-slot `hShared[1024]` (`4.0 KiB`) + per-simdgroup coalesced `uint4` staging `wStage[4][136]` (`8.5 KiB` -> `12.5 KiB <= 16.0 KiB` = 2 TGs/core,
+        // eliminating the 16.5 KiB > 16.0 KiB 1-TG/core occupancy cliff!) + pure 3-cycle SIMD ALU `nano_mxfp4_byte_alu` (`0.0`-ULP bit-for-bit identical!).
         kernel void nano_mxfp4_slab_w2_reduce(
             device const uchar* slab [[buffer(0)]],
             device const NanoMXFP4SliceDesc* descs [[buffer(1)]],
@@ -1350,8 +1356,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
-            threadgroup float hBatch[2 * 1024]; // 8.0 KiB SRAM
-            threadgroup uint4 wStage[4][136];   // 8.5 KiB SRAM (`4 * 544 = 2,176 B = 136 * 16 B` per simdgroup)
+            threadgroup float hShared[1024];    // 4.0 KiB SRAM
+            threadgroup uint4 wStage[4][136];   // 8.5 KiB SRAM (`12.5 KiB` total <= `16.0 KiB` -> 2 TGs/core!)
             const uint row0 = tgid * 16u + simd_id * 4u;
             const bool valid = row0 < 768u;
             const uint block = simd_lane;
@@ -1360,85 +1366,82 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             threadgroup const uchar* stageBytes = (threadgroup const uchar*)(wStage[simd_id]);
 
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            for (uint slotBase = 0u; slotBase < 10u; slotBase += 2u) {
-                device const float* hSrc = hidden + slotBase * 1024u;
-                for (uint idx = tid * 4u; idx < 2048u; idx += 512u) {
-                    *(threadgroup float4*)(hBatch + idx) = *(device const float4*)(hSrc + idx);
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                const NanoMXFP4SliceDesc d = descs[slot];
+                device const float* hSrc = hidden + d.hiddenSlot * 1024u;
+                for (uint idx = tid * 4u; idx < 1024u; idx += 512u) {
+                    *(threadgroup float4*)(hShared + idx) = *(device const float4*)(hSrc + idx);
+                }
+                if (valid) {
+                    device const uint4* src4 = (device const uint4*)(slab + d.slabByteOffset + row0ByteOff);
+                    wStage[simd_id][simd_lane]       = src4[simd_lane];
+                    wStage[simd_id][simd_lane + 32u] = src4[simd_lane + 32u];
+                    wStage[simd_id][simd_lane + 64u] = src4[simd_lane + 64u];
+                    wStage[simd_id][simd_lane + 96u] = src4[simd_lane + 96u];
+                    if (simd_lane < 8u) {
+                        wStage[simd_id][simd_lane + 128u] = src4[simd_lane + 128u];
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 if (valid) {
-                    for (uint s = 0u; s < 2u; ++s) {
-                        const NanoMXFP4SliceDesc d = descs[slotBase + s];
-                        device const uint4* src4 = (device const uint4*)(slab + d.slabByteOffset + row0ByteOff);
-                        wStage[simd_id][simd_lane]       = src4[simd_lane];
-                        wStage[simd_id][simd_lane + 32u] = src4[simd_lane + 32u];
-                        wStage[simd_id][simd_lane + 64u] = src4[simd_lane + 64u];
-                        wStage[simd_id][simd_lane + 96u] = src4[simd_lane + 96u];
-                        if (simd_lane < 8u) {
-                            wStage[simd_id][simd_lane + 128u] = src4[simd_lane + 128u];
-                        }
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    threadgroup const uchar* r0 = stageBytes + block * 17u;
+                    threadgroup const uchar* r1 = r0 + rowBytes;
+                    threadgroup const uchar* r2 = r1 + rowBytes;
+                    threadgroup const uchar* r3 = r2 + rowBytes;
+                    const float s0 = nano_e8m0_scale(r0[16u]);
+                    const float s1 = nano_e8m0_scale(r1[16u]);
+                    const float s2 = nano_e8m0_scale(r2[16u]);
+                    const float s3 = nano_e8m0_scale(r3[16u]);
+                    threadgroup const float* hp = hShared + block * 32u;
 
-                        threadgroup const uchar* r0 = stageBytes + block * 17u;
-                        threadgroup const uchar* r1 = r0 + rowBytes;
-                        threadgroup const uchar* r2 = r1 + rowBytes;
-                        threadgroup const uchar* r3 = r2 + rowBytes;
-                        const float s0 = nano_e8m0_scale(r0[16u]);
-                        const float s1 = nano_e8m0_scale(r1[16u]);
-                        const float s2 = nano_e8m0_scale(r2[16u]);
-                        const float s3 = nano_e8m0_scale(r3[16u]);
-                        threadgroup const float* hp = hBatch + s * 1024u + block * 32u;
+                    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+                    for (uint j = 0u; j < 16u; j += 4u) {
+                        const float4 hv0 = *(threadgroup const float4*)(hp + j * 2u);
+                        const float4 hv1 = *(threadgroup const float4*)(hp + j * 2u + 4u);
 
-                        float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
-                        for (uint j = 0u; j < 16u; j += 4u) {
-                            const float4 hv0 = *(threadgroup const float4*)(hp + j * 2u);
-                            const float4 hv1 = *(threadgroup const float4*)(hp + j * 2u + 4u);
+                        float2 p0 = nano_mxfp4_byte_alu(r0[j]);
+                        float2 p1 = nano_mxfp4_byte_alu(r0[j + 1u]);
+                        float2 p2 = nano_mxfp4_byte_alu(r0[j + 2u]);
+                        float2 p3 = nano_mxfp4_byte_alu(r0[j + 3u]);
+                        dot0 = fma(p0.x * s0, hv0.x, dot0); dot0 = fma(p0.y * s0, hv0.y, dot0);
+                        dot0 = fma(p1.x * s0, hv0.z, dot0); dot0 = fma(p1.y * s0, hv0.w, dot0);
+                        dot0 = fma(p2.x * s0, hv1.x, dot0); dot0 = fma(p2.y * s0, hv1.y, dot0);
+                        dot0 = fma(p3.x * s0, hv1.z, dot0); dot0 = fma(p3.y * s0, hv1.w, dot0);
 
-                            float2 p0 = nano_mxfp4_byte_alu(r0[j]);
-                            float2 p1 = nano_mxfp4_byte_alu(r0[j + 1u]);
-                            float2 p2 = nano_mxfp4_byte_alu(r0[j + 2u]);
-                            float2 p3 = nano_mxfp4_byte_alu(r0[j + 3u]);
-                            dot0 = fma(p0.x * s0, hv0.x, dot0); dot0 = fma(p0.y * s0, hv0.y, dot0);
-                            dot0 = fma(p1.x * s0, hv0.z, dot0); dot0 = fma(p1.y * s0, hv0.w, dot0);
-                            dot0 = fma(p2.x * s0, hv1.x, dot0); dot0 = fma(p2.y * s0, hv1.y, dot0);
-                            dot0 = fma(p3.x * s0, hv1.z, dot0); dot0 = fma(p3.y * s0, hv1.w, dot0);
+                        float2 q0 = nano_mxfp4_byte_alu(r1[j]);
+                        float2 q1 = nano_mxfp4_byte_alu(r1[j + 1u]);
+                        float2 q2 = nano_mxfp4_byte_alu(r1[j + 2u]);
+                        float2 q3 = nano_mxfp4_byte_alu(r1[j + 3u]);
+                        dot1 = fma(q0.x * s1, hv0.x, dot1); dot1 = fma(q0.y * s1, hv0.y, dot1);
+                        dot1 = fma(q1.x * s1, hv0.z, dot1); dot1 = fma(q1.y * s1, hv0.w, dot1);
+                        dot1 = fma(q2.x * s1, hv1.x, dot1); dot1 = fma(q2.y * s1, hv1.y, dot1);
+                        dot1 = fma(q3.x * s1, hv1.z, dot1); dot1 = fma(q3.y * s1, hv1.w, dot1);
 
-                            float2 q0 = nano_mxfp4_byte_alu(r1[j]);
-                            float2 q1 = nano_mxfp4_byte_alu(r1[j + 1u]);
-                            float2 q2 = nano_mxfp4_byte_alu(r1[j + 2u]);
-                            float2 q3 = nano_mxfp4_byte_alu(r1[j + 3u]);
-                            dot1 = fma(q0.x * s1, hv0.x, dot1); dot1 = fma(q0.y * s1, hv0.y, dot1);
-                            dot1 = fma(q1.x * s1, hv0.z, dot1); dot1 = fma(q1.y * s1, hv0.w, dot1);
-                            dot1 = fma(q2.x * s1, hv1.x, dot1); dot1 = fma(q2.y * s1, hv1.y, dot1);
-                            dot1 = fma(q3.x * s1, hv1.z, dot1); dot1 = fma(q3.y * s1, hv1.w, dot1);
+                        float2 u0 = nano_mxfp4_byte_alu(r2[j]);
+                        float2 u1 = nano_mxfp4_byte_alu(r2[j + 1u]);
+                        float2 u2 = nano_mxfp4_byte_alu(r2[j + 2u]);
+                        float2 u3 = nano_mxfp4_byte_alu(r2[j + 3u]);
+                        dot2 = fma(u0.x * s2, hv0.x, dot2); dot2 = fma(u0.y * s2, hv0.y, dot2);
+                        dot2 = fma(u1.x * s2, hv0.z, dot2); dot2 = fma(u1.y * s2, hv0.w, dot2);
+                        dot2 = fma(u2.x * s2, hv1.x, dot2); dot2 = fma(u2.y * s2, hv1.y, dot2);
+                        dot2 = fma(u3.x * s2, hv1.z, dot2); dot2 = fma(u3.y * s2, hv1.w, dot2);
 
-                            float2 u0 = nano_mxfp4_byte_alu(r2[j]);
-                            float2 u1 = nano_mxfp4_byte_alu(r2[j + 1u]);
-                            float2 u2 = nano_mxfp4_byte_alu(r2[j + 2u]);
-                            float2 u3 = nano_mxfp4_byte_alu(r2[j + 3u]);
-                            dot2 = fma(u0.x * s2, hv0.x, dot2); dot2 = fma(u0.y * s2, hv0.y, dot2);
-                            dot2 = fma(u1.x * s2, hv0.z, dot2); dot2 = fma(u1.y * s2, hv0.w, dot2);
-                            dot2 = fma(u2.x * s2, hv1.x, dot2); dot2 = fma(u2.y * s2, hv1.y, dot2);
-                            dot2 = fma(u3.x * s2, hv1.z, dot2); dot2 = fma(u3.y * s2, hv1.w, dot2);
-
-                            float2 v0 = nano_mxfp4_byte_alu(r3[j]);
-                            float2 v1 = nano_mxfp4_byte_alu(r3[j + 1u]);
-                            float2 v2 = nano_mxfp4_byte_alu(r3[j + 2u]);
-                            float2 v3 = nano_mxfp4_byte_alu(r3[j + 3u]);
-                            dot3 = fma(v0.x * s3, hv0.x, dot3); dot3 = fma(v0.y * s3, hv0.y, dot3);
-                            dot3 = fma(v1.x * s3, hv0.z, dot3); dot3 = fma(v1.y * s3, hv0.w, dot3);
-                            dot3 = fma(v2.x * s3, hv1.x, dot3); dot3 = fma(v2.y * s3, hv1.y, dot3);
-                            dot3 = fma(v3.x * s3, hv1.z, dot3); dot3 = fma(v3.y * s3, hv1.w, dot3);
-                        }
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        acc0 = fma(d.routingWeight, dot0, acc0);
-                        acc1 = fma(d.routingWeight, dot1, acc1);
-                        acc2 = fma(d.routingWeight, dot2, acc2);
-                        acc3 = fma(d.routingWeight, dot3, acc3);
+                        float2 v0 = nano_mxfp4_byte_alu(r3[j]);
+                        float2 v1 = nano_mxfp4_byte_alu(r3[j + 1u]);
+                        float2 v2 = nano_mxfp4_byte_alu(r3[j + 2u]);
+                        float2 v3 = nano_mxfp4_byte_alu(r3[j + 3u]);
+                        dot3 = fma(v0.x * s3, hv0.x, dot3); dot3 = fma(v0.y * s3, hv0.y, dot3);
+                        dot3 = fma(v1.x * s3, hv0.z, dot3); dot3 = fma(v1.y * s3, hv0.w, dot3);
+                        dot3 = fma(v2.x * s3, hv1.x, dot3); dot3 = fma(v2.y * s3, hv1.y, dot3);
+                        dot3 = fma(v3.x * s3, hv1.z, dot3); dot3 = fma(v3.y * s3, hv1.w, dot3);
                     }
+                    acc0 = fma(d.routingWeight, dot0, acc0);
+                    acc1 = fma(d.routingWeight, dot1, acc1);
+                    acc2 = fma(d.routingWeight, dot2, acc2);
+                    acc3 = fma(d.routingWeight, dot3, acc3);
                 }
-                if (slotBase + 2u < 10u) {
+                if (slot + 1u < 10u) {
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
@@ -1452,6 +1455,179 @@ public final class NanoMetalPipelines: @unchecked Sendable {
                     latentOut[row0 + 1u] = acc1;
                     latentOut[row0 + 2u] = acc2;
                     latentOut[row0 + 3u] = acc3;
+                }
+            }
+        }
+
+        // High-Occupancy `6.3 KiB`-SRAM (`5` TGs/core = `20` simdgroups/core!) 2-Row/Simdgroup (`8` rows/TG = `128` TGs) MXFP4 W1:
+        // Cuts per-TG SRAM from `9.5 KiB` (`3` TGs/core) down to `6.3 KiB` (`xShared[768]` `3.0 KiB` + `wStage[4][51]` `3.26 KiB` = `6.26 KiB <= 6.4 KiB` -> `5` TGs/core!)
+        // and doubles active TGs across M2's 10 GPU cores while keeping `0.0`-ULP bit-for-bit parity with `nano_mxfp4_slab_w1`!
+        kernel void nano_mxfp4_slab_w1_fast(
+            device const uchar* slab [[buffer(0)]],
+            device const NanoMXFP4SliceDesc* descs [[buffer(1)]],
+            device const float* x [[buffer(2)]],
+            device float* hidden [[buffer(3)]],
+            constant uint& xStride [[buffer(4)]],
+            constant uint& descCount [[buffer(5)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float xShared[768];
+            threadgroup uint4 wStage[4][51]; // 3,264 B (`816 B` per simdgroup, 16-byte aligned; total SRAM = 6,336 B <= 6,553 B -> 5 TGs/core!)
+            for (uint idx = tid * 4u; idx < 768u; idx += 512u) {
+                *(threadgroup float4*)(xShared + idx) = *(device const float4*)(x + idx);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint localRow0 = tgid * 8u + simd_id * 2u;
+            if (localRow0 >= 1024u) return;
+            const bool active = simd_lane < 24u;
+            const uint block = simd_lane;
+            const uint rowBytes = 24u * 17u; // 408 B (`2 * 408 = 816 B = 51 * 16 B`)
+            const uint row0ByteOff = localRow0 * rowBytes;
+            threadgroup const uchar* stageBytes = (threadgroup const uchar*)(wStage[simd_id]);
+            threadgroup const float* xp = xShared + block * 32u;
+
+            for (uint slot = 0u; slot < descCount; ++slot) {
+                const NanoMXFP4SliceDesc d = descs[slot];
+                device const uint4* src4 = (device const uint4*)(slab + d.slabByteOffset + row0ByteOff);
+                wStage[simd_id][simd_lane] = src4[simd_lane];
+                if (simd_lane < 19u) {
+                    wStage[simd_id][simd_lane + 32u] = src4[simd_lane + 32u];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                float acc0 = 0.0f, acc1 = 0.0f;
+                if (active) {
+                    threadgroup const uchar* r0 = stageBytes + block * 17u;
+                    threadgroup const uchar* r1 = r0 + rowBytes;
+                    const float s0 = nano_e8m0_scale(r0[16u]);
+                    const float s1 = nano_e8m0_scale(r1[16u]);
+
+                    for (uint j = 0u; j < 16u; j += 4u) {
+                        const float4 xv0 = *(threadgroup const float4*)(xp + j * 2u);
+                        const float4 xv1 = *(threadgroup const float4*)(xp + j * 2u + 4u);
+
+                        float2 p0 = nano_mxfp4_byte_alu(r0[j]);
+                        float2 p1 = nano_mxfp4_byte_alu(r0[j + 1u]);
+                        float2 p2 = nano_mxfp4_byte_alu(r0[j + 2u]);
+                        float2 p3 = nano_mxfp4_byte_alu(r0[j + 3u]);
+                        acc0 = fma(p0.x * s0, xv0.x, acc0); acc0 = fma(p0.y * s0, xv0.y, acc0);
+                        acc0 = fma(p1.x * s0, xv0.z, acc0); acc0 = fma(p1.y * s0, xv0.w, acc0);
+                        acc0 = fma(p2.x * s0, xv1.x, acc0); acc0 = fma(p2.y * s0, xv1.y, acc0);
+                        acc0 = fma(p3.x * s0, xv1.z, acc0); acc0 = fma(p3.y * s0, xv1.w, acc0);
+
+                        float2 q0 = nano_mxfp4_byte_alu(r1[j]);
+                        float2 q1 = nano_mxfp4_byte_alu(r1[j + 1u]);
+                        float2 q2 = nano_mxfp4_byte_alu(r1[j + 2u]);
+                        float2 q3 = nano_mxfp4_byte_alu(r1[j + 3u]);
+                        acc1 = fma(q0.x * s1, xv0.x, acc1); acc1 = fma(q0.y * s1, xv0.y, acc1);
+                        acc1 = fma(q1.x * s1, xv0.z, acc1); acc1 = fma(q1.y * s1, xv0.w, acc1);
+                        acc1 = fma(q2.x * s1, xv1.x, acc1); acc1 = fma(q2.y * s1, xv1.y, acc1);
+                        acc1 = fma(q3.x * s1, xv1.z, acc1); acc1 = fma(q3.y * s1, xv1.w, acc1);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                acc0 = simd_sum(acc0);
+                acc1 = simd_sum(acc1);
+                if (simd_lane == 0u) {
+                    const uint outBase = d.hiddenSlot * 1024u + localRow0;
+                    float c0 = 16.0f * tanh(acc0 * (1.0f / 16.0f));
+                    float r0v = max(0.0f, c0);
+                    hidden[outBase] = r0v * r0v;
+
+                    float c1 = 16.0f * tanh(acc1 * (1.0f / 16.0f));
+                    float r1v = max(0.0f, c1);
+                    hidden[outBase + 1u] = r1v * r1v;
+                }
+            }
+        }
+
+        // High-Occupancy `8.25 KiB`-SRAM (`3` TGs/core, `96` TGs across 10 cores!) 2-Row/Simdgroup (`8` rows/TG) MXFP4 W2 + Canonical Top-10 Reduce:
+        // Doubles grid parallelism (`48 -> 96` TGs, eliminating the 5-vs-4 TG wave imbalance of 48 TGs across 10 M2 cores!)
+        // and cuts SRAM from `12.5 KiB` (`2` TGs/core) down to `8.25 KiB` (`3` TGs/core = `12` simdgroups/core!)
+        // with `0.0`-ULP bit-for-bit parity!
+        kernel void nano_mxfp4_slab_w2_fast(
+            device const uchar* slab [[buffer(0)]],
+            device const NanoMXFP4SliceDesc* descs [[buffer(1)]],
+            device const float* hidden [[buffer(2)]],
+            device float* latentOut [[buffer(3)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float hShared[1024];    // 4.0 KiB SRAM
+            threadgroup uint4 wStage[4][68];    // 4.25 KiB SRAM (`8.25 KiB` total -> 3 TGs/core!)
+            const uint row0 = tgid * 8u + simd_id * 2u;
+            const bool valid = row0 < 768u;
+            const uint block = simd_lane;
+            const uint rowBytes = 32u * 17u; // 544 B (`2 * 544 = 1,088 B = 68 * 16 B`)
+            const uint row0ByteOff = 417792u + row0 * rowBytes;
+            threadgroup const uchar* stageBytes = (threadgroup const uchar*)(wStage[simd_id]);
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                const NanoMXFP4SliceDesc d = descs[slot];
+                device const float* hSrc = hidden + d.hiddenSlot * 1024u;
+                for (uint idx = tid * 4u; idx < 1024u; idx += 512u) {
+                    *(threadgroup float4*)(hShared + idx) = *(device const float4*)(hSrc + idx);
+                }
+                if (valid) {
+                    device const uint4* src4 = (device const uint4*)(slab + d.slabByteOffset + row0ByteOff);
+                    wStage[simd_id][simd_lane]       = src4[simd_lane];
+                    wStage[simd_id][simd_lane + 32u] = src4[simd_lane + 32u];
+                    if (simd_lane < 4u) {
+                        wStage[simd_id][simd_lane + 64u] = src4[simd_lane + 64u];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (valid) {
+                    threadgroup const uchar* r0 = stageBytes + block * 17u;
+                    threadgroup const uchar* r1 = r0 + rowBytes;
+                    const float s0 = nano_e8m0_scale(r0[16u]);
+                    const float s1 = nano_e8m0_scale(r1[16u]);
+                    threadgroup const float* hp = hShared + block * 32u;
+
+                    float dot0 = 0.0f, dot1 = 0.0f;
+                    for (uint j = 0u; j < 16u; j += 4u) {
+                        const float4 hv0 = *(threadgroup const float4*)(hp + j * 2u);
+                        const float4 hv1 = *(threadgroup const float4*)(hp + j * 2u + 4u);
+
+                        float2 p0 = nano_mxfp4_byte_alu(r0[j]);
+                        float2 p1 = nano_mxfp4_byte_alu(r0[j + 1u]);
+                        float2 p2 = nano_mxfp4_byte_alu(r0[j + 2u]);
+                        float2 p3 = nano_mxfp4_byte_alu(r0[j + 3u]);
+                        dot0 = fma(p0.x * s0, hv0.x, dot0); dot0 = fma(p0.y * s0, hv0.y, dot0);
+                        dot0 = fma(p1.x * s0, hv0.z, dot0); dot0 = fma(p1.y * s0, hv0.w, dot0);
+                        dot0 = fma(p2.x * s0, hv1.x, dot0); dot0 = fma(p2.y * s0, hv1.y, dot0);
+                        dot0 = fma(p3.x * s0, hv1.z, dot0); dot0 = fma(p3.y * s0, hv1.w, dot0);
+
+                        float2 q0 = nano_mxfp4_byte_alu(r1[j]);
+                        float2 q1 = nano_mxfp4_byte_alu(r1[j + 1u]);
+                        float2 q2 = nano_mxfp4_byte_alu(r1[j + 2u]);
+                        float2 q3 = nano_mxfp4_byte_alu(r1[j + 3u]);
+                        dot1 = fma(q0.x * s1, hv0.x, dot1); dot1 = fma(q0.y * s1, hv0.y, dot1);
+                        dot1 = fma(q1.x * s1, hv0.z, dot1); dot1 = fma(q1.y * s1, hv0.w, dot1);
+                        dot1 = fma(q2.x * s1, hv1.x, dot1); dot1 = fma(q2.y * s1, hv1.y, dot1);
+                        dot1 = fma(q3.x * s1, hv1.z, dot1); dot1 = fma(q3.y * s1, hv1.w, dot1);
+                    }
+                    acc0 = fma(d.routingWeight, dot0, acc0);
+                    acc1 = fma(d.routingWeight, dot1, acc1);
+                }
+                if (slot + 1u < 10u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            if (valid) {
+                acc0 = simd_sum(acc0);
+                acc1 = simd_sum(acc1);
+                if (simd_lane == 0u) {
+                    latentOut[row0] = acc0;
+                    latentOut[row0 + 1u] = acc1;
                 }
             }
         }
@@ -2072,6 +2248,97 @@ public final class NanoMetalPipelines: @unchecked Sendable {
                     }
                     acc = simd_sum(acc);
                     if (simd_lane == 0u) y[row] = acc;
+                }
+            }
+        }
+        // Full-Occupancy `2.0 KiB`-SRAM Strip-Mined `8`-Row/Simdgroup (`32` rows/TG) BF16 GEMV for `K > 1024`:
+        // Replaces `12 KiB` `sx[3072]` (which capped AGX at `2/8` TGs = `8` simdgroups/core across `2.03 GB/tok`)
+        // with `512`-float strips (`2.0 KiB` SRAM -> `8/8` TGs = `32` simdgroups = `1,024` threads/core = 100% AGX warp occupancy!)
+        // and `32` rows/TG (`2x` higher `x` reuse, `2x` fewer TGs) while visiting `k = simd_lane*4, +128, ...` in
+        // 0.0-ULP bit-for-bit identical order to `gemv_bf16` / `nano_gemv_bf16_sx`!
+        kernel void nano_gemv_bf16_widek8(
+            device const ushort* W [[buffer(0)]],
+            device const float*  x [[buffer(1)]],
+            device float*        y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float sx[512]; // 2.0 KiB SRAM -> full 8/8 TG (32 simdgroups/core) AGX occupancy!
+            const uint row0 = tgid * 32u + simd_id * 8u;
+            const bool activeSG = (row0 < M);
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = activeSG ? (W + ulong(row0) * row_stride) : W;
+            const bool full8 = activeSG && (row0 + 7u < M);
+
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+            for (uint kBase = 0u; kBase < K; kBase += 512u) {
+                const uint tileK = min(512u, K - kBase);
+                if (tid * 4u < tileK) {
+                    *(threadgroup float4*)(sx + tid * 4u) = *(device const float4*)(x + kBase + tid * 4u);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (full8) {
+                    device const ushort* p0 = w0 + kBase;
+                    device const ushort* p1 = p0 + row_stride;
+                    device const ushort* p2 = p1 + row_stride;
+                    device const ushort* p3 = p2 + row_stride;
+                    device const ushort* p4 = p3 + row_stride;
+                    device const ushort* p5 = p4 + row_stride;
+                    device const ushort* p6 = p5 + row_stride;
+                    device const ushort* p7 = p6 + row_stride;
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv = *(threadgroup const float4*)(sx + dk);
+                        a0 += dot(nano_bf16x4_to_f32x4(p0 + dk), xv);
+                        a1 += dot(nano_bf16x4_to_f32x4(p1 + dk), xv);
+                        a2 += dot(nano_bf16x4_to_f32x4(p2 + dk), xv);
+                        a3 += dot(nano_bf16x4_to_f32x4(p3 + dk), xv);
+                        a4 += dot(nano_bf16x4_to_f32x4(p4 + dk), xv);
+                        a5 += dot(nano_bf16x4_to_f32x4(p5 + dk), xv);
+                        a6 += dot(nano_bf16x4_to_f32x4(p6 + dk), xv);
+                        a7 += dot(nano_bf16x4_to_f32x4(p7 + dk), xv);
+                    }
+                } else if (activeSG) {
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv = *(threadgroup const float4*)(sx + dk);
+                        if (row0 + 0u < M) a0 += dot(nano_bf16x4_to_f32x4(w0 + 0ul * row_stride + kBase + dk), xv);
+                        if (row0 + 1u < M) a1 += dot(nano_bf16x4_to_f32x4(w0 + 1ul * row_stride + kBase + dk), xv);
+                        if (row0 + 2u < M) a2 += dot(nano_bf16x4_to_f32x4(w0 + 2ul * row_stride + kBase + dk), xv);
+                        if (row0 + 3u < M) a3 += dot(nano_bf16x4_to_f32x4(w0 + 3ul * row_stride + kBase + dk), xv);
+                        if (row0 + 4u < M) a4 += dot(nano_bf16x4_to_f32x4(w0 + 4ul * row_stride + kBase + dk), xv);
+                        if (row0 + 5u < M) a5 += dot(nano_bf16x4_to_f32x4(w0 + 5ul * row_stride + kBase + dk), xv);
+                        if (row0 + 6u < M) a6 += dot(nano_bf16x4_to_f32x4(w0 + 6ul * row_stride + kBase + dk), xv);
+                    }
+                }
+                if (kBase + 512u < K) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (full8) {
+                a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+                a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+                if (simd_lane == 0u) {
+                    y[row0]      = a0; y[row0 + 1u] = a1; y[row0 + 2u] = a2; y[row0 + 3u] = a3;
+                    y[row0 + 4u] = a4; y[row0 + 5u] = a5; y[row0 + 6u] = a6; y[row0 + 7u] = a7;
+                }
+            } else if (activeSG) {
+                a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+                a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6);
+                if (simd_lane == 0u) {
+                    if (row0 + 0u < M) y[row0 + 0u] = a0;
+                    if (row0 + 1u < M) y[row0 + 1u] = a1;
+                    if (row0 + 2u < M) y[row0 + 2u] = a2;
+                    if (row0 + 3u < M) y[row0 + 3u] = a3;
+                    if (row0 + 4u < M) y[row0 + 4u] = a4;
+                    if (row0 + 5u < M) y[row0 + 5u] = a5;
+                    if (row0 + 6u < M) y[row0 + 6u] = a6;
                 }
             }
         }

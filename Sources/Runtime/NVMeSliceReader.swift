@@ -40,6 +40,11 @@ public struct SliceReadRequest: @unchecked Sendable {
     /// Optional capacity of `destination`. When supplied, the reader verifies
     /// that the write (compressed or decompressed length) fits before issuing I/O.
     public let destinationCapacityBytes: Int?
+    /// Optional L2 victim cache archive action executed on the NVMe worker thread right before
+    /// `destination` is overwritten by `pread`, removing `816 KiB` `memcpy` stalls from the main thread.
+    public let preOverwriteVictimCache: POSIXExpertVictimCache?
+    public let preOverwriteVictimKey: ExpertKey
+    public let preOverwriteVictimBytes: Int
 
     public init(
         fileOffset: UInt64,
@@ -50,7 +55,10 @@ public struct SliceReadRequest: @unchecked Sendable {
         causalLayer: UInt8 = 0xFF,
         causalExpertID: UInt16 = 0,
         causalFlags: UInt8 = 0,
-        destinationCapacityBytes: Int? = nil
+        destinationCapacityBytes: Int? = nil,
+        preOverwriteVictimCache: POSIXExpertVictimCache? = nil,
+        preOverwriteVictimKey: ExpertKey = ExpertKey(layer: 0, expert: 0),
+        preOverwriteVictimBytes: Int = 0
     ) {
         self.fileOffset = fileOffset
         self.byteCount = byteCount
@@ -61,6 +69,20 @@ public struct SliceReadRequest: @unchecked Sendable {
         self.causalExpertID = causalExpertID
         self.causalFlags = causalFlags
         self.destinationCapacityBytes = destinationCapacityBytes
+        self.preOverwriteVictimCache = preOverwriteVictimCache
+        self.preOverwriteVictimKey = preOverwriteVictimKey
+        self.preOverwriteVictimBytes = preOverwriteVictimBytes
+    }
+
+    @inline(__always)
+    public func archiveVictimBeforeOverwriteIfNeeded() {
+        if let cache = preOverwriteVictimCache, preOverwriteVictimBytes > 0 {
+            cache.insert(
+                key: preOverwriteVictimKey,
+                source: UnsafeRawPointer(destination),
+                byteCount: preOverwriteVictimBytes
+            )
+        }
     }
 }
 
@@ -504,6 +526,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         queue.async { [self] in
             defer { self.endFileOperation() }
             defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
+            req.archiveVictimBeforeOverwriteIfNeeded()
             if prof {
                 cp.record(
                     op: .nvmeWorkerStart,
@@ -602,6 +625,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
             queue.async { [self] in
                 defer { self.endFileOperation() }
                 defer { _ = activeDemandReads.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
+                req.archiveVictimBeforeOverwriteIfNeeded()
                 if prof {
                     cp.record(
                         op: .nvmeWorkerStart,
@@ -706,6 +730,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let queue = prefetchWorkers[lane]
         queue.async { [self] in
             defer { self.endFileOperation() }
+            req.archiveVictimBeforeOverwriteIfNeeded()
             if self.demandPriorityEnabled {
                 var yielded = 0
                 while activeDemandReads.load(ordering: .acquiring) > 0 && yielded < 60 {
@@ -912,8 +937,8 @@ public final class NVMeSliceReader: @unchecked Sendable {
         let base = off_t(offset)
         var done = 0
         while done < byteCount {
-            let position = base + off_t(done)
-            guard position <= base else {
+            let (position, overflow) = base.addingReportingOverflow(off_t(done))
+            guard !overflow, position >= base else {
                 throw NVMeReaderError.invalidRequest("off_t overflow")
             }
             let n = Darwin.pread(

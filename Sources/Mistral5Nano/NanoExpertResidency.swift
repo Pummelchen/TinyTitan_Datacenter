@@ -247,6 +247,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
         var pendingW1Descriptors: [NanoMXFP4SliceDescriptor] = []
         var demandRequests: [SliceReadRequest] = []
         var claimedSlots: [Int] = []
+        var l2CopyJobs: [(oldKey: ExpertKey?, hitKey: ExpertKey, dstPtr: UnsafeMutableRawPointer)] = []
         var l1Hits = 0
         var l2Hits = 0
         var pfHits = 0
@@ -323,23 +324,13 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 continue
             }
 
-            // Archive evicted L1 slice into L2 anonymous mmap before overwriting `callerPhys`.
-            if let l2 = l2VictimCache, let old = oldKey, old != key {
-                l2.insert(
-                    key: old,
-                    source: UnsafeRawPointer(slabBase.advanced(by: physicalOffset(callerPhys))),
-                    byteCount: Self.recordBytes
-                )
-            }
-
             let dstPtr = slabBase.advanced(by: physicalOffset(callerPhys))
 
-            // 3. Exclusive L2 mmap victim cache hit (~60 us RAM memcpy vs ~1,400 us NVMe).
-            if let l2 = l2VictimCache,
-                l2.tryTakeAndCopy(key: key, destination: dstPtr, expectedBytes: Self.recordBytes)
-            {
+            // 3. Exclusive L2 mmap victim cache hit (batched for multi-core parallel copy when >= 2 hits!).
+            if let l2 = l2VictimCache, l2.contains(key) {
                 expertSlotKeys[logicalSlot] = key
-                l2Hits += 1
+                let archiveOld = (oldKey != nil && oldKey != key) ? oldKey : nil
+                l2CopyJobs.append((oldKey: archiveOld, hitKey: key, dstPtr: dstPtr))
                 let desc = NanoMXFP4SliceDescriptor(
                     slabByteOffset: UInt64(physicalOffset(callerPhys)),
                     routingWeight: weight,
@@ -350,10 +341,12 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 continue
             }
 
-            // 4. Asynchronous F_NOCACHE NVMe read directly into `expertSlab`.
+            // 4. Asynchronous F_NOCACHE NVMe read directly into `expertSlab` (with evicted L1 -> L2 archive
+            //    offloaded onto the parallel NVMe worker thread right before `pread` overwrites `dstPtr`!).
             let fOff = try fileOffset(block: block, expert: eid)
             expertSlotKeys[logicalSlot] = key
             nvmeMisses += 1
+            let archiveOld = (l2VictimCache != nil && oldKey != nil && oldKey != key) ? oldKey : nil
             demandRequests.append(
                 SliceReadRequest(
                     fileOffset: fOff,
@@ -361,7 +354,10 @@ public final class NanoExpertResidency: @unchecked Sendable {
                     destination: dstPtr,
                     causalLayer: UInt8(block),
                     causalExpertID: UInt16(eid),
-                    destinationCapacityBytes: Self.recordBytes
+                    destinationCapacityBytes: Self.recordBytes,
+                    preOverwriteVictimCache: archiveOld != nil ? l2VictimCache : nil,
+                    preOverwriteVictimKey: archiveOld ?? ExpertKey(layer: 0, expert: 0),
+                    preOverwriteVictimBytes: archiveOld != nil ? Self.recordBytes : 0
                 ))
             let desc = NanoMXFP4SliceDescriptor(
                 slabByteOffset: UInt64(physicalOffset(callerPhys)),
@@ -372,11 +368,76 @@ public final class NanoExpertResidency: @unchecked Sendable {
             pendingW1Descriptors.append(desc)
         }
 
+        // Launch NVMe demand DMA FIRST so SSD hardware starts streaming immediately while CPU resolves L2 RAM copies!
+        var extraFallbackRequests: [SliceReadRequest] = []
         let handle: NVMeAsyncReadHandle?
-        if !demandRequests.isEmpty {
-            let h = NVMeAsyncReadHandle()
-            reader.beginReadBatchAsync(demandRequests, into: h)
-            handle = h
+        if !demandRequests.isEmpty || !l2CopyJobs.isEmpty {
+            let h = !demandRequests.isEmpty ? NVMeAsyncReadHandle() : nil
+            if let h {
+                reader.beginReadBatchAsync(demandRequests, into: h)
+            }
+
+            if let l2 = l2VictimCache, !l2CopyJobs.isEmpty {
+                if l2CopyJobs.count == 1 {
+                    let job = l2CopyJobs[0]
+                    if let old = job.oldKey {
+                        l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
+                    }
+                    if l2.tryTakeAndCopy(key: job.hitKey, destination: job.dstPtr, expectedBytes: Self.recordBytes) {
+                        l2Hits += 1
+                    } else if let fOff = try? fileOffset(block: block, expert: Int(job.hitKey.expert)) {
+                        extraFallbackRequests.append(
+                            SliceReadRequest(
+                                fileOffset: fOff,
+                                byteCount: Self.recordBytes,
+                                destination: job.dstPtr,
+                                causalLayer: UInt8(block),
+                                causalExpertID: job.hitKey.expert,
+                                destinationCapacityBytes: Self.recordBytes
+                            ))
+                    }
+                } else {
+                    nonisolated(unsafe) let jobs = l2CopyJobs
+                    nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: jobs.count)
+                    defer { okFlags.deallocate() }
+                    DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
+                        let job = jobs[i]
+                        if let old = job.oldKey {
+                            l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
+                        }
+                        okFlags[i] =
+                            l2.tryTakeAndCopy(
+                                key: job.hitKey, destination: job.dstPtr, expectedBytes: Self.recordBytes)
+                            ? 1 : 0
+                    }
+                    for i in 0..<jobs.count {
+                        if okFlags[i] != 0 {
+                            l2Hits += 1
+                        } else if let fOff = try? fileOffset(block: block, expert: Int(jobs[i].hitKey.expert)) {
+                            extraFallbackRequests.append(
+                                SliceReadRequest(
+                                    fileOffset: fOff,
+                                    byteCount: Self.recordBytes,
+                                    destination: jobs[i].dstPtr,
+                                    causalLayer: UInt8(block),
+                                    causalExpertID: jobs[i].hitKey.expert,
+                                    destinationCapacityBytes: Self.recordBytes
+                                ))
+                        }
+                    }
+                }
+            }
+
+            if !extraFallbackRequests.isEmpty {
+                nvmeMisses += extraFallbackRequests.count
+                let targetH = h ?? NVMeAsyncReadHandle()
+                reader.beginReadBatchAsync(extraFallbackRequests, into: targetH)
+                // Rare race fallback (`tryTakeAndCopy` missed after `contains`): wait synchronously so `readyW1Descriptors` stays valid.
+                try targetH.wait()
+                handle = h
+            } else {
+                handle = h
+            }
         } else {
             handle = nil
         }

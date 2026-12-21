@@ -478,18 +478,17 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                         lzmeshRawOutputBytes: item.lzmeshRawOutputBytes,
                         causalLayer: item.key.layer,
                         causalExpertID: item.key.expert,
-                        causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag
+                        causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag,
+                        preOverwriteVictimCache: pendingEvicted != nil ? victimCache : nil,
+                        preOverwriteVictimKey: pendingEvicted?.key ?? ExpertKey(layer: 0, expert: 0),
+                        preOverwriteVictimBytes: pendingEvicted?.byteCount ?? 0
                     ),
                     handle: handle
                 ))
         }
-        let l2 = victimCache
         lock.unlock()
 
         for item in toLaunch {
-            if let l2, let ev = item.evicted {
-                l2.insert(key: ev.key, source: UnsafeRawPointer(item.req.destination), byteCount: ev.byteCount)
-            }
             item.reader.beginPrefetchSlicePreEnteredAsync(item.req, into: item.handle)
         }
     }
