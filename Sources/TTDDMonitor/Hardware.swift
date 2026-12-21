@@ -10,6 +10,7 @@ struct HardwareSample: Codable, Sendable {
     var anePower = 0.0
     var aneUtilization = 0.0
     var aneBandwidthGBs = 0.0
+    var socBandwidthGBs: Double? = nil
     var gpuUtilization = 0.0
     var ramTotal: UInt64 = 0
     var ramUsed: UInt64 = 0
@@ -26,6 +27,7 @@ struct HardwareSample: Codable, Sendable {
     var ioReportAvailable = false
     var aneUtilizationAvailable = false
     var aneBandwidthAvailable = false
+    var socBandwidthAvailable: Bool? = nil
     var gpuAvailable = false
     var memoryAvailable = false
     var diskAvailable = false
@@ -67,6 +69,7 @@ final class HardwareSampler {
             anePower: raw.ane_power_w,
             aneUtilization: raw.ane_utilization,
             aneBandwidthGBs: raw.ane_bandwidth_gb_s,
+            socBandwidthGBs: raw.soc_bandwidth_gb_s,
             gpuUtilization: raw.gpu_utilization,
             ramTotal: raw.ram_total,
             ramUsed: raw.ram_used,
@@ -83,6 +86,7 @@ final class HardwareSampler {
             ioReportAvailable: raw.io_report_available,
             aneUtilizationAvailable: raw.ane_utilization_available,
             aneBandwidthAvailable: raw.ane_bandwidth_available,
+            socBandwidthAvailable: raw.soc_bandwidth_available,
             gpuAvailable: raw.gpu_available,
             memoryAvailable: raw.memory_available,
             diskAvailable: raw.disk_available,

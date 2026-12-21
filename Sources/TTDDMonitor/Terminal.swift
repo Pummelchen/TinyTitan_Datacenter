@@ -67,7 +67,7 @@ final class Terminal {
             window.ws_col > 0, window.ws_row > 0 {
             return (Int(window.ws_col), Int(window.ws_row))
         }
-        return (134, 36)
+        return (134, 38)
     }
 
     func draw(lines: [String]) {

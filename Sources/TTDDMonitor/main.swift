@@ -14,6 +14,7 @@ struct MonitorOptions {
     var historyMetric: HistoryMetric = .pcpu
     var ssdMaxGBs = 1.5
     var aneMaxGBs = 64.0
+    var socMaxGBs = 100.0
 
     var intervalSeconds: Double {
         Double(intervalMilliseconds) / 1_000.0
@@ -56,8 +57,9 @@ func usage() -> String {
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
-      --history-metric M       HISTORY metric: pcpu, ecpu, gpu, tb4, ssd, ane, ram (default pcpu)
+      --history-metric M       HISTORY metric: ram, soc, gpu, ane, pcpu, ecpu, tb4, ssd (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
+      --soc-max-gb-s N         SoC unified memory bandwidth ceiling for the % gauge (default 100)
       --agent                  headless telemetry agent; responds to node1 polls over TB4
       --once                   print one snapshot and exit
       --no-color               disable ANSI color
@@ -67,7 +69,7 @@ func usage() -> String {
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
-      1-7                      HISTORY metric: 1 P-CPU, 2 E-CPU, 3 GPU, 4 TB4Net, 5 SSD, 6 ANE, 7 RAM
+      1-8                      HISTORY metric: 1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net, 8 SSD
       r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
       q, Esc                   quit
@@ -155,6 +157,12 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             options.aneMaxGBs = try parseDouble(arguments[index], name: "--ane-max-gb-s")
             index += 1
+        case "--soc-max-gb-s":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --soc-max-gb-s")
+            }
+            options.socMaxGBs = try parseDouble(arguments[index], name: "--soc-max-gb-s")
+            index += 1
         case "--view":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --view")
@@ -168,9 +176,13 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --history-metric")
             }
-            guard let metric = HistoryMetric(rawValue: arguments[index].lowercased()) else {
+            let normalizedMetric = arguments[index].lowercased() == "soc" ? "socbw" : arguments[index].lowercased()
+            let mappedMetric: HistoryMetric? = (normalizedMetric == "socbw")
+                ? .socBW
+                : HistoryMetric(rawValue: normalizedMetric)
+            guard let metric = mappedMetric else {
                 throw MonitorArgumentError.message(
-                    "history metric must be pcpu, ecpu, gpu, tb4, ssd, ane, or ram")
+                    "history metric must be pcpu, ecpu, gpu, tb4, ssd, ane, ram, or socbw")
             }
             options.historyMetric = metric
             index += 1
@@ -210,6 +222,10 @@ func updateHistories(
                 min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)))
             histories[rank].ssd.append(
                 min(1.0, max(0.0, hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond)))
+            histories[rank].socBW.append(
+                hardware.socBandwidthAvailable == true && options.socMaxGBs > 0
+                    ? min(1.0, max(0.0, (hardware.socBandwidthGBs ?? 0) / options.socMaxGBs))
+                    : 0)
         } else {
             histories[rank].pcpu.append(0)
             histories[rank].ecpu.append(0)
@@ -218,6 +234,7 @@ func updateHistories(
             histories[rank].ram.append(0)
             histories[rank].tb4.append(0)
             histories[rank].ssd.append(0)
+            histories[rank].socBW.append(0)
         }
         if let metrics = display.metrics {
             histories[rank].prefill.append(metrics.file.prefillTokPerSec)
@@ -344,6 +361,7 @@ func runMonitor(_ options: MonitorOptions) throws {
                     view: view,
                     historyMetric: historyMetric,
                     aneMaxGBs: options.aneMaxGBs,
+                    socMaxGBs: options.socMaxGBs,
                     theme: theme
                 )
             )
@@ -362,7 +380,7 @@ func runMonitor(_ options: MonitorOptions) throws {
                     view = .now
                 case 104, 72:
                     view = .history
-                case 49...55:
+                case 49...56:
                     let index = Int(key - 49)
                     let metrics = HistoryMetric.allCases
                     if index < metrics.count {

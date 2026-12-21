@@ -48,9 +48,14 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let routerTopK1PSO: MTLComputePipelineState
     public let gemmBF16B16PSO: MTLComputePipelineState
     public let gdpRank3DeltaSRAM12PSO: MTLComputePipelineState
+    public let gdpRank3DeltaNormSRAM12PSO: MTLComputePipelineState
     public let fusedWideTransitionPSO: MTLComputePipelineState
     public let mxfp4SlabW1FastPSO: MTLComputePipelineState
     public let mxfp4SlabW2FastPSO: MTLComputePipelineState
+    public let mxfp4SlabW1DirectLUTPSO: MTLComputePipelineState
+    public let mxfp4SlabW2DirectLUTPSO: MTLComputePipelineState
+    public let gemvBF16SX6KPSO: MTLComputePipelineState
+    public let gemvBF16SX6KR8PSO: MTLComputePipelineState
 
     public init(device: MTLDevice) throws {
         let library: MTLLibrary
@@ -103,9 +108,14 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.routerTopK1PSO = try pso("nano_router_topk1_fast")
         self.gemmBF16B16PSO = try pso("nano_gemm_bf16_b16")
         self.gdpRank3DeltaSRAM12PSO = try pso("nano_gdp_rank3_delta_sram12")
+        self.gdpRank3DeltaNormSRAM12PSO = try pso("nano_gdp_rank3_delta_norm_sram12")
         self.fusedWideTransitionPSO = try pso("nano_fused_wide_transition")
         self.mxfp4SlabW1FastPSO = try pso("nano_mxfp4_slab_w1_fast")
         self.mxfp4SlabW2FastPSO = try pso("nano_mxfp4_slab_w2_fast")
+        self.mxfp4SlabW1DirectLUTPSO = try pso("nano_mxfp4_slab_w1_direct_lut")
+        self.mxfp4SlabW2DirectLUTPSO = try pso("nano_mxfp4_slab_w2_direct_lut")
+        self.gemvBF16SX6KPSO = try pso("nano_gemv_bf16_sx6k")
+        self.gemvBF16SX6KR8PSO = try pso("nano_gemv_bf16_sx6k_r8")
     }
 
     private static let shaderSource = """
@@ -143,6 +153,16 @@ public final class NanoMetalPipelines: @unchecked Sendable {
 
         inline float4 nano_bf16x4_to_f32x4(device const ushort* p) {
             uint2 w = *(device const uint2*)p;
+            return float4(
+                as_type<float>((w.x & 0xFFFFu) << 16),
+                as_type<float>(w.x & 0xFFFF0000u),
+                as_type<float>((w.y & 0xFFFFu) << 16),
+                as_type<float>(w.y & 0xFFFF0000u)
+            );
+        }
+
+        inline float4 nano_bf16x4_to_f32x4_tg(threadgroup const ushort* p) {
+            uint2 w = *(threadgroup const uint2*)p;
             return float4(
                 as_type<float>((w.x & 0xFFFFu) << 16),
                 as_type<float>(w.x & 0xFFFF0000u),
@@ -1218,6 +1238,126 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             }
         }
 
+        // Fused `6`-TG x `256`-Thread (`48` simdgroups, `2.0 KiB` SRAM) Rank-3 Householder Delta + Gated RMSNorm64 + BF16 Round!
+        // Each TG owns an entire `128 x 64` head (`float2 sReg[16]` = `32` scalar regs/thread):
+        // - Eliminates the `gdpDeltaYBuf` DRAM round-trip and `nano_gdp_gated_norm64` kernel dispatch + encoder barrier across ALL 32 GDP blocks!
+        // - Preserves 0.0-ULP bit-for-bit identical sequential `0..127` accumulation AND `lane` + `lane + 32` `simd_sum` RMSNorm64 order!
+        kernel void nano_gdp_rank3_delta_norm_sram12(
+            device const float* qPrep [[buffer(0)]],
+            device const float* kPrep [[buffer(1)]],
+            device const float* vPrep [[buffer(2)]],
+            device const float* decay [[buffer(3)]],
+            device const float* beta [[buffer(4)]],
+            device float* state [[buffer(5)]],
+            device const float* gateBase [[buffer(6)]],
+            device const ushort* oNormWeight [[buffer(7)]],
+            device float* normedOut [[buffer(8)]],
+            constant float& eps [[buffer(9)]],
+            uint head [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            if (head >= 6u) return;
+            const uint col0 = lane;
+            const uint col1 = lane + 32u;
+            const uint rowBase = simd_id * 16u;
+            device float* hState = state + head * 8192u;
+
+            threadgroup float2 pTile[8][32]; // 2.0 KiB SRAM -> full AGX core occupancy!
+            float2 sReg[16];
+            for (uint r = 0u; r < 16u; ++r) {
+                const uint base = (rowBase + r) * 64u;
+                sReg[r] = float2(hState[base + col0], hState[base + col1]);
+            }
+
+            // --- Update 0 (decay = g) ---
+            {
+                const float g = decay[head];
+                const float b = beta[head];
+                const float kv = (lane < 16u) ? kPrep[head * 128u + rowBase + lane] : 0.0f;
+                float2 part = float2(0.0f);
+                for (ushort l = 0; l < 16; ++l) {
+                    const float2 sg = sReg[l] * g;
+                    sReg[l] = sg;
+                    part = fma(sg, float2(simd_broadcast(kv, l)), part);
+                }
+                pTile[simd_id][lane] = part;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                       + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                const float2 v2 = float2(vPrep[head * 64u + col0], vPrep[head * 64u + col1]);
+                const float2 delta = (v2 - pred) * b;
+                for (ushort l = 0; l < 16; ++l) {
+                    sReg[l] = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // --- Update 1 (decay == 1.0f) ---
+            {
+                const float b = beta[6u + head];
+                const float kv = (lane < 16u) ? kPrep[(6u + head) * 128u + rowBase + lane] : 0.0f;
+                float2 part = float2(0.0f);
+                for (ushort l = 0; l < 16; ++l) {
+                    part = fma(sReg[l], float2(simd_broadcast(kv, l)), part);
+                }
+                pTile[simd_id][lane] = part;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                       + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                const float2 v2 = float2(vPrep[(6u + head) * 64u + col0], vPrep[(6u + head) * 64u + col1]);
+                const float2 delta = (v2 - pred) * b;
+                for (ushort l = 0; l < 16; ++l) {
+                    sReg[l] = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // --- Update 2 (decay == 1.0f + Q Readout + DRAM state writeback + Gated RMSNorm64!) ---
+            {
+                const float b = beta[12u + head];
+                const float kv = (lane < 16u) ? kPrep[(12u + head) * 128u + rowBase + lane] : 0.0f;
+                const float qv = (lane < 16u) ? qPrep[head * 128u + rowBase + lane] : 0.0f;
+                float2 part = float2(0.0f);
+                for (ushort l = 0; l < 16; ++l) {
+                    part = fma(sReg[l], float2(simd_broadcast(kv, l)), part);
+                }
+                pTile[simd_id][lane] = part;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                       + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                const float2 v2 = float2(vPrep[(12u + head) * 64u + col0], vPrep[(12u + head) * 64u + col1]);
+                const float2 delta = (v2 - pred) * b;
+                float2 outPart = float2(0.0f);
+                for (ushort l = 0; l < 16; ++l) {
+                    const float2 sNew = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                    const uint base = (rowBase + uint(l)) * 64u;
+                    hState[base + col0] = sNew.x;
+                    hState[base + col1] = sNew.y;
+                    outPart = fma(sNew, float2(simd_broadcast(qv, l)), outPart);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                pTile[simd_id][lane] = outPart;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (simd_id == 0u) {
+                    const float2 y2 = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                         + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                    const uint hBase = head * 64u;
+                    const float v0 = y2.x * nano_silu(gateBase[hBase + col0]);
+                    const float v1 = y2.y * nano_silu(gateBase[hBase + col1]);
+                    float sum = fma(v0, v0, v1 * v1);
+                    sum = simd_sum(sum);
+                    const float inv = rsqrt(sum / 64.0f + eps);
+                    normedOut[hBase + col0] = nano_round_bf16_f32(v0 * inv * nano_bf16_to_f32(oNormWeight[hBase + col0]));
+                    normedOut[hBase + col1] = nano_round_bf16_f32(v1 * inv * nano_bf16_to_f32(oNormWeight[hBase + col1]));
+                }
+            }
+        }
+
         // --- Slab-Indexed Native MXFP4 Expert Kernels (Coalesced uint4 DRAM -> Per-Simdgroup SRAM + Pure SIMD ALU!) ---
         // Decode W1 + clamped squared-ReLU directly from `expertSlab + desc[slot].slabByteOffset`
         // into `hidden[desc.hiddenSlot * 1024 + localRow]`.
@@ -1629,6 +1769,238 @@ public final class NanoMetalPipelines: @unchecked Sendable {
                     latentOut[row0] = acc0;
                     latentOut[row0 + 1u] = acc1;
                 }
+            }
+        }
+
+        // Zero-Loop-Barrier, Register-Cached `xv` + `2.0 KiB` SRAM `lutShared[256]` (`8/8` TGs = `32` simdgroups/core = 100% AGX occupancy!)
+        // 4-Row/Simdgroup (`16` rows/TG = `64` TGs) MXFP4 W1:
+        // - Eliminates BOTH `xShared` (`3.0 KiB`) AND `wStage` (`3.26-6.53 KiB` + 20 per-slot `simdgroup_barrier`s!):
+        //   each active lane (`0..23`) loads its own 32 `x` floats (`8 x float4` = 32 registers) ONCE from device L1/SLC
+        //   and reuses them across `4` output rows x `10` experts (`40` dot-products!), while reading `4` unaligned 32-bit packed
+        //   nibble words (`nano_load_u32_unaligned`) directly from L1-coalesced `slab` cache lines (`24 x 17 = 408 B` contiguous)
+        //   and decoding each byte via 1-cycle `lutShared[byte]` (`0.0`-ULP bit-for-bit identical to `nano_mxfp4_slab_w1`!).
+        kernel void nano_mxfp4_slab_w1_direct_lut(
+            device const uchar* slab [[buffer(0)]],
+            device const NanoMXFP4SliceDesc* descs [[buffer(1)]],
+            device const float* x [[buffer(2)]],
+            device float* hidden [[buffer(3)]],
+            constant uint& xStride [[buffer(4)]],
+            constant uint& descCount [[buffer(5)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            (void)xStride;
+            threadgroup float2 lutShared[256]; // 2.0 KiB SRAM -> full 8/8 TGs (32 simdgroups/core) AGX occupancy!
+            lutShared[tid]        = kNanoMXFP4ByteLUT[tid];
+            lutShared[tid + 128u] = kNanoMXFP4ByteLUT[tid + 128u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint localRow0 = tgid * 16u + simd_id * 4u;
+            if (localRow0 >= 1024u) return;
+            const bool active = simd_lane < 24u;
+            const uint block = simd_lane;
+            const uint rowBytes = 24u * 17u; // 408 B
+            const uint row0ByteOff = localRow0 * rowBytes + block * 17u;
+
+            float4 xv0 = float4(0.0f), xv1 = float4(0.0f), xv2 = float4(0.0f), xv3 = float4(0.0f);
+            float4 xv4 = float4(0.0f), xv5 = float4(0.0f), xv6 = float4(0.0f), xv7 = float4(0.0f);
+            if (active) {
+                device const float4* xp4 = (device const float4*)(x + block * 32u);
+                xv0 = xp4[0]; xv1 = xp4[1]; xv2 = xp4[2]; xv3 = xp4[3];
+                xv4 = xp4[4]; xv5 = xp4[5]; xv6 = xp4[6]; xv7 = xp4[7];
+            }
+
+            for (uint slot = 0u; slot < descCount; ++slot) {
+                const NanoMXFP4SliceDesc d = descs[slot];
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                if (active) {
+                    device const uchar* r0 = slab + d.slabByteOffset + row0ByteOff;
+                    device const uchar* r1 = r0 + rowBytes;
+                    device const uchar* r2 = r1 + rowBytes;
+                    device const uchar* r3 = r2 + rowBytes;
+                    const float s0 = nano_e8m0_scale(r0[16u]);
+                    const float s1 = nano_e8m0_scale(r1[16u]);
+                    const float s2 = nano_e8m0_scale(r2[16u]);
+                    const float s3 = nano_e8m0_scale(r3[16u]);
+
+                    auto dotBlock = [&](device const uchar* rp, float sc) -> float {
+                        float acc = 0.0f;
+                        const uint w0 = nano_load_u32_unaligned(rp);
+                        const uint w1 = nano_load_u32_unaligned(rp + 4u);
+                        const uint w2 = nano_load_u32_unaligned(rp + 8u);
+                        const uint w3 = nano_load_u32_unaligned(rp + 12u);
+
+                        float2 p0 = lutShared[w0 & 0xFFu];
+                        float2 p1 = lutShared[(w0 >> 8) & 0xFFu];
+                        float2 p2 = lutShared[(w0 >> 16) & 0xFFu];
+                        float2 p3 = lutShared[w0 >> 24];
+                        acc = fma(p0.x * sc, xv0.x, acc); acc = fma(p0.y * sc, xv0.y, acc);
+                        acc = fma(p1.x * sc, xv0.z, acc); acc = fma(p1.y * sc, xv0.w, acc);
+                        acc = fma(p2.x * sc, xv1.x, acc); acc = fma(p2.y * sc, xv1.y, acc);
+                        acc = fma(p3.x * sc, xv1.z, acc); acc = fma(p3.y * sc, xv1.w, acc);
+
+                        p0 = lutShared[w1 & 0xFFu];
+                        p1 = lutShared[(w1 >> 8) & 0xFFu];
+                        p2 = lutShared[(w1 >> 16) & 0xFFu];
+                        p3 = lutShared[w1 >> 24];
+                        acc = fma(p0.x * sc, xv2.x, acc); acc = fma(p0.y * sc, xv2.y, acc);
+                        acc = fma(p1.x * sc, xv2.z, acc); acc = fma(p1.y * sc, xv2.w, acc);
+                        acc = fma(p2.x * sc, xv3.x, acc); acc = fma(p2.y * sc, xv3.y, acc);
+                        acc = fma(p3.x * sc, xv3.z, acc); acc = fma(p3.y * sc, xv3.w, acc);
+
+                        p0 = lutShared[w2 & 0xFFu];
+                        p1 = lutShared[(w2 >> 8) & 0xFFu];
+                        p2 = lutShared[(w2 >> 16) & 0xFFu];
+                        p3 = lutShared[w2 >> 24];
+                        acc = fma(p0.x * sc, xv4.x, acc); acc = fma(p0.y * sc, xv4.y, acc);
+                        acc = fma(p1.x * sc, xv4.z, acc); acc = fma(p1.y * sc, xv4.w, acc);
+                        acc = fma(p2.x * sc, xv5.x, acc); acc = fma(p2.y * sc, xv5.y, acc);
+                        acc = fma(p3.x * sc, xv5.z, acc); acc = fma(p3.y * sc, xv5.w, acc);
+
+                        p0 = lutShared[w3 & 0xFFu];
+                        p1 = lutShared[(w3 >> 8) & 0xFFu];
+                        p2 = lutShared[(w3 >> 16) & 0xFFu];
+                        p3 = lutShared[w3 >> 24];
+                        acc = fma(p0.x * sc, xv6.x, acc); acc = fma(p0.y * sc, xv6.y, acc);
+                        acc = fma(p1.x * sc, xv6.z, acc); acc = fma(p1.y * sc, xv6.w, acc);
+                        acc = fma(p2.x * sc, xv7.x, acc); acc = fma(p2.y * sc, xv7.y, acc);
+                        acc = fma(p3.x * sc, xv7.z, acc); acc = fma(p3.y * sc, xv7.w, acc);
+                        return acc;
+                    };
+                    acc0 = dotBlock(r0, s0);
+                    acc1 = dotBlock(r1, s1);
+                    acc2 = dotBlock(r2, s2);
+                    acc3 = dotBlock(r3, s3);
+                }
+                acc0 = simd_sum(acc0);
+                acc1 = simd_sum(acc1);
+                acc2 = simd_sum(acc2);
+                acc3 = simd_sum(acc3);
+                if (simd_lane == 0u) {
+                    const uint outBase = d.hiddenSlot * 1024u + localRow0;
+                    float c0 = 16.0f * tanh(acc0 * (1.0f / 16.0f));
+                    float r0v = max(0.0f, c0);
+                    hidden[outBase] = r0v * r0v;
+
+                    float c1 = 16.0f * tanh(acc1 * (1.0f / 16.0f));
+                    float r1v = max(0.0f, c1);
+                    hidden[outBase + 1u] = r1v * r1v;
+
+                    float c2 = 16.0f * tanh(acc2 * (1.0f / 16.0f));
+                    float r2v = max(0.0f, c2);
+                    hidden[outBase + 2u] = r2v * r2v;
+
+                    float c3 = 16.0f * tanh(acc3 * (1.0f / 16.0f));
+                    float r3v = max(0.0f, c3);
+                    hidden[outBase + 3u] = r3v * r3v;
+                }
+            }
+        }
+
+        // Zero-Loop-Barrier, `2.0 KiB` SRAM `lutShared[256]` (`8/8` TGs = `32` simdgroups/core = 100% AGX occupancy!)
+        // 4-Row/Simdgroup (`16` rows/TG = `48` TGs, or `2`-row `96` TGs? `48` TGs at `8` TGs/core fits 100% concurrently across 6-10 M2 cores
+        // with ZERO wave serialization!) MXFP4 W2 + Canonical Top-10 Weighted Reduce:
+        // - Eliminates ALL `19` per-expert `threadgroup_barrier`s and ALL `3.84 MB/block` redundant `hShared[1024]` + `wStage` copies:
+        //   all 32 lanes (`1024 / 32 = 32` active lanes = 100% SIMD utilization!) read their 32 `hidden` floats (`128 B` warm in GPU L2/SLC
+        //   from W1!) ONCE per expert into registers (`hv0..hv7`), reuse them across `4` W2 output rows, decode packed MXFP4 bytes via
+        //   `lutShared[byte]`, and accumulate `acc0..acc3` in `0.0`-ULP bit-for-bit identical canonical `slot = 0..9` order!
+        kernel void nano_mxfp4_slab_w2_direct_lut(
+            device const uchar* slab [[buffer(0)]],
+            device const NanoMXFP4SliceDesc* descs [[buffer(1)]],
+            device const float* hidden [[buffer(2)]],
+            device float* latentOut [[buffer(3)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float2 lutShared[256]; // 2.0 KiB SRAM -> full 8/8 TGs (32 simdgroups/core) AGX occupancy!
+            lutShared[tid]        = kNanoMXFP4ByteLUT[tid];
+            lutShared[tid + 128u] = kNanoMXFP4ByteLUT[tid + 128u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint row0 = tgid * 16u + simd_id * 4u;
+            if (row0 >= 768u) return;
+            const uint block = simd_lane;
+            const uint rowBytes = 32u * 17u; // 544 B
+            const uint row0ByteOff = 417792u + row0 * rowBytes + block * 17u;
+
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                const NanoMXFP4SliceDesc d = descs[slot];
+                device const float4* hp4 = (device const float4*)(hidden + d.hiddenSlot * 1024u + block * 32u);
+                const float4 hv0 = hp4[0], hv1 = hp4[1], hv2 = hp4[2], hv3 = hp4[3];
+                const float4 hv4 = hp4[4], hv5 = hp4[5], hv6 = hp4[6], hv7 = hp4[7];
+
+                device const uchar* r0 = slab + d.slabByteOffset + row0ByteOff;
+                device const uchar* r1 = r0 + rowBytes;
+                device const uchar* r2 = r1 + rowBytes;
+                device const uchar* r3 = r2 + rowBytes;
+                const float s0 = nano_e8m0_scale(r0[16u]);
+                const float s1 = nano_e8m0_scale(r1[16u]);
+                const float s2 = nano_e8m0_scale(r2[16u]);
+                const float s3 = nano_e8m0_scale(r3[16u]);
+
+                auto dotBlock = [&](device const uchar* rp, float sc) -> float {
+                    float dot = 0.0f;
+                    const uint w0 = nano_load_u32_unaligned(rp);
+                    const uint w1 = nano_load_u32_unaligned(rp + 4u);
+                    const uint w2 = nano_load_u32_unaligned(rp + 8u);
+                    const uint w3 = nano_load_u32_unaligned(rp + 12u);
+
+                    float2 p0 = lutShared[w0 & 0xFFu];
+                    float2 p1 = lutShared[(w0 >> 8) & 0xFFu];
+                    float2 p2 = lutShared[(w0 >> 16) & 0xFFu];
+                    float2 p3 = lutShared[w0 >> 24];
+                    dot = fma(p0.x * sc, hv0.x, dot); dot = fma(p0.y * sc, hv0.y, dot);
+                    dot = fma(p1.x * sc, hv0.z, dot); dot = fma(p1.y * sc, hv0.w, dot);
+                    dot = fma(p2.x * sc, hv1.x, dot); dot = fma(p2.y * sc, hv1.y, dot);
+                    dot = fma(p3.x * sc, hv1.z, dot); dot = fma(p3.y * sc, hv1.w, dot);
+
+                    p0 = lutShared[w1 & 0xFFu];
+                    p1 = lutShared[(w1 >> 8) & 0xFFu];
+                    p2 = lutShared[(w1 >> 16) & 0xFFu];
+                    p3 = lutShared[w1 >> 24];
+                    dot = fma(p0.x * sc, hv2.x, dot); dot = fma(p0.y * sc, hv2.y, dot);
+                    dot = fma(p1.x * sc, hv2.z, dot); dot = fma(p1.y * sc, hv2.w, dot);
+                    dot = fma(p2.x * sc, hv3.x, dot); dot = fma(p2.y * sc, hv3.y, dot);
+                    dot = fma(p3.x * sc, hv3.z, dot); dot = fma(p3.y * sc, hv3.w, dot);
+
+                    p0 = lutShared[w2 & 0xFFu];
+                    p1 = lutShared[(w2 >> 8) & 0xFFu];
+                    p2 = lutShared[(w2 >> 16) & 0xFFu];
+                    p3 = lutShared[w2 >> 24];
+                    dot = fma(p0.x * sc, hv4.x, dot); dot = fma(p0.y * sc, hv4.y, dot);
+                    dot = fma(p1.x * sc, hv4.z, dot); dot = fma(p1.y * sc, hv4.w, dot);
+                    dot = fma(p2.x * sc, hv5.x, dot); dot = fma(p2.y * sc, hv5.y, dot);
+                    dot = fma(p3.x * sc, hv5.z, dot); dot = fma(p3.y * sc, hv5.w, dot);
+
+                    p0 = lutShared[w3 & 0xFFu];
+                    p1 = lutShared[(w3 >> 8) & 0xFFu];
+                    p2 = lutShared[(w3 >> 16) & 0xFFu];
+                    p3 = lutShared[w3 >> 24];
+                    dot = fma(p0.x * sc, hv6.x, dot); dot = fma(p0.y * sc, hv6.y, dot);
+                    dot = fma(p1.x * sc, hv6.z, dot); dot = fma(p1.y * sc, hv6.w, dot);
+                    dot = fma(p2.x * sc, hv7.x, dot); dot = fma(p2.y * sc, hv7.y, dot);
+                    dot = fma(p3.x * sc, hv7.z, dot); dot = fma(p3.y * sc, hv7.w, dot);
+                    return dot;
+                };
+                acc0 = fma(d.routingWeight, dotBlock(r0, s0), acc0);
+                acc1 = fma(d.routingWeight, dotBlock(r1, s1), acc1);
+                acc2 = fma(d.routingWeight, dotBlock(r2, s2), acc2);
+                acc3 = fma(d.routingWeight, dotBlock(r3, s3), acc3);
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            acc2 = simd_sum(acc2);
+            acc3 = simd_sum(acc3);
+            if (simd_lane == 0u) {
+                latentOut[row0] = acc0;
+                latentOut[row0 + 1u] = acc1;
+                latentOut[row0 + 2u] = acc2;
+                latentOut[row0 + 3u] = acc3;
             }
         }
 
@@ -2161,6 +2533,177 @@ public final class NanoMetalPipelines: @unchecked Sendable {
                     float acc = 0.0f;
                     for (uint k = simd_lane * 4u; k < K; k += 128u) {
                         const float4 xv = *(threadgroup const float4*)(sx + k);
+                        acc += dot(nano_bf16x4_to_f32x4(wRow + k), xv);
+                    }
+                    acc = simd_sum(acc);
+                    if (simd_lane == 0u) y[row] = acc;
+                }
+            }
+        }
+
+        // High-Occupancy `6.0 KiB` BF16-Packed-SRAM (`5` TGs/core = `20` simdgroups/core, `2.5x` AGX warp occupancy vs `12 KiB` `sx[3072]`!)
+        // 4-Row/Simdgroup (`16` rows/TG) BF16 GEMV for BF16-rounded inputs (`mixerNormed`, `shortcutNormed`, `ffnNormed`, `finalHidden`, `sparseLNOut`):
+        // Single `threadgroup_barrier`, `0.0`-ULP bit-for-bit identical to `nano_gemv_bf16_sx`!
+        kernel void nano_gemv_bf16_sx6k(
+            device const ushort* W [[buffer(0)]],
+            device const float*  x [[buffer(1)]],
+            device float*        y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup ushort sx[3072]; // 6,144 B (6.0 KiB) -> 5 TGs/core on M2 G14 (32 KiB SRAM/core)!
+            const bool vec_x = ((K & 3u) == 0u) && ((ulong(x) & 15ul) == 0ul) && (K <= 3072u);
+            if (vec_x) {
+                for (uint i = tid * 4u; i < K; i += 512u) {
+                    const uint4 xb = *(device const uint4*)(x + i);
+                    *(threadgroup uint2*)(sx + i) = uint2(
+                        (xb.x >> 16) | (xb.y & 0xFFFF0000u),
+                        (xb.z >> 16) | (xb.w & 0xFFFF0000u)
+                    );
+                }
+            } else if (K <= 3072u) {
+                for (uint i = tid; i < K; i += 128u) {
+                    sx[i] = nano_f32_to_bf16(x[i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint row0 = tgid * 16u + simd_id * 4u;
+            if (row0 >= M) return;
+            const bool vec_ok = vec_x && ((ulong(W) & 7ul) == 0ul);
+            if (!vec_ok) {
+                for (uint r = 0u; r < 4u && (row0 + r) < M; ++r) {
+                    const uint row = row0 + r;
+                    device const ushort* wRow = W + ulong(row) * ulong(K);
+                    float acc = 0.0f;
+                    for (uint k = simd_lane; k < K; k += 32u) {
+                        const float xv = (K <= 3072u) ? nano_bf16_to_f32(sx[k]) : x[k];
+                        acc = fma(nano_bf16_to_f32(wRow[k]), xv, acc);
+                    }
+                    acc = simd_sum(acc);
+                    if (simd_lane == 0u) y[row] = acc;
+                }
+                return;
+            }
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = W + ulong(row0) * row_stride;
+            if (row0 + 3u < M) {
+                device const ushort* w1 = w0 + row_stride;
+                device const ushort* w2 = w1 + row_stride;
+                device const ushort* w3 = w2 + row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                uint k = simd_lane * 4u;
+                const uint k_unroll = K & ~255u;
+                for (; k < k_unroll; k += 256u) {
+                    const float4 xv0 = nano_bf16x4_to_f32x4_tg(sx + k);
+                    const float4 xv1 = nano_bf16x4_to_f32x4_tg(sx + k + 128u);
+                    a0 += dot(nano_bf16x4_to_f32x4(w0 + k), xv0);
+                    a1 += dot(nano_bf16x4_to_f32x4(w1 + k), xv0);
+                    a2 += dot(nano_bf16x4_to_f32x4(w2 + k), xv0);
+                    a3 += dot(nano_bf16x4_to_f32x4(w3 + k), xv0);
+                    a0 += dot(nano_bf16x4_to_f32x4(w0 + k + 128u), xv1);
+                    a1 += dot(nano_bf16x4_to_f32x4(w1 + k + 128u), xv1);
+                    a2 += dot(nano_bf16x4_to_f32x4(w2 + k + 128u), xv1);
+                    a3 += dot(nano_bf16x4_to_f32x4(w3 + k + 128u), xv1);
+                }
+                for (; k < K; k += 128u) {
+                    const float4 xv = nano_bf16x4_to_f32x4_tg(sx + k);
+                    a0 += dot(nano_bf16x4_to_f32x4(w0 + k), xv);
+                    a1 += dot(nano_bf16x4_to_f32x4(w1 + k), xv);
+                    a2 += dot(nano_bf16x4_to_f32x4(w2 + k), xv);
+                    a3 += dot(nano_bf16x4_to_f32x4(w3 + k), xv);
+                }
+                a0 = simd_sum(a0);
+                a1 = simd_sum(a1);
+                a2 = simd_sum(a2);
+                a3 = simd_sum(a3);
+                if (simd_lane == 0u) {
+                    y[row0]      = a0;
+                    y[row0 + 1u] = a1;
+                    y[row0 + 2u] = a2;
+                    y[row0 + 3u] = a3;
+                }
+            } else {
+                for (uint r = 0u; r < 4u && (row0 + r) < M; ++r) {
+                    const uint row = row0 + r;
+                    device const ushort* wRow = w0 + ulong(r) * row_stride;
+                    float acc = 0.0f;
+                    for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                        const float4 xv = nano_bf16x4_to_f32x4_tg(sx + k);
+                        acc += dot(nano_bf16x4_to_f32x4(wRow + k), xv);
+                    }
+                    acc = simd_sum(acc);
+                    if (simd_lane == 0u) y[row] = acc;
+                }
+            }
+        }
+
+        // High-Occupancy `6.0 KiB` BF16-Packed-SRAM (`5` TGs/core!) 8-Row/Simdgroup (`32` rows/TG) BF16 GEMV (`M >= 1024`, `K <= 3072`):
+        // Doubles `sx` reuse (`32` rows/TG vs `16`) and halves TG count (`lmHead`: `1,024 -> 512` TGs; `gdp.fusedProj`: `290 -> 145` TGs)
+        // with ONLY 1 `threadgroup_barrier` and `0.0`-ULP bit-for-bit parity!
+        kernel void nano_gemv_bf16_sx6k_r8(
+            device const ushort* W [[buffer(0)]],
+            device const float*  x [[buffer(1)]],
+            device float*        y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup ushort sx[3072]; // 6.0 KiB SRAM -> 5 TGs/core!
+            for (uint i = tid * 4u; i < K; i += 512u) {
+                const uint4 xb = *(device const uint4*)(x + i);
+                *(threadgroup uint2*)(sx + i) = uint2(
+                    (xb.x >> 16) | (xb.y & 0xFFFF0000u),
+                    (xb.z >> 16) | (xb.w & 0xFFFF0000u)
+                );
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint row0 = tgid * 32u + simd_id * 8u;
+            if (row0 >= M) return;
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = W + ulong(row0) * row_stride;
+            if (row0 + 7u < M) {
+                device const ushort* w1 = w0 + row_stride;
+                device const ushort* w2 = w1 + row_stride;
+                device const ushort* w3 = w2 + row_stride;
+                device const ushort* w4 = w3 + row_stride;
+                device const ushort* w5 = w4 + row_stride;
+                device const ushort* w6 = w5 + row_stride;
+                device const ushort* w7 = w6 + row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                    const float4 xv = nano_bf16x4_to_f32x4_tg(sx + k);
+                    a0 += dot(nano_bf16x4_to_f32x4(w0 + k), xv);
+                    a1 += dot(nano_bf16x4_to_f32x4(w1 + k), xv);
+                    a2 += dot(nano_bf16x4_to_f32x4(w2 + k), xv);
+                    a3 += dot(nano_bf16x4_to_f32x4(w3 + k), xv);
+                    a4 += dot(nano_bf16x4_to_f32x4(w4 + k), xv);
+                    a5 += dot(nano_bf16x4_to_f32x4(w5 + k), xv);
+                    a6 += dot(nano_bf16x4_to_f32x4(w6 + k), xv);
+                    a7 += dot(nano_bf16x4_to_f32x4(w7 + k), xv);
+                }
+                a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+                a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+                if (simd_lane == 0u) {
+                    y[row0]      = a0; y[row0 + 1u] = a1; y[row0 + 2u] = a2; y[row0 + 3u] = a3;
+                    y[row0 + 4u] = a4; y[row0 + 5u] = a5; y[row0 + 6u] = a6; y[row0 + 7u] = a7;
+                }
+            } else {
+                for (uint r = 0u; r < 8u && (row0 + r) < M; ++r) {
+                    const uint row = row0 + r;
+                    device const ushort* wRow = w0 + ulong(r) * row_stride;
+                    float acc = 0.0f;
+                    for (uint k = simd_lane * 4u; k < K; k += 128u) {
+                        const float4 xv = nano_bf16x4_to_f32x4_tg(sx + k);
                         acc += dot(nano_bf16x4_to_f32x4(wRow + k), xv);
                     }
                     acc = simd_sum(acc);

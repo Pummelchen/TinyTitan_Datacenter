@@ -225,6 +225,54 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         }
     }
 
+    public func allReduceAndGatherInPlace(
+        reducePointer: UnsafeMutablePointer<Float>,
+        reduceCount: Int,
+        localShardPointer: UnsafePointer<Float>,
+        shardCount: Int,
+        gatheredOutPointer: UnsafeMutablePointer<Float>,
+        compressShardToBF16: Bool = false,
+        layer: Int,
+        phase: Mistral5NanoReductionPhase
+    ) throws {
+        guard reduceCount > 0, shardCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty fused allReduce+allGather payload")
+        }
+        if skipAllGather
+            || (phase == .attention && skipAttentionRing)
+            || (phase == .ffn && skipFFNRing)
+        {
+            for r in 0..<worldSize {
+                memcpy(
+                    gatheredOutPointer.advanced(by: r * shardCount),
+                    localShardPointer,
+                    shardCount * MemoryLayout<Float>.stride
+                )
+            }
+            return
+        }
+        let started = profileRing ? Date() : nil
+        let flags = phase == .ffn
+            ? CausalEventFlags.ringPhaseMoE
+            : CausalEventFlags.ringPhaseAttn
+        try transport.allReduceFP32WithGatherFP32(
+            inPlace: reducePointer,
+            reduceCount: reduceCount,
+            localShard: localShardPointer,
+            shardCount: shardCount,
+            gatheredOut: gatheredOutPointer,
+            compressShardToBF16: compressShardToBF16,
+            layer: UInt8(clamping: layer),
+            causalPhaseFlags: flags
+        )
+        if let started {
+            let elapsed = Date().timeIntervalSince(started)
+            ringProfileSeconds[phase, default: 0] += elapsed
+            ringProfileCalls[phase, default: 0] += 1
+            ringProfileBytes[phase, default: 0] += (reduceCount + shardCount) * MemoryLayout<Float>.stride
+        }
+    }
+
     public func allReduce(
         _ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase
     ) throws -> [Float] {

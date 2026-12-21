@@ -163,8 +163,9 @@ static bool select_io_report_channels(CFMutableDictionaryRef channels) {
         }
         if (cf_string_equals(group, "AMC Stats")
             && cf_string_equals(subgroup, "Perf Counters")
-            && cf_string_has_prefix(channel, "ANE")
-            && !cf_string_contains(channel, "DCS")) {
+            && ((cf_string_has_prefix(channel, "ANE") && !cf_string_contains(channel, "DCS"))
+                || cf_string_equals(channel, "DCS RD")
+                || cf_string_equals(channel, "DCS WR"))) {
             keep = true;
         }
         if (keep) {
@@ -313,6 +314,8 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     bool ane_pmp_seen = false;
     double ane_bytes = 0.0;
     bool ane_bytes_seen = false;
+    double dcs_bytes = 0.0;
+    bool dcs_bytes_seen = false;
     for (CFIndex i = 0; i < CFArrayGetCount(channels); i++) {
         CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(channels, i);
         CFStringRef group = IOReportChannelGetGroup(item);
@@ -347,6 +350,15 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
             if (bytes > 0) {
                 ane_bytes += (double)bytes;
             }
+        } else if (cf_string_equals(group, "AMC Stats")
+            && cf_string_equals(subgroup, "Perf Counters")
+            && (cf_string_equals(channel, "DCS RD")
+                || cf_string_equals(channel, "DCS WR"))) {
+            dcs_bytes_seen = true;
+            int64_t bytes = IOReportSimpleGetIntegerValue(item, 0);
+            if (bytes > 0) {
+                dcs_bytes += (double)bytes;
+            }
         } else if (cf_string_equals(group, "Energy Model")) {
             CFStringRef unit = IOReportChannelGetUnitLabel(item);
             double watts = energy_to_watts(
@@ -375,6 +387,10 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     if (ane_bytes_seen && seconds > 0.0) {
         sample->ane_bandwidth_gb_s = ane_bytes / seconds / 1000000000.0;
         sample->ane_bandwidth_available = true;
+    }
+    if (dcs_bytes_seen && seconds > 0.0) {
+        sample->soc_bandwidth_gb_s = dcs_bytes / seconds / 1000000000.0;
+        sample->soc_bandwidth_available = true;
     }
     sample->io_report_available = true;
     CFRelease(delta);

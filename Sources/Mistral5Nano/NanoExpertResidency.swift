@@ -467,6 +467,20 @@ public final class NanoExpertResidency: @unchecked Sendable {
         )
     }
 
+    /// Non-blocking check returning `true` when all claimed prefetch reads and demand NVMe reads for `batch`
+    /// have already completed (allowing dynamic promotion from 2-wave `sharedCB + routedCB` to 1-CB `hitCB`!).
+    public func isBatchReadyNonBlocking(_ batch: NanoPreparedMoEBatch) -> Bool {
+        if let h = batch.demandHandle, !h.isCompleted {
+            return false
+        }
+        for poolSlot in batch.claimedPoolSlots {
+            if !prefetchPool.isClaimedCompleted(slot: poolSlot) {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Completes any pending NVMe demand or claimed prefetch reads before the MXFP4 expert kernel runs.
     public func waitReady(_ batch: NanoPreparedMoEBatch, block: Int) throws {
         for poolSlot in batch.claimedPoolSlots {
@@ -625,7 +639,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
         targetBlock: Int,
         predictedIDs: [Int],
         maxCount: Int = 6,
-        maxL2StageCount: Int = 0
+        maxL2StageCount: Int = 0,
+        maxInFlightCap: Int? = nil
     ) {
         guard !predictedIDs.isEmpty else { return }
         _ = maxL2StageCount
@@ -644,7 +659,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
             }
         }
         if !requests.isEmpty {
-            prefetchPool.enqueue(requests: requests, maxInFlight: max(maxCount, 6))
+            prefetchPool.enqueue(requests: requests, maxInFlight: maxInFlightCap ?? max(maxCount, 6))
         }
     }
 

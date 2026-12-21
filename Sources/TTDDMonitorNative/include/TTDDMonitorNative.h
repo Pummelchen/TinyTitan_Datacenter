@@ -17,6 +17,7 @@ typedef struct TTDMonitorNativeSample {
     double ane_power_w;
     double ane_utilization;
     double ane_bandwidth_gb_s;
+    double soc_bandwidth_gb_s;
     double gpu_utilization;
     uint64_t ram_total;
     uint64_t ram_used;
@@ -33,6 +34,7 @@ typedef struct TTDMonitorNativeSample {
     bool io_report_available;
     bool ane_utilization_available;
     bool ane_bandwidth_available;
+    bool soc_bandwidth_available;
     bool gpu_available;
     bool memory_available;
     bool disk_available;

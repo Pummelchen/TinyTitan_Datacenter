@@ -277,6 +277,48 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
     }
 
+    /// Single-pass 8-wide ARM64 NEON (`SIMD8<Float16>` -> `SIMD8<Float>`) 4-rank canonical `((p0 + p1) + (p2 + p3))`
+    /// reduction + IEEE-754 finiteness check, eliminating 8 intermediate `bAcc0`/`bAcc1` buffer passes per collective!
+    @inline(__always)
+    private static func reduceFourFP16ToFP32SIMD(
+        p0: UnsafePointer<Float16>,
+        p1: UnsafePointer<Float16>,
+        p2: UnsafePointer<Float16>,
+        p3: UnsafePointer<Float16>,
+        out: UnsafeMutablePointer<Float>,
+        count: Int
+    ) -> Bool {
+        let raw0 = UnsafeRawPointer(p0)
+        let raw1 = UnsafeRawPointer(p1)
+        let raw2 = UnsafeRawPointer(p2)
+        let raw3 = UnsafeRawPointer(p3)
+        let rawOut = UnsafeMutableRawPointer(out)
+        let vecEnd = count & ~7
+        let expMask = SIMD8<UInt32>(repeating: 0x7F80_0000)
+        var i = 0
+        while i < vecEnd {
+            let off16 = i &* 2
+            let h0 = raw0.loadUnaligned(fromByteOffset: off16, as: SIMD8<Float16>.self)
+            let h1 = raw1.loadUnaligned(fromByteOffset: off16, as: SIMD8<Float16>.self)
+            let h2 = raw2.loadUnaligned(fromByteOffset: off16, as: SIMD8<Float16>.self)
+            let h3 = raw3.loadUnaligned(fromByteOffset: off16, as: SIMD8<Float16>.self)
+            let sum = (SIMD8<Float>(h0) + SIMD8<Float>(h1)) + (SIMD8<Float>(h2) + SIMD8<Float>(h3))
+            rawOut.storeBytes(of: sum, toByteOffset: i &* 4, as: SIMD8<Float>.self)
+            let bits = unsafeBitCast(sum, to: SIMD8<UInt32>.self)
+            if any((bits & expMask) .== expMask) {
+                return false
+            }
+            i &+= 8
+        }
+        while i < count {
+            let v = (Float(p0[i]) + Float(p1[i])) + (Float(p2[i]) + Float(p3[i]))
+            out[i] = v
+            if !v.isFinite { return false }
+            i &+= 1
+        }
+        return true
+    }
+
     /// Two independent inline allreduces interleaved in one two-hop exchange.
     /// This is a batched-transport prototype: each payload stays below the
     /// inline limit, unlike concatenating both payloads into one bulk message.
@@ -559,27 +601,15 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             case 2: (p0, p1, p2, p3) = (bOpp, bPrev, pSelf, bNext)
             default: (p0, p1, p2, p3) = (bNext, bOpp, bPrev, pSelf)
             }
-            let n = vDSP_Length(count)
-            var b0_16 = vImage_Buffer(data: p0, height: 1, width: width, rowBytes: fp16Bytes)
-            var b1_16 = vImage_Buffer(data: p1, height: 1, width: width, rowBytes: fp16Bytes)
-            var b2_16 = vImage_Buffer(data: p2, height: 1, width: width, rowBytes: fp16Bytes)
-            var b3_16 = vImage_Buffer(data: p3, height: 1, width: width, rowBytes: fp16Bytes)
-            var a0_32 = vImage_Buffer(data: bAcc0, height: 1, width: width, rowBytes: count * 4)
-            var a1_32 = vImage_Buffer(data: bAcc1, height: 1, width: width, rowBytes: count * 4)
-            var out_32 = vImage_Buffer(data: ptr, height: 1, width: width, rowBytes: count * 4)
-            vImageConvert_Planar16FtoPlanarF(&b0_16, &a0_32, vImage_Flags(kvImageNoFlags))
-            vImageConvert_Planar16FtoPlanarF(&b1_16, &a1_32, vImage_Flags(kvImageNoFlags))
-            vDSP_vadd(bAcc0, 1, bAcc1, 1, bAcc0, 1, n)
-            vImageConvert_Planar16FtoPlanarF(&b2_16, &a1_32, vImage_Flags(kvImageNoFlags))
-            vImageConvert_Planar16FtoPlanarF(&b3_16, &out_32, vImage_Flags(kvImageNoFlags))
-            vDSP_vadd(bAcc1, 1, ptr, 1, bAcc1, 1, n)
-            vDSP_vadd(bAcc0, 1, bAcc1, 1, ptr, 1, n)
-            var sumCheck: Float = 0
-            vDSP_sve(ptr, 1, &sumCheck, n)
-            if !sumCheck.isFinite {
-                for i in 0..<count where !ptr[i].isFinite {
-                    throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
-                }
+            if !Self.reduceFourFP16ToFP32SIMD(
+                p0: UnsafeRawPointer(p0).assumingMemoryBound(to: Float16.self),
+                p1: UnsafeRawPointer(p1).assumingMemoryBound(to: Float16.self),
+                p2: UnsafeRawPointer(p2).assumingMemoryBound(to: Float16.self),
+                p3: UnsafeRawPointer(p3).assumingMemoryBound(to: Float16.self),
+                out: ptr,
+                count: count
+            ) {
+                throw TransportError.ioFailed(operation: "allReduceFP32.nonFinite", errno: EINVAL)
             }
             if prof {
                 let ts = CausalProfiler.nowNanoseconds()
@@ -627,6 +657,127 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             cp.record(
                 op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts
             )
+        }
+    }
+
+    /// Combined single-exchange FP16-wire `allReduce` (`reduceCount` FP32 elements in-place) + exact-BF16-or-FP32
+    /// `allGather` (`shardCount` FP32 elements per rank -> `4 * shardCount` FP32 elements in `gatheredOutPtr`).
+    /// When `compressShardToBF16 == true` (for BF16-consumed vectors like `routed_expert_up_proj` fed into `nano_round_bf16_f32`!),
+    /// `3,072 * 2 + 768 * 2 = 7,680 B <= 8,800 B` fits inside ONE single inline L2 frame with 0.0-ULP BF16-rounded parity!
+    public func allReduceFP32WithGatherFP32(
+        inPlace reducePtr: UnsafeMutablePointer<Float>,
+        reduceCount: Int,
+        localShard localShardPtr: UnsafePointer<Float>,
+        shardCount: Int,
+        gatheredOut gatheredOutPtr: UnsafeMutablePointer<Float>,
+        compressShardToBF16: Bool = false,
+        layer: UInt8 = 0xFF,
+        causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
+    ) throws {
+        guard reduceCount > 0, shardCount > 0 else {
+            throw TransportError.invalidElementCount(min(reduceCount, shardCount))
+        }
+        let fp16Bytes = reduceCount * MemoryLayout<Float16>.size
+        let shardWireBytes = shardCount * (compressShardToBF16 ? MemoryLayout<UInt16>.size : MemoryLayout<Float>.size)
+        let totalBytes = fp16Bytes + shardWireBytes
+        // Fall back to 2 separate calls only if FP32 wire / unidirectional debug mode or buffer capacity requires it.
+        if Self.unidirectionalRing
+            || useFP32Wire
+            || !(reduceCount % 2560 == 0 || Self.useFP16WireAnyCount)
+            || totalBytes > min(maxPayloadBytes, 2560 * 64 * 2)
+        {
+            try allReduceFP32(
+                inPlace: reducePtr, count: reduceCount, layer: layer, causalPhaseFlags: causalPhaseFlags)
+            try allGather(
+                local: UnsafeRawPointer(localShardPtr),
+                output: UnsafeMutableRawPointer(gatheredOutPtr),
+                chunkBytes: shardCount * MemoryLayout<Float>.size,
+                layer: layer
+            )
+            return
+        }
+        try validatePayloadBytes(totalBytes)
+        let cp = CausalProfiler.shared
+        let prof = cp.enabled
+        if prof {
+            cp.record(op: .ringCollectiveEntry, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer)
+        }
+
+        let pSelfRaw = UnsafeMutableRawPointer(bLocalFP16)
+        let width = vImagePixelCount(reduceCount)
+        var srcBuf = vImage_Buffer(data: reducePtr, height: 1, width: width, rowBytes: reduceCount * 4)
+        var dst16Buf = vImage_Buffer(data: pSelfRaw, height: 1, width: width, rowBytes: fp16Bytes)
+        vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dst16Buf, vImage_Flags(kvImageNoFlags))
+        if compressShardToBF16 {
+            let dstBF16 = pSelfRaw.advanced(by: fp16Bytes).assumingMemoryBound(to: UInt16.self)
+            for i in 0..<shardCount {
+                let bits = localShardPtr[i].bitPattern
+                let lsb = (bits >> 16) & 1
+                dstBF16[i] = UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ lsb) >> 16)
+            }
+        } else {
+            memcpy(pSelfRaw.advanced(by: fp16Bytes), localShardPtr, shardWireBytes)
+        }
+
+        let seqUsed = try twoHopGather(
+            local: UnsafeRawPointer(pSelfRaw), byteCount: totalBytes,
+            messageType: .allReduce, layer: layer, causalPhaseFlags: causalPhaseFlags
+        )
+
+        let (p0, p1, p2, p3): (
+            UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer, UnsafeMutableRawPointer
+        )
+        switch rank.rawValue {
+        case 0: (p0, p1, p2, p3) = (pSelfRaw, bNext, bOpp, bPrev)
+        case 1: (p0, p1, p2, p3) = (bPrev, pSelfRaw, bNext, bOpp)
+        case 2: (p0, p1, p2, p3) = (bOpp, bPrev, pSelfRaw, bNext)
+        default: (p0, p1, p2, p3) = (bNext, bOpp, bPrev, pSelfRaw)
+        }
+
+        // 1. Single-pass SIMD 4-way FP16->FP32 decode + canonical `((p0 + p1) + (p2 + p3))` + IEEE-754 finiteness check:
+        if !Self.reduceFourFP16ToFP32SIMD(
+            p0: UnsafeRawPointer(p0).assumingMemoryBound(to: Float16.self),
+            p1: UnsafeRawPointer(p1).assumingMemoryBound(to: Float16.self),
+            p2: UnsafeRawPointer(p2).assumingMemoryBound(to: Float16.self),
+            p3: UnsafeRawPointer(p3).assumingMemoryBound(to: Float16.self),
+            out: reducePtr,
+            count: reduceCount
+        ) {
+            throw TransportError.ioFailed(operation: "allReduceFP32WithGatherFP32.nonFinite", errno: EINVAL)
+        }
+
+        // 2. Gather shards from ranks 0, 1, 2, 3 into `gatheredOutPtr`:
+        if compressShardToBF16 {
+            let sources = [p0, p1, p2, p3]
+            for r in 0..<4 {
+                let sBF16 = UnsafeRawPointer(sources[r]).advanced(by: fp16Bytes).assumingMemoryBound(to: UInt16.self)
+                let dstF32 = gatheredOutPtr.advanced(by: r * shardCount)
+                for i in 0..<shardCount {
+                    dstF32[i] = Float(bitPattern: UInt32(sBF16[i]) << 16)
+                }
+            }
+        } else {
+            let outRaw = UnsafeMutableRawPointer(gatheredOutPtr)
+            memcpy(outRaw, p0.advanced(by: fp16Bytes), shardWireBytes)
+            memcpy(outRaw.advanced(by: shardWireBytes), p1.advanced(by: fp16Bytes), shardWireBytes)
+            memcpy(outRaw.advanced(by: 2 * shardWireBytes), p2.advanced(by: fp16Bytes), shardWireBytes)
+            memcpy(outRaw.advanced(by: 3 * shardWireBytes), p3.advanced(by: fp16Bytes), shardWireBytes)
+        }
+
+        var shardCheck: Float = 0
+        vDSP_sve(gatheredOutPtr, 1, &shardCheck, vDSP_Length(4 * shardCount))
+        if !shardCheck.isFinite {
+            for i in 0..<(4 * shardCount) where !gatheredOutPtr[i].isFinite {
+                throw TransportError.ioFailed(operation: "allReduceFP32WithGatherFP32.shardNonFinite", errno: EINVAL)
+            }
+        }
+        if prof {
+            let ts = CausalProfiler.nowNanoseconds()
+            cp.record(
+                op: .ringReduceDone, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed, timestampNs: ts)
+            cp.record(
+                op: .ringCollectiveReturn, flags: CausalEventFlags.instant | causalPhaseFlags, layer: layer, auxID: seqUsed,
+                timestampNs: ts)
         }
     }
 

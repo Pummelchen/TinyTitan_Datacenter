@@ -261,6 +261,44 @@ final class NanoDistributedBackendTests: XCTestCase {
             maxSplitDiff = max(maxSplitDiff, abs(outPtr[i] - refOut[i]))
         }
         XCTAssertEqual(maxSplitDiff, 0, "2-wave split MXFP4 W1 + canonical W2 must match reference bit-for-bit")
+
+        // Verify zero-loop-barrier direct-LUT MXFP4 W1 + W2 matches reference bit-for-bit (`0.0`-ULP)!
+        memset(hidBuf.contents(), 0, hidBuf.length)
+        memset(outBuf.contents(), 0, outBuf.length)
+        guard let cbDirect = context.commandQueue.makeCommandBuffer(),
+            let encDirect = context.makeDecodeComputeEncoder(cbDirect)
+        else {
+            XCTFail("Direct-LUT encoder failed")
+            return
+        }
+        encDirect.setComputePipelineState(pipelines.mxfp4SlabW1DirectLUTPSO)
+        encDirect.setBuffer(slab, offset: 0, index: 0)
+        encDirect.setBuffer(descBuf, offset: 0, index: 1)
+        encDirect.setBuffer(xBuf, offset: 0, index: 2)
+        encDirect.setBuffer(hidBuf, offset: 0, index: 3)
+        encDirect.setBytes(&xStride, length: 4, index: 4)
+        encDirect.setBytes(&descCount10, length: 4, index: 5)
+        encDirect.dispatchThreadgroups(
+            MTLSize(width: 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        encDirect.setComputePipelineState(pipelines.mxfp4SlabW2DirectLUTPSO)
+        encDirect.setBuffer(slab, offset: 0, index: 0)
+        encDirect.setBuffer(descBuf, offset: 0, index: 1)
+        encDirect.setBuffer(hidBuf, offset: 0, index: 2)
+        encDirect.setBuffer(outBuf, offset: 0, index: 3)
+        encDirect.dispatchThreadgroups(
+            MTLSize(width: 48, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        encDirect.endEncoding()
+        cbDirect.commit()
+        cbDirect.waitUntilCompleted()
+        var maxDirectDiff: Float = 0
+        for i in 0..<768 {
+            maxDirectDiff = max(maxDirectDiff, abs(outPtr[i] - refOut[i]))
+        }
+        XCTAssertEqual(maxDirectDiff, 0, "Direct-LUT MXFP4 W1 + W2 must match reference bit-for-bit")
     }
 
     func testRealPackageNanoBackendMatchesReferenceAndAllocatesZeroBuffersAfterInit() throws {
@@ -877,5 +915,284 @@ final class NanoDistributedBackendTests: XCTestCase {
         var maxOutDiff: Float = 0
         for i in 0..<768 { maxOutDiff = max(maxOutDiff, abs(oRef[i] - oFast[i])) }
         XCTAssertEqual(maxOutDiff, 0, "nano_mxfp4_slab_w2_fast must match nano_mxfp4_slab_w2_reduce bit-for-bit")
+    }
+
+    func testFourWayShardedDownProjGEMVMatchesFusedDownGateBitForBit() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let hidden = 3_072
+        let downRows = 768
+        let gateRows = 512
+        let shardRows = downRows / 4
+        let totalRows = downRows + gateRows
+
+        guard
+            let wFull = context.device.makeBuffer(length: totalRows * hidden * 2, options: .storageModeShared),
+            let xBuf = context.device.makeBuffer(length: hidden * 4, options: .storageModeShared),
+            let yRef = context.device.makeBuffer(length: totalRows * 4, options: .storageModeShared),
+            let yCand = context.device.makeBuffer(length: totalRows * 4, options: .storageModeShared),
+            let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Buffer/encoder setup failed")
+            return
+        }
+        let wPtr = wFull.contents().bindMemory(to: UInt16.self, capacity: totalRows * hidden)
+        for i in 0..<(totalRows * hidden) {
+            wPtr[i] = BF16.fromFloat(Float(((i * 23 + 7) % 97) - 48) * 0.03125)
+        }
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+        for c in 0..<hidden {
+            xPtr[c] = Float(((c * 13 + 3) % 71) - 35) * 0.0625
+        }
+
+        // Reference: single 1,280-row `fusedDownGate` GEMV
+        var rTotal = UInt32(totalRows)
+        var cHidden = UInt32(hidden)
+        enc.setComputePipelineState(pipelines.gemvBF16SXPSO)
+        enc.setBuffer(wFull, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yRef, offset: 0, index: 2)
+        enc.setBytes(&rTotal, length: 4, index: 3)
+        enc.setBytes(&cHidden, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (totalRows + 15) / 16, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+
+        // Candidate: 4 independent 192-row `down_proj` shards + 1 512-row `gate` GEMV
+        var rShard = UInt32(shardRows)
+        for rank in 0..<4 {
+            enc.setComputePipelineState(pipelines.gemvBF16SXPSO)
+            enc.setBuffer(wFull, offset: rank * shardRows * hidden * 2, index: 0)
+            enc.setBuffer(xBuf, offset: 0, index: 1)
+            enc.setBuffer(yCand, offset: rank * shardRows * 4, index: 2)
+            enc.setBytes(&rShard, length: 4, index: 3)
+            enc.setBytes(&cHidden, length: 4, index: 4)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (shardRows + 15) / 16, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        }
+        var rGate = UInt32(gateRows)
+        enc.setComputePipelineState(pipelines.gemvBF16SXPSO)
+        enc.setBuffer(wFull, offset: downRows * hidden * 2, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yCand, offset: downRows * 4, index: 2)
+        enc.setBytes(&rGate, length: 4, index: 3)
+        enc.setBytes(&cHidden, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (gateRows + 15) / 16, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let refPtr = yRef.contents().bindMemory(to: Float.self, capacity: totalRows)
+        let candPtr = yCand.contents().bindMemory(to: Float.self, capacity: totalRows)
+        var maxDiff: Float = 0
+        for i in 0..<totalRows {
+            maxDiff = max(maxDiff, abs(refPtr[i] - candPtr[i]))
+        }
+        XCTAssertEqual(maxDiff, 0, "4-way sharded 192-row down_proj + 512-row gate must match 1,280-row fusedDownGate bit-for-bit")
+    }
+
+    func testFusedGDPRank3DeltaNormSRAM12MatchesTwoDispatchPathBitForBit() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let heads = 6
+        let qCount = heads * 128
+        let kCount = 3 * heads * 128
+        let vCount = 3 * heads * 64
+        let sCount = heads * 128 * 64
+        let outCount = heads * 64
+
+        guard
+            let qBuf = context.device.makeBuffer(length: qCount * 4, options: .storageModeShared),
+            let kBuf = context.device.makeBuffer(length: kCount * 4, options: .storageModeShared),
+            let vBuf = context.device.makeBuffer(length: vCount * 4, options: .storageModeShared),
+            let decBuf = context.device.makeBuffer(length: 18 * 4, options: .storageModeShared),
+            let betaBuf = context.device.makeBuffer(length: 18 * 4, options: .storageModeShared),
+            let gateBuf = context.device.makeBuffer(length: outCount * 4, options: .storageModeShared),
+            let wNormBuf = context.device.makeBuffer(length: outCount * 2, options: .storageModeShared),
+            let stateRef = context.device.makeBuffer(length: sCount * 4, options: .storageModeShared),
+            let stateFused = context.device.makeBuffer(length: sCount * 4, options: .storageModeShared),
+            let deltaYRef = context.device.makeBuffer(length: outCount * 4, options: .storageModeShared),
+            let outRef = context.device.makeBuffer(length: outCount * 4, options: .storageModeShared),
+            let outFused = context.device.makeBuffer(length: outCount * 4, options: .storageModeShared),
+            let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Buffer/encoder setup failed")
+            return
+        }
+
+        let qP = qBuf.contents().bindMemory(to: Float.self, capacity: qCount)
+        for i in 0..<qCount { qP[i] = Float(((i * 19 + 3) % 61) - 30) * 0.02 }
+        let kP = kBuf.contents().bindMemory(to: Float.self, capacity: kCount)
+        for i in 0..<kCount { kP[i] = Float(((i * 23 + 11) % 53) - 26) * 0.02 }
+        let vP = vBuf.contents().bindMemory(to: Float.self, capacity: vCount)
+        for i in 0..<vCount { vP[i] = Float(((i * 17 + 7) % 47) - 23) * 0.04 }
+        let dP = decBuf.contents().bindMemory(to: Float.self, capacity: 18)
+        let bP = betaBuf.contents().bindMemory(to: Float.self, capacity: 18)
+        for h in 0..<heads {
+            dP[h] = 0.87 + Float(h) * 0.015
+            dP[6 + h] = 1.0
+            dP[12 + h] = 1.0
+            for t in 0..<3 { bP[t * 6 + h] = 0.25 + Float((h + t) % 5) * 0.1 }
+        }
+        let gP = gateBuf.contents().bindMemory(to: Float.self, capacity: outCount)
+        let wP = wNormBuf.contents().bindMemory(to: UInt16.self, capacity: outCount)
+        for i in 0..<outCount {
+            gP[i] = Float(((i * 13 + 5) % 43) - 21) * 0.08
+            wP[i] = BF16.fromFloat(0.75 + Float(i % 17) * 0.03)
+        }
+        let sR = stateRef.contents().bindMemory(to: Float.self, capacity: sCount)
+        let sF = stateFused.contents().bindMemory(to: Float.self, capacity: sCount)
+        for i in 0..<sCount {
+            let v = Float(((i * 31 + 9) % 67) - 33) * 0.015
+            sR[i] = v
+            sF[i] = v
+        }
+
+        var eps: Float = 1e-5
+        // Reference 2-dispatch path:
+        enc.setComputePipelineState(pipelines.gdpRank3DeltaSRAM12PSO)
+        enc.setBuffer(qBuf, offset: 0, index: 0)
+        enc.setBuffer(kBuf, offset: 0, index: 1)
+        enc.setBuffer(vBuf, offset: 0, index: 2)
+        enc.setBuffer(decBuf, offset: 0, index: 3)
+        enc.setBuffer(betaBuf, offset: 0, index: 4)
+        enc.setBuffer(stateRef, offset: 0, index: 5)
+        enc.setBuffer(deltaYRef, offset: 0, index: 6)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 12, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+        enc.setComputePipelineState(pipelines.gdpGatedNorm64PSO)
+        enc.setBuffer(deltaYRef, offset: 0, index: 0)
+        enc.setBuffer(gateBuf, offset: 0, index: 1)
+        enc.setBuffer(wNormBuf, offset: 0, index: 2)
+        enc.setBuffer(outRef, offset: 0, index: 3)
+        enc.setBytes(&eps, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 6, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+
+        // Candidate single-dispatch fused path:
+        enc.setComputePipelineState(pipelines.gdpRank3DeltaNormSRAM12PSO)
+        enc.setBuffer(qBuf, offset: 0, index: 0)
+        enc.setBuffer(kBuf, offset: 0, index: 1)
+        enc.setBuffer(vBuf, offset: 0, index: 2)
+        enc.setBuffer(decBuf, offset: 0, index: 3)
+        enc.setBuffer(betaBuf, offset: 0, index: 4)
+        enc.setBuffer(stateFused, offset: 0, index: 5)
+        enc.setBuffer(gateBuf, offset: 0, index: 6)
+        enc.setBuffer(wNormBuf, offset: 0, index: 7)
+        enc.setBuffer(outFused, offset: 0, index: 8)
+        enc.setBytes(&eps, length: 4, index: 9)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 6, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        var maxStateDiff: Float = 0
+        for i in 0..<sCount {
+            maxStateDiff = max(maxStateDiff, abs(sR[i] - sF[i]))
+        }
+        XCTAssertEqual(maxStateDiff, 0, "Fused GDP rank-3 recurrent state must match reference bit-for-bit")
+
+        let oR = outRef.contents().bindMemory(to: Float.self, capacity: outCount)
+        let oF = outFused.contents().bindMemory(to: Float.self, capacity: outCount)
+        var maxOutDiff: Float = 0
+        for i in 0..<outCount {
+            maxOutDiff = max(maxOutDiff, abs(oR[i] - oF[i]))
+        }
+        XCTAssertEqual(maxOutDiff, 0, "Fused GDP rank-3 gated RMSNorm64 output must match reference bit-for-bit")
+    }
+
+    func testBF16SX6KHighOccupancyGEMVMatchesSX12KBitForBit() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let hidden = 3_072
+        let rows = 4_632
+
+        guard
+            let wBuf = context.device.makeBuffer(length: rows * hidden * 2, options: .storageModeShared),
+            let xBuf = context.device.makeBuffer(length: hidden * 4, options: .storageModeShared),
+            let yRef = context.device.makeBuffer(length: rows * 4, options: .storageModeShared),
+            let y6K = context.device.makeBuffer(length: rows * 4, options: .storageModeShared),
+            let y6KR8 = context.device.makeBuffer(length: rows * 4, options: .storageModeShared),
+            let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Buffer/encoder setup failed")
+            return
+        }
+
+        let wPtr = wBuf.contents().bindMemory(to: UInt16.self, capacity: rows * hidden)
+        for i in 0..<(rows * hidden) {
+            wPtr[i] = BF16.fromFloat(Float(((i * 29 + 13) % 73) - 36) * 0.015)
+        }
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+        for i in 0..<hidden {
+            // Exact BF16-rounded input vector (matching `nano_round_bf16_f32` outputs across Nano!):
+            xPtr[i] = BF16.toFloat(BF16.fromFloat(Float(((i * 17 + 5) % 83) - 41) * 0.04))
+        }
+
+        var rowsU = UInt32(rows)
+        var colsU = UInt32(hidden)
+        enc.setComputePipelineState(pipelines.gemvBF16SXPSO)
+        enc.setBuffer(wBuf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yRef, offset: 0, index: 2)
+        enc.setBytes(&rowsU, length: 4, index: 3)
+        enc.setBytes(&colsU, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (rows + 15) / 16, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(pipelines.gemvBF16SX6KPSO)
+        enc.setBuffer(wBuf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(y6K, offset: 0, index: 2)
+        enc.setBytes(&rowsU, length: 4, index: 3)
+        enc.setBytes(&colsU, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (rows + 15) / 16, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(pipelines.gemvBF16SX6KR8PSO)
+        enc.setBuffer(wBuf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(y6KR8, offset: 0, index: 2)
+        enc.setBytes(&rowsU, length: 4, index: 3)
+        enc.setBytes(&colsU, length: 4, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let refP = yRef.contents().bindMemory(to: Float.self, capacity: rows)
+        let p6K = y6K.contents().bindMemory(to: Float.self, capacity: rows)
+        let p6KR8 = y6KR8.contents().bindMemory(to: Float.self, capacity: rows)
+        var maxDiff4: Float = 0
+        var maxDiff8: Float = 0
+        for i in 0..<rows {
+            maxDiff4 = max(maxDiff4, abs(refP[i] - p6K[i]))
+            maxDiff8 = max(maxDiff8, abs(refP[i] - p6KR8[i]))
+        }
+        XCTAssertEqual(maxDiff4, 0, "6 KiB BF16-SRAM 4-row GEMV must match 12 KiB FP32-SRAM GEMV bit-for-bit")
+        XCTAssertEqual(maxDiff8, 0, "6 KiB BF16-SRAM 8-row GEMV must match 12 KiB FP32-SRAM GEMV bit-for-bit")
     }
 }

@@ -79,6 +79,10 @@ public final class NanoSessionState: @unchecked Sendable {
     public let ffnMidBuf: MTLBuffer              // [B * 3072] Float (covers dense 3072 & shared 1024)
     public let ffnActBuf: MTLBuffer              // [B * 3072] Float
     public let moeDownGateBuf: MTLBuffer         // [B * 1280] Float (768 down + 512 gate)
+    public let moeDownShardBuf: MTLBuffer        // [B * 192] Float (TP4 sharded down_proj local slice)
+    public var moeDownGatherHostBuf: [Float]     // [4 * B * 192] Float (prefill allGather scratch)
+    public let moeUpShardBuf: MTLBuffer          // [B * 768] Float (TP4 sharded up_proj local slice)
+    public var moeUpGatherHostBuf: [Float]       // [4 * B * 768] Float (prefill up_proj allGather scratch)
     public let moeRouterIDsBuf: MTLBuffer        // [B * 10] Int32
     public let moeRouterWeightsBuf: MTLBuffer    // [B * 10] Float
     public let moeDescriptorsBuf: MTLBuffer      // [10] NanoMXFP4SliceDescriptor
@@ -95,6 +99,8 @@ public final class NanoSessionState: @unchecked Sendable {
     public let moePrefillAssignLatentBuf: MTLBuffer // [B * 10 * 768] Float
     public let specShortcutNormedBuf: MTLBuffer  // [3072] Float
     public let specGateLogitsBuf: MTLBuffer      // [512] Float
+    public let specShortcutNormed2Buf: MTLBuffer // [3072] Float (L+2 lookahead)
+    public let specGateLogits2Buf: MTLBuffer     // [512] Float (L+2 lookahead)
 
     // Preallocated host ring-gather scratch (eliminating per-layer Data / Dictionary / Array allocations):
     public static let sparseStageRecordBytes = 20_480 // 2,048 * 8 B candidates + 1,024 * 4 B localQuery
@@ -223,6 +229,10 @@ public final class NanoSessionState: @unchecked Sendable {
         self.ffnMidBuf = try alloc(B * 3_072 * 4, label: "ffnMid")
         self.ffnActBuf = try alloc(B * 3_072 * 4, label: "ffnAct")
         self.moeDownGateBuf = try alloc(B * 1_280 * 4, label: "moeDownGate")
+        self.moeDownShardBuf = try alloc(B * 192 * 4, label: "moeDownShard")
+        self.moeDownGatherHostBuf = [Float](repeating: 0, count: max(4, worldSize) * B * 192)
+        self.moeUpShardBuf = try alloc(B * 768 * 4, label: "moeUpShard")
+        self.moeUpGatherHostBuf = [Float](repeating: 0, count: max(4, worldSize) * B * 768)
         self.moeRouterIDsBuf = try alloc(B * 10 * 4, label: "moeRouterIDs")
         self.moeRouterWeightsBuf = try alloc(B * 10 * 4, label: "moeRouterWeights")
         self.moeDescriptorsBuf = try alloc(10 * MemoryLayout<NanoMXFP4SliceDescriptor>.stride, label: "moeDescriptors")
@@ -243,6 +253,8 @@ public final class NanoSessionState: @unchecked Sendable {
         self.moePrefillAssignLatentBuf = try alloc(B * 10 * 768 * 4, label: "moePrefillAssignLatent")
         self.specShortcutNormedBuf = try alloc(3_072 * 4, label: "specShortcutNormed")
         self.specGateLogitsBuf = try alloc(512 * 4, label: "specGateLogits")
+        self.specShortcutNormed2Buf = try alloc(3_072 * 4, label: "specShortcutNormed2")
+        self.specGateLogits2Buf = try alloc(512 * 4, label: "specGateLogits2")
 
         self.dcpStageSendBuf = [UInt8](repeating: 0, count: B * Self.sparseStageRecordBytes)
         self.dcpStageRecvBuf = [UInt8](repeating: 0, count: worldSize * B * Self.sparseStageRecordBytes)
@@ -309,7 +321,10 @@ public final class NanoSessionState: @unchecked Sendable {
 ///   decode (with pre-attention shortcut MoE overlap) and in-place `B=256` chunked GEMM/expert-grouped prefill.
 public final class NanoDistributedBackend: @unchecked Sendable {
     public static let defaultL1Slots = 2_176
+    public static let defaultL1SlotsShardedDown = 2_432
+    public static let defaultL1SlotsShardedDownUp = 2_592
     public static let defaultL2Slots = 896
+    public static let defaultL2SlotsShardedDown = 1_024
     public static let defaultPrefillChunk = 64
     private static let maxPrefixSnapshots = 4
 
@@ -355,13 +370,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public let state: NanoSessionState
     public let collectives: Mistral5NanoCollectives
     private let nextMoEBlockIndex: [Int: Int]
+    private let secondMoEBlockIndex: [Int: Int]
     private let useSpecRouterLookahead: Bool
+    private let useSpecL2Lookahead: Bool
     private let specRouterScanCount: Int
     private let specRouterMaxPrefetch: Int
     private let useBF16WideK8: Bool
     private let useFastMXFP4: Bool
+    private let useDirectLUTMXFP4: Bool
     private let useEarlySpecSignal: Bool
+    private let useSpecDuringAttnAR: Bool
+    private let useFusedGDPDeltaNorm: Bool
     private let useOverlapLatentAR: Bool
+    private let useShardedDownProj: Bool
     private let useUnretainedCB: Bool
     private let profileEnabled: Bool
     private var stageProfile = NanoStageProfile()
@@ -397,11 +418,20 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             resolvedContext = try MetalContext()
         }
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let shardDown =
+            (collectives is Mistral5NanoRingCollectives)
+            && (ProcessInfo.processInfo.environment["TTDD_NANO_SHARD_DOWN"] != "0")
+        let shardUp =
+            (collectives is Mistral5NanoRingCollectives)
+            && (ProcessInfo.processInfo.environment["TTDD_NANO_SHARD_UP"] == "1")
         let envL1 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L1_SLOTS"] ?? "")
         let envL2 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L2_SLOTS"] ?? "")
         let envChunk = Int(ProcessInfo.processInfo.environment["TTDD_NANO_PREFILL_CHUNK"] ?? "")
-        let resolvedL1 = l1Slots ?? envL1 ?? Self.defaultL1Slots
-        let resolvedL2 = l2Slots ?? envL2 ?? Self.defaultL2Slots
+        let defaultL1ForMode = (shardDown && shardUp)
+            ? Self.defaultL1SlotsShardedDownUp
+            : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
+        let resolvedL1 = l1Slots ?? envL1 ?? defaultL1ForMode
+        let resolvedL2 = l2Slots ?? envL2 ?? (shardDown ? Self.defaultL2SlotsShardedDown : Self.defaultL2Slots)
         let resolvedChunk = max(8, ((prefillChunkTokens ?? envChunk ?? Self.defaultPrefillChunk) / 8) * 8)
 
         let resolvedKVDir =
@@ -415,7 +445,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.context = resolvedContext
         self.pipelines = try NanoMetalPipelines(device: resolvedContext.device)
         self.trunk = try NanoTrunkSlab(
-            reader: reader, geometry: geometry, device: resolvedContext.device, context: resolvedContext)
+            reader: reader,
+            geometry: geometry,
+            device: resolvedContext.device,
+            context: resolvedContext,
+            shardRoutedDownProj: shardDown,
+            shardRoutedUpProj: shardUp
+        )
         self.embeddings = try NanoEmbeddingStreamer(reader: reader)
         self.experts = try NanoExpertResidency(
             packageReader: reader,
@@ -439,24 +475,37 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         resolvedContext.commitResidencySet()
         self.collectives = collectives
         var nextMoEMap: [Int: Int] = [:]
+        var secondMoEMap: [Int: Int] = [:]
         for idx in 0..<geometry.blocks.count {
+            var foundFirst: Int?
             for cand in (idx + 1)..<geometry.blocks.count {
                 if case .moe = trunk.blocks[cand].ffn, trunk.blocks[cand].shortcutWide != nil {
-                    nextMoEMap[idx] = cand
-                    break
+                    if foundFirst == nil {
+                        nextMoEMap[idx] = cand
+                        foundFirst = cand
+                    } else {
+                        secondMoEMap[idx] = cand
+                        break
+                    }
                 }
             }
         }
         self.nextMoEBlockIndex = nextMoEMap
+        self.secondMoEBlockIndex = secondMoEMap
         self.useSpecRouterLookahead = ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_ROUTER"] != "0"
+        self.useSpecL2Lookahead = ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_L2"] == "1"
         let envSpecScan = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_SCAN"] ?? "") ?? 10
         let envSpecMax = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_MAX"] ?? "") ?? 6
         self.specRouterScanCount = min(32, max(10, envSpecScan))
         self.specRouterMaxPrefetch = min(10, max(1, envSpecMax))
         self.useBF16WideK8 = ProcessInfo.processInfo.environment["TTDD_NANO_BF16_WIDEK8"] == "1"
         self.useFastMXFP4 = ProcessInfo.processInfo.environment["TTDD_NANO_FAST_MXFP4"] != "0"
+        self.useDirectLUTMXFP4 = ProcessInfo.processInfo.environment["TTDD_NANO_MXFP4_DIRECT_LUT"] != "0"
         self.useEarlySpecSignal = ProcessInfo.processInfo.environment["TTDD_NANO_EARLY_SPEC"] != "0"
+        self.useSpecDuringAttnAR = ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_DURING_AR"] != "0"
+        self.useFusedGDPDeltaNorm = ProcessInfo.processInfo.environment["TTDD_NANO_FUSED_GDP_NORM"] != "0"
         self.useOverlapLatentAR = ProcessInfo.processInfo.environment["TTDD_NANO_OVERLAP_LATENT_AR"] == "1"
+        self.useShardedDownProj = shardDown
         self.useUnretainedCB = ProcessInfo.processInfo.environment["TTDD_NANO_UNRETAINED_CB"] != "0"
         self.profileEnabled = ProcessInfo.processInfo.environment["TTDD_NANO_PROFILE"] == "1"
 
@@ -1204,20 +1253,39 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     // MARK: - Single-Token GPU-Resident Decode Block (with Pre-Attention Shortcut MoE Overlap + SpecRouter + 2-Wave MXFP4)
 
-    private func harvestSpeculativeRouterProbe(_ probe: (targetBlockNumber: Int, biases: [Float])?) {
-        guard let probe else { return }
-        let ptr = state.specGateLogitsBuf.contents().bindMemory(
-            to: Float.self, capacity: Mistral5NanoModelGeometry.routedExperts)
-        let topIDs = Mistral5NanoRouterCPU.topCandidateIDsFromPointer(
-            logitsPtr: ptr,
-            biases: probe.biases,
-            count: specRouterScanCount
-        )
-        experts.enqueueLookaheadPrefetch(
-            targetBlock: probe.targetBlockNumber,
-            predictedIDs: topIDs,
-            maxCount: specRouterMaxPrefetch
-        )
+    private func harvestSpeculativeRouterProbe(
+        _ probe: (targetBlockNumber: Int, biases: [Float])?,
+        secondProbe: (targetBlockNumber: Int, biases: [Float])? = nil
+    ) {
+        if let probe {
+            let ptr = state.specGateLogitsBuf.contents().bindMemory(
+                to: Float.self, capacity: Mistral5NanoModelGeometry.routedExperts)
+            let topIDs = Mistral5NanoRouterCPU.topCandidateIDsFromPointer(
+                logitsPtr: ptr,
+                biases: probe.biases,
+                count: specRouterScanCount
+            )
+            experts.enqueueLookaheadPrefetch(
+                targetBlock: probe.targetBlockNumber,
+                predictedIDs: topIDs,
+                maxCount: specRouterMaxPrefetch
+            )
+        }
+        if let secondProbe {
+            let ptr2 = state.specGateLogits2Buf.contents().bindMemory(
+                to: Float.self, capacity: Mistral5NanoModelGeometry.routedExperts)
+            let topIDs2 = Mistral5NanoRouterCPU.topCandidateIDsFromPointer(
+                logitsPtr: ptr2,
+                biases: secondProbe.biases,
+                count: 6
+            )
+            experts.enqueueLookaheadPrefetch(
+                targetBlock: secondProbe.targetBlockNumber,
+                predictedIDs: topIDs2,
+                maxCount: 2,
+                maxInFlightCap: 6
+            )
+        }
     }
 
     private func executeDecodeBlock(
@@ -1322,6 +1390,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var preparedMoE: NanoPreparedMoEBatch?
         var preEncodedHitMoE: NanoPreEncodedMoE?
         var preEncodedWave1MoE: NanoPreEncodedMoE?
+        var needShardedDownGather = false
 
         // 1. If this is an MoE block, use back-to-back pipelined dual-commit (`prepCB.commit(); attnCB.commit()`)
         //    so AGX chains `prepCB -> attnCB` in hardware with zero mid-CB `encodeSignalEvent` pipeline drain,
@@ -1329,6 +1398,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         //    + pre-encodes `hitCB` during `attnCB` execution!
         switch (handles.ffn, handles.shortcutWide) {
         case (.moe(let moeH), .some(let shortW)):
+            let shardRows = moeH.shardedDownRows // 192 when TP4-sharded, 0 when replicated
             let dualCommit = ProcessInfo.processInfo.environment["TTDD_NANO_DUAL_COMMIT"] != "0"
             let fusedSingleCB = ProcessInfo.processInfo.environment["TTDD_NANO_FUSED_PREP_ATTN"] == "1"
             let canSingleCBSparse: Bool = {
@@ -1343,7 +1413,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 if case .gdp = handles.attention { return true }
                 return canSingleCBSparse
             }()) {
-                let useDualX = ProcessInfo.processInfo.environment["TTDD_NANO_DUALX_PROJ"] == "1"
+                let useDualX = (shardRows == 0) && (ProcessInfo.processInfo.environment["TTDD_NANO_DUALX_PROJ"] == "1")
                 let useGPURouter = ProcessInfo.processInfo.environment["TTDD_NANO_GPU_ROUTER"] == "1"
                 let tFused0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
                 let prepCB = try makeCommandBuffer()
@@ -1385,6 +1455,20 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         MTLSize(width: 80 + (attnRows + 15) / 16, height: 1, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                     )
+                } else if shardRows > 0 {
+                    // Only dispatch the 512-row `gate` in `prepCB` (`-60%` smaller than `1,280` rows!), firing
+                    // `routerTicket` & NVMe demand DMA ~110 us earlier while `attnCB` computes this rank's 192-row `down_proj` shard!
+                    dispatchNanoBF16GEMV(
+                        encoder: prepEnc,
+                        weightsOffset: moeH.gateOffset,
+                        x: state.shortcutNormedBuf,
+                        xOffset: 0,
+                        y: state.moeDownGateBuf,
+                        yOffset: 768 * 4,
+                        rows: Mistral5NanoModelGeometry.routedExperts,
+                        cols: hidden
+                    )
+                    needShardedDownGather = true
                 } else {
                     dispatchNanoBF16GEMV(
                         encoder: prepEnc,
@@ -1441,6 +1525,18 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             cols: hidden
                         )
                     }
+                    if shardRows > 0 {
+                        dispatchNanoBF16GEMV(
+                            encoder: gdpEnc,
+                            weightsOffset: moeH.downOffset,
+                            x: state.shortcutNormedBuf,
+                            xOffset: 0,
+                            y: state.moeDownShardBuf,
+                            yOffset: 0,
+                            rows: shardRows,
+                            cols: hidden
+                        )
+                    }
                     encodeGDPSequenceStep(
                         encoder: gdpEnc,
                         handles: gdpH,
@@ -1471,7 +1567,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         blockIndex: block.block,
                         handles: sparseH,
                         position: position,
-                        skipProjection: useDualX && sparseDualXRows > 0
+                        skipProjection: useDualX && sparseDualXRows > 0,
+                        shardedDownWeightOffset: shardRows > 0 ? moeH.downOffset : nil,
+                        shardedDownRows: shardRows
                     )
                 }
                 let attnEndTicket = context.commitAsyncWithTicket(attnCB)
@@ -1517,9 +1615,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 )
                 preparedMoE = batch
 
-                // While `attnCB` is still running on GPU, pre-encode `hitCB` (if 100% resident) OR `sharedCB` Wave 1
-                // (if miss path) so `.commit()` fires in <1 us the instant `attnAllReduce` returns!
+                // While `attnCB` is still running on GPU, pre-encode `hitCB` when already 100% resident.
+                // When in-flight (`claimedPoolSlots` or `demandHandle`), defer encoding until right after
+                // `attnAllReduce` (~550 us later!) so batches whose SSD DMA completed during `attnCB` + `attnAllReduce`
+                // promote dynamically to a SINGLE fused `hitCB` instead of paying 2 command buffers (`sharedCB` + `routedCB`)!
                 if let ffnWide = handles.ffnWide {
+                    let wantSplitShardUp = (moeH.shardedUpRows > 0)
+                        && (collectives is Mistral5NanoRingCollectives)
+                        && (ProcessInfo.processInfo.environment["TTDD_NANO_OVERLAP_SHARD_UP"] != "0")
                     if batch.demandHandle == nil && batch.claimedPoolSlots.isEmpty {
                         preEncodedHitMoE = try makePreEncodedHitMoECB(
                             blockIndex: blockIndex,
@@ -1528,9 +1631,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             moeH: moeH,
                             moeBatch: batch,
                             eps: eps,
-                            maxForget: maxForget
+                            maxForget: maxForget,
+                            includeRoutedMXFP4: wantSplitShardUp ? false : nil
                         )
-                    } else {
+                    } else if ProcessInfo.processInfo.environment["TTDD_NANO_DYN_PROMOTE"] == "0" {
                         preEncodedWave1MoE = try makePreEncodedWave1MoECB(
                             blockIndex: blockIndex,
                             attnWide: handles.attentionWide,
@@ -1575,16 +1679,40 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     throw Mistral5NanoMetalError.commandFailed("cannot create pre-attn MoE prep encoder")
                 }
                 encodeOpeningTransition(into: enc, shortcutRead: shortW)
-                dispatchNanoBF16GEMV(
-                    encoder: enc,
-                    weightsOffset: moeH.fusedDownGate.offset,
-                    x: state.shortcutNormedBuf,
-                    xOffset: 0,
-                    y: state.moeDownGateBuf,
-                    yOffset: 0,
-                    rows: 1_280,
-                    cols: hidden
-                )
+                if shardRows > 0 {
+                    dispatchNanoBF16GEMV(
+                        encoder: enc,
+                        weightsOffset: moeH.downOffset,
+                        x: state.shortcutNormedBuf,
+                        xOffset: 0,
+                        y: state.moeDownShardBuf,
+                        yOffset: 0,
+                        rows: shardRows,
+                        cols: hidden
+                    )
+                    dispatchNanoBF16GEMV(
+                        encoder: enc,
+                        weightsOffset: moeH.gateOffset,
+                        x: state.shortcutNormedBuf,
+                        xOffset: 0,
+                        y: state.moeDownGateBuf,
+                        yOffset: 768 * 4,
+                        rows: Mistral5NanoModelGeometry.routedExperts,
+                        cols: hidden
+                    )
+                    needShardedDownGather = true
+                } else {
+                    dispatchNanoBF16GEMV(
+                        encoder: enc,
+                        weightsOffset: moeH.fusedDownGate.offset,
+                        x: state.shortcutNormedBuf,
+                        xOffset: 0,
+                        y: state.moeDownGateBuf,
+                        yOffset: 0,
+                        rows: 1_280,
+                        cols: hidden
+                    )
+                }
                 enc.endEncoding()
                 try commitAndWait(prepCB, label: "nano.decode.moePrep.\(block.block)")
                 let tRoute0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
@@ -1636,9 +1764,110 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
 
-        // 3. Attention Ring All-Reduce (in-place on `state.blockUpdateBuf`, zero `[Float]` copy).
+        // 3. Before blocking on `attnAllReduce` (where M2 GPU would otherwise sit 100% idle for ~170 us!),
+        //    launch `SpecRouter(nextMoE)` on `context.specCommandQueue` reading `state.wideStreamsBuf` (which
+        //    `attnCB` never modifies and `hitCB`/`sharedCB` hasn't been committed yet!), eliminating BOTH the
+        //    `84 MiB/tok` `nextMoE.gate` GEMV AND the mid-CB `encodeHitMoEReadySignal` split from `hitCB`/`sharedCB`!
+        var asyncSpecCB: MTLCommandBuffer?
+        var asyncSpecTicket: UInt64 = 0
+        var asyncSpecProbe: (targetBlockNumber: Int, biases: [Float])?
+        var asyncSpecProbe2: (targetBlockNumber: Int, biases: [Float])?
+        if useSpecRouterLookahead && useSpecDuringAttnAR,
+            handles.ffn != nil,
+            (blockIndex == 2 || ({ if case .moe = handles.ffn { return true }; return false }())),
+            let nextIdx = nextMoEBlockIndex[blockIndex == 2 ? 3 : blockIndex],
+            case .moe(let nextMoEH) = trunk.blocks[nextIdx].ffn,
+            let nextShortW = trunk.blocks[nextIdx].shortcutWide
+        {
+            let specCB = useUnretainedCB
+                ? context.specCommandQueue.makeCommandBufferWithUnretainedReferences()
+                : context.specCommandQueue.makeCommandBuffer()
+            if let specCB, let sEnc = context.makeDecodeComputeEncoder(specCB) {
+                encodeWideRead(
+                    encoder: sEnc,
+                    streamsOffset: 0,
+                    readHandles: nextShortW,
+                    output: state.specShortcutNormedBuf,
+                    tokens: 1,
+                    eps: eps
+                )
+                dispatchNanoBF16GEMV(
+                    encoder: sEnc,
+                    weightsOffset: nextMoEH.gateOffset,
+                    x: state.specShortcutNormedBuf,
+                    xOffset: 0,
+                    y: state.specGateLogitsBuf,
+                    yOffset: 0,
+                    rows: Mistral5NanoModelGeometry.routedExperts,
+                    cols: hidden
+                )
+                if useSpecL2Lookahead,
+                    let secIdx = secondMoEBlockIndex[blockIndex == 2 ? 3 : blockIndex],
+                    case .moe(let secMoEH) = trunk.blocks[secIdx].ffn,
+                    let secShortW = trunk.blocks[secIdx].shortcutWide
+                {
+                    encodeWideRead(
+                        encoder: sEnc,
+                        streamsOffset: 0,
+                        readHandles: secShortW,
+                        output: state.specShortcutNormed2Buf,
+                        tokens: 1,
+                        eps: eps
+                    )
+                    dispatchNanoBF16GEMV(
+                        encoder: sEnc,
+                        weightsOffset: secMoEH.gateOffset,
+                        x: state.specShortcutNormed2Buf,
+                        xOffset: 0,
+                        y: state.specGateLogits2Buf,
+                        yOffset: 0,
+                        rows: Mistral5NanoModelGeometry.routedExperts,
+                        cols: hidden
+                    )
+                    asyncSpecProbe2 = (geometry.blocks[secIdx].block, secMoEH.routerBiasesCPU)
+                }
+                sEnc.endEncoding()
+                asyncSpecTicket = context.commitAsyncWithTicket(specCB, onSeparateSpecQueue: true)
+                asyncSpecCB = specCB
+                asyncSpecProbe = (geometry.blocks[nextIdx].block, nextMoEH.routerBiasesCPU)
+            }
+        }
+
+        // Attention Ring All-Reduce (in-place on `state.blockUpdateBuf`, zero `[Float]` copy),
+        // piggybacking exact FP32 `allGather` of this rank's 192-row `down_proj` shard in the SAME L2 frame!
         let tAttnAR0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
-        try allReduceInPlace(buffer: state.blockUpdateBuf, count: hidden, layer: block.block, phase: .attention)
+        if needShardedDownGather,
+            case .moe(let moeH) = handles.ffn,
+            moeH.shardedDownRows > 0,
+            let ringColl = collectives as? Mistral5NanoRingCollectives
+        {
+            let reducePtr = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+            let shardPtr = UnsafePointer(
+                state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: moeH.shardedDownRows))
+            let downDstPtr = state.moeDownGateBuf.contents().bindMemory(
+                to: Float.self, capacity: worldSize * moeH.shardedDownRows)
+            try ringColl.allReduceAndGatherInPlace(
+                reducePointer: reducePtr,
+                reduceCount: hidden,
+                localShardPointer: shardPtr,
+                shardCount: moeH.shardedDownRows,
+                gatheredOutPointer: downDstPtr,
+                layer: block.block,
+                phase: .attention
+            )
+        } else {
+            try allReduceInPlace(buffer: state.blockUpdateBuf, count: hidden, layer: block.block, phase: .attention)
+        }
+        // Ensure `asyncSpecCB` finished reading `state.wideStreamsBuf` before `denseCB`/`hitCB`/`sharedCB` mutates `wideStreamsBuf`,
+        // and immediately launch next-block NVMe prefetch BEFORE `hitCB`/`sharedCB` even starts!
+        if let specCB = asyncSpecCB {
+            guard context.waitCompletionTicketFast(asyncSpecTicket, fallbackCommandBuffer: specCB) else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    specCB.error?.localizedDescription ?? "nano.decode.asyncSpec.\(block.block)"
+                )
+            }
+            harvestSpeculativeRouterProbe(asyncSpecProbe, secondProbe: asyncSpecProbe2)
+        }
         if profileEnabled {
             stageProfile.attnARNs &+= DispatchTime.now().uptimeNanoseconds &- tAttnAR0
         }
@@ -1657,7 +1886,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             let nextShort: NanoWideReadHandles?
             let probeResult: (targetBlockNumber: Int, biases: [Float])?
-            if blockIndex == 2, useSpecRouterLookahead, let nextIdx = nextMoEBlockIndex[3],
+            if blockIndex == 2, useSpecRouterLookahead && !useSpecDuringAttnAR, let nextIdx = nextMoEBlockIndex[3],
                 case .moe(let nextMoEH) = trunk.blocks[nextIdx].ffn,
                 let ns = trunk.blocks[nextIdx].shortcutWide
             {
@@ -1741,10 +1970,21 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             guard let moeBatch = preparedMoE else {
                 throw Mistral5NanoMetalError.invalidBuffer("missing preparedMoE for block \(block.block)")
             }
-            let isImmediateHit = (moeBatch.demandHandle == nil && moeBatch.claimedPoolSlots.isEmpty)
+            var isImmediateHit = (moeBatch.demandHandle == nil && moeBatch.claimedPoolSlots.isEmpty)
+            if !isImmediateHit,
+                ProcessInfo.processInfo.environment["TTDD_NANO_DYN_PROMOTE"] != "0",
+                experts.isBatchReadyNonBlocking(moeBatch)
+            {
+                // SSD DMA finished during `attnCB` + `attnAllReduce`! Finalize handles in 0 us and run ONE fused `hitCB`!
+                try experts.waitReady(moeBatch, block: block.block)
+                isImmediateHit = true
+            }
 
             if isImmediateHit {
                 let tHit0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+                let wantSplitShardUp = (moeH.shardedUpRows > 0)
+                    && (collectives is Mistral5NanoRingCollectives)
+                    && (ProcessInfo.processInfo.environment["TTDD_NANO_OVERLAP_SHARD_UP"] != "0")
                 let preHit: NanoPreEncodedMoE
                 if let pre = preEncodedHitMoE {
                     preHit = pre
@@ -1756,11 +1996,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         moeH: moeH,
                         moeBatch: moeBatch,
                         eps: eps,
-                        maxForget: maxForget
+                        maxForget: maxForget,
+                        includeRoutedMXFP4: wantSplitShardUp ? false : nil
                     )
                 }
                 let hitCB = preHit.cb
-                if useOverlapLatentAR {
+                if useOverlapLatentAR && moeH.shardedUpRows == 0 {
                     // Launch `routedOnlyCB` (`MXFP4 W1 + W2`) FIRST and `hitCB` (`specRouter` + `sharedW1/W2`) SECOND:
                     // - If `specTicket` is present on `hitCB`? Even better: `routedOnlyCB` finishes in ~200 us,
                     //   releasing the 768-float routed latent so CPU immediately runs the 768-float `allReduce`
@@ -1823,6 +2064,64 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         upCB.waitUntilCompleted()
                         stageProfile.moeARNs &+= DispatchTime.now().uptimeNanoseconds &- tLatAR0
                         stageProfile.moePrepGPUNs &+= Self.gpuDurationNs(upCB)
+                    }
+                    return NanoPendingDecodeTail(kind: .moeWideAddSharedOnly(ffnWide: ffnWide))
+                }
+
+                // overlapped with the 768-float latent ring all-reduce when `moeH.shardedUpRows > 0`!
+                if wantSplitShardUp, let ringColl = collectives as? Mistral5NanoRingCollectives {
+                    // Split `routedOnlyCB` (`MXFP4 W1 + W2`) FIRST and `hitCB` (`attnWrite + ffnRead + sharedW1 + sharedW2`, already pre-encoded during `attnCB`!) SECOND:
+                    let routedOnlyCB = try makePreEncodedRoutedOnlyCB(
+                        descriptors: moeBatch.descriptors,
+                        includeAllW1: true
+                    )
+                    let sharedOnlyCB = hitCB
+                    let routedTicket = context.commitAsyncWithTicket(routedOnlyCB)
+                    let sharedTicket = context.commitAsyncWithTicket(sharedOnlyCB)
+                    guard context.waitCompletionTicketFast(routedTicket, fallbackCommandBuffer: routedOnlyCB) else {
+                        throw Mistral5NanoMetalError.commandFailed(
+                            routedOnlyCB.error?.localizedDescription ?? "nano.decode.moeHitRoutedShardUp.\(block.block)"
+                        )
+                    }
+                    let tLatAR0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+                    if profileEnabled {
+                        routedOnlyCB.waitUntilCompleted()
+                        stageProfile.moeHitWallNs &+= tLatAR0 &- tHit0
+                        stageProfile.moeHitGPUNs &+= Self.gpuDurationNs(routedOnlyCB)
+                        stageProfile.moeHitCount += 1
+                    }
+                    try allReduceInPlace(buffer: state.moeCombinedReduceBuf, byteOffset: 0, count: 768, layer: block.block, phase: .ffn)
+                    let upCB = try makeLatentNormAndUpCB(moeH: moeH, eps: eps)
+                    let upTicket = context.commitAsyncWithTicket(upCB)
+                    guard context.waitCompletionTicketFast(sharedTicket, fallbackCommandBuffer: sharedOnlyCB),
+                        context.waitCompletionTicketFast(upTicket, fallbackCommandBuffer: upCB)
+                    else {
+                        throw Mistral5NanoMetalError.commandFailed("nano.decode.moeHitSharedOrUp.\(block.block)")
+                    }
+                    if profileEnabled {
+                        sharedOnlyCB.waitUntilCompleted()
+                        upCB.waitUntilCompleted()
+                        stageProfile.moeHitGPUNs &+= Self.gpuDurationNs(sharedOnlyCB)
+                        stageProfile.moePrepGPUNs &+= Self.gpuDurationNs(upCB)
+                    }
+                    let sharedReducePtr = state.moeCombinedReduceBuf.contents()
+                        .advanced(by: 768 * 4)
+                        .bindMemory(to: Float.self, capacity: hidden)
+                    let upShardPtr = UnsafePointer(
+                        state.moeUpShardBuf.contents().bindMemory(to: Float.self, capacity: moeH.shardedUpRows))
+                    let upFullOutPtr = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                    try ringColl.allReduceAndGatherInPlace(
+                        reducePointer: sharedReducePtr,
+                        reduceCount: hidden,
+                        localShardPointer: upShardPtr,
+                        shardCount: moeH.shardedUpRows,
+                        gatheredOutPointer: upFullOutPtr,
+                        compressShardToBF16: false,
+                        layer: block.block,
+                        phase: .ffn
+                    )
+                    if profileEnabled {
+                        stageProfile.moeARNs &+= DispatchTime.now().uptimeNanoseconds &- tLatAR0
                     }
                     return NanoPendingDecodeTail(kind: .moeWideAddSharedOnly(ffnWide: ffnWide))
                 }
@@ -1930,7 +2229,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     stageProfile.moeMissCount += 1
                 }
 
-                if useOverlapLatentAR {
+                if useOverlapLatentAR && moeH.shardedUpRows == 0 {
                     let tMoEAR0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
                     try allReduceInPlace(buffer: state.moeCombinedReduceBuf, byteOffset: 0, count: 768, layer: block.block, phase: .ffn)
                     let upCB = try makeLatentNormAndUpCB(moeH: moeH, eps: eps)
@@ -1956,7 +2255,43 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
             }
 
-            // Single combined 3,840-float (768 latent + 3,072 shared) ring all-reduce!
+            // Single combined 3,840-float (768 latent + 3,072 shared) ring all-reduce when `up_proj` is replicated,
+            // OR 768-float latent all-reduce -> local 768-row `up_proj` shard (`1.125 MiB` vs `4.50 MiB`!) ->
+            // fused 3,072-float shared all-reduce + 768-float `up_proj` allGather inside ONE single 9,216-byte ring exchange!
+            if moeH.shardedUpRows > 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
+                let tMoEAR0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+                try allReduceInPlace(buffer: state.moeCombinedReduceBuf, byteOffset: 0, count: 768, layer: block.block, phase: .ffn)
+                if profileEnabled {
+                    stageProfile.moeARNs &+= DispatchTime.now().uptimeNanoseconds &- tMoEAR0
+                }
+                let upCB = try makeLatentNormAndUpCB(moeH: moeH, eps: eps)
+                try commitAndWait(upCB, label: "nano.decode.moeUpShard.\(block.block)")
+                if profileEnabled {
+                    stageProfile.moePrepGPUNs &+= Self.gpuDurationNs(upCB)
+                }
+                let tMoEAR1 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+                let sharedReducePtr = state.moeCombinedReduceBuf.contents()
+                    .advanced(by: 768 * 4)
+                    .bindMemory(to: Float.self, capacity: hidden)
+                let upShardPtr = UnsafePointer(
+                    state.moeUpShardBuf.contents().bindMemory(to: Float.self, capacity: moeH.shardedUpRows))
+                let upFullOutPtr = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                try ringColl.allReduceAndGatherInPlace(
+                    reducePointer: sharedReducePtr,
+                    reduceCount: hidden,
+                    localShardPointer: upShardPtr,
+                    shardCount: moeH.shardedUpRows,
+                    gatheredOutPointer: upFullOutPtr,
+                    compressShardToBF16: false,
+                    layer: block.block,
+                    phase: .ffn
+                )
+                if profileEnabled {
+                    stageProfile.moeARNs &+= DispatchTime.now().uptimeNanoseconds &- tMoEAR1
+                }
+                return NanoPendingDecodeTail(kind: .moeWideAddSharedOnly(ffnWide: ffnWide))
+            }
+
             let tMoEAR0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
             try allReduceInPlace(buffer: state.moeCombinedReduceBuf, count: 3_840, layer: block.block, phase: .ffn)
             if profileEnabled {
@@ -2091,6 +2426,23 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             encoder.dispatchThreadgroups(
                 MTLSize(width: 6, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+        } else if useFusedGDPDeltaNorm {
+            var epsVal = Float(Mistral5NanoModelGeometry.rmsNormEps)
+            encoder.setComputePipelineState(pipelines.gdpRank3DeltaNormSRAM12PSO)
+            encoder.setBuffer(state.gdpQueryPrepBuf, offset: 0, index: 0)
+            encoder.setBuffer(state.gdpKeysPrepBuf, offset: 0, index: 1)
+            encoder.setBuffer(state.gdpValuesPrepBuf, offset: 0, index: 2)
+            encoder.setBuffer(state.gdpDecayBuf, offset: 0, index: 3)
+            encoder.setBuffer(state.gdpBetaBuf, offset: 0, index: 4)
+            encoder.setBuffer(recurrentState, offset: 0, index: 5)
+            encoder.setBuffer(fusedBuffer, offset: fusedBaseOffset + 4_224 * 4, index: 6)
+            encoder.setBuffer(trunk.buffer, offset: handles.oNorm.offset, index: 7)
+            encoder.setBuffer(normedOutBuffer, offset: normedOutOffset, index: 8)
+            encoder.setBytes(&epsVal, length: 4, index: 9)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 6, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
             )
         } else {
             encoder.setComputePipelineState(pipelines.gdpRank3DeltaSRAM12PSO)
@@ -2910,36 +3262,69 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             rEnc.endEncoding()
             if case .moe(let moeH) = handles.ffn {
-                try encodeNanoBF16GEMM(
-                    commandBuffer: readCB,
-                    weightsOffset: moeH.fusedDownGate.offset,
-                    x: state.shortcutNormedBuf,
-                    y: state.moeDownGateBuf,
-                    rows: 1_280,
-                    cols: hidden,
-                    tokenCount: N
-                )
+                if moeH.shardedDownRows > 0 {
+                    // Compute 4-way sharded `down_proj` (`[N, 192]`) + `gate` (`[N, 512]`) in `readCB`,
+                    // cutting prefill `down_proj` BF16 GEMM DRAM traffic by 4x (`94.5 MiB` saved across 28 blocks)!
+                    try encodeNanoBF16GEMM(
+                        commandBuffer: readCB,
+                        weightsOffset: moeH.downOffset,
+                        x: state.shortcutNormedBuf,
+                        y: state.moeDownShardBuf,
+                        rows: moeH.shardedDownRows,
+                        cols: hidden,
+                        tokenCount: N
+                    )
+                    try encodeNanoBF16GEMM(
+                        commandBuffer: readCB,
+                        weightsOffset: moeH.gateOffset,
+                        x: state.shortcutNormedBuf,
+                        y: state.moeSharedOutBuf,
+                        rows: Mistral5NanoModelGeometry.routedExperts,
+                        cols: hidden,
+                        tokenCount: N
+                    )
+                } else {
+                    try encodeNanoBF16GEMM(
+                        commandBuffer: readCB,
+                        weightsOffset: moeH.fusedDownGate.offset,
+                        x: state.shortcutNormedBuf,
+                        y: state.moeDownGateBuf,
+                        rows: 1_280,
+                        cols: hidden,
+                        tokenCount: N
+                    )
+                }
             }
             try commitAndWait(readCB, label: "nano.prefill.read.\(block.block)")
 
-            // Launch offset-sorted `F_NOCACHE` NVMe expert union reads BEFORE attention so SSD DMA overlaps
-            // GDP/Sparse GEMMs, attention ring all-reduce, and shared expert GEMMs!
+            // Launch offset-sorted `F_NOCACHE` NVMe expert union reads BEFORE attention (and BEFORE `allGatherRaw`
+            // of sharded `down_proj`!) so SSD DMA starts immediately and overlaps BOTH the ring gather AND GDP/Sparse GEMMs!
             var prefillMoERoutings: [Mistral5NanoRouterResult] = []
             var prefillMoEOffsets: [Int: UInt64] = [:]
             var prefillMoENVMeHandle: NVMeAsyncReadHandle?
             if case .moe(let moeH) = handles.ffn {
                 let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: N * 1_280)
+                if moeH.shardedDownRows > 0 {
+                    let gateSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: N * 512)
+                    for t in 0..<N {
+                        memcpy(
+                            downGateBase.advanced(by: t * 1_280 + 768),
+                            gateSrc.advanced(by: t * 512),
+                            512 * 4
+                        )
+                    }
+                }
                 prefillMoERoutings.reserveCapacity(N)
                 var uniqueSet = Set<Int>()
                 uniqueSet.reserveCapacity(min(512, N * 10))
-            for t in 0..<N {
-                let gBase = downGateBase.advanced(by: t * 1_280 + 768)
-                let r = try Mistral5NanoRouterCPU.routeFromPointer(logitsPtr: gBase, biases: moeH.routerBiasesCPU)
-                prefillMoERoutings.append(r)
-                for eid in r.expertIDs {
-                    uniqueSet.insert(eid)
+                for t in 0..<N {
+                    let gBase = downGateBase.advanced(by: t * 1_280 + 768)
+                    let r = try Mistral5NanoRouterCPU.routeFromPointer(logitsPtr: gBase, biases: moeH.routerBiasesCPU)
+                    prefillMoERoutings.append(r)
+                    for eid in r.expertIDs {
+                        uniqueSet.insert(eid)
+                    }
                 }
-            }
                 if let lastRouting = prefillMoERoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
@@ -2983,9 +3368,78 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     }
                 }
 
-                // Single batched `N * 3072` attention ring all-reduce!
-                try allReduceInPlace(
-                    buffer: state.blockUpdateBuf, count: N * hidden, layer: block.block, phase: .attention)
+                // Single batched `N * 3072` attention ring all-reduce (piggybacking sharded `down_proj` gather
+                // into the exact same 1-frame `twoHopGather` when `N <= 1` or fitting `inlinePayloadLimit`, else 1 fast `allGatherRaw`
+                // while background NVMe DMA is already in flight)!
+                if case .moe(let moeH) = handles.ffn,
+                    moeH.shardedDownRows > 0,
+                    let ringColl = collectives as? Mistral5NanoRingCollectives
+                {
+                    let shardRows = moeH.shardedDownRows
+                    let chunkFloats = N * shardRows
+                    let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: N * 1_280)
+                    if N * hidden * 2 + chunkFloats * 4 <= 8_800 {
+                        let reducePtr = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+                        let shardPtr = UnsafePointer(
+                            state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: chunkFloats))
+                        if state.moeDownGatherHostBuf.count < worldSize * chunkFloats {
+                            state.moeDownGatherHostBuf = [Float](repeating: 0, count: worldSize * chunkFloats)
+                        }
+                        try state.moeDownGatherHostBuf.withUnsafeMutableBufferPointer { gBuf in
+                            guard let gBase = gBuf.baseAddress else { return }
+                            try ringColl.allReduceAndGatherInPlace(
+                                reducePointer: reducePtr,
+                                reduceCount: N * hidden,
+                                localShardPointer: shardPtr,
+                                shardCount: chunkFloats,
+                                gatheredOutPointer: gBase,
+                                layer: block.block,
+                                phase: .attention
+                            )
+                            for r in 0..<worldSize {
+                                let rSrc = gBase.advanced(by: r * chunkFloats)
+                                for t in 0..<N {
+                                    memcpy(
+                                        downGateBase.advanced(by: t * 1_280 + r * shardRows),
+                                        rSrc.advanced(by: t * shardRows),
+                                        shardRows * 4
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        try allReduceInPlace(
+                            buffer: state.blockUpdateBuf, count: N * hidden, layer: block.block, phase: .attention)
+                        if state.moeDownGatherHostBuf.count < worldSize * chunkFloats {
+                            state.moeDownGatherHostBuf = [Float](repeating: 0, count: worldSize * chunkFloats)
+                        }
+                        try state.moeDownGatherHostBuf.withUnsafeMutableBytes { recvRaw in
+                            guard let rBase = recvRaw.baseAddress else { return }
+                            try ringColl.allGatherRaw(
+                                local: state.moeDownShardBuf.contents(),
+                                output: rBase,
+                                chunkBytes: chunkFloats * 4,
+                                layer: UInt8(clamping: block.block)
+                            )
+                        }
+                        state.moeDownGatherHostBuf.withUnsafeBufferPointer { gPtr in
+                            guard let gBase = gPtr.baseAddress else { return }
+                            for r in 0..<worldSize {
+                                let rSrc = gBase.advanced(by: r * chunkFloats)
+                                for t in 0..<N {
+                                    memcpy(
+                                        downGateBase.advanced(by: t * 1_280 + r * shardRows),
+                                        rSrc.advanced(by: t * shardRows),
+                                        shardRows * 4
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    try allReduceInPlace(
+                        buffer: state.blockUpdateBuf, count: N * hidden, layer: block.block, phase: .attention)
+                }
             } catch {
                 _ = try? prefillMoENVMeHandle?.wait()
                 throw error
@@ -4203,7 +4657,88 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         memcpy(combPtr.advanced(by: latBytes), state.moeSharedOutBuf.contents(), shBytes)
         try allReduceInPlace(buffer: state.moeCombinedReduceBuf, count: N * 3_840, layer: blockIndex, phase: .ffn)
 
-        // 4. Batched latent RMSNorm + `up` BF16 GEMM + add shared + wide residual write (`N` tokens) in 1 CB!
+        // 4. Batched latent RMSNorm + `up` BF16 GEMM (`768` sharded rows + ring gather OR `3,072` replicated rows) + add shared + wide residual write (`N` tokens)!
+        if handles.shardedUpRows > 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
+            let shardRows = handles.shardedUpRows
+            let chunkFloats = N * shardRows
+            let upCB = try makeCommandBuffer()
+            guard let nEnc = context.makeDecodeComputeEncoder(upCB) else {
+                throw Mistral5NanoMetalError.commandFailed("cannot create prefill sharded MoE norm encoder")
+            }
+            var dim768: UInt32 = 768
+            var epsVal = eps
+            nEnc.setComputePipelineState(pipelines.rmsNormBatchPSO)
+            nEnc.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 0)
+            nEnc.setBuffer(trunk.buffer, offset: handles.latentNorm.offset, index: 1)
+            nEnc.setBuffer(state.moeLatentNormedBuf, offset: 0, index: 2)
+            nEnc.setBytes(&dim768, length: 4, index: 3)
+            nEnc.setBytes(&tokN, length: 4, index: 4)
+            nEnc.setBytes(&epsVal, length: 4, index: 5)
+            nEnc.dispatchThreadgroups(MTLSize(width: N, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            nEnc.endEncoding()
+            try encodeNanoBF16GEMM(
+                commandBuffer: upCB,
+                weightsOffset: handles.up.offset,
+                x: state.moeLatentNormedBuf,
+                y: state.moeUpShardBuf,
+                rows: shardRows,
+                cols: 768,
+                tokenCount: N
+            )
+            try commitAndWait(upCB, label: "nano.prefill.moeUpShard.\(blockIndex)")
+
+            if state.moeUpGatherHostBuf.count < worldSize * chunkFloats {
+                state.moeUpGatherHostBuf = [Float](repeating: 0, count: worldSize * chunkFloats)
+            }
+            try state.moeUpGatherHostBuf.withUnsafeMutableBytes { recvRaw in
+                guard let rBase = recvRaw.baseAddress else { return }
+                try ringColl.allGatherRaw(
+                    local: state.moeUpShardBuf.contents(),
+                    output: rBase,
+                    chunkBytes: chunkFloats * 4,
+                    layer: UInt8(clamping: blockIndex)
+                )
+            }
+            let upDst = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+            state.moeUpGatherHostBuf.withUnsafeBufferPointer { gPtr in
+                guard let gBase = gPtr.baseAddress else { return }
+                for r in 0..<worldSize {
+                    let rSrc = gBase.advanced(by: r * chunkFloats)
+                    for t in 0..<N {
+                        memcpy(
+                            upDst.advanced(by: t * hidden + r * shardRows),
+                            rSrc.advanced(by: t * shardRows),
+                            shardRows * 4
+                        )
+                    }
+                }
+            }
+
+            let finCB = try makeCommandBuffer()
+            guard let fEnc = context.makeDecodeComputeEncoder(finCB) else {
+                throw Mistral5NanoMetalError.commandFailed("cannot create prefill sharded MoE finish encoder")
+            }
+            MetalOps.dispatchAddInplaceF32(
+                context: context,
+                encoder: fEnc,
+                dst: state.blockUpdateBuf,
+                src: state.moeCombinedReduceBuf,
+                srcOffset: latBytes,
+                count: N * hidden
+            )
+            encodeWideWrite(
+                encoder: fEnc,
+                streamsOffset: 0,
+                update: state.blockUpdateBuf,
+                connHandles: ffnWide,
+                tokens: N,
+                maxForget: maxForget
+            )
+            fEnc.endEncoding()
+            try commitAndWait(finCB, label: "nano.prefill.moeFinish.\(blockIndex)")
+            return
+        }
+
         let finCB = try makeCommandBuffer()
         guard let nEnc = context.makeDecodeComputeEncoder(finCB) else {
             throw Mistral5NanoMetalError.commandFailed("cannot create prefill MoE norm encoder")
@@ -4398,6 +4933,42 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             )
             return
         }
+        // All `K > 1024` (`K == 3072`) Nano GEMV inputs (`mixerNormedBuf`, `shortcutNormedBuf`, `ffnNormedBuf`,
+        // `finalHiddenBuf`, `sparseLNOutBuf`, `specShortcutNormedBuf`) are BF16-rounded (`nano_round_bf16_f32`),
+        // so `6.0 KiB` `threadgroup ushort sx[3072]` (`5` TGs/core = `2.5x` AGX occupancy!) is 0.0-ULP lossless!
+        if K > 1_024 && K <= 3_072 && (K & 3) == 0
+            && (xOffset & 15) == 0 && (weightsOffset & 7) == 0
+            && ProcessInfo.processInfo.environment["TTDD_NANO_BF16_SX6K"] != "0"
+        {
+            var rowsU = UInt32(M)
+            var colsU = UInt32(K)
+            if M >= 1_024 && ProcessInfo.processInfo.environment["TTDD_NANO_BF16_SX6K_R8"] != "0" {
+                encoder.setComputePipelineState(pipelines.gemvBF16SX6KR8PSO)
+                encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+                encoder.setBuffer(x, offset: xOffset, index: 1)
+                encoder.setBuffer(y, offset: yOffset, index: 2)
+                encoder.setBytes(&rowsU, length: 4, index: 3)
+                encoder.setBytes(&colsU, length: 4, index: 4)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (M + 31) / 32, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+                return
+            }
+            if M >= 32 {
+                encoder.setComputePipelineState(pipelines.gemvBF16SX6KPSO)
+                encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+                encoder.setBuffer(x, offset: xOffset, index: 1)
+                encoder.setBuffer(y, offset: yOffset, index: 2)
+                encoder.setBytes(&rowsU, length: 4, index: 3)
+                encoder.setBytes(&colsU, length: 4, index: 4)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (M + 15) / 16, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+                return
+            }
+        }
         if K <= 3_072 && M >= 32 && ProcessInfo.processInfo.environment["TTDD_NANO_BF16_SX"] != "0" {
             var rowsU = UInt32(M)
             var colsU = UInt32(K)
@@ -4435,7 +5006,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     ) {
         var xStride: UInt32 = 1_280
         var countU = UInt32(count)
-        encoder.setComputePipelineState(useFastMXFP4 ? pipelines.mxfp4SlabW1FastPSO : pipelines.mxfp4SlabW1PSO)
+        let pso: MTLComputePipelineState
+        let tgCount: Int
+        if useDirectLUTMXFP4 {
+            pso = pipelines.mxfp4SlabW1DirectLUTPSO
+            tgCount = 64
+        } else if useFastMXFP4 {
+            pso = pipelines.mxfp4SlabW1FastPSO
+            tgCount = 128
+        } else {
+            pso = pipelines.mxfp4SlabW1PSO
+            tgCount = 64
+        }
+        encoder.setComputePipelineState(pso)
         encoder.setBuffer(experts.expertSlab, offset: 0, index: 0)
         encoder.setBuffer(descriptorsBuf, offset: 0, index: 1)
         encoder.setBuffer(state.moeDownGateBuf, offset: 0, index: 2)
@@ -4443,7 +5026,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         encoder.setBytes(&xStride, length: 4, index: 4)
         encoder.setBytes(&countU, length: 4, index: 5)
         encoder.dispatchThreadgroups(
-            MTLSize(width: useFastMXFP4 ? 128 : 64, height: 1, depth: 1),
+            MTLSize(width: tgCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
     }
@@ -4453,13 +5036,25 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         encoder: MTLComputeCommandEncoder,
         descriptorsBuf: MTLBuffer
     ) {
-        encoder.setComputePipelineState(useFastMXFP4 ? pipelines.mxfp4SlabW2FastPSO : pipelines.mxfp4SlabW2ReducePSO)
+        let pso: MTLComputePipelineState
+        let tgCount: Int
+        if useDirectLUTMXFP4 {
+            pso = pipelines.mxfp4SlabW2DirectLUTPSO
+            tgCount = 48
+        } else if useFastMXFP4 {
+            pso = pipelines.mxfp4SlabW2FastPSO
+            tgCount = 96
+        } else {
+            pso = pipelines.mxfp4SlabW2ReducePSO
+            tgCount = 48
+        }
+        encoder.setComputePipelineState(pso)
         encoder.setBuffer(experts.expertSlab, offset: 0, index: 0)
         encoder.setBuffer(descriptorsBuf, offset: 0, index: 1)
         encoder.setBuffer(state.moeExpertHiddenBuf, offset: 0, index: 2)
         encoder.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 3)
         encoder.dispatchThreadgroups(
-            MTLSize(width: useFastMXFP4 ? 96 : 48, height: 1, depth: 1),
+            MTLSize(width: tgCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
     }
@@ -4508,14 +5103,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
+        let upRows = moeH.shardedUpRows > 0 ? moeH.shardedUpRows : hidden
+        let upOutBuf = moeH.shardedUpRows > 0 ? state.moeUpShardBuf : state.blockUpdateBuf
         dispatchNanoBF16GEMV(
             encoder: enc,
             weightsOffset: moeH.up.offset,
             x: state.moeLatentNormedBuf,
             xOffset: 0,
-            y: state.blockUpdateBuf,
+            y: upOutBuf,
             yOffset: 0,
-            rows: hidden,
+            rows: upRows,
             cols: 768
         )
         enc.endEncoding()
@@ -4529,10 +5126,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         moeH: NanoMoEFFNHandles,
         moeBatch: NanoPreparedMoEBatch,
         eps: Float,
-        maxForget: Float
+        maxForget: Float,
+        includeRoutedMXFP4: Bool? = nil
     ) throws -> NanoPreEncodedMoE {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        if !useOverlapLatentAR {
+        let encodeRouted = includeRoutedMXFP4 ?? (!useOverlapLatentAR)
+        if encodeRouted {
             moeBatch.descriptors.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 memcpy(state.moeDescriptorsBuf.contents(), base, raw.count)
@@ -4589,7 +5188,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             rows: hidden,
             cols: moeH.sharedIntermediateSize
         )
-        if !useOverlapLatentAR {
+        if encodeRouted {
             dispatchMXFP4W1(
                 encoder: hEnc,
                 descriptorsBuf: state.moeDescriptorsBuf,
@@ -4686,7 +5285,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         blockIndex: Int,
         handles: NanoSparseHandles,
         position: Int,
-        skipProjection: Bool = false
+        skipProjection: Bool = false,
+        shardedDownWeightOffset: Int? = nil,
+        shardedDownRows: Int = 0
     ) throws -> Bool {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let owns = Mistral5NanoDCP.owns(position: position, rank: rank, worldSize: worldSize)
@@ -4718,6 +5319,18 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 y: state.sparseFusedProjBuf,
                 yOffset: 0,
                 rows: projRows,
+                cols: hidden
+            )
+        }
+        if let downOff = shardedDownWeightOffset, shardedDownRows > 0 {
+            dispatchNanoBF16GEMV(
+                encoder: enc,
+                weightsOffset: downOff,
+                x: state.shortcutNormedBuf,
+                xOffset: 0,
+                y: state.moeDownShardBuf,
+                yOffset: 0,
+                rows: shardedDownRows,
                 cols: hidden
             )
         }
@@ -4882,7 +5495,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         maxForget: Float
     ) -> (targetBlockNumber: Int, biases: [Float])? {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        if useSpecRouterLookahead, let nextIdx = nextMoEBlockIndex[index],
+        if useSpecRouterLookahead && !useSpecDuringAttnAR, let nextIdx = nextMoEBlockIndex[index],
             case .moe(let nextMoEH) = trunk.blocks[nextIdx].ffn,
             let nextShortW = trunk.blocks[nextIdx].shortcutWide
         {

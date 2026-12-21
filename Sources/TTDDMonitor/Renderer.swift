@@ -25,23 +25,25 @@ enum MonitorTheme: String, Sendable {
 }
 
 enum HistoryMetric: String, CaseIterable, Sendable {
+    case ram
+    case socBW
+    case gpu
+    case ane
     case pcpu
     case ecpu
-    case gpu
     case tb4
     case ssd
-    case ane
-    case ram
 
     var title: String {
         switch self {
+        case .ram: return "RAM"
+        case .socBW: return "SOC"
+        case .gpu: return "GPU"
+        case .ane: return "ANE"
         case .pcpu: return "P-CPU"
         case .ecpu: return "E-CPU"
-        case .gpu: return "GPU"
         case .tb4: return "TB4"
         case .ssd: return "SSD"
-        case .ane: return "ANE"
-        case .ram: return "RAM"
         }
     }
 }
@@ -55,6 +57,7 @@ struct MonitorRenderOptions {
     let view: MonitorView
     let historyMetric: HistoryMetric
     let aneMaxGBs: Double
+    let socMaxGBs: Double
     let theme: MonitorTheme
 }
 
@@ -75,6 +78,7 @@ struct NodeHistory {
     var ram: MetricHistory
     var tb4: MetricHistory
     var ssd: MetricHistory
+    var socBW: MetricHistory
     var prefill: MetricHistory
     var decode: MetricHistory
 
@@ -86,6 +90,7 @@ struct NodeHistory {
         ram = MetricHistory(capacity: capacity)
         tb4 = MetricHistory(capacity: capacity)
         ssd = MetricHistory(capacity: capacity)
+        socBW = MetricHistory(capacity: capacity)
         prefill = MetricHistory(capacity: capacity)
         decode = MetricHistory(capacity: capacity)
     }
@@ -98,6 +103,7 @@ struct NodeHistory {
         ram.reset()
         tb4.reset()
         ssd.reset()
+        socBW.reset()
         prefill.reset()
         decode.reset()
     }
@@ -183,10 +189,10 @@ enum MonitorRenderer {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         let gap = width >= 90 ? 2 : 1
-        let headerHeight = 3
-        let footerHeight = 6
+        let headerHeight = 2
+        let footerHeight = 5
         let panelArea = max(0, rows - headerHeight - footerHeight)
-        let maximumCardHeight = 14
+        let maximumCardHeight = 15
         let topHeight = min(maximumCardHeight, max(2, (panelArea + 1) / 2))
         let bottomHeight = min(maximumCardHeight, max(2, panelArea - topHeight))
         let targetRows = max(1, rows)
@@ -255,7 +261,6 @@ enum MonitorRenderer {
         var lines: [String] = [
             title,
             rule,
-            "",
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
@@ -531,6 +536,14 @@ enum MonitorRenderer {
         let style = gaugeStyle(for: inner)
         let gauges = [
             gaugeLine(
+                label: "RAM", detail: ramDetail(display: display),
+                ratio: ramGauge(display: display), color: MonitorPalette.amber,
+                inner: inner, style: style),
+            gaugeLine(
+                label: "SOC", detail: socBWDetail(display: display),
+                ratio: socBWGauge(display: display, options: options), color: MonitorPalette.cyan,
+                inner: inner, style: style),
+            gaugeLine(
                 label: "GPU", detail: "", ratio: gpuGauge(display: display),
                 color: MonitorPalette.cyan, inner: inner, style: style),
             gaugeLine(
@@ -543,16 +556,12 @@ enum MonitorRenderer {
                 label: "E-CPU", detail: "", ratio: cpuGauge(display: display, keyPath: \.ecpuUsage),
                 color: MonitorPalette.lavender, inner: inner, style: style),
             gaugeLine(
-                label: "RAM", detail: ramDetail(display: display),
-                ratio: ramGauge(display: display), color: MonitorPalette.amber,
+                label: "TB4Net", detail: tb4Detail(display: display, options: options),
+                ratio: tb4Gauge(display: display, options: options), color: MonitorPalette.teal,
                 inner: inner, style: style),
             gaugeLine(
                 label: "SSD", detail: ssdDetail(display: display, options: options),
                 ratio: ssdGauge(display: display, options: options), color: MonitorPalette.amber,
-                inner: inner, style: style),
-            gaugeLine(
-                label: "TB4Net", detail: tb4Detail(display: display, options: options),
-                ratio: tb4Gauge(display: display, options: options), color: MonitorPalette.teal,
                 inner: inner, style: style),
         ]
         let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
@@ -560,7 +569,8 @@ enum MonitorRenderer {
         let gaugeRows = drawGroupRules ? [
             gauges[0], groupSeparator(gauges[1]),
             gauges[2], groupSeparator(gauges[3]),
-            gauges[4], gauges[5], groupSeparator(gauges[6]),
+            gauges[4], groupSeparator(gauges[5]),
+            gauges[6], groupSeparator(gauges[7]),
         ] : gauges
         var tokenRows = tokens
         if drawGroupRules, tokenRows.count > 1 {
@@ -580,7 +590,7 @@ enum MonitorRenderer {
         result.append(contentsOf: Array(repeating: "", count: gaps[0]))
         result.append(contentsOf: Array(gaugeRows[2...3]))
         result.append(contentsOf: Array(repeating: "", count: gaps[1]))
-        result.append(contentsOf: Array(gaugeRows[4...6]))
+        result.append(contentsOf: Array(gaugeRows[4...7]))
         result.append(contentsOf: Array(repeating: "", count: gaps[2]))
         result.append(contentsOf: tokenRows)
         if contentRows < 10 {
@@ -790,13 +800,14 @@ enum MonitorRenderer {
             return String(format: "%.0f%%", value * 100)
         }
         let parts = [
+            "RAM " + percent(ramGauge(display: display)),
+            "SOC " + percent(socBWGauge(display: display, options: options)),
             "GPU " + percent(gpuGauge(display: display)),
             "ANE " + percent(aneGauge(display: display, options: options)),
             "P-CPU " + percent(cpuGauge(display: display, keyPath: \.pcpuUsage)),
             "E-CPU " + percent(cpuGauge(display: display, keyPath: \.ecpuUsage)),
-            "RAM " + percent(ramGauge(display: display)),
-            "SSD " + percent(ssdGauge(display: display, options: options)),
             "TB4Net " + percent(tb4Gauge(display: display, options: options)),
+            "SSD " + percent(ssdGauge(display: display, options: options)),
         ]
         return parts.joined(separator: " ")
     }
@@ -840,13 +851,17 @@ enum MonitorRenderer {
             return HistorySpec(
                 label: "RAM", value: ramGaugeValue(display: display),
                 history: history.ram.values, scale: 1.0)
+        case .socBW:
+            return HistorySpec(
+                label: "SOC", value: socBWValue(display: display, options: options),
+                history: history.socBW.values, scale: 1.0)
         }
     }
 
     private static func historyColor(_ metric: HistoryMetric) -> MonitorRGB {
         switch metric {
         case .pcpu, .ecpu: return MonitorPalette.lavender
-        case .gpu: return MonitorPalette.cyan
+        case .gpu, .socBW: return MonitorPalette.cyan
         case .ane, .tb4: return MonitorPalette.teal
         case .ssd, .ram: return MonitorPalette.amber
         }
@@ -966,6 +981,43 @@ enum MonitorRenderer {
         let ratio = options.ssdMaxBytesPerSecond > 0
             ? hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond : 0
         return String(format: "%@ %.0f%%", ssdDetail(display: display, options: options), ratio * 100)
+    }
+
+    private static func socBWGauge(
+        display: NodeDisplay,
+        options: MonitorRenderOptions
+    ) -> Double? {
+        guard let hardware = display.hardware,
+            hardware.socBandwidthAvailable == true,
+            let bw = hardware.socBandwidthGBs,
+            options.socMaxGBs > 0
+        else {
+            return nil
+        }
+        return clampRatio(bw / options.socMaxGBs)
+    }
+
+    private static func socBWDetail(display: NodeDisplay) -> String {
+        guard let hardware = display.hardware,
+            hardware.socBandwidthAvailable == true,
+            let bw = hardware.socBandwidthGBs
+        else {
+            return "n/a"
+        }
+        return bw >= 9.995
+            ? String(format: "%.1f GB/s", bw)
+            : String(format: "%.2f GB/s", bw)
+    }
+
+    private static func socBWValue(display: NodeDisplay, options: MonitorRenderOptions) -> String {
+        guard let hardware = display.hardware,
+            hardware.socBandwidthAvailable == true,
+            let bw = hardware.socBandwidthGBs
+        else {
+            return "n/a"
+        }
+        let ratio = options.socMaxGBs > 0 ? bw / options.socMaxGBs : 0
+        return String(format: "%@ %.0f%%", socBWDetail(display: display), ratio * 100)
     }
 
     private static func ramGauge(display: NodeDisplay) -> Double? {

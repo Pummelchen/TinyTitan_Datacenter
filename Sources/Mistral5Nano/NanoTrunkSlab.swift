@@ -64,15 +64,19 @@ public struct NanoDenseFFNHandles: Equatable, Sendable {
 }
 
 public struct NanoMoEFFNHandles: Equatable, Sendable {
-    /// Fused `[down (768) | gate (512)]` (`1,280 x 3,072` BF16) consuming the pre-attention shortcut stream.
+    /// Fused `[down (768) | gate (512)]` when replicated (`shardedDownRows == 0`), or `[down_shard (192) | gate (512)]`
+    /// when `routed_expert_down_proj` is 4-way row-sharded across TP4 ranks (`shardedDownRows == 192`).
     public let fusedDownGate: NanoSlabSlice
     public let downOffset: Int
     public let gateOffset: Int
+    public let shardedDownRows: Int
     /// Pre-converted FP32 router bias (`512 x 4` bytes) inside `trunkSlab`.
     public let routerBiasesF32: NanoSlabSlice
     public let routerBiasesCPU: [Float]
     public let latentNorm: NanoSlabSlice
     public let up: NanoSlabSlice
+    /// `768` (`3072 / 4`) when `routed_expert_up_proj` is 4-way row-sharded across TP4 ranks; `0` when replicated (`3072`).
+    public let shardedUpRows: Int
     public let sharedW1: NanoSlabSlice
     public let sharedW2: NanoSlabSlice
     public let sharedIntermediateSize: Int
@@ -121,7 +125,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         reader: Mistral5NanoPackageReader,
         geometry: Mistral5NanoModelGeometry,
         device: MTLDevice,
-        context: MetalContext? = nil
+        context: MetalContext? = nil,
+        shardRoutedDownProj: Bool = false,
+        shardRoutedUpProj: Bool = false
     ) throws {
         var planOffset = 0
         func align16(_ value: Int) -> Int {
@@ -279,10 +285,54 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                                 / Mistral5NanoModelGeometry.ranks
                         ))
                 case .moe:
-                    let fusedDG = try scheduleConcat([
-                        "layers.\(ffnLayer).routed_expert_down_proj.weight",
-                        "layers.\(ffnLayer).gate.weight",
-                    ])
+                    let hidden = Mistral5NanoModelGeometry.hiddenSize
+                    let latent = Mistral5NanoModelGeometry.expertLatentSize
+                    let ranks = Mistral5NanoModelGeometry.ranks
+                    let fusedSlice: NanoSlabSlice
+                    let downOff: Int
+                    let gateOff: Int
+                    let localDownRows: Int
+                    if shardRoutedDownProj && latent % ranks == 0 {
+                        let downLoc = try reader.tensorLocation(
+                            named: "layers.\(ffnLayer).routed_expert_down_proj.weight")
+                        let gateLoc = try reader.tensorLocation(
+                            named: "layers.\(ffnLayer).gate.weight")
+                        let shardRows = latent / ranks
+                        let shardBytes = shardRows * hidden * 2
+                        guard downLoc.length == latent * hidden * 2 else {
+                            throw Mistral5NanoMetalError.invalidBuffer(
+                                "routed_expert_down_proj has \(downLoc.length) B, expected \(latent * hidden * 2)")
+                        }
+                        planOffset = align16(planOffset)
+                        downOff = planOffset
+                        copyOps.append(
+                            CopyOp(
+                                fileURL: downLoc.url,
+                                fileOffset: downLoc.offset + UInt64(reader.rank * shardBytes),
+                                dstOffset: downOff,
+                                length: shardBytes
+                            ))
+                        gateOff = downOff + shardBytes
+                        copyOps.append(
+                            CopyOp(
+                                fileURL: gateLoc.url,
+                                fileOffset: gateLoc.offset,
+                                dstOffset: gateOff,
+                                length: gateLoc.length
+                            ))
+                        planOffset = gateOff + gateLoc.length
+                        fusedSlice = NanoSlabSlice(offset: downOff, byteCount: shardBytes + gateLoc.length)
+                        localDownRows = shardRows
+                    } else {
+                        let fusedDG = try scheduleConcat([
+                            "layers.\(ffnLayer).routed_expert_down_proj.weight",
+                            "layers.\(ffnLayer).gate.weight",
+                        ])
+                        fusedSlice = fusedDG.total
+                        downOff = fusedDG.parts[0].offset
+                        gateOff = fusedDG.parts[1].offset
+                        localDownRows = 0
+                    }
                     let biasBytes = try reader.readTensorBytes(named: "layers.\(ffnLayer).router_biases")
                     let biasFloats = try Self.decodeFloat32Array(
                         biasBytes, expectedCount: Mistral5NanoModelGeometry.routedExperts)
@@ -293,15 +343,41 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         throw Mistral5NanoMetalError.invalidBuffer(
                             "missing routed expert block metadata for block \(block.block)")
                     }
+                    let upSlice: NanoSlabSlice
+                    let localUpRows: Int
+                    if shardRoutedUpProj && hidden % ranks == 0 {
+                        let upLoc = try reader.tensorLocation(
+                            named: "layers.\(ffnLayer).routed_expert_up_proj.weight")
+                        let upShardRows = hidden / ranks
+                        let upShardBytes = upShardRows * latent * 2
+                        guard upLoc.length == hidden * latent * 2 else {
+                            throw Mistral5NanoMetalError.invalidBuffer(
+                                "routed_expert_up_proj has \(upLoc.length) B, expected \(hidden * latent * 2)")
+                        }
+                        upSlice = reserve(upShardBytes)
+                        copyOps.append(
+                            CopyOp(
+                                fileURL: upLoc.url,
+                                fileOffset: upLoc.offset + UInt64(reader.rank * upShardBytes),
+                                dstOffset: upSlice.offset,
+                                length: upShardBytes
+                            ))
+                        localUpRows = upShardRows
+                    } else {
+                        upSlice = try scheduleTensor("layers.\(ffnLayer).routed_expert_up_proj.weight")
+                        localUpRows = 0
+                    }
                     ffnHandles = .moe(
                         NanoMoEFFNHandles(
-                            fusedDownGate: fusedDG.total,
-                            downOffset: fusedDG.parts[0].offset,
-                            gateOffset: fusedDG.parts[1].offset,
+                            fusedDownGate: fusedSlice,
+                            downOffset: downOff,
+                            gateOffset: gateOff,
+                            shardedDownRows: localDownRows,
                             routerBiasesF32: biasSlice,
                             routerBiasesCPU: biasFloats,
                             latentNorm: try scheduleTensor("layers.\(ffnLayer).routed_expert_norm.weight"),
-                            up: try scheduleTensor("layers.\(ffnLayer).routed_expert_up_proj.weight"),
+                            up: upSlice,
+                            shardedUpRows: localUpRows,
                             sharedW1: try scheduleTensor("layers.\(ffnLayer).shared_experts.w1.weight"),
                             sharedW2: try scheduleTensor("layers.\(ffnLayer).shared_experts.w2.weight"),
                             sharedIntermediateSize: Mistral5NanoModelGeometry.expertHiddenSize
