@@ -15,7 +15,7 @@
 
 ## Project Target
 
-Run **Qwen 3.8 Flash Next (125B-A6B)** on a cluster of 4x Mac Minis (M2/M4/M5).
+Run medium sized LLM's (100B-300B) on a cluster of 4x Mac Minis (M2/M4/M5).
 
 A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
@@ -29,7 +29,7 @@ A cluster of 4x M5 Pro Minis beats an M5 Ultra by:
 
 ## Project Status
 
-Mistral 5 Nano: 13-15 tok/s Decode over 4x Mac Mini M2 8GB
+Mistral 5 Nano: 15 tok/s Decode over 4x Mac Mini M2 8GB
 
 ## License
 
