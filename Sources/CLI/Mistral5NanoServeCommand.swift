@@ -37,6 +37,20 @@ private enum MistralServeSamplingTLS {
     }
 }
 
+private enum MistralServePromptCacheTLS {
+    private static let key = "MistralServePromptCache"
+    static func set(_ value: Bool?) {
+        if let value {
+            Thread.current.threadDictionary[key] = value
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: key)
+        }
+    }
+    static func current() -> Bool {
+        (Thread.current.threadDictionary[key] as? Bool) ?? true
+    }
+}
+
 private final class MistralServeStreamEmitter {
     private let tokenizer: Mistral5NanoTokenizer
     private var emitted = ""
@@ -348,7 +362,7 @@ public enum Mistral5NanoServeCommand {
             parallelScheduler.start()
             scheduler = parallelScheduler
         }
-        let router = OpenAIClusterRouter(
+        let adapter = OpenAIURLModelAdapter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
                 vision: false, video: false, pdf: false, tools: true,
@@ -444,6 +458,7 @@ public enum Mistral5NanoServeCommand {
                 }
                 var cacheReadTokens = 0
                 var cacheWriteTokens = 0
+                let allowPrefixCache = MistralServePromptCacheTLS.current()
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 if let scheduler {
@@ -460,7 +475,8 @@ public enum Mistral5NanoServeCommand {
                     let request = Mistral5NanoServeRequest(
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
-                        eosID: tokenizer.eosID)
+                        eosID: tokenizer.eosID,
+                        allowPrefixCache: allowPrefixCache)
                     capturePromptIfRequested(
                         promptIDs: promptIDs, request: request)
                     let streamEmitter = MistralServeStreamEmitter(
@@ -535,14 +551,23 @@ public enum Mistral5NanoServeCommand {
                     finishReason: output.stopped ? .stop : .length,
                     cacheReadTokens: cacheReadTokens,
                     cacheWriteTokens: cacheWriteTokens)
-            })
-        router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
-        router.serializeGeneration = servingPath != .parallelEight
-        router.countPromptTokens = { prompt in
-            (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
-        }
-        let server = try OpenAIHTTPServer(
-            host: options.host, port: options.port, router: router)
+            },
+            tokenizePrompt: { prompt in
+                (try? tokenizePrompt(prompt, tokenizer: tokenizer)) ?? []
+            },
+            countPromptTokens: { prompt in
+                (try? tokenizePrompt(prompt, tokenizer: tokenizer))?.count ?? 0
+            },
+            // Mistral's chat wire is a base64 payload; appending Qwen's raw XML
+            // tool-call opener would corrupt it. The tool-choice instruction and
+            // post-generation validation still enforce forced tool calls.
+            toolCallPrefill: { _ in nil },
+            applyPromptCache: { MistralServePromptCacheTLS.set($0) },
+            serializeGeneration: servingPath != .parallelEight,
+            liveMetrics: liveMetrics)
+        let server = try OpenAIURLService.makeServer(
+            host: options.host, port: options.port,
+            adapter: adapter, metricsDirectory: metricsDirectory).server
         print(
             "TTDD Mistral 5 Nano server listening on http://\(options.host):\(server.port) [\(pathLabel)]")
         fflush(stdout)
@@ -945,11 +970,13 @@ public enum Mistral5NanoServeCommand {
                 liveMetrics.finish(error: metricsError)
             }
         }
+        let allowPrefixCache = request.allowPrefixCache
+            && ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
         let restored: Int
         do {
             restored = try backend.prefill(
                 tokens: prompt,
-                allowPrefixCache: true,
+                allowPrefixCache: allowPrefixCache,
                 shouldCancel: shouldCancel
             ) { completed in
                 if !startedMetrics {
@@ -986,8 +1013,7 @@ public enum Mistral5NanoServeCommand {
 
         let prefillDone = Date()
         let prefillSec = prefillDone.timeIntervalSince(prefillStart)
-        let prefixCacheEnabled = ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
-            && prompt.count > 16
+        let prefixCacheEnabled = allowPrefixCache && prompt.count > 16
         let cacheReadTokens = restored
         let cacheWriteTokens = prefixCacheEnabled ? max(0, prompt.count - 1 - restored) : 0
 

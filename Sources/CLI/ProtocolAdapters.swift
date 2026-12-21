@@ -1995,10 +1995,11 @@ extension OpenAIClusterRouter {
         case (nil, let second?): toolCallLimit = second
         default: toolCallLimit = nil
         }
+        let toolCallPrefill = self.toolCallPrefill(toolPlan)
         let generationConstraint = GenerationConstraint.make(
             structuredOutput: structuredOutput, tools: templateTools,
             requiresToolCall: toolPlan.requiresToolCall,
-            toolCallPrefill: toolPlan.toolCallPrefill,
+            toolCallPrefill: toolCallPrefill,
             allowedToolNames: toolPlan.allowedToolNames,
             maxToolCalls: toolCallLimit)
         var messages: [OpenAIChatMessage] = []
@@ -2179,7 +2180,6 @@ extension OpenAIClusterRouter {
         do {
             let sampling = try Self.resolveSampling(
                 temperature: request.temperature, topP: request.topP, topK: nil, seed: nil)
-            let toolCallPrefill = toolPlan.toolCallPrefill
             var templateOptions = ChatTemplateOptions(
                 enableThinking: toolCallPrefill == nil,
                 reasoningEffort: anthropicEffort(request.reasoning?.effort),
@@ -2622,7 +2622,7 @@ extension OpenAIClusterRouter {
             messages.mergingSystemMessages()
                 .addingSystemInstruction(instruction.isEmpty ? nil : instruction))
         var templateOptions = ChatTemplateOptions(
-            enableThinking: toolPlan.toolCallPrefill == nil,
+            enableThinking: self.toolCallPrefill(toolPlan) == nil,
             reasoningEffort: anthropicEffort(request.reasoning?.effort),
             preserveThinking: request.preserveThinking ?? true)
         templateOptions.tools = toolCatalog?.modelTools
@@ -4162,10 +4162,11 @@ extension OpenAIClusterRouter {
         } catch {
             return anthropicError(String(describing: error))
         }
+        let toolCallPrefill = self.toolCallPrefill(toolPlan)
         let generationConstraint = GenerationConstraint.make(
             structuredOutput: structuredOutput, tools: toolSpecs,
             requiresToolCall: toolPlan.requiresToolCall,
-            toolCallPrefill: toolPlan.toolCallPrefill,
+            toolCallPrefill: toolCallPrefill,
             allowedToolNames: toolPlan.allowedToolNames,
             maxToolCalls: toolPlan.maxToolCalls)
         var messages: [OpenAIChatMessage] = []
@@ -4277,7 +4278,6 @@ extension OpenAIClusterRouter {
                 temperature: request.temperature.map(Double.init),
                 topP: request.topP.map(Double.init), topK: request.topK, seed: nil)
             let thinkingOff = request.thinking?.type?.lowercased() == "disabled"
-            let toolCallPrefill = toolPlan.toolCallPrefill
             var templateOptions = ChatTemplateOptions(
                 enableThinking: thinkingOff || toolCallPrefill != nil ? false : true,
                 reasoningEffort: anthropicEffort(request.outputConfig?.effort),

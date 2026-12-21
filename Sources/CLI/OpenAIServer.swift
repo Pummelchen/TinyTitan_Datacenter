@@ -995,6 +995,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// can therefore guarantee the structural constraints used by the live
     /// streaming paths.
     var supportsTokenConstraints = false
+    /// Prefix appended to the rendered prompt and reparsed as generated output
+    /// when `tool_choice` forces a call. Defaults to Qwen's XML opener; model
+    /// adapters whose prompt wire cannot carry a raw suffix return nil and let
+    /// the tool-choice instruction plus post-generation validation enforce it.
+    var toolCallPrefill: (ToolChoicePlan) -> String? = { $0.toolCallPrefill }
     /// Encodes the exact rendered prompt with the model tokenizer. Tests and
     /// standalone routers fall back to the character estimate.
     var countPromptTokens: ((String) -> Int)?
@@ -1458,15 +1463,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 code: (error as? ToolChoiceError)?.errorCode)
         }
         let effectiveTools = chatToolCatalog?.modelTools
+        let toolCallPrefill = self.toolCallPrefill(toolPlan)
         let generationConstraint = GenerationConstraint.make(
             structuredOutput: structuredOutput, tools: effectiveTools,
             requiresToolCall: toolPlan.requiresToolCall,
-            toolCallPrefill: toolPlan.toolCallPrefill,
+            toolCallPrefill: toolCallPrefill,
             allowedToolNames: toolPlan.allowedToolNames,
             maxToolCalls: toolPlan.maxToolCalls)
         var templateOptions = req.templateOptions
         templateOptions.tools = effectiveTools
-        let toolCallPrefill = toolPlan.toolCallPrefill
         if toolCallPrefill != nil {
             templateOptions.enableThinking = false
         }

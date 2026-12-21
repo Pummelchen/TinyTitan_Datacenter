@@ -1379,7 +1379,8 @@ public enum ServeCommand {
                     FileHandle.standardError.write(
                         Data("constraint grammar engine unavailable: \(error)\n".utf8))
                 }
-                let router = OpenAIClusterRouter(
+                let adapter = OpenAIURLModelAdapter(
+                    modelID: OpenAIModelIdentity.current,
                     modelCapabilities: advertisedCapabilities,
                     readinessCheck: { lifecycle.isReady },
                     chatPromptFormatter: { messages, templateOptions in
@@ -1676,33 +1677,22 @@ public enum ServeCommand {
                                 try lifecycle.fail(error)
                             }
                         }
-                    }
+                    },
+                    tokenizePrompt: { tokenizer.encode($0) },
+                    countPromptTokens: { tokenizer.encode($0).count },
+                    applyConstraint: { constraintBox.set($0) },
+                    supportsTokenConstraints: grammarEngine != nil,
+                    applyPromptCache: { promptCacheBox.set($0) },
+                    applyPromptCacheTTL: { promptCacheBox.setTTL($0) },
+                    applyPromptCacheBreakpoints: { promptCacheBox.setBreakpoints($0) },
+                    applyPromptCacheBreakpointTTLs: {
+                        promptCacheBox.setBreakpointTTLs($0)
+                    },
+                    liveMetrics: liveMetrics
                 )
-                router.applyConstraint = { constraintBox.set($0) }
-                router.supportsTokenConstraints = grammarEngine != nil
-                liveMetrics.setModel(router.modelID)
-                router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
-                router.countPromptTokens = { tokenizer.encode($0).count }
-                router.applyPromptCache = { promptCacheBox.set($0) }
-                router.applyPromptCacheTTL = { promptCacheBox.setTTL($0) }
-                router.applyPromptCacheBreakpoints = { promptCacheBox.setBreakpoints($0) }
-                router.applyPromptCacheBreakpointTTLs = {
-                    promptCacheBox.setBreakpointTTLs($0)
-                }
-                router.tokenizePrompt = { tokenizer.encode($0) }
-                do {
-                    if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
-                        router.qwenCloudGateway = QwenCloudGateway(configuration: cloud)
-                        FileHandle.standardError.write(
-                            Data(
-                                "Qwen Cloud gateway enabled for model \(cloud.model); hosted-tool and cloud-model requests are forwarded to \(cloud.openAIBaseURL.absoluteString)\n"
-                                    .utf8))
-                    }
-                } catch {
-                    FileHandle.standardError.write(
-                        Data("Qwen Cloud gateway disabled: \(error)\n".utf8))
-                }
-                server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
+                server = try OpenAIURLService.makeServer(
+                    host: options.host, port: options.port,
+                    adapter: adapter, metricsDirectory: metricsDirectory).server
             } catch {
                 try lifecycle.fail(error)
             }

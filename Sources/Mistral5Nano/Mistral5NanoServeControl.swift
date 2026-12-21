@@ -28,21 +28,27 @@ public struct Mistral5NanoServeRequest: Sendable {
     public let maxTokens: [Int]
     public let samplings: [Mistral5NanoServeSampling]
     public let eosID: Int
+    /// Request-level prefix-cache switch mirrored from the URL API's
+    /// `prompt_cache_options` / Anthropic `cache_control` policy.
+    public let allowPrefixCache: Bool
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: [Int],
-        samplings: [Mistral5NanoServeSampling], eosID: Int
+        samplings: [Mistral5NanoServeSampling], eosID: Int,
+        allowPrefixCache: Bool = true
     ) {
         self.requestID = requestID
         self.prompts = prompts
         self.maxTokens = maxTokens
         self.samplings = samplings
         self.eosID = eosID
+        self.allowPrefixCache = allowPrefixCache
     }
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: Int,
-        temperature: Float, topK: Int?, seed: UInt64, eosID: Int
+        temperature: Float, topK: Int?, seed: UInt64, eosID: Int,
+        allowPrefixCache: Bool = true
     ) {
         self.requestID = requestID
         self.prompts = prompts
@@ -53,6 +59,7 @@ public struct Mistral5NanoServeRequest: Sendable {
                 minP: 0, seed: seed),
             count: prompts.count)
         self.eosID = eosID
+        self.allowPrefixCache = allowPrefixCache
     }
 }
 
@@ -126,6 +133,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 total += prompt.count
             }
             header[4] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
+            header[69] = request.allowPrefixCache ? 1 : 0
         }
         let headerData = header.withUnsafeBytes { Data($0) }
         var gatheredHeader = Data(count: worldSize * headerData.count)
@@ -237,6 +245,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         return Mistral5NanoServeRequest(
             requestID: Int(rootHeader[1].bitPattern),
             prompts: prompts, maxTokens: maxTokens,
-            samplings: samplings, eosID: eosID)
+            samplings: samplings, eosID: eosID,
+            allowPrefixCache: Int(rootHeader[69].bitPattern) != 0)
     }
 }
