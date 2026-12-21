@@ -769,9 +769,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "prefill (\(tokens.count)) exceeds context limit (\(state.contextLimit))")
         }
-        if restored > 0 {
-            onProgress?(0)
-        }
+        // Always notify `onProgress?(0)` AFTER any prefix-cache restore and BEFORE actual prefill compute begins
+        // (even when `restored == 0`!), so `TTDDLiveMetrics.beginAttempt` starts the prefill stopwatch at the
+        // start of chunk 0 rather than at the end of chunk 0 (which previously divided 26 tokens by ~5.6 ms -> 4,601 tok/s).
+        onProgress?(0)
 
         // Capture a prefix snapshot at `tokens.count - 1` inside `advancePrefillChunk` without splitting off
         // the final token into a second 40-block pass!

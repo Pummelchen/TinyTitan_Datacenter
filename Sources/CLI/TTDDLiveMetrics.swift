@@ -94,6 +94,16 @@ final class TTDDLiveMetrics: @unchecked Sendable {
         lock.unlock()
     }
 
+    func completePrefill(completed: Int) {
+        lock.lock()
+        let now = DispatchTime.now().uptimeNanoseconds
+        state.prefillTokens = min(max(0, completed), max(0, state.promptTokens))
+        if state.prefillStartNs != nil && state.prefillEndNs == nil {
+            state.prefillEndNs = now
+        }
+        lock.unlock()
+    }
+
     func decodeProgress(generated: Int) {
         lock.lock()
         let now = DispatchTime.now().uptimeNanoseconds

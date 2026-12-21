@@ -385,8 +385,13 @@ final class NanoDistributedBackendTests: XCTestCase {
             "IOGPU allocation (\(allocatedAfterInit) B) must stay strictly below M2 4.4 GiB cliff"
         )
 
-        // Chunked prefill + decode step:
-        _ = try backend.prefill(tokens: prompt, allowPrefixCache: false)
+        // Chunked prefill + decode step (must emit `onProgress(0)` BEFORE chunk 0 even when `restored == 0`!):
+        var observedProgress: [Int] = []
+        _ = try backend.prefill(tokens: prompt, allowPrefixCache: false) { completed in
+            observedProgress.append(completed)
+        }
+        XCTAssertEqual(observedProgress.first, 0, "prefill must emit onProgress(0) before chunk 0 when restored == 0")
+        XCTAssertEqual(observedProgress.last, prompt.count)
         let logitsAfterChunkPtr = try backend.computeLocalLogitsPointer()
         let chunkLogits = Array(
             UnsafeBufferPointer(start: logitsAfterChunkPtr, count: backend.trunk.topLevel.lmHeadLocalRows))

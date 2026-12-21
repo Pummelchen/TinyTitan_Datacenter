@@ -762,21 +762,20 @@ public enum Mistral5NanoServeCommand {
                     maxAttempts: 1
                 )
             }
-            // Wait until `completed > restored` so the initial restore callback does not inflate `prefillTokPerSec`!
             if completed > 0 {
                 liveMetrics.prefillProgress(completed: completed)
             }
         }
-        let prefillNewTokens = max(1, prompt.count - restored)
+        let prefillComputedTokens = max(0, prompt.count - restored)
         if !startedMetrics {
             liveMetrics.beginAttempt(
-                promptTokens: prefillNewTokens,
+                promptTokens: prefillComputedTokens,
                 maxTokens: maximum,
                 attempt: 1,
                 maxAttempts: 1
             )
         }
-        liveMetrics.prefillProgress(completed: prefillNewTokens)
+        liveMetrics.completePrefill(completed: prefillComputedTokens)
         defer { liveMetrics.finish(error: nil) }
 
         let prefillDone = Date()
@@ -817,7 +816,7 @@ public enum Mistral5NanoServeCommand {
         let decodeSec = decodeDone.timeIntervalSince(decodeStart)
         backend.emitProfileIfEnabled(label: "serve")
         if traceTiming {
-            let pfRate = prefillSec > 0 ? Double(prefillNewTokens) / prefillSec : 0
+            let pfRate = prefillSec > 0 ? Double(prefillComputedTokens) / prefillSec : 0
             let decRate = decodeSec > 0 ? Double(generated.count) / decodeSec : 0
             let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / 1_048_576.0
             FileHandle.standardError.write(
@@ -825,7 +824,7 @@ public enum Mistral5NanoServeCommand {
                     String(
                         format:
                             "NANO_SERVE_TIMING prompt=%d restored=%d prefillNew=%d prefill=%.3fs(%.2ftok/s) gen=%d decode=%.3fs(%.2ftok/s) L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu IOGPU=%.1fMiB\n",
-                        prompt.count, restored, prefillNewTokens, prefillSec, pfRate,
+                        prompt.count, restored, prefillComputedTokens, prefillSec, pfRate,
                         generated.count, decodeSec, decRate,
                         backend.experts.l1HitCount, backend.experts.l2HitCount,
                         backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
