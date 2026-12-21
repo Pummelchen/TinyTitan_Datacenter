@@ -585,11 +585,11 @@ public enum Mistral5NanoServeCommand {
     }
 
     private static func mapReasoningEffort(_ options: ChatTemplateOptions) -> String {
-        if !options.enableThinking {
+        if options.enableThinking == false {
             return "low"
         }
         switch options.reasoningEffort?.lowercased() {
-        case "low", "minimal":
+        case "low", "minimal", "off", "none", "disabled":
             return "low"
         case "max", "xhigh":
             return "max"
