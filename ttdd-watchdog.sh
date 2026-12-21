@@ -106,9 +106,9 @@ read_metrics() {
     return
   fi
   python3 - "$METRICS" <<'PY'
-import json, sys
+import json, pathlib, sys
 try:
-    d = json.load(open(sys.argv[1]))
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
     state = str(d.get("state", "missing"))
     tokens = int(d.get("prefill_tokens", 0)) + int(d.get("decode_tokens", 0))
     updated = float(d.get("updated_at", 0))

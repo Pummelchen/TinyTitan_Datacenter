@@ -4,7 +4,7 @@
 # Usage: tools/build_vision_ane_mlp.sh <vision_weights.safetensors> <output-dir>
 #
 # Run this on the conversion Mac (coremltools + Xcode). The default Python is
-# .runtime/tooling-venv/bin/python; override with PYTHON=...
+# .runtime/tooling-venv/bin/python or ~/ttdd-convert-venv/bin/python3; override with PYTHON=...
 set -e
 SIDECAR="${1:?usage: build_vision_ane_mlp.sh <sidecar> <output-dir>}"
 OUTPUT="${2:?usage: build_vision_ane_mlp.sh <sidecar> <output-dir>}"
@@ -12,8 +12,16 @@ if [[ ! -f $SIDECAR ]]; then
   echo "sidecar not found: $SIDECAR" >&2
   exit 1
 fi
-PYTHON="${PYTHON:-.runtime/tooling-venv/bin/python}"
-if [[ ! -x $PYTHON ]]; then
+if [[ -z ${PYTHON:-} ]]; then
+  if [[ -x .runtime/tooling-venv/bin/python ]]; then
+    PYTHON=".runtime/tooling-venv/bin/python"
+  elif [[ -x "$HOME/ttdd-convert-venv/bin/python3" ]]; then
+    PYTHON="$HOME/ttdd-convert-venv/bin/python3"
+  else
+    PYTHON="python3"
+  fi
+fi
+if ! command -v "$PYTHON" >/dev/null 2>&1 && [[ ! -x $PYTHON ]]; then
   echo "Python with coremltools not found at $PYTHON; set PYTHON=..." >&2
   exit 1
 fi

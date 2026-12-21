@@ -125,7 +125,7 @@ fi
 cleanup_required=1
 # The response envelope carries a per-run id and timestamp, so invariance is checked
 # on the generated text rather than the raw JSON.
-HASH_CMD='import json,sys,hashlib; d=json.load(open(sys.argv[1])); c=d["choices"][0]; m=c.get("message",{}); t=c.get("text") or m.get("content") or ""; r=m.get("reasoning_content") or c.get("reasoning_content") or ""; payload=r+"\x1f"+t; print("content_sha256=" + hashlib.sha256(payload.encode()).hexdigest()[:32] + " chars=" + str(len(t)) + " reasoning_chars=" + str(len(r)))'
+HASH_CMD='import json,pathlib,sys,hashlib; d=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); c=d["choices"][0]; m=c.get("message",{}); t=c.get("text") or m.get("content") or ""; r=m.get("reasoning_content") or c.get("reasoning_content") or ""; payload=r+"\x1f"+t; print("content_sha256=" + hashlib.sha256(payload.encode()).hexdigest()[:32] + " chars=" + str(len(t)) + " reasoning_chars=" + str(len(r)))'
 ssh -o BatchMode=yes node1 "python3 -c '$HASH_CMD' \$HOME/Downloads/TTDD/benchmark-results/$LABEL-response.json"
 
 echo "== wait for fast-audit line =="

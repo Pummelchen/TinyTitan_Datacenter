@@ -1,4 +1,4 @@
-target-version = "py312"
+target-version = "py315"
 line-length = 120
 extend-exclude = [
   "legacy",
@@ -19,6 +19,7 @@ select = [
   "PT",
   "PLW1510",
   "DTZ",
+  "UP035",
 ]
 ignore = [
   "E501",

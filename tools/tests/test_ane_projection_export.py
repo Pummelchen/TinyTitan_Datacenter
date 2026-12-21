@@ -17,8 +17,9 @@ else:
 
 
 # The tile assertions below exercise the preserved Q8 layout.
+EXPLICIT_CLUSTER_ROOT = os.environ.get("TTDD_TEST_CLUSTER_ROOT")
 CLUSTER_ROOT = pathlib.Path(
-    os.environ.get("TTDD_TEST_CLUSTER_ROOT", pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8")
+    EXPLICIT_CLUSTER_ROOT or (pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8")
 )
 ROOT = CLUSTER_ROOT / "node3"
 EXPORTER = pathlib.Path(__file__).resolve().parents[1] / "export_ane_qsa.py"
@@ -39,11 +40,27 @@ sys.modules.setdefault("coremltools.converters", converters)
 sys.modules.setdefault("coremltools.converters.mil", mil)
 sys.modules.setdefault("coremltools.converters.mil.mil", mil_mil)
 spec = importlib.util.spec_from_file_location("export_ane_qsa", EXPORTER)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load module spec for {EXPORTER}")
 exporter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(exporter)
+try:
+    spec.loader.exec_module(exporter)
+    DEPS_ERROR = ""
+except ModuleNotFoundError as exc:  # pragma: no cover - environment, not logic
+    if exc.name == "numpy":
+        exporter = None
+        DEPS_ERROR = str(exc)
+    else:
+        raise
 
 
 class ANEProjectionPlacementTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if DEPS_ERROR:
+            raise unittest.SkipTest(f"missing optional dependency: {DEPS_ERROR}")
+        if not EXPLICIT_CLUSTER_ROOT and not (ROOT / "manifest.json").is_file():
+            raise unittest.SkipTest(f"Qwen 3.8 Q8 package fixture not installed at {ROOT}")
     def test_query_projection_preserves_rank_shard(self) -> None:
         tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, "qsaQProj")
         check.equal(rank, 2)

@@ -108,9 +108,9 @@ fail=0
 for r in 0 1 2 3; do
   seq=""
   for _ in {1..90}; do
-    seq=$(ssh -o BatchMode=yes $HOSTS[$((r+1))] "python3 -c 'import json,sys
+    seq=$(ssh -o BatchMode=yes $HOSTS[$((r+1))] "python3 -c 'import json,pathlib,sys
 try:
-    print(json.load(open(sys.argv[1]))[\"generatedTokens\"])
+    print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\"))[\"generatedTokens\"])
 except Exception:
     pass' \"\$HOME/$ROOT/$OUT-rank$r.json\"")
     [[ -n $seq ]] && break

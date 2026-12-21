@@ -23,10 +23,10 @@ Evaluates for each policy:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import pathlib
 import struct
-from typing import Callable
 
 ROUTE_STRUCT = struct.Struct("<HBB")
 NARROW_BYTES = 557_056  # 544 KiB

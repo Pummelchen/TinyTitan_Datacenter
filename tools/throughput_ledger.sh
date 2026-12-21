@@ -110,9 +110,9 @@ fail=0
 for r in 0 1 2 3; do
   line=""
   for _ in {1..150}; do
-    line=$(ssh -o BatchMode=yes $HOSTS[$((r+1))] "python3 -c 'import json,sys
+    line=$(ssh -o BatchMode=yes $HOSTS[$((r+1))] "python3 -c 'import json,pathlib,sys
 try:
-    d = json.load(open(sys.argv[1]))
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\"))
     print(\"{:.3f} {:.0f} {:.1f} {} {}\".format(d[\"decodeMeasurement\"][\"slowestRankTokensPerSecond\"], d[\"peakPhysicalFootprintBytes\"]/1048576, d[\"swapUsedBytes\"]/1048576, d[\"decodeMeasurement\"][\"windowComplete\"], d[\"generatedTokens\"][:6]))
 except Exception:
     pass' \"\$HOME/$ROOT/$OUT-rank$r.json\"")

@@ -419,9 +419,9 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
             "shard\x00.safetensors",
         ):
             with self.subTest(shard=bad):
-                with self.assertRaises(ValueError):
+                with check.raises(ValueError):
                     prepare.validated_shard_name(bad)
-        self.assertEqual(
+        check.equal(
             prepare.validated_shard_name("model-00001-of-00002.safetensors"),
             "model-00001-of-00002.safetensors",
         )
@@ -433,7 +433,7 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
             {"tensor.one": np.arange(4, dtype=np.float32)},
             str(out / "model-00001-of-00002.safetensors"),
         )
-        with self.assertRaises(ValueError):
+        with check.raises(ValueError):
             prepare.rebuild_finished_index(out)
 
         save_file(
@@ -444,7 +444,8 @@ class PrepareQwen38ChecksumTests(unittest.TestCase):
         check.equal(set(index["weight_map"]), {"tensor.one", "tensor.two"})
 
         (out / "model-00002-of-00002.safetensors").unlink()
-        self.assertIsNotNone(prepare.snapshot_completion_problem(out, index))
+        if prepare.snapshot_completion_problem(out, index) is None:
+            self.fail("expected missing second shard to be reported incomplete")
 
     def test_shipped_manifest_covers_the_pinned_checkpoint(self) -> None:
         manifest = json.loads(

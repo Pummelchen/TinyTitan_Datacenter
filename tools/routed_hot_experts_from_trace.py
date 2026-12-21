@@ -3,8 +3,11 @@
 
 import argparse
 import collections
+import contextlib
 import json
+import pathlib
 import re
+import sys
 
 
 LINE = re.compile(
@@ -14,33 +17,39 @@ LINE = re.compile(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("trace", type=argparse.FileType("r"))
+    parser.add_argument("trace", help="Path to route trace file, or '-' for stdin")
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--top", type=int, default=8)
     args = parser.parse_args()
 
-    counts = collections.Counter()
-    weights = collections.defaultdict(float)
+    counts: collections.Counter[int] = collections.Counter()
+    weights: dict[int, float] = collections.defaultdict(float)
     tokens = 0
     assignments = 0
     total_weight = 0.0
-    for line in args.trace:
-        match = LINE.search(line)
-        if not match:
-            continue
-        layer, batch, _token, encoded = match.groups()
-        if int(layer) != args.layer or int(batch) != args.batch:
-            continue
-        tokens += 1
-        for entry in encoded.split(","):
-            expert, weight = entry.split(":")
-            expert = int(expert)
-            weight = float(weight)
-            counts[expert] += 1
-            weights[expert] += weight
-            assignments += 1
-            total_weight += weight
+    stream_cm = (
+        contextlib.nullcontext(sys.stdin)
+        if args.trace == "-"
+        else pathlib.Path(args.trace).open(encoding="utf-8")
+    )
+    with stream_cm as trace_stream:
+        for line in trace_stream:
+            match = LINE.search(line)
+            if not match:
+                continue
+            layer, batch, _token, encoded = match.groups()
+            if int(layer) != args.layer or int(batch) != args.batch:
+                continue
+            tokens += 1
+            for entry in encoded.split(","):
+                expert_text, weight_text = entry.split(":")
+                expert = int(expert_text)
+                weight = float(weight_text)
+                counts[expert] += 1
+                weights[expert] += weight
+                assignments += 1
+                total_weight += weight
     if not assignments:
         raise SystemExit("no matching ROUTE-TRACE lines")
 
