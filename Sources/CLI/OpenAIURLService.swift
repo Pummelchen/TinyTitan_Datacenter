@@ -23,6 +23,8 @@ struct OpenAIURLModelAdapter {
     var countPromptTokens: ((String) -> Int)?
     var toolCallPrefill: (ToolChoicePlan) -> String? = { $0.toolCallPrefill }
     var embedsToolCallPrefillInPrompt = false
+    var supportedReasoningEfforts: [String]?
+    var promptFormatterHandlesAttachments = false
     var applyConstraint: ((GenerationConstraint?) -> Void)?
     var supportsTokenConstraints = false
     var applyPromptCache: ((Bool?) -> Void)?
@@ -46,6 +48,8 @@ struct OpenAIURLModelAdapter {
         countPromptTokens: ((String) -> Int)? = nil,
         toolCallPrefill: @escaping (ToolChoicePlan) -> String? = { $0.toolCallPrefill },
         embedsToolCallPrefillInPrompt: Bool = false,
+        supportedReasoningEfforts: [String]? = nil,
+        promptFormatterHandlesAttachments: Bool = false,
         applyConstraint: ((GenerationConstraint?) -> Void)? = nil,
         supportsTokenConstraints: Bool = false,
         applyPromptCache: ((Bool?) -> Void)? = nil,
@@ -65,6 +69,8 @@ struct OpenAIURLModelAdapter {
         self.countPromptTokens = countPromptTokens
         self.toolCallPrefill = toolCallPrefill
         self.embedsToolCallPrefillInPrompt = embedsToolCallPrefillInPrompt
+        self.supportedReasoningEfforts = supportedReasoningEfforts
+        self.promptFormatterHandlesAttachments = promptFormatterHandlesAttachments
         self.applyConstraint = applyConstraint
         self.supportsTokenConstraints = supportsTokenConstraints
         self.applyPromptCache = applyPromptCache
@@ -98,6 +104,10 @@ enum OpenAIURLService {
         router.supportsTokenConstraints = adapter.supportsTokenConstraints
         router.toolCallPrefill = adapter.toolCallPrefill
         router.embedsToolCallPrefillInPrompt = adapter.embedsToolCallPrefillInPrompt
+        if let supportedReasoningEfforts = adapter.supportedReasoningEfforts {
+            router.supportedReasoningEfforts = supportedReasoningEfforts
+        }
+        router.promptFormatterHandlesAttachments = adapter.promptFormatterHandlesAttachments
         router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
         router.countPromptTokens = adapter.countPromptTokens
         router.tokenizePrompt = adapter.tokenizePrompt

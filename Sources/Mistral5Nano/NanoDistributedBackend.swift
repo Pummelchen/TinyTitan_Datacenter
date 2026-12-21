@@ -765,14 +765,24 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public func prefill(
         tokens: [Int],
         allowPrefixCache: Bool = true,
+        mediaRows: [Float]? = nil,
         shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Int) -> Void)? = nil
     ) throws -> Int {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let mediaTokenCount = tokens.reduce(0) {
+            $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+        }
+        if let mediaRows, mediaRows.count != mediaTokenCount * hidden {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "media rows \(mediaRows.count) do not match \(mediaTokenCount) image placeholders")
+        }
+        let prefixCacheAllowed = allowPrefixCache && mediaTokenCount == 0
         let restored: Int
-        if allowPrefixCache {
+        if prefixCacheAllowed {
             restored = try restoreLongestPrefixIfAvailable(promptTokens: tokens)
         } else {
             forceResetSequenceState()
@@ -790,8 +800,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         // Capture a prefix snapshot at `tokens.count - 1` inside `advancePrefillChunk` without splitting off
         // the final token into a second 40-block pass!
-        let snapshotBoundary = (allowPrefixCache && isPrefixCacheEnabled && tokens.count > 16)
+        let snapshotBoundary = (prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16)
             ? (tokens.count - 1) : -1
+        var mediaCursor = 0
+        if restored > 0 {
+            for index in 0..<restored where tokens[index] == Mistral5NanoVisionEncoder.imageTokenID {
+                mediaCursor += 1
+            }
+        }
         var cursor = restored
         while cursor < tokens.count {
             let limitForChunk = min(tokens.count, cursor + state.maxChunkTokens)
@@ -800,14 +816,27 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 if cursor == snapshotBoundary {
                     capturePrefixSnapshot()
                 }
-                try advanceSingleToken(token: tokens[cursor])
+                var mediaEmbedding: [Float]?
+                if tokens[cursor] == Mistral5NanoVisionEncoder.imageTokenID {
+                    mediaEmbedding = try mediaEmbeddingRow(
+                        mediaRows, index: mediaCursor, hidden: hidden)
+                    mediaCursor += 1
+                }
+                try advanceSingleToken(
+                    token: tokens[cursor], mediaEmbedding: mediaEmbedding)
             } else {
                 let snapOffsetInChunk = (snapshotBoundary > cursor && snapshotBoundary < limitForChunk)
                     ? (snapshotBoundary - cursor) : nil
+                let chunk = Array(tokens[cursor..<limitForChunk])
                 try advancePrefillChunk(
-                    tokens: Array(tokens[cursor..<limitForChunk]),
-                    inPlaceSnapshotCount: snapOffsetInChunk
+                    tokens: chunk,
+                    inPlaceSnapshotCount: snapOffsetInChunk,
+                    mediaRows: mediaRows,
+                    mediaStartIndex: mediaCursor
                 )
+                mediaCursor += chunk.reduce(0) {
+                    $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                }
             }
             cursor = limitForChunk
             onProgress?(cursor - restored)
@@ -845,8 +874,28 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
     }
 
+    private func mediaEmbeddingRow(
+        _ mediaRows: [Float]?, index: Int, hidden: Int
+    ) throws -> [Float] {
+        guard rank == 0 else {
+            return [Float](repeating: 0, count: hidden)
+        }
+        guard let mediaRows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "media placeholder without media embeddings on rank 0")
+        }
+        let start = index * hidden
+        guard start >= 0, start + hidden <= mediaRows.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "media embedding index \(index) out of range")
+        }
+        return Array(mediaRows[start..<(start + hidden)])
+    }
+
     /// Advances one decode token (`100%` GPU-resident across all 40 blocks, cross-block fused CBs + pre-attention MoE overlap).
-    public func advanceSingleToken(token: Int) throws {
+    public func advanceSingleToken(
+        token: Int, mediaEmbedding: [Float]? = nil
+    ) throws {
         guard processedTokens < state.contextLimit else {
             throw Mistral5NanoMetalError.invalidBuffer("Nano context limit (\(state.contextLimit)) exceeded")
         }
@@ -854,7 +903,17 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let tEmb0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         let embPtr = state.embeddingBatchBuf.contents().bindMemory(to: Float.self, capacity: hidden)
-        try embeddings.writeLocalEmbedding(token: token, into: embPtr)
+        if let mediaEmbedding {
+            guard mediaEmbedding.count == hidden else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid media embedding width")
+            }
+            mediaEmbedding.withUnsafeBufferPointer { source in
+                guard let base = source.baseAddress else { return }
+                embPtr.update(from: base, count: hidden)
+            }
+        } else {
+            try embeddings.writeLocalEmbedding(token: token, into: embPtr)
+        }
         try allReduceInPlace(buffer: state.embeddingBatchBuf, count: hidden, layer: 0xFF, phase: .attention)
         if profileEnabled {
             stageProfile.embedAndARNs &+= DispatchTime.now().uptimeNanoseconds &- tEmb0
@@ -3363,7 +3422,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     // MARK: - In-Place Chunked GEMM + Expert-Grouped Prefill (`B <= 256`)
 
-    private func advancePrefillChunk(tokens: [Int], inPlaceSnapshotCount: Int? = nil) throws {
+    private func advancePrefillChunk(
+        tokens: [Int], inPlaceSnapshotCount: Int? = nil,
+        mediaRows: [Float]? = nil, mediaStartIndex: Int = 0
+    ) throws {
         let N = tokens.count
         guard N > 0, N <= state.maxChunkTokens else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid prefill chunk size \(N)")
@@ -3382,9 +3444,34 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var capturedSparseRep: [Int] = []
 
         // 1. Stream `N` local embeddings + 1 batched ring all-reduce (`N * 3072` floats).
+        // Image placeholder tokens are supplied in full by rank 0; the other
+        // ranks contribute zero and the ring all-reduce broadcasts the row.
         let embPtr = state.embeddingBatchBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+        var mediaIndex = mediaStartIndex
         for i in 0..<N {
-            try embeddings.writeLocalEmbedding(token: tokens[i], into: embPtr.advanced(by: i * hidden))
+            let destination = embPtr.advanced(by: i * hidden)
+            if tokens[i] == Mistral5NanoVisionEncoder.imageTokenID {
+                if rank == 0 {
+                    guard let mediaRows else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "media placeholder without media embeddings on rank 0")
+                    }
+                    let start = mediaIndex * hidden
+                    guard start >= 0, start + hidden <= mediaRows.count else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "media embedding index \(mediaIndex) out of range")
+                    }
+                    mediaRows.withUnsafeBufferPointer { source in
+                        guard let base = source.baseAddress else { return }
+                        destination.update(from: base.advanced(by: start), count: hidden)
+                    }
+                } else {
+                    memset(destination, 0, hidden * MemoryLayout<Float>.stride)
+                }
+                mediaIndex += 1
+            } else {
+                try embeddings.writeLocalEmbedding(token: tokens[i], into: destination)
+            }
         }
         try allReduceInPlace(buffer: state.embeddingBatchBuf, count: N * hidden, layer: 0xFF, phase: .attention)
 

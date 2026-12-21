@@ -416,11 +416,13 @@ public enum Mistral5NanoServeCommand {
             grammarEngine = nil
         }
         let constraintBox = MistralServeConstraintBox()
+        let visionAvailable = Mistral5NanoVisionEncoder.isAvailable(
+            in: options.packagesDirectory)
         let adapter = OpenAIURLModelAdapter(
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
-                vision: false, video: false, pdf: false, tools: true,
-                reasoning: true, temperature: true,
+                vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
+                tools: true, reasoning: true, temperature: true,
                 contextWindow: min(
                     Mistral5NanoModelGeometry.contextLength,
                     options.maxContextLength)),
@@ -447,18 +449,47 @@ public enum Mistral5NanoServeCommand {
                 // persistent 4-node L2 BPF ring for the lifetime of the server. Instead, cooperative
                 // lockstep cancellation stops all 4 ranks together at the next prefill chunk / decode
                 // token boundary while keeping the ring, prefix cache, and L1/L2 expert caches intact.
-                guard attachments.isEmpty else {
+                if !attachments.isEmpty && unifiedBackend == nil {
                     throw OpenAIServerError.invalidRequest(
-                        "Mistral 5 Nano text serving does not support media")
+                        "media inputs require single-stream unified Mistral serving")
+                }
+                var mediaExpansions: [[Int]] = []
+                var mediaRows: [Float] = []
+                if !attachments.isEmpty {
+                    do {
+                        let encoded = try encodeMediaAttachments(
+                            attachments, packagesRoot: options.packagesDirectory,
+                            tokenizer: tokenizer)
+                        mediaExpansions = encoded.expansions
+                        mediaRows = encoded.rows
+                    } catch {
+                        FileHandle.standardError.write(Data(
+                            "MISTRAL_SERVE_MEDIA_ERROR \(error)\n".utf8))
+                        throw OpenAIServerError.invalidRequest(
+                            "invalid or unsupported media input")
+                    }
                 }
                 var promptIDs: [Int]
                 do {
-                    promptIDs = try tokenizePrompt(prompt, tokenizer: tokenizer)
+                    promptIDs = try tokenizePrompt(
+                        prompt, tokenizer: tokenizer,
+                        mediaExpansions: attachments.isEmpty ? nil : mediaExpansions)
                 } catch {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_TOKENIZE_ERROR \(error)\n".utf8))
                     throw OpenAIServerError.invalidRequest(
                         "invalid Mistral prompt")
+                }
+                let mediaTokenCount = promptIDs.reduce(0) {
+                    $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                }
+                let mediaRowsOrNil: [Float]? = attachments.isEmpty ? nil : mediaRows
+                if let mediaRowsOrNil,
+                    mediaRowsOrNil.count
+                        != mediaTokenCount * Mistral5NanoVisionEncoder.textHiddenSize
+                {
+                    throw OpenAIServerError.invalidRequest(
+                        "media placeholder count does not match encoded image rows")
                 }
                 if let replayPath = ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_REPLAY_PROMPT_IDS_FILE"],
@@ -542,7 +573,7 @@ public enum Mistral5NanoServeCommand {
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID,
-                        allowPrefixCache: allowPrefixCache,
+                        allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
                         constraintActive: preparedConstraint != nil)
                     capturePromptIfRequested(
                         promptIDs: promptIDs, request: request)
@@ -557,6 +588,7 @@ public enum Mistral5NanoServeCommand {
                                     backend: backend,
                                     liveMetrics: liveMetrics,
                                     preparedConstraint: preparedConstraint,
+                                    mediaRows: mediaRowsOrNil,
                                     shouldCancel: { cancellation?.isCancelled == true },
                                     onToken: { tokens, logprob, topLogprobs in
                                         try streamEmitter.accept(
@@ -642,6 +674,8 @@ public enum Mistral5NanoServeCommand {
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
             embedsToolCallPrefillInPrompt: true,
+            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            promptFormatterHandlesAttachments: true,
             applyConstraint: { constraintBox.set($0) },
             supportsTokenConstraints: grammarEngine != nil,
             applyPromptCache: { MistralServePromptCacheTLS.set($0) },
@@ -751,30 +785,30 @@ public enum Mistral5NanoServeCommand {
         }
 
         for message in messages {
-            guard message.attachments.isEmpty else {
-                throw OpenAIServerError.invalidRequest(
-                    "Mistral 5 Nano chat serving supports text messages only")
-            }
+            let content = message.attachments.isEmpty
+                ? message.content
+                : replaceMediaMarkers(
+                    in: message.content, attachmentCount: message.attachments.count)
             switch message.role {
             case "system", "developer":
-                var sysText = message.content
+                var sysText = content
                 if !injectedToolsIntoSystem, let toolSystemBlock {
                     sysText = sysText.isEmpty ? toolSystemBlock : (sysText + "\n\n" + toolSystemBlock)
                     injectedToolsIntoSystem = true
                 }
                 appendCoalesced(role: "system", content: sysText)
             case "user":
-                appendCoalesced(role: "user", content: message.content)
+                appendCoalesced(role: "user", content: content)
             case "tool", "function":
                 let header = message.toolCallID.map { "id=\($0)" } ?? ""
                 let wrapped = header.isEmpty
-                    ? "<tool_response>\n\(message.content)\n</tool_response>"
-                    : "<tool_response \(header)>\n\(message.content)\n</tool_response>"
+                    ? "<tool_response>\n\(content)\n</tool_response>"
+                    : "<tool_response \(header)>\n\(content)\n</tool_response>"
                 appendCoalesced(role: "user", content: wrapped)
             case "assistant":
                 var parts: [String] = []
-                if !message.content.isEmpty {
-                    parts.append(message.content)
+                if !content.isEmpty {
+                    parts.append(content)
                 }
                 if let toolCalls = message.toolCalls, !toolCalls.isEmpty {
                     for call in toolCalls {
@@ -880,8 +914,117 @@ public enum Mistral5NanoServeCommand {
         }
     }
 
+    private static func replaceMediaMarkers(
+        in content: String, attachmentCount: Int
+    ) -> String {
+        guard attachmentCount > 0 else { return content }
+        let markers = [
+            "<|vision_start|><|image_pad|><|vision_end|>",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+        ]
+        var remaining = content
+        var output = ""
+        var placed = 0
+        while placed < attachmentCount {
+            var earliest: Range<String.Index>?
+            for marker in markers {
+                guard let range = remaining.range(of: marker) else { continue }
+                if let current = earliest {
+                    if range.lowerBound < current.lowerBound { earliest = range }
+                } else {
+                    earliest = range
+                }
+            }
+            guard let range = earliest else { break }
+            output += remaining[..<range.lowerBound]
+            output += Mistral5NanoTokenizer.contentPlaceholder
+            remaining = String(remaining[range.upperBound...])
+            placed += 1
+        }
+        output += remaining
+        while placed < attachmentCount {
+            if !output.isEmpty, !output.hasSuffix(" ") { output += " " }
+            output += Mistral5NanoTokenizer.contentPlaceholder
+            placed += 1
+        }
+        return output
+    }
+
+    private final class MistralServeMediaBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result<[Mistral5NanoVisionOutput], Error>?
+
+        func set(_ result: Result<[Mistral5NanoVisionOutput], Error>) {
+            lock.lock()
+            value = result
+            lock.unlock()
+        }
+
+        func get() throws -> [Mistral5NanoVisionOutput] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let value else {
+                throw Mistral5NanoVisionError.io("video encoder produced no result")
+            }
+            return try value.get()
+        }
+    }
+
+    private static func encodeMediaAttachments(
+        _ attachments: [OpenAIMediaAttachment], packagesRoot: URL,
+        tokenizer: Mistral5NanoTokenizer
+    ) throws -> (expansions: [[Int]], rows: [Float]) {
+        var expansions: [[Int]] = []
+        var rows: [Float] = []
+        for attachment in attachments {
+            var expansion: [Int] = []
+            switch attachment {
+            case .image(let data):
+                let output = try Mistral5NanoVisionEncoder.encode(
+                    image: data, packagesRoot: packagesRoot)
+                expansion += Mistral5NanoVisionEncoder.placeholderTokens(
+                    gridWidth: output.gridWidth, gridHeight: output.gridHeight)
+                rows += output.rows
+            case .pdf(let data):
+                let pages = try Mistral5NanoVisionEncoder.encode(
+                    pdf: data, packagesRoot: packagesRoot)
+                for page in pages {
+                    expansion += Mistral5NanoVisionEncoder.placeholderTokens(
+                        gridWidth: page.gridWidth, gridHeight: page.gridHeight)
+                    rows += page.rows
+                }
+            case .video(let data):
+                let box = MistralServeMediaBox()
+                let semaphore = DispatchSemaphore(value: 0)
+                Task.detached {
+                    do {
+                        let frames = try await Mistral5NanoVisionEncoder.encode(
+                            video: data, packagesRoot: packagesRoot, maxFrames: 8)
+                        box.set(.success(frames))
+                    } catch {
+                        box.set(.failure(error))
+                    }
+                    semaphore.signal()
+                }
+                semaphore.wait()
+                for frame in try box.get() {
+                    if let timestamp = frame.timestamp {
+                        expansion += tokenizer.encode(
+                            String(format: "<%.1f seconds> ", timestamp))
+                    }
+                    expansion += Mistral5NanoVisionEncoder.placeholderTokens(
+                        gridWidth: frame.gridWidth, gridHeight: frame.gridHeight)
+                    rows += frame.rows
+                }
+            }
+            expansions.append(expansion)
+        }
+        return (expansions, rows)
+    }
+
     internal static func tokenizePrompt(
-        _ prompt: String, tokenizer: Mistral5NanoTokenizer
+        _ prompt: String, tokenizer: Mistral5NanoTokenizer,
+        mediaExpansions: [[Int]]? = nil
     ) throws -> [Int] {
         if prompt.hasPrefix(chatPrefix) {
             let encoded = String(prompt.dropFirst(chatPrefix.count))
@@ -910,7 +1053,8 @@ public enum Mistral5NanoServeCommand {
                     role: role, content: message.content)
             }
             var ids = try tokenizer.encodeChat(
-                messages: messages, reasoningEffort: effort)
+                messages: messages, reasoningEffort: effort,
+                placeholderExpansions: mediaExpansions)
             if let assistantPrefill, !assistantPrefill.isEmpty {
                 ids.append(contentsOf: tokenizer.encode(assistantPrefill))
             }
@@ -1037,6 +1181,7 @@ public enum Mistral5NanoServeCommand {
         backend: NanoDistributedBackend,
         liveMetrics: TTDDLiveMetrics,
         preparedConstraint: PreparedTokenConstraint? = nil,
+        mediaRows: [Float]? = nil,
         shouldCancel: (() -> Bool)? = nil,
         onToken: (([Int], Double?, [(token: Int, logprob: Double)]) throws -> Void)? = nil
     ) throws -> (tokens: [Int], stopped: Bool, cacheReadTokens: Int, cacheWriteTokens: Int) {
@@ -1069,11 +1214,13 @@ public enum Mistral5NanoServeCommand {
         }
         let allowPrefixCache = request.allowPrefixCache
             && ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
+            && mediaRows == nil
         let restored: Int
         do {
             restored = try backend.prefill(
                 tokens: prompt,
                 allowPrefixCache: allowPrefixCache,
+                mediaRows: mediaRows,
                 shouldCancel: shouldCancel
             ) { completed in
                 if !startedMetrics {

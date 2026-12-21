@@ -135,8 +135,26 @@ package final class VisionWeightStore: @unchecked Sendable {
                 throw VisionTowerError.io("BF16 size mismatch for \(name)")
             }
             var result = [Float](repeating: 0, count: elements)
-            for index in 0..<elements {
-                result[index] = Float(bitPattern: UInt32(word(at: index)) << 16)
+            result.withUnsafeMutableBufferPointer { destination in
+                guard let output = destination.baseAddress else { return }
+                let outputRaw = UnsafeMutableRawPointer(output)
+                var index = 0
+                while index + 8 <= elements {
+                    let raw = source.loadUnaligned(
+                        fromByteOffset: index * 2, as: SIMD8<UInt16>.self)
+                    let bits = SIMD8<UInt32>(truncatingIfNeeded: raw) &<< 16
+                    let values = unsafeBitCast(bits, to: SIMD8<Float>.self)
+                    outputRaw.advanced(by: index * 4).storeBytes(
+                        of: values, as: SIMD8<Float>.self)
+                    index += 8
+                }
+                while index < elements {
+                    let bits = source.loadUnaligned(
+                        fromByteOffset: index * 2, as: UInt16.self)
+                    output[index] = Float(
+                        bitPattern: UInt32(UInt16(littleEndian: bits)) << 16)
+                    index += 1
+                }
             }
             return result
         case "F16":

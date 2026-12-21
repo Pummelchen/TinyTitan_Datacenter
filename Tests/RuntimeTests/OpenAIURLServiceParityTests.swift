@@ -69,7 +69,9 @@ final class OpenAIURLServiceParityTests: XCTestCase {
             toolCallPrefill: { plan in
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
-            embedsToolCallPrefillInPrompt: true
+            embedsToolCallPrefillInPrompt: true,
+            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            promptFormatterHandlesAttachments: true
         )
     }
 
@@ -230,6 +232,26 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         XCTAssertTrue(messagesStream.contains("\"stop_reason\":\"tool_use\""), messagesStream)
         XCTAssertTrue(messagesStream.contains("\"name\":\"shell\""), messagesStream)
         XCTAssertFalse(messagesStream.contains("shell{"), messagesStream)
+    }
+
+    func testMistralReasoningEffortLowHighMax() throws {
+        for (requested, expected) in [("low", "low"), ("high", "high"), ("max", "max")] {
+            let box = PromptBox()
+            let router = textRouter("ok", box: box)
+            let body = Data(
+                """
+                {"model":"mistral-5-nano","messages":[{"role":"user","content":"hi"}],
+                 "reasoning_effort":"\(requested)","max_tokens":8}
+                """.utf8)
+            let response = router.handle(
+                method: "POST", path: "/v1/chat/completions", body: body)
+            XCTAssertEqual(response.statusCode, 200, requested)
+            let prompt = try XCTUnwrap(box.value)
+            let suffix = String(prompt.dropFirst(Mistral5NanoServeCommand.chatPrefix.count))
+            let data = try XCTUnwrap(Data(base64Encoded: suffix))
+            let payload = try JSONDecoder().decode(MistralServeChatPayload.self, from: data)
+            XCTAssertEqual(payload.reasoningEffort, expected, requested)
+        }
     }
 
     func testMistralCountTokensAndModelRoutes() throws {

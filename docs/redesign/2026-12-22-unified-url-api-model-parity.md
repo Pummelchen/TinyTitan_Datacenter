@@ -71,6 +71,44 @@ accounting remain in the shared `OpenAIClusterRouter`/`OpenAIHTTPServer`.
   path. Sampling capture flags and constraint activation are propagated to all
   four ranks through the serve control header.
 
+## Mistral 1M context, reasoning effort and multimodal inputs
+
+- **1M context window.** `ServeOptions.parse` no longer caps `--max-context`
+  at the Qwen 262,144-token limit before the engine is known. For `--engine
+  mistral` the default and maximum are `Mistral5NanoModelGeometry.contextLength`
+  (1,048,576). Qwen keeps its 262,144 default/cap. The Mistral serve path
+  already used the SSD-backed `NanoSparseKVStore` hot ring plus growable BF16
+  indexer keys, so the 1M window adds no fixed KV-RAM growth: sparse rows spill
+  to per-block SSD files and the indexer-key buffers grow only as tokens are
+  processed. The router capability and `OpenAIURLModelAdapter` context window
+  report the resolved limit.
+- **Tunable reasoning effort.** Mistral's chat template accepts its native
+  `low`, `high` and `max` ladder (plus `medium`/`xhigh` compatibility aliases);
+  the shared router validation rejected `max` for every model. The router now
+  carries a per-adapter `supportedReasoningEfforts` list, and the Mistral adapter
+  sets `["low", "medium", "high", "max", "xhigh"]`. `medium` maps to `high` and
+  `xhigh` maps to `max` in `MistralServeChatPayload.reasoningEffort`, so Chat
+  Completions, Responses and Anthropic Messages all accept the requested ladder
+  and encode it into the `[MODEL_SETTINGS]` block.
+- **Multimodal URL API (image, PDF, video -> text).**
+  `Mistral5NanoVisionEncoder` implements the Pixtral vision tower (patch
+  convolution, RMSNorm, 30 pre-norm transformer layers, SwiGLU MLP, axial 2D
+  RoPE with the original Mistral adjacent-pair complex layout) and the NemoChonk
+  multimodal projector (`pre_mm_projector_norm` -> 2x2 `patch_merger` ->
+  `vision_language_adapter.w_in` -> tanh-approximate GELU -> `w_out`). It reads
+  a complete BF16 vision sidecar from
+  `<packages>/vision/vision_weights.safetensors`; `tools/extract_mistral5nano_vision.py`
+  extracts those 276 tensors from the official consolidated checkpoint. PDFs are
+  rendered per page and videos are sampled into frames by the shared Runtime
+  helpers. Media markers in user content are replaced with Pixtral's expanded
+  grid tokens (`[IMG] * width + [IMG_BREAK]` rows, final `[IMG_END]`), and the
+  3072-wide image rows are injected at each `[IMG]` position (token id 10)
+  during prefill: rank 0 writes the row, workers contribute zero, and the ring
+  all-reduce distributes the embedding to the text model. Media requests bypass
+  the prefix cache and routing advertises vision/video/pdf when the sidecar is
+  present. `promptFormatterHandlesAttachments` lets the Mistral wire consume
+  the attachments directly instead of appending Qwen vision markers.
+
 ## Verification
 
 New `Tests/RuntimeTests/OpenAIURLServiceParityTests.swift` exercises a
@@ -89,8 +127,15 @@ Backend tests in `Mistral5NanoAPIEngineTests` cover byte-level grammar
 vocabulary, XGrammar JSON Schema masking, Mistral JSON tool-call grammar with
 prefill, chat-wire prefill tokenization, and mask/logprob helpers.
 
-Selected suites passed on node1: `Mistral5NanoAPIEngineTests` (5),
-`OpenAIURLServiceParityTests` (6), `ToolCallParserTests` (14),
-`QwenStreamingToolCallParserTests` (11), `URLAPIToolCallRecoveryTests` (12),
-`ServeCommandTests` (17), `OpenAIServiceTransportTests` (27),
-`OpenAIServerTests`, `APIFeaturesTests`, `URLAPIErrorBruteForceTests`.
+The Mistral vision tower was parity-checked against a NumPy implementation of
+the official Pixtral/NemoChonk weights (SiLU SwiGLU, adjacent-pair axial 2D
+RoPE, pre-projector RMSNorm, 2x2 patch merger and tanh-approximate GELU adapter)
+on fixed 28x28 and 56x28 images: max absolute difference was 1.5e-6 over both
+grids.
+
+Selected suites passed on node1 against the final tree (256 tests):
+`Mistral5NanoAPIEngineTests` (7), `OpenAIURLServiceParityTests` (7),
+`ServeCommandTests` (17), `OpenAIServerTests` (122),
+`OpenAIServiceTransportTests` (27), `URLAPIToolCallRecoveryTests` (12),
+`URLAPIErrorBruteForceTests` (7), `APIFeaturesTests` (53),
+`VisionWeightStoreTests` (4).

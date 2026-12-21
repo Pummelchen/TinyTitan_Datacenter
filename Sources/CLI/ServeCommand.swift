@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Core
+import Package
 import Runtime
 
 public enum ServeEngine: String, Equatable, Sendable {
@@ -63,7 +64,7 @@ public struct ServeOptions: Equatable, Sendable {
         var host = ServeOptions.defaultHost
         var port: UInt16 = 8080
         var cacheCapacity = 3_392
-        var maxContextLength = ServeCommand.maxPromptTokens
+        var maxContextLength: Int?
         var mtpDraftK = 0
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
         var anePrefillRoot: URL?
@@ -123,8 +124,8 @@ public struct ServeOptions: Equatable, Sendable {
                 cacheCapacity = c
             case "--max-context":
                 let v = try nextValue()
-                guard let ctx = Int(v), (1...ServeCommand.maxPromptTokens).contains(ctx) else {
-                    throw RunModelCLIError.invalidOptionValue(arg, "expected 1...\(ServeCommand.maxPromptTokens)")
+                guard let ctx = Int(v), ctx > 0 else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected positive integer")
                 }
                 maxContextLength = ctx
             case "--mtp-k":
@@ -164,6 +165,19 @@ public struct ServeOptions: Equatable, Sendable {
         }
         guard let rank else { throw RunModelCLIError.missingRequiredOption("--rank") }
         guard let packages else { throw RunModelCLIError.missingRequiredOption("--packages") }
+        let contextLimit = engine == .mistral
+            ? Mistral5NanoModelGeometry.contextLength
+            : ServeCommand.maxPromptTokens
+        let resolvedMaxContext: Int
+        if let requested = maxContextLength {
+            guard (1...contextLimit).contains(requested) else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--max-context", "expected 1...\(contextLimit)")
+            }
+            resolvedMaxContext = requested
+        } else {
+            resolvedMaxContext = contextLimit
+        }
         let pkgURL = URL(fileURLWithPath: packages)
         let tokURL =
             tokenizer.map(URL.init(fileURLWithPath:))
@@ -177,7 +191,7 @@ public struct ServeOptions: Equatable, Sendable {
             host: host,
             port: port,
             cacheCapacity: cacheCapacity,
-            maxContextLength: maxContextLength,
+            maxContextLength: resolvedMaxContext,
             mtpDraftK: mtpDraftK,
             timeoutSeconds: timeoutSeconds,
             anePrefillRoot: anePrefillRoot,

@@ -297,10 +297,14 @@ public final class Mistral5NanoTokenizer {
         return result
     }
 
+    /// Marks where a chat message carries an image/PDF/video attachment.
+    public static let contentPlaceholder = "\u{FFFC}"
+
     public func encodeChat(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
-        reasoningEffort: String = "high"
+        reasoningEffort: String = "high",
+        placeholderExpansions: [[Int]]? = nil
     ) throws -> [Int] {
         guard ["low", "high", "max"].contains(reasoningEffort) else {
             throw Mistral5NanoTokenizerError.invalidFile(
@@ -313,9 +317,29 @@ public final class Mistral5NanoTokenizer {
         let beginSettings = try requiredSpecial("[MODEL_SETTINGS]")
         let endSettings = try requiredSpecial("[/MODEL_SETTINGS]")
         var result = [bosID]
+        var placeholderCursor = 0
+        func encodeContent(_ text: String) -> [Int] {
+            guard text.contains(Self.contentPlaceholder) else { return encode(text) }
+            let parts = text.components(separatedBy: Self.contentPlaceholder)
+            var output: [Int] = []
+            for (index, part) in parts.enumerated() {
+                if !part.isEmpty { output += encode(part) }
+                if index < parts.count - 1 {
+                    if let expansions = placeholderExpansions,
+                        placeholderCursor < expansions.count
+                    {
+                        output += expansions[placeholderCursor]
+                    } else {
+                        output.append(Mistral5NanoVisionEncoder.imageTokenID)
+                    }
+                    placeholderCursor += 1
+                }
+            }
+            return output
+        }
         if let systemPrompt {
             result += [beginSystem]
-            result += encode(systemPrompt)
+            result += encodeContent(systemPrompt)
             result += [endSystem]
         }
         var settingsEmitted = false
@@ -323,7 +347,7 @@ public final class Mistral5NanoTokenizer {
             switch message.role {
             case .system:
                 result += [beginSystem]
-                result += encode(message.content)
+                result += encodeContent(message.content)
                 result += [endSystem]
             case .user:
                 if !settingsEmitted {
@@ -334,14 +358,18 @@ public final class Mistral5NanoTokenizer {
                     settingsEmitted = true
                 }
                 result += [beginInst]
-                result += encode(message.content)
+                result += encodeContent(message.content)
                 result += [endInst]
             case .assistant:
                 var content = message.content
                 while content.last == " " { content.removeLast() }
-                result += encode(content)
+                result += encodeContent(content)
                 result += [eosID]
             }
+        }
+        if let placeholderExpansions, placeholderCursor != placeholderExpansions.count {
+            throw Mistral5NanoTokenizerError.invalidFile(
+                "chat message has \(placeholderCursor) placeholders, expected \(placeholderExpansions.count)")
         }
         return result
     }

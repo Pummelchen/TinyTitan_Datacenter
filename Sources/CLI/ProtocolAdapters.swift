@@ -1355,7 +1355,7 @@ extension OpenAIClusterRouter {
         var prompt = try chatPromptFormatter(messages, formattedOptions)
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         let attachments = messages.flatMap(\.attachments)
-        if !attachments.isEmpty,
+        if !attachments.isEmpty, !promptFormatterHandlesAttachments,
             !prompt.contains("<|vision_start|><|image_pad|><|vision_end|>"),
             !prompt.contains("<|vision_start|><|video_pad|><|vision_end|>")
         {

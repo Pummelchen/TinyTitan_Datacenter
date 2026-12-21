@@ -995,6 +995,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// can therefore guarantee the structural constraints used by the live
     /// streaming paths.
     var supportsTokenConstraints = false
+    /// Accepted `reasoning_effort` values for this model. Qwen uses the
+    /// template's values; Mistral accepts its native low/high/max ladder.
+    var supportedReasoningEfforts = ChatTemplateOptions.supportedReasoningEfforts
+    /// True when the model's prompt formatter/tokenizer handles media markers
+    /// itself (Mistral chat wire), so no generic marker suffix is appended.
+    var promptFormatterHandlesAttachments = false
     /// Prefix appended to the rendered prompt and reparsed as generated output
     /// when `tool_choice` forces a call. Defaults to Qwen's XML opener; model
     /// adapters whose prompt wire cannot carry a raw suffix return nil and let
@@ -1486,11 +1492,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             templateOptions.enableThinking = false
         }
         if let effort = templateOptions.reasoningEffort,
-            !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
+            !supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
         {
             let accepted =
-                ChatTemplateOptions.supportedReasoningEfforts
+                supportedReasoningEfforts
                 + ChatTemplateOptions.thinkingOffEfforts
             return errorResponse(
                 400, "Bad Request",

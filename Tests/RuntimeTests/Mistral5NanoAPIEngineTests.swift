@@ -150,6 +150,81 @@ final class Mistral5NanoAPIEngineTests: XCTestCase {
         XCTAssertEqual(Array(ids.suffix(prefillIDs.count)), prefillIDs)
     }
 
+    func testMistralContextDefaultsTo1MAndReasoningEffortLimits() throws {
+        let mistral = try ServeOptions.parse([
+            "--engine", "mistral", "--rank", "0", "--packages", "/tmp/pkg",
+        ])
+        XCTAssertEqual(mistral.maxContextLength, 1_048_576)
+        let custom = try ServeOptions.parse([
+            "--engine", "mistral", "--rank", "0", "--packages", "/tmp/pkg",
+            "--max-context", "524288",
+        ])
+        XCTAssertEqual(custom.maxContextLength, 524_288)
+        XCTAssertThrowsError(
+            try ServeOptions.parse([
+                "--engine", "mistral", "--rank", "0", "--packages", "/tmp/pkg",
+                "--max-context", "1048577",
+            ]))
+        let qwen = try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg"])
+        XCTAssertEqual(qwen.maxContextLength, 262_144)
+        XCTAssertThrowsError(
+            try ServeOptions.parse([
+                "--rank", "0", "--packages", "/tmp/pkg", "--max-context", "262145",
+            ]))
+    }
+
+    func testMistralVisionPlaceholderTokensAndChatExpansion() throws {
+        XCTAssertEqual(
+            Mistral5NanoVisionEncoder.placeholderTokens(gridWidth: 3, gridHeight: 2),
+            [10, 10, 10, 12, 10, 10, 10, 13])
+        XCTAssertEqual(
+            Mistral5NanoVisionEncoder.placeholderTokens(gridWidth: 1, gridHeight: 1),
+            [10, 13])
+        let tokenizer = try makeTokenizer()
+        let content = "see \(Mistral5NanoTokenizer.contentPlaceholder) now"
+        let messages = [
+            Mistral5NanoChatMessage(role: .user, content: content)
+        ]
+        let expansion = [10, 10, 10, 12, 10, 10, 10, 13]
+        let ids = try tokenizer.encodeChat(
+            messages: messages, reasoningEffort: "max",
+            placeholderExpansions: [expansion])
+        let found = ids.indices.contains { index in
+            index + expansion.count <= ids.count
+                && Array(ids[index..<(index + expansion.count)]) == expansion
+        }
+        XCTAssertTrue(found, "expanded image placeholders missing from chat ids")
+        let fallback = try tokenizer.encodeChat(
+            messages: messages, reasoningEffort: "high")
+        XCTAssertTrue(fallback.contains(Mistral5NanoVisionEncoder.imageTokenID))
+        let prompt = try Mistral5NanoServeCommand.encodeChatPrompt(
+            messages: [
+                OpenAIChatMessage(
+                    role: "user",
+                    content: "Look <|vision_start|><|image_pad|><|vision_end|> now",
+                    attachments: [.image(Data([0x89, 0x50, 0x4E, 0x47]))])
+            ],
+            options: ChatTemplateOptions())
+        let b64 = String(prompt.dropFirst(Mistral5NanoServeCommand.chatPrefix.count))
+        let data = try XCTUnwrap(Data(base64Encoded: b64))
+        let payload = try JSONDecoder().decode(MistralServeChatPayload.self, from: data)
+        XCTAssertTrue(
+            payload.messages.first?.content.contains(Mistral5NanoTokenizer.contentPlaceholder)
+                ?? false)
+        let tokens = try Mistral5NanoServeCommand.tokenizePrompt(
+            prompt, tokenizer: tokenizer, mediaExpansions: [expansion])
+        let expanded = try tokenizer.encodeChat(
+            messages: [
+                Mistral5NanoChatMessage(
+                    role: .user,
+                    content: "Look \(Mistral5NanoTokenizer.contentPlaceholder) now")
+            ],
+            reasoningEffort: "high", placeholderExpansions: [expansion])
+        // The system settings block is inserted at the first user turn in both.
+        XCTAssertEqual(tokens.filter { $0 == Mistral5NanoVisionEncoder.imageTokenID }.count, 6)
+        XCTAssertEqual(expanded.filter { $0 == Mistral5NanoVisionEncoder.imageTokenID }.count, 6)
+    }
+
     func testMistralMaskAndLogprobHelpers() throws {
         var logits: [Float] = [1.0, 3.0, 2.0, -.infinity]
         let info = try XCTUnwrap(
