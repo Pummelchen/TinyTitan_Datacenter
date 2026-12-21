@@ -4,9 +4,9 @@
 
 | Role | Host | Hardware | OS | Notes |
 |---|---|---|---|---|
-| **Primary Audit Host** | `node1` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.2.1 (Build 26B131)` | Runs all Phase A baseline builds/scanners/coverage, Phase B/C unit/integration/sanitizer runs, and Phase D convergence verification in isolated directory `~/Downloads/TTDD/audit-workspace`. At most one heavy job runs concurrently on this 8 GB host (§1b). |
-| **Independent Verification Host** | `node2` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.2.1 (Build 26B131)` | Runs the single clean Phase E verification from a fresh clone in `~/Downloads/TTDD/audit-verify-phase-e`. |
-| **Editing / Git Workstation** | MacBook | Apple Silicon Mac | macOS | Source editing and git commit management on branch `audit/2026-12-13` only; per `AGENTS.md`, no TT/TTDD test, inference, or benchmark binaries are executed on the MacBook. |
+| **Primary Audit Host** | `node1` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.3 (Build 26C62)` | Runs all Phase A baseline builds/scanners/coverage, Phase B/C unit/integration/sanitizer runs, and Phase D convergence verification in isolated directory `~/Downloads/TTDD/audit-workspace`. At most one heavy job runs concurrently on this 8 GB host (§1b). |
+| **Independent Verification Host** | `node2` | Apple Mac mini (M2, 8-core CPU [4P+4E], 10-core GPU, 16-core ANE, 8 GB unified memory, 256 GB NVMe SSD) | `macOS 27.3 (Build 26C62)` | Runs the single clean Phase E verification from a fresh clone in `~/Downloads/TTDD/audit-verify-phase-e`. |
+| **Editing / Git Workstation** | MacBook | Apple Silicon Mac | `macOS 27.3 (Build 26C62)` | Source editing and git commit management on branch `audit/2026-12-14` only; per `AGENTS.md`, no TT/TTDD test, inference, or benchmark binaries are executed on the MacBook. |
 
 - **Live Runtime Protection (§0 & `AGENTS.md`):** Deployed production `~/Downloads/TTDD/bin/ttdd` and installed `~/Downloads/TTDD/models/*` packages on `node1`–`node4` are never modified, restarted, or overwritten by this audit.
 
@@ -18,11 +18,11 @@ One pinned version per language and scanner class is enforced across `node1` (pr
 
 | Category | Language | Tool | Pinned Version | Install Method | Verified Hosts |
 |---|---|---|---|---|---|
-| Compiler & Type / Concurrency Checker | Swift (`Swift 6` mode) | `Apple Swift` (`Xcode 27.2`, Build `27B52`) | `6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)` (`swift-driver 1.168.6`) | System `/Applications/Xcode.app` (`xcodebuild -version`, `swift --version`) | `node1`, `node2` |
-| Formatter | Swift | `xcrun swift-format` | `6.4.4` | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
-| Linter (`--strict`) | Swift | `swiftlint` | `0.65.1` | Homebrew (`/opt/homebrew/bin/swiftlint`) | `node1` (`node2` synced for Phase E) |
-| Sanitizer | Swift | Swift Thread Sanitizer (`TSan`) | Xcode `27.2` (`swift test --sanitize=thread`) | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
-| Compiler (`-std=c99 -pedantic-errors`) | C (Tier A) | `Apple clang` | `21.0.0 (clang-2100.4.1.1)` | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
+| Compiler & Type / Concurrency Checker | Swift (`Swift 6` mode) | `Apple Swift` (`Xcode 27.3`, Build `27C47`) | `6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)` (`swift-driver 1.168.6`) | System `/Applications/Xcode.app` (`xcodebuild -version`, `swift --version`) | `node1`–`node4`, MacBook |
+| Formatter | Swift | `xcrun swift-format` | `6.4.4` | Bundled in Xcode `27.3` toolchain | `node1`–`node4`, MacBook |
+| Linter (`--strict`) | Swift | `swiftlint` | `0.65.1` | Homebrew (`/opt/homebrew/bin/swiftlint`) | `node1`, `node2`, MacBook |
+| Sanitizer | Swift | Swift Thread Sanitizer (`TSan`) | Xcode `27.3` (`swift test --sanitize=thread`) | Bundled in Xcode `27.3` toolchain | `node1`, `node2` |
+| Compiler (`-std=c99 -pedantic-errors`) | C (Tier A) | `Apple clang` | `21.0.0 (clang-2100.5.3.3)` | Bundled in Xcode `27.3` toolchain | `node1`–`node4`, MacBook |
 | Formatter | C | `clang-format` | `23.1.7` | Homebrew (`/opt/homebrew/bin/clang-format`) | `node1` (`node2` synced for Phase E) |
 | Static Analyzer / Linter | C (Tier A) | `cppcheck` | `2.23.0` | Homebrew (`/opt/homebrew/bin/cppcheck`) | `node1` (`node2` synced for Phase E) |
 | Sanitizers | C (Tier A) | Clang `ASan + UBSan` | `clang 21.0.0` (`-fsanitize=address,undefined`) | Bundled in Xcode `27.2` toolchain | `node1`, `node2` |
@@ -36,24 +36,31 @@ One pinned version per language and scanner class is enforced across `node1` (pr
 
 ---
 
-## 3. Exact Host Verification Outputs (`node1` & `node2`)
+## 3. Exact Host Verification Outputs (`node1`–`node4` & MacBook, Upgraded 2026-12-21)
 
-### `xcodebuild -version` (`node1` & `node2`)
+### `sw_vers` (`node1`–`node4` & MacBook)
 ```text
-Xcode 27.2
-Build version 27B52
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C62
 ```
 
-### `swift --version` (`node1` & `node2`)
+### `xcodebuild -version` (`node1`–`node4` & MacBook)
 ```text
-swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
-Target: arm64-apple-macosx27.2.0
+Xcode 27.3
+Build version 27C47
 ```
 
-### `clang --version` (`node1` & `node2`)
+### `swift --version` (`node1`–`node4` & MacBook)
 ```text
-Apple clang version 21.0.0 (clang-2100.4.1.1)
-Target: arm64-apple-darwin27.2.0
+swift-driver version: 1.168.6 Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)
+Target: arm64-apple-macosx27.3.0
+```
+
+### `clang --version` (`node1`–`node4` & MacBook)
+```text
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+Target: arm64-apple-darwin27.3.0
 ```
 
 ---

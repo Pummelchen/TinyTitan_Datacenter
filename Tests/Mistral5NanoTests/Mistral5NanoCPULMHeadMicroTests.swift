@@ -5,6 +5,10 @@ import XCTest
 @testable import Package
 
 final class Mistral5NanoCPULMHeadMicroTests: XCTestCase {
+    private struct UnsafePtrBox<P>: @unchecked Sendable {
+        let ptr: P
+    }
+
     func testCPULMHeadGEMVWhenAvailable() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let root = environment["MISTRAL5NANO_PACKAGE_ROOT"],
@@ -26,7 +30,11 @@ final class Mistral5NanoCPULMHeadMicroTests: XCTestCase {
         var floats = [Float](repeating: 0, count: rows * cols)
         weights.withUnsafeBytes { raw in
             let bits = raw.bindMemory(to: UInt16.self)
+            guard let bitsBase = bits.baseAddress else { return }
             floats.withUnsafeMutableBufferPointer { out in
+                guard let outBase = out.baseAddress else { return }
+                let bitsBox = UnsafePtrBox(ptr: bitsBase)
+                let outBox = UnsafePtrBox(ptr: outBase)
                 let workers = 8
                 let rowsPer = (rows + workers - 1) / workers
                 DispatchQueue.concurrentPerform(iterations: workers) { worker in
@@ -34,7 +42,7 @@ final class Mistral5NanoCPULMHeadMicroTests: XCTestCase {
                     let end = min(rows, start + rowsPer)
                     guard start < end else { return }
                     for i in (start * cols)..<(end * cols) {
-                        out[i] = Float(bitPattern: UInt32(bits[i]) << 16)
+                        outBox.ptr[i] = Float(bitPattern: UInt32(bitsBox.ptr[i]) << 16)
                     }
                 }
             }
@@ -45,20 +53,25 @@ final class Mistral5NanoCPULMHeadMicroTests: XCTestCase {
             input.withUnsafeBufferPointer { x in
                 floats.withUnsafeBufferPointer { w in
                     result.withUnsafeMutableBufferPointer { out in
+                        guard let xBase = x.baseAddress,
+                            let wBase = w.baseAddress,
+                            let outBase = out.baseAddress
+                        else { return }
+                        let xBox = UnsafePtrBox(ptr: xBase)
+                        let wBox = UnsafePtrBox(ptr: wBase)
+                        let outBox = UnsafePtrBox(ptr: outBase)
                         let workers = 8
                         let rowsPer = (rows + workers - 1) / workers
                         DispatchQueue.concurrentPerform(iterations: workers) { worker in
                             let start = worker * rowsPer
                             let end = min(rows, start + rowsPer)
-                            guard start < end, let xBase = x.baseAddress,
-                                let wBase = w.baseAddress, let outBase = out.baseAddress
-                            else { return }
+                            guard start < end else { return }
                             for row in start..<end {
                                 var dot: Float = 0
                                 vDSP_dotpr(
-                                    wBase + row * cols, 1, xBase, 1,
+                                    wBox.ptr + row * cols, 1, xBox.ptr, 1,
                                     &dot, vDSP_Length(cols))
-                                outBase[row] = dot
+                                outBox.ptr[row] = dot
                             }
                         }
                     }

@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION_FILE="$ROOT/Sources/TTDDMonitor/Version.swift"
 SCRATCH="${TTDD_BUILD_SCRATCH:-$ROOT/.build/m2-release}"
-TARGET="${TTDD_BUILD_TARGET:-arm64-apple-macosx26.0}"
+TARGET="${TTDD_BUILD_TARGET:-arm64-apple-macosx27.0}"
 
 [[ -f "$VERSION_FILE" ]] || { echo "missing $VERSION_FILE" >&2; exit 1; }
 BACKUP="$(mktemp)"

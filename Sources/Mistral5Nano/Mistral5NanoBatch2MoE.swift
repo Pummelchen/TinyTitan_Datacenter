@@ -50,6 +50,14 @@ public struct Mistral5NanoBatch2MoEPrepared: Sendable {
     public let latentB: [Float]
 }
 
+private final class Mistral5NanoBatch2ExpertWork: @unchecked Sendable {
+    let body: () throws -> (a: [Float], b: [Float])
+
+    init(_ body: @escaping () throws -> (a: [Float], b: [Float])) {
+        self.body = body
+    }
+}
+
 public final class Mistral5NanoMoEFFNBatch2 {
     public struct LocalResult: Sendable {
         public let routingA: Mistral5NanoRouterResult
@@ -207,15 +215,18 @@ public final class Mistral5NanoMoEFFNBatch2 {
         recordsB: @escaping () throws -> [Data]
     ) -> Mistral5NanoBatch2PendingExperts {
         let pending = Mistral5NanoBatch2PendingExperts()
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        let work = Mistral5NanoBatch2ExpertWork { [routed] in
+            let a = try routed.routedExperts(
+                latent: prepared.latentA, routing: prepared.routingA,
+                records: try recordsA(), useEventWait: false)
+            let b = try routed.routedExperts(
+                latent: prepared.latentB, routing: prepared.routingB,
+                records: try recordsB(), useEventWait: false)
+            return (a: a, b: b)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let a = try self.routed.routedExperts(
-                    latent: prepared.latentA, routing: prepared.routingA,
-                    records: try recordsA(), useEventWait: false)
-                let b = try self.routed.routedExperts(
-                    latent: prepared.latentB, routing: prepared.routingB,
-                    records: try recordsB(), useEventWait: false)
-                pending.complete(.success((a, b)))
+                pending.complete(.success(try work.body()))
             } catch {
                 pending.complete(.failure(error))
             }

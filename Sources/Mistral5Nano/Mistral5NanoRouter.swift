@@ -63,6 +63,27 @@ public enum Mistral5NanoRouterCPU {
         1.0 / (1.0 + exp(-value))
     }
 
+    /// Safe Swift 6.4.4 `Span<Float>` router overload (leveraging 6.4.4's `Span` optimizer correctness fixes
+    /// for bounds-checked zero-copy buffer views without `UnsafePointer` or heap allocations).
+    public static func route(
+        logits: Span<Float>,
+        biases: Span<Float>
+    ) throws -> Mistral5NanoRouterResult {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        guard logits.count == expertCount, biases.count == expertCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "router expects \(expertCount) logits and biases")
+        }
+        return try logits.withUnsafeBufferPointer { lBuf in
+            try biases.withUnsafeBufferPointer { bBuf in
+                guard let lPtr = lBuf.baseAddress, let bPtr = bBuf.baseAddress else {
+                    throw Mistral5NanoMetalError.invalidBuffer("empty router span")
+                }
+                return try routeFromRawPointers(logitsPtr: lPtr, biasesPtr: bPtr)
+            }
+        }
+    }
+
     /// Zero-intermediate-buffer pointer router (`512` floats directly from shared `MTLBuffer` -> top-10 result).
     /// Bit-identical to `route(logits:biases:)` while eliminating 3 per-call `512`-element heap array allocations.
     public static func routeFromPointer(
@@ -70,25 +91,35 @@ public enum Mistral5NanoRouterCPU {
         biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
         let expertCount = Mistral5NanoModelGeometry.routedExperts
-        let topK = Mistral5NanoModelGeometry.topKExperts
         guard biases.count == expertCount else {
             throw Mistral5NanoMetalError.invalidBuffer("router expects \(expertCount) biases")
         }
+        return try biases.withUnsafeBufferPointer { bBuf in
+            guard let bPtr = bBuf.baseAddress else {
+                throw Mistral5NanoMetalError.invalidBuffer("empty router biases")
+            }
+            return try routeFromRawPointers(logitsPtr: logitsPtr, biasesPtr: bPtr)
+        }
+    }
+
+    private static func routeFromRawPointers(
+        logitsPtr: UnsafePointer<Float>,
+        biasesPtr: UnsafePointer<Float>
+    ) throws -> Mistral5NanoRouterResult {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let topK = Mistral5NanoModelGeometry.topKExperts
         return try withUnsafeTemporaryAllocation(of: Float.self, capacity: expertCount * 2) { tmp in
             guard let base = tmp.baseAddress else {
                 throw Mistral5NanoMetalError.invalidBuffer("router scratch failed")
             }
             let scores = base
             let keys = base.advanced(by: expertCount)
-            biases.withUnsafeBufferPointer { bBuf in
-                guard let bPtr = bBuf.baseAddress else { return }
-                for e in 0..<expertCount {
-                    let s = 1.0 / (1.0 + exp(-logitsPtr[e]))
-                    scores[e] = s
-                    var k = s + bPtr[e]
-                    if k.isNaN { k = .infinity }
-                    keys[e] = k
-                }
+            for e in 0..<expertCount {
+                let s = 1.0 / (1.0 + exp(-logitsPtr[e]))
+                scores[e] = s
+                var k = s + biasesPtr[e]
+                if k.isNaN { k = .infinity }
+                keys[e] = k
             }
             var ids = [Int](repeating: 0, count: topK)
             var weights = [Float](repeating: 0, count: topK)

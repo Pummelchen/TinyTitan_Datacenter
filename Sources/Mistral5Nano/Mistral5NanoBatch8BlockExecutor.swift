@@ -6,6 +6,10 @@ import Package
 /// expert record is read once; a token's routed computation starts as soon as
 /// its ten experts are available rather than waiting for the whole union.
 final class Mistral5NanoUnionExpertPrefetch: @unchecked Sendable {
+    private struct ProviderBox: @unchecked Sendable {
+        let call: (Int) throws -> Data
+    }
+
     private let condition = NSCondition()
     private let ids: [Int]
     private let slots: [Int: Int]
@@ -21,12 +25,13 @@ final class Mistral5NanoUnionExpertPrefetch: @unchecked Sendable {
         self.slots = index
         self.values = [Data?](repeating: nil, count: ids.count)
         let semaphore = DispatchSemaphore(value: max(1, workerLimit))
+        let provider = ProviderBox(call: recordAt)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             DispatchQueue.concurrentPerform(iterations: ids.count) { slot in
                 semaphore.wait()
                 defer { semaphore.signal() }
                 do {
-                    let data = try recordAt(ids[slot])
+                    let data = try provider.call(ids[slot])
                     condition.lock()
                     values[slot] = data
                     condition.broadcast()

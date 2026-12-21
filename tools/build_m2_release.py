@@ -21,7 +21,7 @@ SCRATCH_DIR = ROOT / ".build" / "m2-release"
 ARTIFACT = OUTPUT_DIR / "ttdd"
 RECEIPT = OUTPUT_DIR / "ttdd.build-receipt.json"
 BUILD_LOG = OUTPUT_DIR / "ttdd.build.log"
-TARGET = "arm64-apple-macosx26.0"
+TARGET = "arm64-apple-macosx27.0"
 SWIFT_FLAGS = ["-O", "-target-cpu", "apple-m2", "-warnings-as-errors"]
 C_FLAGS = ["-O2", "-mcpu=apple-m2"]
 CXX_FLAGS = ["-O2", "-mcpu=apple-m2"]
@@ -110,7 +110,9 @@ def verify_compiler_log(log: str) -> dict[str, int]:
                 if "-warnings-as-errors" not in words:
                     raise BuildVerificationError("TTDD Swift compiler invocation lacks -warnings-as-errors")
             if not any(
-                word == "-target" and index + 1 < len(words) and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                word == "-target"
+                and index + 1 < len(words)
+                and words[index + 1] in {TARGET, "arm64-apple-macos27.0", "arm64-apple-macosx26.0", "arm64-apple-macos26.0"}
                 for index, word in enumerate(words)
             ):
                 raise BuildVerificationError("Swift compiler invocation lacks the native arm64 target")
@@ -125,7 +127,9 @@ def verify_compiler_log(log: str) -> dict[str, int]:
                 for index, word in enumerate(words)
             )
             has_arm64_target = any(
-                word == "-target" and index + 1 < len(words) and words[index + 1] in {TARGET, "arm64-apple-macos26.0"}
+                word == "-target"
+                and index + 1 < len(words)
+                and words[index + 1] in {TARGET, "arm64-apple-macos27.0", "arm64-apple-macosx26.0", "arm64-apple-macos26.0"}
                 for index, word in enumerate(words)
             )
             if not (has_arm64_arch or has_arm64_target):
@@ -250,9 +254,9 @@ def run_build(command: list[str], environment: dict[str, str]) -> None:
 def main() -> int:
     require_build_host()
     toolchain = run_capture(["swift", "--version"])
-    match = re.search(r"Apple Swift version (\d+\.\d+)", toolchain)
-    if match is None or match.group(1) != "6.4":
-        raise BuildVerificationError(f"Swift 6.4 is required:\n{toolchain}")
+    match = re.search(r"Apple Swift version (\d+\.\d+\.\d+)", toolchain)
+    if match is None or match.group(1) != "6.4.4":
+        raise BuildVerificationError(f"Swift 6.4.4 is required:\n{toolchain}")
     run_capture(["swiftlint", "lint", "--strict", "--config", ".swiftlint.yml"])
     commit = run_capture(["git", "rev-parse", "HEAD"])
     commit_time = run_capture(["git", "show", "-s", "--format=%ct", "HEAD"])

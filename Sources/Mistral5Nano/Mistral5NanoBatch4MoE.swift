@@ -47,6 +47,14 @@ public struct Mistral5NanoBatch4MoELocal: Sendable {
     public let sharedHidden: [[Float]]
 }
 
+private final class Mistral5NanoBatch4ExpertWork: @unchecked Sendable {
+    let body: () throws -> [[Float]]
+
+    init(_ body: @escaping () throws -> [[Float]]) {
+        self.body = body
+    }
+}
+
 /// Local batch-4 MoE stage. Gate/down projections and the shared clamped FFN
 /// are batched across four token positions; routed experts remain per-position.
 public final class Mistral5NanoMoEFFNBatch4 {
@@ -138,17 +146,20 @@ public final class Mistral5NanoMoEFFNBatch4 {
     ) -> Mistral5NanoBatch4PendingExperts {
         let pending = Mistral5NanoBatch4PendingExperts()
         let recordProviders = [recordsA, recordsB, recordsC, recordsD]
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        let work = Mistral5NanoBatch4ExpertWork { [routed] in
+            var values: [[Float]] = []
+            for index in 0..<4 {
+                let records = try recordProviders[index]()
+                values.append(try routed.routedExperts(
+                    latent: prepared.latent[index],
+                    routing: prepared.routing[index],
+                    records: records, useEventWait: false))
+            }
+            return values
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
             do {
-                var values: [[Float]] = []
-                for index in 0..<4 {
-                    let records = try recordProviders[index]()
-                    values.append(try self.routed.routedExperts(
-                        latent: prepared.latent[index],
-                        routing: prepared.routing[index],
-                        records: records, useEventWait: false))
-                }
-                pending.complete(.success(values))
+                pending.complete(.success(try work.body()))
             } catch {
                 pending.complete(.failure(error))
             }

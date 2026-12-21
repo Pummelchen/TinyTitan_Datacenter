@@ -18,6 +18,8 @@ final class Mistral5NanoRouterTests: XCTestCase {
             Float(((index * 29) % 101) - 50) / 1_000.0
         }
         let cpu = try Mistral5NanoRouterCPU.route(logits: logits, biases: biases)
+        let spanResult = try Mistral5NanoRouterCPU.route(logits: logits.span, biases: biases.span)
+        XCTAssertEqual(spanResult, cpu)
         let gpu = try kernel.route(logits: logits, biases: biases)
         XCTAssertEqual(gpu.expertIDs, cpu.expertIDs)
         XCTAssertEqual(gpu.weights.count, 10)

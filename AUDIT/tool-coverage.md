@@ -1,13 +1,13 @@
 # TTDD Language-Standard & Tool-Coverage Proofs (§1)
 
-Every language standard and tool-delegated check required by §1 was verified on primary host `node1` (`Xcode 27.2`, `Apple Swift 6.4.2`, `Apple clang 21.0.0`) by introducing deliberate violations and confirming that the build or scanner fails with non-zero exit status.
+Every language standard and tool-delegated check required by §1 was verified on primary host `node1` (`macOS 27.3`, `Xcode 27.3`, `Apple Swift 6.4.4`, `Apple clang 21.0.0 [clang-2100.5.3.3]`) by introducing deliberate violations and confirming that the build or scanner fails with non-zero exit status.
 
 ---
 
 ## 1. Enforced Build & Linter Configurations
 
-- **Swift 6.4 (`Package.swift` + `.swiftlint.yml` + `.swift-format`):**
-  - `Package.swift` sets `swift-tools-version: 6.4`, `.swiftLanguageMode(.v6)` (`SWIFT_VERSION = 6.0`), and `.unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"])` (`SWIFT_STRICT_CONCURRENCY = complete`, `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`) on **every** Swift library, executable, and test target.
+- **Swift 6.4.4 (`Package.swift` + `.swiftlint.yml` + `.swift-format`):**
+  - `Package.swift` sets `swift-tools-version: 6.4.4`, `.macOS(.v27)`, `.swiftLanguageMode(.v6)` (`SWIFT_VERSION = 6.0`), and `.unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"])` (`SWIFT_STRICT_CONCURRENCY = complete`, `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`) on **every** Swift library, executable, and test target.
   - `.swiftlint.yml` runs via `swiftlint lint --strict` (all warnings elevated to build-failing errors) and explicitly enables `force_unwrapping`, `force_try`, `force_cast`, `implicitly_unwrapped_optional`, `fallthrough`, and structural hygiene rules across `Sources` and `Tests` (with zero file exclusions inside `Sources` or `Tests`).
   - `.swift-format` enforces deterministic Swift 6.4 formatting across `Sources` and `Tests`.
 - **Strict C99 (`Package.swift` + `.clang-format` + `cppcheck`):**

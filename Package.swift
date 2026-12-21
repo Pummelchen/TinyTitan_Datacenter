@@ -1,4 +1,4 @@
-// swift-tools-version: 6.4
+// swift-tools-version: 6.4.4
 import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
@@ -25,7 +25,7 @@ let strictC99Flags: [String] = [
 let package = Package(
     name: "TinyTitanDatacenter",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v27)
     ],
     products: [
         .library(name: "Core", targets: ["Core"]),
