@@ -164,4 +164,98 @@ final class ToolCallParserTests: XCTestCase {
         XCTAssertEqual(parsed.calls.first?.name, "shell")
         XCTAssertTrue(parsed.calls.first?.arguments.contains("\"command\":\"echo hello\"") ?? false)
     }
+
+    func testRecoversBareMistralStyleToolCall() throws {
+        let tool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"shell","parameters":{
+                  "type":"object","properties":{
+                    "command":{"type":"string"},
+                    "workdir":{"type":"string"},
+                    "timeout":{"type":"integer"}
+                  },"required":["command"]}}}
+                """))
+        let text = """
+            I'll keep the repository read-only.shell{"command": "psql -X \\"host=127.0.0.1\\" -f .fxai/pce-session-init.sql", "workdir": "/tmp/FXAI", "timeout": 120000}
+            """
+        let parsed = QwenToolCallParser.parse(text, tools: [tool])
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "shell")
+        XCTAssertEqual(parsed.content, "I'll keep the repository read-only.")
+        let arguments = try XCTUnwrap(SendableJSON.parse(parsed.calls.first?.arguments ?? ""))
+        guard case .object(let object) = arguments else {
+            return XCTFail("arguments must be an object")
+        }
+        XCTAssertEqual(
+            object["command"],
+            .string("psql -X \"host=127.0.0.1\" -f .fxai/pce-session-init.sql"))
+        XCTAssertEqual(object["workdir"], .string("/tmp/FXAI"))
+        XCTAssertEqual(object["timeout"], .number(120000))
+    }
+
+    func testBareCallRequiresDeclaredTool() throws {
+        let other = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"read","parameters":{"type":"object"}}}
+                """))
+        let text = "prose shell{\"command\":\"echo hi\"} tail"
+        let withoutTools = QwenToolCallParser.parse(text)
+        XCTAssertTrue(withoutTools.calls.isEmpty)
+        XCTAssertEqual(withoutTools.content, text)
+        let withOtherTool = QwenToolCallParser.parse(text, tools: [other])
+        XCTAssertTrue(withOtherTool.calls.isEmpty)
+        XCTAssertEqual(withOtherTool.content, text)
+    }
+
+    func testRecoversMultipleBareCallsWithNestedJSON() throws {
+        let shellTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{
+                  "command":{"type":"string"},"timeout":{"type":"integer"}}}}}
+                """))
+        let readTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{
+                  "path":{"type":"string"}}}}}
+                """))
+        let text = """
+            first shell{"command": "echo {\\"a\\": 1}", "timeout": 5} middle read{"path": "/tmp/x"} end
+            """
+        let parsed = QwenToolCallParser.parse(text, tools: [shellTool, readTool])
+        XCTAssertEqual(parsed.calls.map(\.name), ["shell", "read"])
+        XCTAssertEqual(parsed.content, "first  middle  end")
+        let shellArguments = try XCTUnwrap(SendableJSON.parse(parsed.calls[0].arguments))
+        guard case .object(let shellObject) = shellArguments else {
+            return XCTFail("shell arguments must be an object")
+        }
+        XCTAssertEqual(shellObject["command"], .string("echo {\"a\": 1}"))
+        XCTAssertEqual(shellObject["timeout"], .number(5))
+        let readArguments = try XCTUnwrap(SendableJSON.parse(parsed.calls[1].arguments))
+        guard case .object(let readObject) = readArguments else {
+            return XCTFail("read arguments must be an object")
+        }
+        XCTAssertEqual(readObject["path"], .string("/tmp/x"))
+    }
+
+    func testMalformedOrUndeclaredBareCallsStayText() throws {
+        let shellTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{
+                  "command":{"type":"string"}}}}}
+                """))
+        for text in [
+            "my-shell{\"command\":\"echo hi\"}",
+            "shell{\"command\": }",
+            "shell{\"command\": \"oops",
+        ] {
+            let parsed = QwenToolCallParser.parse(text, tools: [shellTool])
+            XCTAssertTrue(parsed.calls.isEmpty, text)
+            XCTAssertEqual(parsed.content, text)
+        }
+    }
 }

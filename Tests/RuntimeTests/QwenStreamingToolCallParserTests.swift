@@ -65,4 +65,115 @@ final class QwenStreamingToolCallParserTests: XCTestCase {
         XCTAssertEqual(call.name, "shell")
         XCTAssertEqual(call.arguments, "{\"command\":\"echo hi\"}")
     }
+
+    private func shellTool() throws -> SendableJSON {
+        try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{
+                  "command":{"type":"string"},"workdir":{"type":"string"},
+                  "timeout":{"type":"integer"}}}}}
+                """))
+    }
+
+    private func contentText(_ events: [QwenStreamingEvent]) -> String {
+        events.compactMap { event -> String? in
+            if case .content(let text) = event { return text }
+            return nil
+        }.joined()
+    }
+
+    private func toolCalls(_ events: [QwenStreamingEvent]) -> [ParsedToolCall] {
+        events.compactMap { event -> ParsedToolCall? in
+            if case .toolCall(let call) = event { return call }
+            return nil
+        }
+    }
+
+    func testBareMistralStyleCallSplitAcrossChunks() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        var events: [QwenStreamingEvent] = []
+        for chunk in [
+            "I'll keep the repository read-only.",
+            "she",
+            "ll{\"command\": \"echo hi\", \"workdir\": \"/tmp\", \"timeout\": 120",
+            "000}",
+        ] {
+            events.append(contentsOf: parser.consume(chunk))
+        }
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), "I'll keep the repository read-only.")
+        let calls = toolCalls(events)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.name, "shell")
+        let arguments = try XCTUnwrap(SendableJSON.parse(calls.first?.arguments ?? ""))
+        guard case .object(let object) = arguments else {
+            return XCTFail("arguments must be an object")
+        }
+        XCTAssertEqual(object["command"], .string("echo hi"))
+        XCTAssertEqual(object["workdir"], .string("/tmp"))
+        XCTAssertEqual(object["timeout"], .number(120000))
+    }
+
+    func testBareToolCallEmittedBeforeTrailingContent() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        var events = parser.consume("run shell{\"command\":\"echo hi\"} done")
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(events.count, 3)
+        guard case .content(let before) = events[0] else {
+            return XCTFail("expected leading content")
+        }
+        XCTAssertEqual(before, "run ")
+        guard case .toolCall(let call) = events[1] else {
+            return XCTFail("expected a tool call")
+        }
+        XCTAssertEqual(call.name, "shell")
+        XCTAssertEqual(call.arguments, "{\"command\":\"echo hi\"}")
+        guard case .content(let after) = events[2] else {
+            return XCTFail("expected trailing content")
+        }
+        XCTAssertEqual(after, " done")
+    }
+
+    func testBareToolNameWithoutBraceStaysContent() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        var events = parser.consume("use shell")
+        events.append(contentsOf: parser.consume(" now"))
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), "use shell now")
+        XCTAssertTrue(toolCalls(events).isEmpty)
+    }
+
+    func testIncompleteBareCallFinishesAsText() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        let text = "pre shell{\"command\":\"oops"
+        var events = parser.consume(text)
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), text)
+        XCTAssertTrue(toolCalls(events).isEmpty)
+    }
+
+    func testMalformedBareCallStaysText() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        let text = "bad shell{\"command\": } ok"
+        var events = parser.consume("bad shell{\"com")
+        events.append(contentsOf: parser.consume("mand\": } ok"))
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), text)
+        XCTAssertTrue(toolCalls(events).isEmpty)
+    }
+
+    func testUndeclaredBareCallStaysText() throws {
+        let readTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"read","parameters":{"type":"object"}}}
+                """))
+        var parser = QwenStreamingToolCallParser(tools: [readTool])
+        let text = "shell{\"command\":\"echo hi\"}"
+        var events = parser.consume(text)
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), text)
+        XCTAssertTrue(toolCalls(events).isEmpty)
+    }
 }

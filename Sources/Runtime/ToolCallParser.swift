@@ -37,6 +37,18 @@ public struct ParsedToolCall: Equatable, Sendable {
 /// `parameters` schema (integer, number, boolean, object, array or null), so
 /// e.g. a schema integer arrives at the client as `3`, not `"3"`.
 ///
+/// Mistral 5 Nano can also emit a bare call directly in answer text without a
+/// `<tool_call>` wrapper:
+///
+/// ```
+/// I'll keep the repository read-only.shell{"command":"psql -X ...","timeout":120000}
+/// ```
+///
+/// When tool definitions are supplied, a bare `NAME{...}` is recovered only if
+/// NAME is a declared tool and the following braces form a complete JSON
+/// object. Any other text (including malformed or undeclared bare syntax) is
+/// preserved as answer text.
+///
 /// Everything outside the markers is ordinary answer text, so a model that
 /// answers without calling a tool is unaffected.
 public enum QwenToolCallParser {
@@ -44,13 +56,17 @@ public enum QwenToolCallParser {
         _ text: String,
         tools: [SendableJSON]? = nil
     ) -> (content: String, calls: [ParsedToolCall]) {
-        guard text.contains("<tool_call>") else { return (text, []) }
         let schemas = schemaIndex(tools)
         var content = ""
         var calls: [ParsedToolCall] = []
         var scanner = Substring(text)
         while let start = scanner.range(of: "<tool_call>") {
-            content += scanner[..<start.lowerBound]
+            let plain = String(scanner[..<start.lowerBound])
+            if !plain.isEmpty {
+                let recovered = recoverBareCalls(plain, schemas: schemas)
+                content += recovered.content
+                calls.append(contentsOf: recovered.calls)
+            }
             var body = scanner[start.upperBound...]
             if let end = body.range(of: "</tool_call>") {
                 let block = body[..<end.lowerBound]
@@ -72,7 +88,160 @@ public enum QwenToolCallParser {
             }
             scanner = body
         }
-        content += scanner
+        let tail = String(scanner)
+        if !tail.isEmpty {
+            let recovered = recoverBareCalls(tail, schemas: schemas)
+            content += recovered.content
+            calls.append(contentsOf: recovered.calls)
+        }
+        return (content, calls)
+    }
+
+    /// Sorted declared tool names, longest first, for bare `NAME{...}` scans.
+    static func bareToolNames(_ tools: [SendableJSON]?) -> [String] {
+        sortedToolNames(Array(schemaIndex(tools).keys))
+    }
+
+    private static func sortedToolNames(_ names: [String]) -> [String] {
+        names.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs < rhs
+        }
+    }
+
+    /// Finds the earliest declared-tool `NAME{` occurrence at or after `start`.
+    /// `NAME` must start at a word boundary and be followed immediately by `{`.
+    static func nextBareCall(
+        in text: String,
+        from start: String.Index,
+        names: [String]
+    ) -> (name: String, range: Range<String.Index>)? {
+        guard start < text.endIndex, !names.isEmpty else { return nil }
+        var best: (name: String, range: Range<String.Index>)?
+        for name in names {
+            var searchStart = start
+            while searchStart < text.endIndex,
+                let range = text.range(of: name, range: searchStart..<text.endIndex)
+            {
+                let after = range.upperBound
+                if after < text.endIndex, text[after] == "{",
+                    isBareCallBoundary(text, before: range.lowerBound)
+                {
+                    if let current = best {
+                        if range.lowerBound < current.range.lowerBound {
+                            best = (name, range)
+                        }
+                    } else {
+                        best = (name, range)
+                    }
+                    break
+                }
+                searchStart = after
+            }
+        }
+        return best
+    }
+
+    private static func isBareCallBoundary(
+        _ text: String, before index: String.Index
+    ) -> Bool {
+        guard index > text.startIndex else { return true }
+        let previous = text[text.index(before: index)]
+        return !(previous.isLetter || previous.isNumber || previous == "_" || previous == "-")
+    }
+
+    /// Returns the index of the `}` matching the `{` at `brace`, skipping braces
+    /// inside JSON strings. Returns nil when the object is not yet balanced.
+    static func matchingBrace(
+        in text: String,
+        from brace: String.Index
+    ) -> String.Index? {
+        guard brace < text.endIndex, text[brace] == "{" else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var index = brace
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else {
+                switch character {
+                case "\"": inString = true
+                case "{": depth += 1
+                case "}":
+                    depth -= 1
+                    if depth == 0 { return index }
+                default: break
+                }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
+    static func makeBareCall(
+        name: String,
+        argumentsText: String,
+        tools: [SendableJSON]?
+    ) -> ParsedToolCall? {
+        makeBareCall(name: name, argumentsText: argumentsText, schemas: schemaIndex(tools))
+    }
+
+    private static func makeBareCall(
+        name: String,
+        argumentsText: String,
+        schemas: [String: ToolSchema]
+    ) -> ParsedToolCall? {
+        guard let schema = schemas[name],
+            let parsed = SendableJSON.parse(argumentsText),
+            case .object(let object) = parsed
+        else { return nil }
+        let coerced = coerceObject(object, schema: schema)
+        guard let encoded = encodeArguments(coerced) else { return nil }
+        return ParsedToolCall(name: name, arguments: encoded)
+    }
+
+    private static func recoverBareCalls(
+        _ text: String,
+        schemas: [String: ToolSchema]
+    ) -> (content: String, calls: [ParsedToolCall]) {
+        guard !schemas.isEmpty, !text.isEmpty else { return (text, []) }
+        let names = sortedToolNames(Array(schemas.keys))
+        var content = ""
+        var calls: [ParsedToolCall] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            guard let match = nextBareCall(in: text, from: cursor, names: names) else {
+                content += text[cursor...]
+                break
+            }
+            content += text[cursor..<match.range.lowerBound]
+            let brace = match.range.upperBound
+            if let close = matchingBrace(in: text, from: brace) {
+                let argumentsText = String(text[brace...close])
+                if let call = makeBareCall(
+                    name: match.name, argumentsText: argumentsText, schemas: schemas)
+                {
+                    calls.append(call)
+                    cursor = text.index(after: close)
+                    continue
+                }
+                // Balanced braces but invalid arguments: keep the candidate as text.
+                content += text[match.range.lowerBound...close]
+                cursor = text.index(after: close)
+                continue
+            }
+            // Unbalanced object: not a call; keep the remainder as text.
+            content += text[match.range.lowerBound...]
+            break
+        }
         return (content, calls)
     }
 

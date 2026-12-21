@@ -44,6 +44,30 @@ final class URLAPIToolCallRecoveryTests: XCTestCase {
             })
     }
 
+    private let bareCall = "I'll keep the repository read-only.shell{\"command\":\"echo hi\"}"
+
+    private func bareRouter() -> OpenAIClusterRouter {
+        OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in (self.bareCall, 5, 7) })
+    }
+
+    private func bareEventsRouter() -> OpenAIClusterRouter {
+        let pieces = [
+            "I'll keep the repository read-only.shell{\"command\":\"echo ",
+            "hi\"}",
+        ]
+        let text = pieces.joined()
+        return OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateTextWithEvents: { _, _, _, emit in
+                for piece in pieces { try emit(OpenAIGeneratedDelta(text: piece)) }
+                return OpenAIGenerationResult(
+                    text: text, promptTokens: 5, completionTokens: 7,
+                    finishReason: .stop)
+            })
+    }
+
     private let chatBody = Data(
         """
         {"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"run"}],
@@ -168,5 +192,106 @@ final class URLAPIToolCallRecoveryTests: XCTestCase {
         XCTAssertTrue(stream.contains("\"stop_reason\":\"tool_use\""), stream)
         XCTAssertTrue(stream.contains("\"name\":\"shell\""), stream)
         XCTAssertFalse(stream.contains("<tool_call>"), stream)
+    }
+
+    func testChatCompletionsRecoversBareMistralToolCall() throws {
+        let response = bareRouter().handle(
+            method: "POST", path: "/v1/chat/completions", body: chatBody)
+        XCTAssertEqual(response.statusCode, 200)
+        let root = try object(response)
+        let choice = try XCTUnwrap((root["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
+        let message = try XCTUnwrap(choice["message"] as? [String: Any])
+        XCTAssertEqual(message["content"] as? String, "I'll keep the repository read-only.")
+        let calls = try XCTUnwrap(message["tool_calls"] as? [[String: Any]])
+        let function = try XCTUnwrap(calls.first?["function"] as? [String: Any])
+        XCTAssertEqual(function["name"] as? String, "shell")
+        XCTAssertEqual(function["arguments"] as? String, "{\"command\":\"echo hi\"}")
+    }
+
+    func testChatCompletionsStreamRecoversBareMistralToolCall() throws {
+        var written: [String] = []
+        let response = bareEventsRouter().handle(
+            method: "POST", path: "/v1/chat/completions",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","stream":true,
+                 "messages":[{"role":"user","content":"run"}],
+                 "tools":[{"type":"function","function":{"name":"shell",
+                   "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}}]}
+                """.utf8),
+            streamEventWriter: { written.append(String(decoding: $0, as: UTF8.self)) })
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = written.joined()
+        XCTAssertTrue(stream.contains("\"finish_reason\":\"tool_calls\""), stream)
+        XCTAssertTrue(stream.contains("\"name\":\"shell\""), stream)
+        XCTAssertFalse(stream.contains("shell{"), stream)
+    }
+
+    func testResponsesRecoversBareMistralToolCall() throws {
+        let response = bareRouter().handle(
+            method: "POST", path: "/v1/responses", body: responsesBody)
+        XCTAssertEqual(response.statusCode, 200)
+        let root = try object(response)
+        let output = try XCTUnwrap(root["output"] as? [[String: Any]])
+        let functionCall = try XCTUnwrap(
+            output.first { $0["type"] as? String == "function_call" })
+        XCTAssertEqual(functionCall["name"] as? String, "shell")
+        XCTAssertEqual(functionCall["arguments"] as? String, "{\"command\":\"echo hi\"}")
+        XCTAssertFalse(String(describing: root["output"]).contains("shell{"))
+    }
+
+    func testResponsesStreamRecoversBareMistralToolCall() throws {
+        var written: Data = Data()
+        let response = bareEventsRouter().handle(
+            method: "POST", path: "/v1/responses",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","input":"run","stream":true,
+                 "tools":[{"type":"function","name":"shell",
+                   "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}]}
+                """.utf8),
+            streamEventWriter: { written.append($0) })
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = String(decoding: written, as: UTF8.self)
+        XCTAssertTrue(stream.contains("response.function_call_arguments.delta"), stream)
+        XCTAssertTrue(stream.contains("\"name\":\"shell\""), stream)
+        XCTAssertFalse(stream.contains("shell{"), stream)
+    }
+
+    func testMessagesRecoversBareMistralToolCall() throws {
+        let response = bareRouter().handle(
+            method: "POST", path: "/v1/messages", body: messagesBody)
+        XCTAssertEqual(response.statusCode, 200)
+        let root = try object(response)
+        XCTAssertEqual(root["stop_reason"] as? String, "tool_use")
+        let content = try XCTUnwrap(root["content"] as? [[String: Any]])
+        let toolUse = try XCTUnwrap(content.first { $0["type"] as? String == "tool_use" })
+        XCTAssertEqual(toolUse["name"] as? String, "shell")
+        let input = try XCTUnwrap(toolUse["input"] as? [String: Any])
+        XCTAssertEqual(input["command"] as? String, "echo hi")
+        XCTAssertFalse(String(describing: root["content"]).contains("shell{"))
+    }
+
+    func testMessagesStreamRecoversBareMistralToolCall() throws {
+        var written: Data = Data()
+        let response = bareEventsRouter().handle(
+            method: "POST", path: "/v1/messages",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+                 "messages":[{"role":"user","content":"run"}],
+                 "tools":[{"name":"shell","description":"run",
+                   "input_schema":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}]}
+                """.utf8),
+            streamEventWriter: { written.append($0) })
+        XCTAssertEqual(response.statusCode, 200)
+        let stream = String(decoding: written, as: UTF8.self)
+        XCTAssertTrue(stream.contains("\"stop_reason\":\"tool_use\""), stream)
+        XCTAssertTrue(stream.contains("\"name\":\"shell\""), stream)
+        XCTAssertFalse(stream.contains("shell{"), stream)
     }
 }

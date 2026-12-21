@@ -81,6 +81,28 @@ share the parser. `006718e8` accepts a leading `<parameter=NAME>` when the block
 closes with `</function>` and recovers the function name and parameters. Both
 non-streaming and streaming parsers are covered.
 
+### F-01b (high, fixed) bare Mistral `NAME{json}` call leaked as content
+
+Trigger: an OpenCode session over `ttdd serve --engine mistral` completed with
+`finish: stop` and no tool result. Mistral 5 Nano wrote a declared tool name
+directly followed by its JSON arguments with no `<tool_call>` wrapper:
+
+```text
+I'll keep the repository read-only.shell{"command": "psql -X ...", "workdir": "...", "timeout": 120000}
+```
+
+The parser only inspected `<tool_call>` blocks, so the call stayed answer text,
+OpenCode saw no `tool_calls`, and the turn ended.
+
+Both `QwenToolCallParser` and `QwenStreamingToolCallParser` now recover a bare
+`NAME{...}` call when `NAME` is a declared tool and the braces hold a complete
+JSON object. Streaming holds back partial tool-name suffixes at chunk boundaries
+and buffers the argument object until its matching closing brace arrives.
+Undeclared, malformed, or unterminated bare syntax remains answer text. Tests
+cover both parsers and all six route/delivery combinations
+(`ToolCallParserTests` 14, `QwenStreamingToolCallParserTests` 11,
+`URLAPIToolCallRecoveryTests` 12: 37 passed).
+
 ### F-02 (high, fixed coverage gap) no route-level malformed-output matrix
 
 Existing tests covered the parser directly and valid tool calls through each API,
