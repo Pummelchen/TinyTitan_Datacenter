@@ -2214,6 +2214,9 @@ extension OpenAIClusterRouter {
             } else {
                 eventHandler = nil
             }
+            if liveStreaming {
+                try sseStream?.startIfNeeded()
+            }
             generated = try generate(
                 messages: messages, maxTokens: maxTokens, sampling: sampling,
                 templateOptions: templateOptions, toolCallPrefill: toolCallPrefill,
@@ -4323,6 +4326,9 @@ extension OpenAIClusterRouter {
                 }
             } else {
                 eventHandler = nil
+            }
+            if liveStreaming {
+                try sseStream?.startIfNeeded()
             }
             generated = try generate(
                 messages: messages, maxTokens: effectiveMax,

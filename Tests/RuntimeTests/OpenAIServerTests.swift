@@ -3378,6 +3378,99 @@ final class OpenAIServerTests: XCTestCase {
         XCTAssertTrue(text.contains("HTTP/1.1 200"), String(text.prefix(200)))
     }
 
+    func testHTTPServerEmitsSSEKeepaliveHeartbeatsDuringLongPrefill() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _, emit in
+                // Simulate a quiet multi-chunk cold prefill longer than 2 keepalive intervals.
+                Thread.sleep(forTimeInterval: 0.45)
+                try emit("ready")
+                return OpenAIGenerationResult(
+                    text: "ready", promptTokens: 64, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let server = try OpenAIHTTPServer(
+            host: "127.0.0.1", port: 0, router: router,
+            readTimeoutSeconds: 5.0, sseKeepaliveIntervalSeconds: 0.15)
+        defer { server.stop() }
+
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                #"{"model":"qwen3.8-flash-next","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+            ),
+            (
+                "/v1/completions",
+                #"{"model":"qwen3.8-flash-next","stream":true,"prompt":"hi","max_tokens":4}"#
+            ),
+            (
+                "/v1/messages",
+                #"{"model":"qwen3.8-flash-next","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#
+            ),
+            (
+                "/v1/responses",
+                #"{"model":"qwen3.8-flash-next","stream":true,"input":"hi"}"#
+            ),
+        ] {
+            let exp = expectation(description: "keepalive-\(path)")
+            Thread.detachNewThread {
+                try? server.acceptOne()
+                exp.fulfill()
+            }
+            let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(client, 0)
+            defer { Darwin.close(client) }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = server.port.bigEndian
+            XCTAssertEqual(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr), 1)
+            let connected = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(connected, 0)
+
+            let bodyBytes = Data(body.utf8)
+            let header =
+                "POST \(path) HTTP/1.1\r\nHost: localhost\r\n"
+                + "Content-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\n\r\n"
+            let rawRequest = [UInt8](Data(header.utf8) + bodyBytes)
+            var sent = 0
+            while sent < rawRequest.count {
+                let n = try rawRequest.withUnsafeBytes { ptr in
+                    try Darwin.write(client, XCTUnwrap(ptr.baseAddress) + sent, rawRequest.count - sent)
+                }
+                XCTAssertGreaterThan(n, 0)
+                sent += n
+            }
+            Darwin.shutdown(client, SHUT_WR)
+
+            var response = Data()
+            var firstChunkElapsedSec: Double?
+            let start = Date()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(client, &buf, buf.count)
+                if n <= 0 { break }
+                if firstChunkElapsedSec == nil {
+                    firstChunkElapsedSec = Date().timeIntervalSince(start)
+                }
+                response.append(buf, count: n)
+            }
+            wait(for: [exp], timeout: 5.0)
+
+            let text = String(decoding: response, as: UTF8.self)
+            XCTAssertTrue(text.contains("HTTP/1.1 200 OK"), "path=\(path) resp=\(text)")
+            XCTAssertTrue(text.contains(": ttdd-keepalive\n\n"), "path=\(path) missing keepalive: \(text)")
+            XCTAssertLessThan(
+                try XCTUnwrap(firstChunkElapsedSec), 0.25,
+                "path=\(path) headers must flush immediately before prefill completes")
+            XCTAssertTrue(text.contains("ready"), "path=\(path) missing generated token: \(text)")
+        }
+    }
+
     private func serveRaw(_ request: String) throws -> Data {
         try serveRaw(Data(request.utf8))
     }

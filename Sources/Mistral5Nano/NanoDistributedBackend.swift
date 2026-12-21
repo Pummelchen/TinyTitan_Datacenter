@@ -7,6 +7,12 @@ import Package
 import Runtime
 import Transport
 
+/// Lockstep cooperative cancellation signal across all 4 ranks (keeps the raw-L2 ring open and preserves
+/// prefix + L1/L2 expert caches across client disconnects).
+public enum NanoGenerationControlError: Error, Equatable, Sendable {
+    case cancelled
+}
+
 /// Bounded prompt-prefix snapshot for `NanoDistributedBackend` (enabling `< 1 s` multi-turn OpenCode/agent
 /// cache hits on repeated 11K+ prompts without duplicating SSD KV files: GDP recurrent/conv state + final
 /// wide residual are saved (~3.4 MiB/snapshot), while append-only DCP KV/indexer stores simply rewind cursors).
@@ -752,6 +758,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public func prefill(
         tokens: [Int],
         allowPrefixCache: Bool = true,
+        shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Int) -> Void)? = nil
     ) throws -> Int {
         guard !tokens.isEmpty else {
@@ -797,6 +804,26 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             cursor = limitForChunk
             onProgress?(cursor - restored)
+            if cursor < tokens.count {
+                if let ringColl = collectives as? Mistral5NanoRingCollectives {
+                    var localCancel: UInt32 = (rank == 0 && shouldCancel?() == true) ? 1 : 0
+                    var gatheredCancel = [UInt32](repeating: 0, count: worldSize)
+                    try withUnsafeBytes(of: &localCancel) { sendRaw in
+                        try gatheredCancel.withUnsafeMutableBytes { recvRaw in
+                            guard let sBase = sendRaw.baseAddress, let rBase = recvRaw.baseAddress else { return }
+                            try ringColl.allGatherRaw(local: sBase, output: rBase, chunkBytes: 4, layer: 0xFC)
+                        }
+                    }
+                    if gatheredCancel[0] != 0 {
+                        if allowPrefixCache && isPrefixCacheEnabled && cursor > 16 {
+                            capturePrefixSnapshot()
+                        }
+                        throw NanoGenerationControlError.cancelled
+                    }
+                } else if shouldCancel?() == true {
+                    throw NanoGenerationControlError.cancelled
+                }
+            }
         }
         return restored
     }
@@ -1084,7 +1111,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     public func sampleNextToken(
         sampling: Mistral5NanoServeSampling,
-        tokenSlot: Int = 0
+        tokenSlot: Int = 0,
+        cancelRequested: Bool = false
     ) throws -> Int {
         let localPtr = try computeLocalLogitsPointer(tokenSlot: tokenSlot)
         let tS0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
@@ -1094,8 +1122,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
         let localCount = trunk.topLevel.lmHeadLocalRows
+        let localCancel = (rank == 0 && cancelRequested)
         if sampling.temperature == 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
-            return try Self.fastRingArgmax(localPtr: localPtr, localCount: localCount, ringColl: ringColl)
+            return try Self.fastRingArgmax(
+                localPtr: localPtr,
+                localCount: localCount,
+                ringColl: ringColl,
+                cancelRequested: localCancel
+            )
         }
         if sampling.temperature > 0,
             sampling.topK == nil,
@@ -1106,10 +1140,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 localPtr: localPtr,
                 localCount: localCount,
                 sampling: sampling,
-                ringColl: ringColl
+                ringColl: ringColl,
+                cancelRequested: localCancel
             )
         {
             return token
+        }
+        if cancelRequested && !(collectives is Mistral5NanoRingCollectives) {
+            throw NanoGenerationControlError.cancelled
         }
         let localSlice = Array(UnsafeBufferPointer(start: localPtr, count: localCount))
         if sampling.temperature == 0 {
@@ -1126,10 +1164,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         )
     }
 
+    private static let cancelWireBit: UInt32 = 0x8000_0000
+
     private static func fastRingArgmax(
         localPtr: UnsafePointer<Float>,
         localCount: Int,
-        ringColl: Mistral5NanoRingCollectives
+        ringColl: Mistral5NanoRingCollectives,
+        cancelRequested: Bool = false
     ) throws -> Int {
         var localBestValue = -Float.infinity
         var localBestIndex = 0
@@ -1140,7 +1181,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 localBestIndex = idx
             }
         }
-        var packet = (localBestValue.bitPattern, UInt32(localBestIndex))
+        let encodedIndex = UInt32(localBestIndex) | (cancelRequested ? cancelWireBit : 0)
+        var packet = (localBestValue.bitPattern, encodedIndex)
         var gathered = [(UInt32, UInt32)](repeating: (0, 0), count: ringColl.worldSize)
         try withUnsafeBytes(of: &packet) { sendRaw in
             try gathered.withUnsafeMutableBytes { recvRaw in
@@ -1148,11 +1190,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 try ringColl.allGatherRaw(local: sBase, output: rBase, chunkBytes: 8, layer: 0xFE)
             }
         }
+        if (gathered[0].1 & cancelWireBit) != 0 {
+            throw NanoGenerationControlError.cancelled
+        }
         var bestValue = -Float.infinity
         var bestGlobal = Int.max
         for r in 0..<ringColl.worldSize {
             let val = Float(bitPattern: gathered[r].0)
-            let globalIdx = r * localCount + Int(gathered[r].1)
+            let globalIdx = r * localCount + Int(gathered[r].1 & ~cancelWireBit)
             if val > bestValue || (val == bestValue && globalIdx < bestGlobal) {
                 bestValue = val
                 bestGlobal = globalIdx
@@ -1171,7 +1216,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         localPtr: UnsafePointer<Float>,
         localCount: Int,
         sampling: Mistral5NanoServeSampling,
-        ringColl: Mistral5NanoRingCollectives
+        ringColl: Mistral5NanoRingCollectives,
+        cancelRequested: Bool = false
     ) throws -> Int? {
         guard sampling.temperature.isFinite, sampling.minP.isFinite, sampling.minP > 0, sampling.minP <= 1 else {
             return nil
@@ -1206,7 +1252,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     if candCount > 255 { break }
                 }
             }
-            base.storeBytes(of: candCount, toByteOffset: 0, as: UInt32.self)
+            let encodedCount = candCount | (cancelRequested ? Self.cancelWireBit : 0)
+            base.storeBytes(of: encodedCount, toByteOffset: 0, as: UInt32.self)
         }
 
         let recBytes = NanoSessionState.minPRecordBytes
@@ -1219,10 +1266,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         return try state.minPRecvBuf.withUnsafeBytes { raw -> Int? in
             guard let base = raw.baseAddress else { return nil }
+            if (base.loadUnaligned(fromByteOffset: 0, as: UInt32.self) & Self.cancelWireBit) != 0 {
+                throw NanoGenerationControlError.cancelled
+            }
             var globalMax = -Float.infinity
             for r in 0..<worldSize {
                 let rOff = r * recBytes
-                let rCount = base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self)
+                let rCount = base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self) & ~Self.cancelWireBit
                 if rCount > 255 {
                     return nil // Fall back to full `allGatherLogits`.
                 }
@@ -1246,7 +1296,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             // Ranks 0..<worldSize each packed their local candidates in strictly ascending global token ID order!
             for r in 0..<worldSize {
                 let rOff = r * recBytes
-                let rCount = Int(base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self))
+                let rCount = Int(base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self) & ~Self.cancelWireBit)
                 for c in 0..<rCount {
                     let cOff = rOff + 8 + c * 8
                     let globalIdx = Int(base.loadUnaligned(fromByteOffset: cOff, as: Int32.self))

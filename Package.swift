@@ -181,7 +181,7 @@ let package = Package(
         .testTarget(
             name: "RuntimeTests",
             dependencies: [
-                "Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI",
+                "Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI", "Mistral5Nano",
                 .product(name: "XGrammar", package: "swift-xgrammar"),
             ],
             resources: [.copy("Fixtures")],

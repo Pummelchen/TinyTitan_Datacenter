@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import Core
+import Mistral5Nano
 @testable import CLI
 @testable import Runtime
 
@@ -323,5 +324,106 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(decoded.prefillTokens, 26)
         XCTAssertGreaterThan(decoded.prefillElapsedMs, 100.0)
         XCTAssertLessThan(decoded.prefillTokPerSec, 300.0)
+    }
+
+    func testMistralEncodeChatPromptSupportsToolsAndMultiTurnAgentTranscript() throws {
+        let toolsJSON = Data(
+            """
+            [{"type":"function","function":{"name":"read_file","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+            """.utf8)
+        let tools = try JSONDecoder().decode([SendableJSON].self, from: toolsJSON)
+        var options = ChatTemplateOptions(enableThinking: true, reasoningEffort: "low")
+        options.tools = tools
+
+        let assistantMsgJSON = Data(
+            """
+            {"role":"assistant","content":"Let me inspect the file.","reasoning_content":"Need to read main.swift","tool_calls":[{"id":"call_99","type":"function","function":{"name":"read_file","arguments":"{\\\"path\\\":\\\"main.swift\\\"}"}}]}
+            """.utf8)
+        let assistantMsg = try JSONDecoder().decode(OpenAIChatMessage.self, from: assistantMsgJSON)
+
+        let messages = [
+            OpenAIChatMessage(role: "system", content: "You are a coding agent."),
+            OpenAIChatMessage(role: "user", content: "Check main.swift"),
+            assistantMsg,
+            OpenAIChatMessage(
+                role: "tool", content: "print(\"hello\")", toolCallID: "call_99", name: "read_file"),
+            OpenAIChatMessage(role: "user", content: "Now summarize it."),
+        ]
+
+        let encoded = try Mistral5NanoServeCommand.encodeChatPrompt(
+            messages: messages, options: options)
+        XCTAssertTrue(encoded.hasPrefix(Mistral5NanoServeCommand.chatPrefix))
+        let b64 = String(encoded.dropFirst(Mistral5NanoServeCommand.chatPrefix.count))
+        let raw = try XCTUnwrap(Data(base64Encoded: b64))
+        let payload = try JSONDecoder().decode(MistralServeChatPayload.self, from: raw)
+
+        XCTAssertEqual(payload.reasoningEffort, "low")
+        XCTAssertEqual(payload.messages.count, 4)
+        XCTAssertEqual(payload.messages[0].role, "system")
+        XCTAssertTrue(payload.messages[0].content.contains("You are a coding agent."))
+        XCTAssertTrue(payload.messages[0].content.contains("<tools>"))
+        XCTAssertTrue(payload.messages[0].content.contains("\"read_file\""))
+
+        XCTAssertEqual(payload.messages[1].role, "user")
+        XCTAssertEqual(payload.messages[1].content, "Check main.swift")
+
+        XCTAssertEqual(payload.messages[2].role, "assistant")
+        XCTAssertTrue(payload.messages[2].content.contains("Let me inspect the file."))
+        XCTAssertTrue(
+            payload.messages[2].content.contains(
+                "<tool_call>\n{\"arguments\":{\"path\":\"main.swift\"},\"name\":\"read_file\"}\n</tool_call>"),
+            payload.messages[2].content)
+
+        // Consecutive `tool` + `user` messages coalesce cleanly into one `[INST]...[/INST]` turn.
+        XCTAssertEqual(payload.messages[3].role, "user")
+        XCTAssertTrue(payload.messages[3].content.contains("<tool_response id=call_99>"))
+        XCTAssertTrue(payload.messages[3].content.contains("print(\"hello\")"))
+        XCTAssertTrue(payload.messages[3].content.contains("Now summarize it."))
+    }
+
+    func testMistralDecodeGeneratedForRouterTranslatesThinkSpecialTokens() throws {
+        var vocabEntries: [[String: Any]] = []
+        for byte in 0..<256 {
+            vocabEntries.append([
+                "rank": byte,
+                "token_bytes": Data([UInt8(byte)]).base64EncodedString(),
+            ])
+        }
+        let specialEntries: [[String: Any]] = [
+            ["rank": 0, "token_str": "<unk>"],
+            ["rank": 1, "token_str": "<s>"],
+            ["rank": 2, "token_str": "</s>"],
+            ["rank": 3, "token_str": "[INST]"],
+            ["rank": 4, "token_str": "[/INST]"],
+            ["rank": 17, "token_str": "[SYSTEM_PROMPT]"],
+            ["rank": 18, "token_str": "[/SYSTEM_PROMPT]"],
+            ["rank": 34, "token_str": "[THINK]"],
+            ["rank": 35, "token_str": "[/THINK]"],
+            ["rank": 36, "token_str": "[MODEL_SETTINGS]"],
+            ["rank": 37, "token_str": "[/MODEL_SETTINGS]"],
+        ]
+        let tekkenDict: [String: Any] = [
+            "config": [
+                "pattern": ".+",
+                "num_vocab_tokens": 256,
+                "default_vocab_size": 1_256,
+                "default_num_special_tokens": 1_000,
+            ],
+            "vocab": vocabEntries,
+            "special_tokens": specialEntries,
+        ]
+        let tekkenData = try JSONSerialization.data(withJSONObject: tekkenDict)
+        let tokenizer = try Mistral5NanoTokenizer(data: tekkenData)
+
+        let planIDs = tokenizer.encode("plan")
+        let answerIDs = tokenizer.encode("ok")
+        let generatedIDs = [34] + planIDs + [35] + answerIDs
+        let decoded = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+            ids: generatedIDs, tokenizer: tokenizer)
+        XCTAssertEqual(decoded, "<think>plan</think>ok")
+
+        let split = QwenReasoningSplitter.split(decoded)
+        XCTAssertEqual(split.reasoning, "plan")
+        XCTAssertEqual(split.content, "ok")
     }
 }

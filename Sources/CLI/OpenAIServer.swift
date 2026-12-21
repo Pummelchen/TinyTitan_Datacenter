@@ -1122,7 +1122,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         body: Data,
         query: String = "",
         headers: [String: String] = [:],
-        streamEventWriter: ((Data) throws -> Void)? = nil
+        streamEventWriter: ((Data) throws -> Void)? = nil,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         let path = path.routePath
         if let allowed = knownMethods(for: path),
@@ -1255,9 +1256,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
         case ("POST", "/v1/completions"):
-            return handleCompletion(body: body, streamEventWriter: streamEventWriter)
+            return handleCompletion(
+                body: body,
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
         case ("POST", "/v1/chat/completions"):
-            return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
+            return handleChatCompletion(
+                body: body,
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
         case ("POST", "/v1/responses"):
             return handleResponses(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/responses/compact"):
@@ -1338,7 +1345,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
     private func handleCompletion(
         body: Data,
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
@@ -1379,13 +1387,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             includeUsage: options.includeUsage,
             promptCache: Self.openAIPromptCachePolicy(body: body),
             promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
-            streamEventWriter: streamEventWriter
+            streamEventWriter: streamEventWriter,
+            streamPrefillOpenHandler: streamPrefillOpenHandler
         )
     }
 
     private func handleChatCompletion(
         body: Data,
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         guard readinessCheck() else {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
@@ -1515,7 +1525,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
             promptCacheBreakpoints:
                 Self.openAIChatPromptCacheBreakpointSpecs(body: body),
-            streamEventWriter: streamEventWriter
+            streamEventWriter: streamEventWriter,
+            streamPrefillOpenHandler: streamPrefillOpenHandler
         )
     }
 
@@ -1544,7 +1555,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
         promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
         let created = Int(Date().timeIntervalSince1970)
@@ -1734,9 +1746,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     }
                 }
 
-                if stream, isChat, !buffered {
-                    streamStarted = true
-                    try emitChat(index: index, field: "role", value: "assistant")
+                if stream, !buffered {
+                    if isChat {
+                        streamStarted = true
+                        try emitChat(index: index, field: "role", value: "assistant")
+                    } else if let streamPrefillOpenHandler {
+                        streamStarted = true
+                        try streamPrefillOpenHandler()
+                    }
                 }
                 if stream, isChat, let toolCallPrefill {
                     try processDelta(toolCallPrefill, logprob: nil)
@@ -2553,6 +2570,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     private let router: OpenAIClusterRouter
     private let listenFD: Int32
     private let readTimeoutSeconds: Double
+    private let sseKeepaliveIntervalSeconds: Double
     public let port: UInt16
     private let lock = NSLock()
     private var stopped = false
@@ -2561,13 +2579,18 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         host: String = "127.0.0.1",
         port: UInt16 = 0,
         router: OpenAIClusterRouter,
-        readTimeoutSeconds: Double = 30
+        readTimeoutSeconds: Double = 30,
+        sseKeepaliveIntervalSeconds: Double = 5.0
     ) throws {
         guard readTimeoutSeconds.isFinite, readTimeoutSeconds > 0, readTimeoutSeconds <= 3_600 else {
             throw OpenAIServerError.invalidRequest("read timeout must be in (0...3600] seconds")
         }
+        guard sseKeepaliveIntervalSeconds.isFinite, sseKeepaliveIntervalSeconds > 0 else {
+            throw OpenAIServerError.invalidRequest("SSE keepalive interval must be > 0 seconds")
+        }
         self.router = router
         self.readTimeoutSeconds = readTimeoutSeconds
+        self.sseKeepaliveIntervalSeconds = sseKeepaliveIntervalSeconds
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
         var yes: Int32 = 1
@@ -2688,7 +2711,12 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             watcher.stop()
             OpenAIGenerationCancellation.setCurrent(nil)
         }
-        var streamStarted = false
+        let keepalive = OpenAISSEKeepaliveWriter(
+            client: client,
+            cancellation: cancellation,
+            intervalSeconds: sseKeepaliveIntervalSeconds
+        )
+        defer { keepalive.stop() }
         do {
             let response = router.handle(
                 method: request.method,
@@ -2697,18 +2725,14 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 query: request.query,
                 headers: request.headers,
                 streamEventWriter: { event in
-                    if !streamStarted {
-                        let header = OpenAIHTTPResponse(
-                            statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
-                        ).serializeStreamingHeaders()
-                        try Self.writeAll(to: client, data: header)
-                        streamStarted = true
-                    }
-                    try Self.writeAll(to: client, data: event)
+                    try keepalive.writeEvent(event)
+                },
+                streamPrefillOpenHandler: {
+                    try keepalive.beginIfStreaming(true)
                 }
             )
-            if !streamStarted {
-                try Self.writeAll(to: client, data: response.serialize())
+            if !keepalive.hasStartedStreaming {
+                try keepalive.writeRawResponse(response.serialize())
             }
         } catch OpenAIServerError.socketFailed(let operation, let code)
             where code == EPIPE || code == ECONNRESET || code == ENOTCONN
@@ -2839,5 +2863,126 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             let encoded = String(data: data, encoding: .utf8)
         else { return "\"\"" }
         return encoded
+    }
+}
+
+/// Thread-safe SSE response writer that flushes `200 OK` `text/event-stream` headers on the first
+/// event and emits periodic `: ttdd-keepalive\n\n` SSE comment heartbeats every 5 seconds whenever
+/// an active stream is quiet (e.g., during multi-chunk cold prefill), preventing 30-second client
+/// HTTP/SSE idle timeouts without altering any parsed SSE event stream.
+private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
+    private static let keepaliveComment = Data(": ttdd-keepalive\n\n".utf8)
+
+    private let client: Int32
+    private let cancellation: OpenAIGenerationCancellation
+    private let intervalSeconds: Double
+    private let quietThresholdNs: UInt64
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "ttdd.openai.sse-keepalive", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var streamStarted = false
+    private var stopped = false
+    private var lastWriteNs: UInt64 = 0
+
+    init(
+        client: Int32,
+        cancellation: OpenAIGenerationCancellation,
+        intervalSeconds: Double = 5.0
+    ) {
+        self.client = client
+        self.cancellation = cancellation
+        self.intervalSeconds = intervalSeconds
+        self.quietThresholdNs = UInt64(max(0.05, intervalSeconds * 0.8) * 1_000_000_000)
+    }
+
+    var hasStartedStreaming: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamStarted
+    }
+
+    func beginIfStreaming(_ isStreamingRequest: Bool) throws {
+        guard isStreamingRequest else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, !streamStarted else { return }
+        let header = OpenAIHTTPResponse(
+            statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
+        ).serializeStreamingHeaders()
+        try OpenAIHTTPServer.writeAll(to: client, data: header)
+        try OpenAIHTTPServer.writeAll(to: client, data: Self.keepaliveComment)
+        streamStarted = true
+        lastWriteNs = DispatchTime.now().uptimeNanoseconds
+        startTimerLocked()
+    }
+
+    func writeEvent(_ event: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return }
+        if !streamStarted {
+            let header = OpenAIHTTPResponse(
+                statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
+            ).serializeStreamingHeaders()
+            try OpenAIHTTPServer.writeAll(to: client, data: header)
+            streamStarted = true
+            startTimerLocked()
+        }
+        try OpenAIHTTPServer.writeAll(to: client, data: event)
+        lastWriteNs = DispatchTime.now().uptimeNanoseconds
+    }
+
+    func writeRawResponse(_ payload: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, !streamStarted else { return }
+        try OpenAIHTTPServer.writeAll(to: client, data: payload)
+        lastWriteNs = DispatchTime.now().uptimeNanoseconds
+    }
+
+    func stop() {
+        let activeTimer: DispatchSourceTimer?
+        lock.lock()
+        stopped = true
+        activeTimer = timer
+        timer = nil
+        lock.unlock()
+        activeTimer?.cancel()
+    }
+
+    private func startTimerLocked() {
+        guard timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.schedule(deadline: .now() + intervalSeconds, repeating: intervalSeconds)
+        source.setEventHandler { [weak self] in
+            self?.sendKeepaliveIfQuiet()
+        }
+        timer = source
+        source.resume()
+    }
+
+    private func sendKeepaliveIfQuiet() {
+        lock.lock()
+        guard streamStarted, !stopped else {
+            lock.unlock()
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= lastWriteNs + quietThresholdNs else {
+            lock.unlock()
+            return
+        }
+        do {
+            try OpenAIHTTPServer.writeAll(to: client, data: Self.keepaliveComment)
+            lastWriteNs = now
+            lock.unlock()
+        } catch {
+            stopped = true
+            let activeTimer = timer
+            timer = nil
+            lock.unlock()
+            activeTimer?.cancel()
+            cancellation.cancel()
+        }
     }
 }
