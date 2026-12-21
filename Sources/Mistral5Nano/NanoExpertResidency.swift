@@ -663,30 +663,30 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
     }
 
-    /// Prewarms `l1Capacity` (and optional `l2Capacity`) slots at startup using each MoE block's learned
-    /// `router_biases` + `gate.weight` L2 norms (sorted by physical file offset for maximum sequential SSD
-    /// throughput), eliminating cold first-request NVMe miss storms with zero additional memory footprint!
+    /// Prewarms `l1Capacity` slots inside the already-wired `expertSlab` `MTLBuffer` at startup
+    /// (`prewarmL2 == false` by default so zero `POSIXExpertVictimCache` `mmap` pages are dirtied and
+    /// physical memory footprint stays identical with `0` swapouts!), sorted by physical file offset
+    /// for maximum sequential SSD throughput.
     public func prewarmFromRouterPriors(
-        blockPriors: [(block: Int, rankedExperts: [Int])]
+        blockPriors: [(block: Int, rankedExperts: [Int])],
+        prewarmL2: Bool = false
     ) throws {
-        guard !blockPriors.isEmpty else { return }
-        let totalBudget = l1Capacity + l2Capacity
-        guard totalBudget > 0 else { return }
-        let perBlock = max(1, min(512, totalBudget / blockPriors.count))
-
-        // First fill L2 (if configured) with lower-ranked priors, then fill L1 with the highest-ranked priors!
-        let l1PerBlock = max(1, min(perBlock, l1Capacity / blockPriors.count))
-        let l2PerBlock = l2Capacity > 0 ? max(0, min(512 - l1PerBlock, l2Capacity / blockPriors.count)) : 0
+        guard !blockPriors.isEmpty, l1Capacity > 0 else { return }
+        let blockCount = blockPriors.count
+        let baseL1PerBlock = min(512, l1Capacity / blockCount)
+        let extraL1Blocks = l1Capacity - baseL1PerBlock * blockCount
+        let l2PerBlock = (prewarmL2 && l2Capacity > 0)
+            ? max(0, min(512 - baseL1PerBlock, l2Capacity / blockCount))
+            : 0
 
         let slabBase = expertSlab.contents()
         if let l2 = l2VictimCache, l2PerBlock > 0 {
-            // Use physical slot 0 temporarily as a staging buffer before L1 is populated.
-            for entry in blockPriors {
-                let tail = entry.rankedExperts.dropFirst(l1PerBlock).prefix(l2PerBlock).sorted()
+            for (bIdx, entry) in blockPriors.enumerated() {
+                let l1ForThisBlock = min(512, baseL1PerBlock + (bIdx < extraL1Blocks ? 1 : 0))
+                let tail = entry.rankedExperts.dropFirst(l1ForThisBlock).prefix(l2PerBlock).sorted()
                 if tail.isEmpty { continue }
                 var batch: [SliceReadRequest] = []
                 batch.reserveCapacity(tail.count)
-                // Read in chunks of up to `min(l1Capacity, tail.count)` into L1 slab staging slots, then insert into L2.
                 var idx = 0
                 let stageCap = min(l1Capacity, 64)
                 while idx < tail.count {
@@ -723,9 +723,10 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
 
         var l1Reads: [SliceReadRequest] = []
-        l1Reads.reserveCapacity(blockPriors.count * l1PerBlock)
-        for entry in blockPriors {
-            let topExperts = Array(entry.rankedExperts.prefix(l1PerBlock)).sorted()
+        l1Reads.reserveCapacity(l1Capacity)
+        for (bIdx, entry) in blockPriors.enumerated() {
+            let l1ForThisBlock = min(512, baseL1PerBlock + (bIdx < extraL1Blocks ? 1 : 0))
+            let topExperts = Array(entry.rankedExperts.prefix(l1ForThisBlock)).sorted()
             if topExperts.isEmpty { continue }
             let plan = try RoutePlan(
                 layer: UInt8(entry.block),

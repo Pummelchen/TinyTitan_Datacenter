@@ -509,7 +509,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.useUnretainedCB = ProcessInfo.processInfo.environment["TTDD_NANO_UNRETAINED_CB"] != "0"
         self.profileEnabled = ProcessInfo.processInfo.environment["TTDD_NANO_PROFILE"] == "1"
 
-        if ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM"] == "1" {
+        let prewarmMode = ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM"] ?? "0"
+        if prewarmMode != "0" && !prewarmMode.isEmpty {
+            let useNegBias = (prewarmMode == "neg_bias")
+            let useNormOnly = (prewarmMode == "norm_only")
+            let allowL2Prewarm = ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_L2"] == "1"
             var blockPriors: [(block: Int, rankedExperts: [Int])] = []
             let trunkPtr = trunk.buffer.contents()
             let hidden = Mistral5NanoModelGeometry.hiddenSize
@@ -518,6 +522,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 guard case .moe(let moeH) = trunk.blocks[bIdx].ffn else { continue }
                 let gateBase = trunkPtr.advanced(by: moeH.gateOffset)
                     .assumingMemoryBound(to: UInt16.self)
+                let preNormBase = trunk.blocks[bIdx].shortcutWide.map {
+                    trunkPtr.advanced(by: $0.normWeight.offset).assumingMemoryBound(to: UInt16.self)
+                }
                 var scored: [(eid: Int, score: Float)] = []
                 scored.reserveCapacity(expertCount)
                 for eid in 0..<expertCount {
@@ -525,13 +532,23 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     var normSq: Float = 0
                     var col = 0
                     while col < hidden {
-                        let v = BF16.toFloat(rowPtr[col])
+                        let w = BF16.toFloat(rowPtr[col])
+                        let nw = preNormBase.map { BF16.toFloat($0[col]) } ?? 1.0
+                        let v = w * nw
                         normSq += v * v
                         col += 4 // strided L2 sample (768 taps/row -> <2 ms across all 28 blocks!)
                     }
                     let rms = (normSq / Float(hidden / 4)).squareRoot()
-                    let sig = 1.0 / (1.0 + exp(-rms))
-                    scored.append((eid, sig + moeH.routerBiasesCPU[eid]))
+                    let bias = moeH.routerBiasesCPU[eid]
+                    let priorScore: Float
+                    if useNormOnly {
+                        priorScore = rms
+                    } else if useNegBias {
+                        priorScore = rms * 0.05 - bias
+                    } else {
+                        priorScore = rms * 0.05 + bias
+                    }
+                    scored.append((eid, priorScore))
                 }
                 scored.sort {
                     if $0.score != $1.score { return $0.score > $1.score }
@@ -539,7 +556,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
                 blockPriors.append((block.block, scored.map(\.eid)))
             }
-            try? self.experts.prewarmFromRouterPriors(blockPriors: blockPriors)
+            try? self.experts.prewarmFromRouterPriors(
+                blockPriors: blockPriors,
+                prewarmL2: allowL2Prewarm
+            )
         }
 
         let iogpuMiB = Double(resolvedContext.device.currentAllocatedSize) / 1_048_576.0

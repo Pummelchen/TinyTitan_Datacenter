@@ -474,6 +474,9 @@ public enum Mistral5NanoRunCommand {
                 collectives: collectives,
                 kvDirectory: kvDir
             )
+            // Synchronize all 4 ranks after model + optional startup prewarm initialization
+            // so rank skew during startup is never charged to req[0]'s prefillSeconds timer.
+            try ring.checkpointBarrier(position: 0)
             var reports: [Mistral5NanoRunReport] = []
             reports.reserveCapacity(requestCount)
             for requestIndex in 0..<requestCount {
