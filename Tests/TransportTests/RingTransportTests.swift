@@ -177,6 +177,49 @@ final class RingTransportTests: XCTestCase {
         XCTAssertThrowsError(try connectLoopbackCluster(topology: topology, digests: [good, good, bad, good]))
     }
 
+    func testPinnedPthreadWorkersHaveDistinctPersistentThreadsAndReduceBulkPayloads() throws {
+        let digest = Digest.sha256(Data("pinned-ring-workers-v1".utf8))
+        let transports = try connectLoopbackCluster(
+            topology: try ephemeralLoopbackTopology(),
+            digests: Array(repeating: digest, count: 4)
+        )
+        defer { for transport in transports { transport.close() } }
+
+        if BidirectionalRingTransport.pinnedWorkersEnabled {
+            for transport in transports {
+                let ids = transport.pinnedWorkerThreadIDs
+                XCTAssertNotEqual(ids.sendNext, 0)
+                XCTAssertNotEqual(ids.sendPrev, 0)
+                XCTAssertNotEqual(ids.recvNext, 0)
+                XCTAssertEqual(Set([ids.sendNext, ids.sendPrev, ids.recvNext]).count, 3)
+            }
+        }
+
+        // Exercise bulk (>8,800 B inline limit) two-hop gather across persistent worker pthreads.
+        let chunkBytes = 20_480
+        let payloads: [Data] = (0..<4).map { r in
+            Data((0..<chunkBytes).map { i in UInt8((r * 31 + i * 7) & 0xFF) })
+        }
+        let gathered = try runOnAllFour(transports) { r, t in
+            var out = Data(count: 4 * chunkBytes)
+            try payloads[r].withUnsafeBytes { src in
+                try out.withUnsafeMutableBytes { dst in
+                    try t.allGather(
+                        local: XCTUnwrap(src.baseAddress),
+                        output: XCTUnwrap(dst.baseAddress),
+                        chunkBytes: chunkBytes,
+                        layer: 11
+                    )
+                }
+            }
+            return out
+        }
+        let expected = payloads.reduce(Data(), +)
+        for r in 0..<4 {
+            XCTAssertEqual(gathered[r], expected)
+        }
+    }
+
     /// Reserves eight distinct ephemeral loopback ports for one four-rank ring so
     /// parallel test runs never compete for hardcoded ports.
     private func ephemeralLoopbackTopology() throws -> RingTopology {

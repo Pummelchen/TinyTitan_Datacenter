@@ -35,9 +35,20 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private let phaseTimingEnabled =
         ProcessInfo.processInfo.environment["TTDD_RING_PHASE_TIMING"] == "1"
     private var phaseSamples: [String: [UInt64]] = [:]
+    public static let pinnedWorkersEnabled =
+        ProcessInfo.processInfo.environment["TTDD_RING_PTHREAD_WORKERS"] != "0"
+    private static let workerSpinMicroseconds: UInt64 = {
+        guard let raw = ProcessInfo.processInfo.environment["TTDD_RING_WORKER_SPIN_US"],
+            let parsed = UInt64(raw)
+        else { return 250 }
+        return parsed
+    }()
     private let qSendNext: DispatchQueue
     private let qSendPrev: DispatchQueue
     private let qRecvNext: DispatchQueue
+    private let wSendNext: PinnedSerialWorker?
+    private let wSendPrev: PinnedSerialWorker?
+    private let wRecvNext: PinnedSerialWorker?
 
     private let bPrev: UnsafeMutableRawPointer
     private let bNext: UnsafeMutableRawPointer
@@ -75,7 +86,28 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         self.qSendNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendNext", qos: .userInteractive)
         self.qSendPrev = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).sendPrev", qos: .userInteractive)
         self.qRecvNext = DispatchQueue(label: "ttdd.ring.r\(rank.rawValue).recvNext", qos: .userInteractive)
-        self.qSendPrev.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4) }
+        if Self.pinnedWorkersEnabled {
+            self.wSendNext = PinnedSerialWorker(
+                label: "ttdd.ring.r\(rank.rawValue).sendNext",
+                affinityTag: 2,
+                spinMicroseconds: Self.workerSpinMicroseconds
+            )
+            self.wSendPrev = PinnedSerialWorker(
+                label: "ttdd.ring.r\(rank.rawValue).sendPrev",
+                affinityTag: 3,
+                spinMicroseconds: Self.workerSpinMicroseconds
+            )
+            self.wRecvNext = PinnedSerialWorker(
+                label: "ttdd.ring.r\(rank.rawValue).recvNext",
+                affinityTag: 4,
+                spinMicroseconds: Self.workerSpinMicroseconds
+            )
+        } else {
+            self.wSendNext = nil
+            self.wSendPrev = nil
+            self.wRecvNext = nil
+            self.qSendPrev.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4) }
+        }
         self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bNext = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
         self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
@@ -108,6 +140,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     deinit {
         dumpPhaseTiming()
         close()
+        wSendNext?.shutdown()
+        wSendPrev?.shutdown()
+        wRecvNext?.shutdown()
         bPrev.deallocate()
         bNext.deallocate()
         bOpp.deallocate()
@@ -132,8 +167,48 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             }
             sockPrev.close()
             closing.wait()
+            wSendNext?.shutdown()
+            wSendPrev?.shutdown()
+            wRecvNext?.shutdown()
             alreadyClosed = true
         }
+    }
+
+    @inline(__always)
+    private func dispatchSendNext(_ work: @escaping @Sendable () -> Void) {
+        if let wSendNext {
+            wSendNext.async(work)
+        } else {
+            qSendNext.async(execute: work)
+        }
+    }
+
+    @inline(__always)
+    private func dispatchSendPrev(_ work: @escaping @Sendable () -> Void) {
+        if let wSendPrev {
+            wSendPrev.async(work)
+        } else {
+            qSendPrev.async(execute: work)
+        }
+    }
+
+    @inline(__always)
+    private func dispatchRecvNext(_ work: @escaping @Sendable () -> Void) {
+        if let wRecvNext {
+            wRecvNext.async(work)
+        } else {
+            qRecvNext.async(execute: work)
+        }
+    }
+
+    /// Exposes the persistent pinned worker thread IDs `(sendNext, sendPrev, recvNext)` when
+    /// `TTDD_RING_PTHREAD_WORKERS != "0"` (or `(0, 0, 0)` when running on GCD fallback).
+    public var pinnedWorkerThreadIDs: (sendNext: UInt64, sendPrev: UInt64, recvNext: UInt64) {
+        (
+            wSendNext?.pinnedThreadID ?? 0,
+            wSendPrev?.pinnedThreadID ?? 0,
+            wRecvNext?.pinnedThreadID ?? 0
+        )
     }
 
     public func abort() throws {
@@ -805,7 +880,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let errBox = FirstErrorBox()
         let pSNext = SendableRawPtr(send)
         grp.enter()
-        qSendNext.async { [sockNext] in
+        dispatchSendNext { [sockNext] in
             do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
@@ -850,7 +925,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let pSNext = SendableRawPtr(send)
         if rank.rawValue < 3 {
             grp.enter()
-            qSendNext.async { [sockNext] in
+            dispatchSendNext { [sockNext] in
                 do { try sockNext.sendFrame(header: hdr, payload: pSNext.ptr) } catch { errBox.record(error) }
                 grp.leave()
             }
@@ -929,12 +1004,12 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 let grp = DispatchGroup()
                 let pSend = SendableRawPtr(bufPtr)
                 grp.enter()
-                qSendNext.async { [sockNext] in
+                dispatchSendNext { [sockNext] in
                     defer { grp.leave() }
                     do { try sockNext.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
                 }
                 grp.enter()
-                qSendPrev.async { [sockPrev] in
+                dispatchSendPrev { [sockPrev] in
                     defer { grp.leave() }
                     do { try sockPrev.sendFrame(header: hdr, payload: pSend.ptr) } catch { errBox.record(error) }
                 }
@@ -1214,14 +1289,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             if Self.parallelInitialSend {
                 let payload = SendableRawPtr(local)
                 sendGroup.enter()
-                qSendNext.async { [sockNext] in
+                dispatchSendNext { [sockNext] in
                     defer { sendGroup.leave() }
                     do {
                         try sockNext.sendFrame(header: hdr1, payload: payload.ptr)
                     } catch { sendErrors.record(error) }
                 }
                 sendGroup.enter()
-                qSendPrev.async { [sockPrev] in
+                dispatchSendPrev { [sockPrev] in
                     defer { sendGroup.leave() }
                     do {
                         try sockPrev.sendFrame(header: hdr1, payload: payload.ptr)
@@ -1382,17 +1457,17 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let expectedLength = UInt32(half)
 
         grp.enter()
-        qSendNext.async { [sockNext] in
+        dispatchSendNext { [sockNext] in
             defer { grp.leave() }
             do { try sockNext.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
         grp.enter()
-        qSendPrev.async { [sockPrev] in
+        dispatchSendPrev { [sockPrev] in
             defer { grp.leave() }
             do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
         grp.enter()
-        qRecvNext.async { [self, sockNext, digestPrefix] in
+        dispatchRecvNext { [self, sockNext, digestPrefix] in
             defer { grp.leave() }
             do {
                 _ = try sockNext.recvFrame(
@@ -1403,7 +1478,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 )
                 let relay = SendableRawPtr(bNext.advanced(by: half))
                 grp.enter()
-                qSendPrev.async { [sockPrev] in
+                dispatchSendPrev { [sockPrev] in
                     defer { grp.leave() }
                     do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
                 }
@@ -1427,7 +1502,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             )
             let relay = SendableRawPtr(bPrev)
             grp.enter()
-            qSendNext.async { [sockNext] in
+            dispatchSendNext { [sockNext] in
                 defer { grp.leave() }
                 do { try sockNext.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
             }
@@ -1486,17 +1561,17 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let pRNext = SendableMutPtr(rNext)
 
         grp.enter()
-        qSendNext.async { [sockNext] in
+        dispatchSendNext { [sockNext] in
             do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         grp.enter()
-        qSendPrev.async { [sockPrev] in
+        dispatchSendPrev { [sockPrev] in
             do { try sockPrev.sendFrame(header: hdrPrev, payload: pSPrev.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
         grp.enter()
-        qRecvNext.async { [sockNext, digestPrefix] in
+        dispatchRecvNext { [sockNext, digestPrefix] in
             do {
                 _ = try sockNext.recvFrame(
                     expectedType: expectedType,
@@ -1528,7 +1603,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 // follows this rank's first hop even when its DONE arrives late.
                 let forward = SendableRawPtr(rPrev)
                 grp.enter()
-                qSendNext.async { [sockNext] in
+                dispatchSendNext { [sockNext] in
                     defer { grp.leave() }
                     do {
                         try errBox.throwIfPresent()
@@ -1577,7 +1652,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let pSNext = SendableRawPtr(sNext)
 
         grp.enter()
-        qSendNext.async { [sockNext] in
+        dispatchSendNext { [sockNext] in
             do { try sockNext.sendFrame(header: hdrNext, payload: pSNext.ptr) } catch { errBox.record(error) }
             grp.leave()
         }

@@ -140,6 +140,55 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(RunID.self, from: canonicalEncode(run)), run)
         XCTAssertEqual(try JSONDecoder().decode(SequenceID.self, from: canonicalEncode(sequence)), sequence)
     }
+
+    func testPinnedSerialWorkerMaintainsPersistentUserInteractivePthreadAndFIFO() throws {
+        let worker = PinnedSerialWorker(label: "ttdd.test.pinned", affinityTag: 2, spinMicroseconds: 100)
+        defer { worker.shutdown() }
+
+        let expectedTID = worker.pinnedThreadID
+        XCTAssertNotEqual(expectedTID, 0)
+
+        let lock = NSLock()
+        nonisolated(unsafe) var observedTIDs: [UInt64] = []
+        nonisolated(unsafe) var observedOrder: [Int] = []
+        nonisolated(unsafe) var observedQoS: [qos_class_t] = []
+
+        let grp = DispatchGroup()
+        for step in 0..<64 {
+            grp.enter()
+            worker.async {
+                var tid: UInt64 = 0
+                _ = pthread_threadid_np(nil, &tid)
+                var qos = QOS_CLASS_UNSPECIFIED
+                var rel: Int32 = 0
+                _ = pthread_get_qos_class_np(pthread_self(), &qos, &rel)
+                lock.lock()
+                observedTIDs.append(tid)
+                observedOrder.append(step)
+                observedQoS.append(qos)
+                lock.unlock()
+                grp.leave()
+            }
+        }
+        grp.wait()
+
+        XCTAssertEqual(observedOrder, Array(0..<64))
+        XCTAssertEqual(Set(observedTIDs), [expectedTID])
+        XCTAssertTrue(observedQoS.allSatisfy { $0 == QOS_CLASS_USER_INTERACTIVE })
+
+        for iter in 0..<256 {
+            var localCaptured = iter
+            let syncResult = try worker.sync { () -> (UInt64, Int) in
+                localCaptured += 1
+                var tid: UInt64 = 0
+                _ = pthread_threadid_np(nil, &tid)
+                let nested = try worker.sync { localCaptured }
+                return (tid, nested)
+            }
+            XCTAssertEqual(syncResult.0, expectedTID)
+            XCTAssertEqual(syncResult.1, iter + 1)
+        }
+    }
 }
 
 private let zeroHex = String(repeating: "0", count: 64)

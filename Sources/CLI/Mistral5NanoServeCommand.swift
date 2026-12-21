@@ -98,6 +98,7 @@ private final class MistralServeScheduler: @unchecked Sendable {
 
     func start() {
         Thread.detachNewThread { [self] in
+            AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
             loop()
         }
     }
@@ -181,6 +182,27 @@ public enum Mistral5NanoServeCommand {
     private static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
     public static func run(options: ServeOptions) async throws {
+        AppleSiliconThreading.configureProcessThreading()
+        let usePinnedInferenceThread =
+            ProcessInfo.processInfo.environment["TTDD_SERVE_PINNED_THREAD"] != "0"
+        let inferenceWorker: PinnedSerialWorker? =
+            usePinnedInferenceThread
+            ? PinnedSerialWorker(
+                label: "ttdd.nano.r\(options.rank.rawValue).inference",
+                affinityTag: 1,
+                spinMicroseconds: 0
+            )
+            : nil
+        defer { inferenceWorker?.shutdown() }
+
+        @inline(__always)
+        func runOnInferenceThread<T>(_ body: () throws -> T) throws -> T {
+            if let inferenceWorker {
+                return try inferenceWorker.sync(body)
+            }
+            return try body()
+        }
+
         let servingPath = options.mistralServingPath
         let useLegacySingle = ProcessInfo.processInfo.environment["TTDD_NANO_LEGACY_ENGINE"] == "1"
         let pathLabel = servingPath == .parallelEight
@@ -278,33 +300,36 @@ public enum Mistral5NanoServeCommand {
             rank: Int(options.rank.rawValue), directory: metricsDirectory)
         liveMetrics.setModel("mistral-5-nano")
         if options.rank.rawValue != 0 {
-            while true {
-                guard let request = try control.broadcast(request: nil) else {
-                    return
-                }
-                do {
-                    if let backend = unifiedBackend {
-                        _ = try generateUnifiedSingle(
-                            request: request,
-                            backend: backend,
-                            liveMetrics: liveMetrics
-                        )
-                    } else if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
-                        _ = try generateBatch(
-                            request: request, model: bModel,
-                            collectives: collectives, cache: lCache,
-                            liveMetrics: liveMetrics)
-                    } else if let sModel = singleModel, let lCache = cache {
-                        _ = try generateSingle(
-                            request: request, model: sModel,
-                            cache: lCache, liveMetrics: liveMetrics)
+            try runOnInferenceThread {
+                while true {
+                    guard let request = try control.broadcast(request: nil) else {
+                        return
                     }
-                } catch {
-                    FileHandle.standardError.write(Data(
-                        "MISTRAL_SERVE_WORKER_ERROR \(error)\n".utf8))
-                    throw error
+                    do {
+                        if let backend = unifiedBackend {
+                            _ = try generateUnifiedSingle(
+                                request: request,
+                                backend: backend,
+                                liveMetrics: liveMetrics
+                            )
+                        } else if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
+                            _ = try generateBatch(
+                                request: request, model: bModel,
+                                collectives: collectives, cache: lCache,
+                                liveMetrics: liveMetrics)
+                        } else if let sModel = singleModel, let lCache = cache {
+                            _ = try generateSingle(
+                                request: request, model: sModel,
+                                cache: lCache, liveMetrics: liveMetrics)
+                        }
+                    } catch {
+                        FileHandle.standardError.write(Data(
+                            "MISTRAL_SERVE_WORKER_ERROR \(error)\n".utf8))
+                        throw error
+                    }
                 }
             }
+            return
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         var scheduler: MistralServeScheduler?
@@ -432,31 +457,33 @@ public enum Mistral5NanoServeCommand {
                         eosID: tokenizer.eosID)
                     capturePromptIfRequested(
                         promptIDs: promptIDs, request: request)
-                    _ = try control.broadcast(request: request)
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
-                    if let backend = unifiedBackend {
-                        let unifiedOut = try generateUnifiedSingle(
-                            request: request,
-                            backend: backend,
-                            liveMetrics: liveMetrics,
-                            onToken: { tokens in
-                                try streamEmitter.accept(tokens: tokens, emit: emit)
-                            }
-                        )
-                        output = (tokens: unifiedOut.tokens, stopped: unifiedOut.stopped)
-                        cacheReadTokens = unifiedOut.cacheReadTokens
-                        cacheWriteTokens = unifiedOut.cacheWriteTokens
-                    } else if let sModel = singleModel, let lCache = cache {
-                        output = try generateSingle(
-                            request: request, model: sModel,
-                            cache: lCache, liveMetrics: liveMetrics,
-                            onToken: { tokens in
-                                try streamEmitter.accept(
-                                    tokens: tokens, emit: emit)
-                            })
-                    } else {
-                        throw MistralServeError.unsupported("no active Mistral serving model")
+                    output = try runOnInferenceThread {
+                        _ = try control.broadcast(request: request)
+                        if let backend = unifiedBackend {
+                            let unifiedOut = try generateUnifiedSingle(
+                                request: request,
+                                backend: backend,
+                                liveMetrics: liveMetrics,
+                                onToken: { tokens in
+                                    try streamEmitter.accept(tokens: tokens, emit: emit)
+                                }
+                            )
+                            cacheReadTokens = unifiedOut.cacheReadTokens
+                            cacheWriteTokens = unifiedOut.cacheWriteTokens
+                            return (tokens: unifiedOut.tokens, stopped: unifiedOut.stopped)
+                        } else if let sModel = singleModel, let lCache = cache {
+                            return try generateSingle(
+                                request: request, model: sModel,
+                                cache: lCache, liveMetrics: liveMetrics,
+                                onToken: { tokens in
+                                    try streamEmitter.accept(
+                                        tokens: tokens, emit: emit)
+                                })
+                        } else {
+                            throw MistralServeError.unsupported("no active Mistral serving model")
+                        }
                     }
                     streamedSingle = true
                 }
