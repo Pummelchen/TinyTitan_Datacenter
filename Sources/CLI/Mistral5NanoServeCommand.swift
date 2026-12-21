@@ -99,7 +99,8 @@ private final class MistralServeStreamEmitter {
         if let logprob {
             let top = topLogprobs.map { entry in
                 OpenAITopLogprob(
-                    token: (try? tokenizer.decode(ids: [entry.token])) ?? "",
+                    token: (try? Mistral5NanoServeCommand.decodeGeneratedForRouter(
+                        ids: [entry.token], tokenizer: tokenizer)) ?? "",
                     logprob: entry.logprob)
             }
             let entry = OpenAITokenLogprob(token: delta, logprob: logprob, top: top)
