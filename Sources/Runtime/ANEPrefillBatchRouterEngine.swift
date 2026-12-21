@@ -10,7 +10,11 @@ import os
 /// lighting up all 4× M2 ANEs at multi-watt utilization (`macmon`) while verifying strict
 /// `MLComputePlan` `.neuralEngine` placement on every executable op.
 public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
-    public static let batchCapacity = 64
+    public static let batchCapacity: Int = {
+        let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BATCH_SIZE"] ?? "64"
+        guard let value = Int(raw), (1...64).contains(value) else { return 64 }
+        return value
+    }()
 
     public static let isEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_BATCH"] ?? "0"
@@ -33,9 +37,9 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
     private var dispatchedLayers: UInt64 = 0
     private var hwActiveLayers: UInt64 = 0
 
-    public static func loadIfAvailable(packageRoot: URL, rank: Rank) -> ANEPrefillBatchRouterEngine? {
+    public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANEPrefillBatchRouterEngine? {
         guard isEnabled else { return nil }
-        let candidates: [URL] = [
+        let candidates = [
             packageRoot.deletingLastPathComponent().deletingLastPathComponent()
                 .appending(path: "ane-prefill-b64", directoryHint: .isDirectory),
             packageRoot.deletingLastPathComponent()
@@ -43,65 +47,53 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
             FileManager.default.homeDirectoryForCurrentUser
                 .appending(path: "Downloads/TTDD/models/ane-prefill-b64", directoryHint: .isDirectory)
         ]
-        guard
-            let dir = candidates.first(where: {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
-            })
-        else {
-            return nil
+        let dir: URL
+        if let override = ProcessInfo.processInfo.environment["TTDD_ANE_PREFILL_B64_DIR"],
+            !override.isEmpty
+        {
+            let explicit = URL(fileURLWithPath: override, isDirectory: true)
+            guard FileManager.default.fileExists(
+                atPath: explicit.appendingPathComponent("layer_0.mlmodelc").path
+            ) else {
+                throw ANEPrefillError.invalidModel(
+                    "TTDD_ANE_PREFILL_B64_DIR has no layer_0 model: \(override)"
+                )
+            }
+            dir = explicit
+        } else if let matching = candidates.first(where: {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("layer_0.mlmodelc").path)
+        }) {
+            dir = matching
+        } else {
+            // Once the operator asks for ANE prefill batching, silently falling
+            // back to the GPU would hide a missing deployment or artifact.
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 model directory not found")
         }
-        return try? ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
+        return try ANEPrefillBatchRouterEngine(modelsDirectory: dir, rank: rank)
     }
 
     public init(modelsDirectory: URL, rank: Rank) throws {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
 
-        // Strictly verify `.neuralEngine` placement on layer_0 via MLComputePlan before loading!
-        let l0URL = modelsDirectory.appending(path: "layer_0.mlmodelc", directoryHint: .isDirectory)
-        let sem = DispatchSemaphore(value: 0)
-        final class PlanResultBox: @unchecked Sendable { var error: (any Error)? }
-        let box = PlanResultBox()
-        Task.detached {
-            do {
-                let innerCfg = MLModelConfiguration()
-                innerCfg.computeUnits = .cpuAndNeuralEngine
-                let plan = try await MLComputePlan.load(contentsOf: l0URL, configuration: innerCfg)
-                guard case .program(let program) = plan.modelStructure,
-                    let main = program.functions["main"]
-                else {
-                    throw ANEPrefillError.invalidModel("ane-prefill-b64 main")
-                }
-                for op in main.block.operations {
-                    let opName = op.operatorName.split(separator: ".").last ?? ""
-                    if opName == "const"
-                        || opName.hasPrefix("constexpr_")
-                        || opName == "cast"
-                    {
-                        continue
-                    }
-                    guard let usage = plan.deviceUsage(for: op),
-                        case .neuralEngine = usage.preferred
-                    else {
-                        throw ANEPrefillError.unqualifiedOperation(op.operatorName)
-                    }
-                }
-            } catch {
-                box.error = error
-            }
-            sem.signal()
-        }
-        sem.wait()
-        if let err = box.error { throw err }
-
-        var loaded: [Int: MLModel] = [:]
-        loaded.reserveCapacity(48)
+        // Strictly verify `.neuralEngine` placement on EVERY layer via
+        // MLComputePlan before loading any model into memory.
+        var urls: [URL] = []
+        urls.reserveCapacity(48)
         for layer in 0..<48 {
             let url = modelsDirectory.appending(path: "layer_\(layer).mlmodelc", directoryHint: .isDirectory)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw ANEPrefillError.invalidModel("missing layer_\(layer).mlmodelc")
             }
-            loaded[layer] = try MLModel(contentsOf: url, configuration: cfg)
+            urls.append(url)
+        }
+        try ANEPlacementVerifier.validateSynchronously(urls)
+        var loaded: [Int: MLModel] = [:]
+        loaded.reserveCapacity(48)
+        for (layer, url) in urls.enumerated() {
+            let model = try MLModel(contentsOf: url, configuration: cfg)
+            try Self.validateModelDescription(model.modelDescription, layer: layer, rank: rank)
+            loaded[layer] = model
         }
 
         let B = Self.batchCapacity
@@ -130,8 +122,61 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         self.logitsArray = logits
         self.provider = prov
         self.options = opts
-        print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B))")
+        if ProcessInfo.processInfo.environment["TTDD_ANE_PREWARM"] == "1" {
+            try prewarmModels()
+        }
+        print("[ANE-PREFILL-B64 rank=\(rank.rawValue)] loaded 48/48 verified neuralEngine prefill router+HCUp models (B=\(B)) from \(modelsDirectory.path)")
         fflush(stdout)
+    }
+
+    /// Warm every per-layer fused model while the GPU is still idle.
+    public func prewarmModels() throws {
+        for layer in 0..<48 {
+            guard let model = models[layer] else {
+                throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
+            }
+            _ = try model.prediction(from: provider, options: options)
+        }
+    }
+
+    /// Verifies the fixed-shape batch-router model description (inputs,
+    /// outputs, FP16 data types) and any `ttdd.*` binding metadata present.
+    private static func validateModelDescription(
+        _ description: MLModelDescription, layer: Int, rank: Rank
+    ) throws {
+        func shape(_ feature: MLFeatureDescription?) -> (values: [Int], type: MLMultiArrayDataType)? {
+            guard let constraint = feature?.multiArrayConstraint else { return nil }
+            return (constraint.shape.map(\.intValue), constraint.dataType)
+        }
+        let B = batchCapacity
+        guard let act = shape(description.inputDescriptionsByName["act"]),
+            act.values == [1, 320, 1, B], act.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 act schema layer \(layer)")
+        }
+        guard let norm = shape(description.inputDescriptionsByName["norm_wide"]),
+            norm.values == [1, 10_240, 1, B], norm.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 norm_wide schema layer \(layer)")
+        }
+        guard let hcOut = shape(description.outputDescriptionsByName["hc_out"]),
+            hcOut.values == [1, 2_560, 1, B], hcOut.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 hc_out schema layer \(layer)")
+        }
+        guard let logits = shape(description.outputDescriptionsByName["logits"]),
+            logits.values == [1, 512, 1, B], logits.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-prefill-b64 logits schema layer \(layer)")
+        }
+        if let metadata = description.metadata[.creatorDefinedKey] as? [String: String] {
+            if let layerText = metadata["ttdd.layer"], layerText != String(layer) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64 layer metadata \(layerText) != \(layer)")
+            }
+            if let rankText = metadata["ttdd.rank"], rankText != String(rank.rawValue) {
+                throw ANEPrefillError.invalidModel("ane-prefill-b64 rank metadata \(rankText) != \(rank.rawValue)")
+            }
+        }
     }
 
     public var telemetryDispatchedLayers: UInt64 {
@@ -212,6 +257,96 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         guard !Self.strictExactMetalParity else { return }
 
         // Transpose `[1, 2560, 1, B]` FP16 -> `[batchSize, 2560]` FP32 and `[1, 512, 1, B]` -> `[batchSize, 512]`
+        hcOutArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = hcOutArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for t in 0..<batchSize {
+                let dstRow = hcOutPtr.advanced(by: t * 2_560)
+                let tOff = t * wStride
+                for c in 0..<2_560 {
+                    dstRow[c] = Float(src[c * cStride + tOff])
+                }
+            }
+        }
+        logitsArray.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: Float16.self)
+            let strides = logitsArray.strides.map(\.intValue)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for t in 0..<batchSize {
+                let dstRow = routerOutPtr.advanced(by: t * 512)
+                let tOff = t * wStride
+                for c in 0..<512 {
+                    dstRow[c] = Float(src[c * cStride + tOff])
+                }
+            }
+        }
+    }
+
+    /// Fill the fixed-shape ANE input arrays for one token group without
+    /// predicting. The caller may overlap GPU work with the following
+    /// `executePreparedBatch`.
+    public func prepareBatch(
+        layer: Int, batchSize: Int,
+        downPtr: UnsafePointer<Float>, mlpNormPtr: UnsafePointer<Float>
+    ) throws {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, models[layer] != nil else {
+            throw ANEPrefillError.invalidInput
+        }
+        actArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<320 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(downPtr[t * 320 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+        normArray.withUnsafeMutableBytes { raw, strides in
+            guard let base = raw.baseAddress else { return }
+            let dst = base.assumingMemoryBound(to: Float16.self)
+            let cStride = strides[1]
+            let wStride = strides[3]
+            for c in 0..<10_240 {
+                let rowBase = c * cStride
+                for t in 0..<batchSize {
+                    dst[rowBase + t * wStride] = Float16(mlpNormPtr[t * 10_240 + c])
+                }
+                if batchSize < B {
+                    for t in batchSize..<B { dst[rowBase + t * wStride] = 0 }
+                }
+            }
+        }
+    }
+
+    /// Predict from inputs previously installed by `prepareBatch` and convert
+    /// the fixed-shape outputs. This does not use a GPU command queue.
+    public func executePreparedBatch(
+        layer: Int, batchSize: Int,
+        hcOutPtr: UnsafeMutablePointer<Float>, routerOutPtr: UnsafeMutablePointer<Float>
+    ) throws {
+        let B = Self.batchCapacity
+        guard batchSize > 0, batchSize <= B, let model = models[layer] else {
+            throw ANEPrefillError.invalidInput
+        }
+        _ = try model.prediction(from: provider, options: options)
+        let hwOn = ANEHardwareIndicator.currentPowerState() > 0
+        os_unfair_lock_lock(&lock)
+        dispatchedLayers &+= 1
+        if hwOn { hwActiveLayers &+= 1 }
+        os_unfair_lock_unlock(&lock)
+        guard !Self.strictExactMetalParity else { return }
         hcOutArray.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             let src = base.assumingMemoryBound(to: Float16.self)

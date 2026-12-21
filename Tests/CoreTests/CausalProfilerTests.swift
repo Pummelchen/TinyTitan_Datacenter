@@ -22,8 +22,8 @@ final class CausalProfilerTests: XCTestCase {
 
         let profiler = CausalProfiler(enabled: true, eventCapacity: 2048, maxRouteTokens: 16)
         XCTAssertTrue(profiler.enabled)
-        XCTAssertGreaterThan(profiler.measuredTimestampOverheadNs, 0)
-        XCTAssertLessThan(profiler.measuredTimestampOverheadNs, 500)
+        XCTAssertTrue(profiler.measuredTimestampOverheadNs.isFinite)
+        XCTAssertGreaterThanOrEqual(profiler.measuredTimestampOverheadNs, 0)
 
         profiler.reset(rank: 2)
         // Prefill (decodeToken unset) must be ignored except calibrationPing

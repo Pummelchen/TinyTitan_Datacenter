@@ -21,10 +21,18 @@ BIN="${TTDD_MEDIA_BIN:-bin/ttdd-media}"
 OUT="benchmark-results/media-$TAG"
 ROOT="Downloads/TTDD"
 
+die() { echo "$*" >&2; exit 2; }
+[[ $TAG =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]] || die "invalid evidence tag"
+[[ -n $BIN && $BIN != /* && $BIN != */ && $BIN != *..* && $BIN != *//* \
+    && $BIN =~ '^[A-Za-z0-9._/-]+$' ]] \
+  || die "TTDD_MEDIA_BIN must be a relative path of [A-Za-z0-9._/-] under ~/$ROOT"
 if (( ${#HOSTS} != 4 )); then
   echo "expected four hosts, got ${#HOSTS}" >&2
   exit 1
 fi
+for h in $HOSTS; do
+  [[ -n $h && $h != -* ]] || die "invalid host: $h"
+done
 
 mkdir -p "$OUT"
 for h in $HOSTS; do
@@ -36,13 +44,9 @@ pids=()
 for i in 1 2 3 4; do
   h=$HOSTS[$i]
   shard=$((i - 1))
+  remote="cd ~/$ROOT && ${(qq)BIN} media-check --corpus media_test --packages models/qwen38-flash-next-hybrid --encode --require-encode --shard $shard/4 --json media-rank$shard.json"
   (
-    ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$h" "cd ~/$ROOT && $BIN media-check \
-      --corpus media_test \
-      --packages models/qwen38-flash-next-hybrid \
-      --encode --require-encode \
-      --shard $shard/4 \
-      --json media-rank$shard.json" > "$OUT/rank$shard.log" 2>&1
+    ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$h" "$remote" > "$OUT/rank$shard.log" 2>&1
     echo "node$i rc=$?"
   ) &
   pids+=($!)

@@ -1,0 +1,140 @@
+{
+  "ane": {
+    "batch": 8,
+    "gateUpMedianMsByExpert": {
+      "109": 0.370166,
+      "167": 0.397709,
+      "19": 0.405125,
+      "198": 0.367791,
+      "272": 0.40175,
+      "302": 0.371917,
+      "349": 0.373792,
+      "426": 0.370916
+    },
+    "gateUpMedianMsMean": 0.382396,
+    "gateUpMedianMsRange": [
+      0.367791,
+      0.405125
+    ],
+    "loadMsMax": 360.1,
+    "loadMsMedian": 45.0,
+    "loadMsTotalRank0": 1108.4,
+    "top8AneGateUpMsPerLayer": 4.942,
+    "top8B8GroupsByExpert": {
+      "109": 2,
+      "167": 1,
+      "19": 1,
+      "198": 2,
+      "272": 2,
+      "302": 2,
+      "349": 1,
+      "426": 2
+    }
+  },
+  "artifactBytesPerRank": {
+    "rank0": 25231360,
+    "rank1": 25231360,
+    "rank2": 27852800,
+    "rank3": 27852800
+  },
+  "artifactBytesTotal": 106168320,
+  "assignments": 640,
+  "batch": 64,
+  "coverage": {
+    "1": {
+      "unweighted": 0.017188,
+      "weighted": 0.023904
+    },
+    "16": {
+      "unweighted": 0.196875,
+      "weighted": 0.221047
+    },
+    "2": {
+      "unweighted": 0.034375,
+      "weighted": 0.042487
+    },
+    "3": {
+      "unweighted": 0.05,
+      "weighted": 0.061299
+    },
+    "32": {
+      "unweighted": 0.326562,
+      "weighted": 0.334635
+    },
+    "4": {
+      "unweighted": 0.065625,
+      "weighted": 0.078724
+    },
+    "64": {
+      "unweighted": 0.503125,
+      "weighted": 0.512512
+    },
+    "8": {
+      "unweighted": 0.11875,
+      "weighted": 0.126843
+    }
+  },
+  "gpu": {
+    "batch": 8,
+    "fullExpertMedianMsByChannels": {
+      "128": 0.370958,
+      "192": 0.333792
+    },
+    "gateUpOnlyMedianMsByChannels": {
+      "128": 0.272167,
+      "192": 0.265416
+    },
+    "top8GateUpSavedMsPerLayerEstimate": 2.554
+  },
+  "layer": 0,
+  "memoryProjection": {
+    "modelsPerNodeAllLayersTop8": 768,
+    "top16Coverage": {
+      "unweighted": 0.196875,
+      "weighted": 0.221047
+    },
+    "top64AllLayersGiBPerNode": {
+      "rank0": 9.023,
+      "rank2": 9.961
+    },
+    "top64Coverage": {
+      "unweighted": 0.503125,
+      "weighted": 0.512512
+    },
+    "top64ModelsPerNodeAllLayers": 6144,
+    "top8AllLayersGiBPerNode": {
+      "rank0": 1.128,
+      "rank2": 1.245
+    }
+  },
+  "modelCountPerRank": 16,
+  "modelCountTotal": 64,
+  "qualification": [
+    "qualify-e109-gate.json",
+    "qualify-e109-up.json",
+    "qualify-e272-gate.json",
+    "qualify-e272-up.json"
+  ],
+  "sourceRecordBytesPerRank": {
+    "rank0": 5292032,
+    "rank1": 5292032,
+    "rank2": 5849088,
+    "rank3": 5849088
+  },
+  "tokens": 64,
+  "top8Coverage": {
+    "unweighted": 0.11875,
+    "weighted": 0.126843
+  },
+  "topExperts": [
+    109,
+    272,
+    302,
+    198,
+    426,
+    349,
+    167,
+    19
+  ],
+  "uniqueExperts": 271
+}

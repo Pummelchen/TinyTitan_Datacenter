@@ -1,8 +1,34 @@
+import Darwin
 import Foundation
 import Core
 import Runtime
 
+public enum ServeEngine: String, Equatable, Sendable {
+    case qwen
+    case mistral
+}
+
+/// Mistral serving paths. The previous single-stream path is the default; the
+/// eight-parallel scheduler is opt-in so the two behaviors cannot be confused.
+public enum MistralServingPath: String, Equatable, Sendable {
+    /// Previous single-stream serving path: one active request at a time,
+    /// sequenceCount 1, single-token decode.
+    case singleStream = "single-stream"
+    /// New batched server: coalesce up to 8 concurrent requests and decode all
+    /// active sequences together.
+    case parallelEight = "parallel-eight"
+}
+
+public enum ANEPrefillBatchMode: String, Equatable, Sendable {
+    case off
+    case shared
+    case exact
+}
+
 public struct ServeOptions: Equatable, Sendable {
+    public let engine: ServeEngine
+    /// Only meaningful when `engine == .mistral`.
+    public let mistralServingPath: MistralServingPath
     public let rank: Rank
     public let packagesDirectory: URL
     public let tokenizerPath: URL
@@ -12,22 +38,37 @@ public struct ServeOptions: Equatable, Sendable {
     public let maxContextLength: Int
     public let mtpDraftK: Int
     public let timeoutSeconds: Double
+    /// Optional verified ANE prefill artifact root. Nil keeps the all-Metal path.
+    public let anePrefillRoot: URL?
+    /// Opt-in fused HC/router batch offload. `shared` uses ANE outputs; `exact`
+    /// keeps the GPU result while running the ANE batch as a parity check.
+    public let anePrefillBatchMode: ANEPrefillBatchMode
+    /// Optional UMA DCS bandwidth cap for shared ANE offload, in GB/s.
+    public let anePrefillBandwidthCapGBs: Double?
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
     /// the model context. Pass `--timeout <seconds>` to bound a wedged run.
     public static let defaultRequestTimeoutSeconds: Double = 0
+    /// Node1's Tailscale address. `ttdd serve` binds here by default and
+    /// `--host` remains the explicit override.
+    public static let defaultHost = "100.121.201.101"
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
+        var engine: ServeEngine = .qwen
+        var mistralServingPath: MistralServingPath = .singleStream
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
-        var host = "127.0.0.1"
+        var host = ServeOptions.defaultHost
         var port: UInt16 = 8080
         var cacheCapacity = 3_392
         var maxContextLength = ServeCommand.maxPromptTokens
         var mtpDraftK = 0
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
+        var anePrefillRoot: URL?
+        var anePrefillBatchMode: ANEPrefillBatchMode = .off
+        var anePrefillBandwidthCapGBs: Double?
 
         var index = 0
         while index < args.count {
@@ -38,6 +79,24 @@ public struct ServeOptions: Equatable, Sendable {
                 return args[index]
             }
             switch arg {
+            case "--engine":
+                let v = try nextValue()
+                guard let parsed = ServeEngine(rawValue: v.lowercased()) else {
+                    throw RunModelCLIError.invalidOptionValue(
+                        arg, "expected qwen or mistral")
+                }
+                engine = parsed
+            case "--mistral-serving":
+                let v = try nextValue().lowercased()
+                switch v {
+                case "single-stream", "single":
+                    mistralServingPath = .singleStream
+                case "parallel-eight", "parallel":
+                    mistralServingPath = .parallelEight
+                default:
+                    throw RunModelCLIError.invalidOptionValue(
+                        arg, "expected single-stream or parallel-eight")
+                }
             case "--rank":
                 let v = try nextValue()
                 guard let raw = UInt8(v), let r = Rank(rawValue: raw) else {
@@ -74,6 +133,24 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected 0...3")
                 }
                 mtpDraftK = k
+            case "--ane-prefill":
+                let v = try nextValue()
+                guard !v.isEmpty else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected artifact directory")
+                }
+                anePrefillRoot = URL(fileURLWithPath: v, isDirectory: true)
+            case "--ane-prefill-batch":
+                let v = try nextValue()
+                guard let mode = ANEPrefillBatchMode(rawValue: v.lowercased()) else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected off, shared, or exact")
+                }
+                anePrefillBatchMode = mode
+            case "--ane-prefill-bw-cap-gbs":
+                let v = try nextValue()
+                guard let cap = Double(v), cap.isFinite, cap >= 0 else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected non-negative GB/s")
+                }
+                anePrefillBandwidthCapGBs = cap
             case "--timeout":
                 let v = try nextValue()
                 guard let t = Double(v), t.isFinite, t >= 0, t < Double(Int.max) else {
@@ -92,6 +169,8 @@ public struct ServeOptions: Equatable, Sendable {
             tokenizer.map(URL.init(fileURLWithPath:))
             ?? pkgURL.appendingPathComponent("tokenizer", isDirectory: true)
         return ServeOptions(
+            engine: engine,
+            mistralServingPath: mistralServingPath,
             rank: rank,
             packagesDirectory: pkgURL,
             tokenizerPath: tokURL,
@@ -100,7 +179,10 @@ public struct ServeOptions: Equatable, Sendable {
             cacheCapacity: cacheCapacity,
             maxContextLength: maxContextLength,
             mtpDraftK: mtpDraftK,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            anePrefillRoot: anePrefillRoot,
+            anePrefillBatchMode: anePrefillBatchMode,
+            anePrefillBandwidthCapGBs: anePrefillBandwidthCapGBs
         )
     }
 }
@@ -131,6 +213,11 @@ public enum ServeControlInput: Equatable, Sendable {
     case incomplete
     case request(ServeControlRequest)
     case sampling(SamplingConfiguration)
+    case constraint(Bool)
+    case promptCache(Bool?)
+    case promptCacheTTL(TimeInterval?)
+    case promptCacheBreakpoints([Int])
+    case promptCacheBreakpointTTLs([TimeInterval?])
 }
 
 /// Hands the per-request sampling parameters from the HTTP layer to the
@@ -150,6 +237,64 @@ final class ServeSamplingBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return configuration
+    }
+}
+
+/// Hands an optional per-request prefix-cache decision from the HTTP adapter to
+/// the production generation closure. `nil` restores the environment default.
+final class ServePromptCacheBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool?
+    private var ttl: TimeInterval?
+    private var breakpoints: [Int]?
+    private var breakpointTTLs: [TimeInterval?]?
+
+    func set(_ value: Bool?) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    var current: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func setTTL(_ value: TimeInterval?) {
+        lock.lock()
+        ttl = value
+        lock.unlock()
+    }
+
+    var currentTTL: TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ttl
+    }
+
+    func setBreakpoints(_ value: [Int]?) {
+        lock.lock()
+        breakpoints = value
+        lock.unlock()
+    }
+
+    var currentBreakpoints: [Int]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return breakpoints
+    }
+
+    func setBreakpointTTLs(_ value: [TimeInterval?]?) {
+        lock.lock()
+        breakpointTTLs = value
+        lock.unlock()
+    }
+
+    var currentBreakpointTTLs: [TimeInterval?]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return breakpointTTLs
     }
 }
 
@@ -176,6 +321,77 @@ public struct ServeControlAssembler: Sendable {
             }
             reset()
             return .shutdown
+        }
+        if kind == 3 {
+            let active = frame[1].bitPattern
+            guard active == 0 || active == 1, frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid constraint frame")
+            }
+            return .constraint(active == 1)
+        }
+        if kind == 4 {
+            let mode = frame[1].bitPattern
+            guard mode <= 2, frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache frame")
+            }
+            switch mode {
+            case 1: return .promptCache(true)
+            case 2: return .promptCache(false)
+            default: return .promptCache(nil)
+            }
+        }
+        if kind == 5 {
+            guard frame[2...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache TTL frame")
+            }
+            let seconds = frame[1]
+            guard seconds.isFinite, seconds >= 0 else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache TTL")
+            }
+            return .promptCacheTTL(seconds == 0 ? nil : TimeInterval(seconds))
+        }
+        if kind == 6 {
+            guard frame[1].isFinite, frame[1] >= 0,
+                frame[1] <= Float(ServeCommand.controlFrameLength - 2)
+            else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint frame")
+            }
+            let count = Int(frame[1])
+            guard count >= 0 else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint count")
+            }
+            var positions: [Int] = []
+            for index in 0..<count {
+                let value = frame[2 + index]
+                guard value.isFinite, value >= 0, value == value.rounded() else {
+                    throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint")
+                }
+                positions.append(Int(value))
+            }
+            guard frame[(2 + count)...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint frame")
+            }
+            return .promptCacheBreakpoints(positions)
+        }
+        if kind == 7 {
+            guard frame[1].isFinite, frame[1] >= 0,
+                frame[1] <= Float(ServeCommand.controlFrameLength - 2)
+            else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL frame")
+            }
+            let count = Int(frame[1])
+            var ttls: [TimeInterval?] = []
+            for index in 0..<count {
+                let value = frame[2 + index]
+                guard value.isFinite, value >= 0 else {
+                    throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL")
+                }
+                ttls.append(value == 0 ? nil : TimeInterval(value))
+            }
+            guard frame[(2 + count)...].allSatisfy({ $0 == 0 }) else {
+                throw ServeControlError.invalidFrame("invalid prompt-cache breakpoint TTL frame")
+            }
+            return .promptCacheBreakpointTTLs(ttls)
         }
         if kind == 2 {
             // Sampling configuration for the next request, broadcast before the
@@ -309,14 +525,95 @@ public struct ServeControlAssembler: Sendable {
 }
 
 private final class ServeRequestOperation: @unchecked Sendable {
-    private let operation: () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
+    private let operation: () throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    )
 
-    init(operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)) {
+    init(
+        operation: @escaping () throws -> (
+            tokens: [Int], finishReason: OpenAIFinishReason,
+            cacheReadTokens: Int, cacheWriteTokens: Int
+        )
+    ) {
         self.operation = operation
     }
 
-    func run() throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+    func run() throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         try operation()
+    }
+}
+
+/// Watches one generation attempt for lack of forward progress. It is
+/// deliberately progress-based, not wall-clock-based: a long prefill is valid
+/// while it keeps completing chunks. A true stall aborts the ring transport so
+/// the request can be replayed after the workers reconnect.
+final class ServeRequestStallWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue: DispatchQueue
+    private let timer: DispatchSourceTimer
+    private let timeoutNanoseconds: UInt64
+    private let onStall: () -> Void
+    private var lastProgress: UInt64
+    private var stopped = false
+    private var exceeded = false
+
+    init(timeoutSeconds: Double, onStall: @escaping () -> Void) {
+        let seconds = max(0.1, timeoutSeconds)
+        self.timeoutNanoseconds = UInt64(seconds * 1_000_000_000.0)
+        self.onStall = onStall
+        self.lastProgress = DispatchTime.now().uptimeNanoseconds
+        let queue = DispatchQueue(label: "ttdd.serve.stall-watchdog", qos: .utility)
+        self.queue = queue
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        self.timer = timer
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+    }
+
+    deinit {
+        timer.cancel()
+    }
+
+    func progress() {
+        lock.lock()
+        lastProgress = DispatchTime.now().uptimeNanoseconds
+        lock.unlock()
+    }
+
+    var didTimeout: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return exceeded
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        timer.cancel()
+        queue.sync {}
+    }
+
+    private func tick() {
+        lock.lock()
+        if stopped || exceeded {
+            lock.unlock()
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now &- lastProgress > timeoutNanoseconds {
+            exceeded = true
+            let handler = onStall
+            lock.unlock()
+            handler()
+            return
+        }
+        lock.unlock()
     }
 }
 
@@ -373,6 +670,57 @@ public enum ServeCommand {
     public static let controlTokensPerFrame = controlFrameLength - controlHeaderLength
     public static let maxControlLogitBiasEntries = (controlFrameLength - 13) / 2
     static let maxControlRequestID = 16_777_215
+
+    /// Broadcast before a request's prompt frames. A kind-3 frame arms or
+    /// clears distributed token masking before the next request. The grammar
+    /// itself stays on rank 0; workers only need this bit.
+    public static func encodeConstraintFrame(active: Bool) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 3
+        frame[1] = Float(bitPattern: active ? 1 : 0)
+        return frame
+    }
+
+    /// Broadcast before a request's prompt frames; carries an explicit
+    /// per-request prefix-cache enable/disable decision. Mode 0 restores the
+    /// environment default on every rank.
+    public static func encodePromptCacheFrame(_ value: Bool?) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 4
+        frame[1] = Float(bitPattern: value == nil ? 0 : (value == true ? 1 : 2))
+        return frame
+    }
+
+    public static func encodePromptCacheTTLFrame(_ value: TimeInterval?) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 5
+        frame[1] = Float(value ?? 0)
+        return frame
+    }
+
+    public static func encodePromptCacheBreakpointsFrame(_ values: [Int]?) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 6
+        let positions = Array((values ?? []).filter { $0 >= 0 }.prefix(controlFrameLength - 2))
+        frame[1] = Float(positions.count)
+        for (index, position) in positions.enumerated() {
+            frame[2 + index] = Float(position)
+        }
+        return frame
+    }
+
+    public static func encodePromptCacheBreakpointTTLsFrame(
+        _ values: [TimeInterval?]?
+    ) -> [Float] {
+        var frame = [Float](repeating: 0, count: controlFrameLength)
+        frame[0] = 7
+        let ttls = Array((values ?? []).prefix(controlFrameLength - 2))
+        frame[1] = Float(ttls.count)
+        for (index, ttl) in ttls.enumerated() {
+            frame[2 + index] = Float(ttl ?? 0)
+        }
+        return frame
+    }
 
     /// Broadcast before a request's prompt frames; carries the sampling
     /// parameters as raw bit patterns so nothing is lost in Float transport.
@@ -460,15 +808,27 @@ public enum ServeCommand {
     private static func withRequestWatchdog(
         lifecycle: ServeClusterLifecycle,
         timeoutSeconds: Double,
-        operation: @escaping () throws -> (tokens: [Int], finishReason: OpenAIFinishReason)
-    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        operation: @escaping () throws -> (
+            tokens: [Int], finishReason: OpenAIFinishReason,
+            cacheReadTokens: Int, cacheWriteTokens: Int
+        )
+    ) throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         let boxed = ServeRequestOperation(operation: operation)
         guard timeoutSeconds > 0 else { return try boxed.run() }
         return try ProductionRuntime.withWholeExecutionWatchdog(
-            timeoutSeconds: Int(timeoutSeconds),
+            timeoutSeconds: Int(timeoutSeconds.rounded(.up)),
             abort: { try lifecycle.abort() },
             operation: { try boxed.run() }
         )
+    }
+
+    static func promptCacheDefaultEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment["TTDD_PREFIX_CACHE"] != "0"
     }
 
     private static func executeRequest(
@@ -480,21 +840,58 @@ public enum ServeCommand {
         mtpDraftK: Int,
         mtpAdapter: MTPDraftPrimitiveAdapter?,
         sampling: SamplingConfiguration = .greedy,
-        onToken: (Int) throws -> Void
-    ) throws -> (tokens: [Int], finishReason: OpenAIFinishReason) {
+        promptCache: Bool? = nil,
+        promptCacheTTL: TimeInterval? = nil,
+        promptCacheBreakpoints: [Int]? = nil,
+        promptCacheBreakpointTTLs: [TimeInterval?]? = nil,
+        onToken: (Int) throws -> Void,
+        onProgress: @escaping () -> Void = {},
+        onPrefillProgress: @escaping (Int) -> Void = { _ in },
+        onDecodeProgress: @escaping (Int) -> Void = { _ in }
+    ) throws -> (
+        tokens: [Int], finishReason: OpenAIFinishReason,
+        cacheReadTokens: Int, cacheWriteTokens: Int
+    ) {
         runtime.backend.beginSampling(.greedy)
         defer { runtime.backend.beginSampling(.greedy) }
         let profileDecode = ProcessInfo.processInfo.environment["TTDD_GPU_PROFILE"] == "1"
         let fastAudit = DistributedLayerExecutor.fastAuditEnabled
         runtime.backend.enableTimingLedger = profileDecode
         try validateContext(promptCount: promptIDs.count, maxTokens: maxTokens, maxContextLength: config.maxContextLength)
+        let constrained = runtime.backend.distributedTokenMaskActive
+        let effectiveMTPDraftK = constrained ? 0 : mtpDraftK
+        let runnerConfig =
+            constrained && !config.skipNonTerminalPrefillDecisions
+            ? DistributedModelRunConfiguration(
+                maxContextLength: config.maxContextLength,
+                prefillChunkSize: config.prefillChunkSize,
+                vocabularySize: config.vocabularySize,
+                stoppingTokenIDs: config.stoppingTokenIDs,
+                perTokenRollbackCheckpoint: config.perTokenRollbackCheckpoint,
+                skipNonTerminalPrefillDecisions: true)
+            : config
         let prefixCacheEnabled =
-            ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] == "1"
-            && mediaEmbeddings.isEmpty && mtpDraftK == 0 && promptIDs.count >= 2
+            (promptCache ?? Self.promptCacheDefaultEnabled())
+            && mediaEmbeddings.isEmpty && !constrained && mtpDraftK == 0 && promptIDs.count >= 2
         let cachedPrefixLen =
             prefixCacheEnabled
             ? runtime.backend.tryRestorePrefixCache(matching: promptIDs)
             : 0
+        let cacheReadTokens = cachedPrefixLen
+        let cacheWriteTokens =
+            prefixCacheEnabled
+            ? max(0, promptIDs.count - 1 - cachedPrefixLen) : 0
+        var promptCacheTTLByPosition: [Int: TimeInterval] = [:]
+        if let positions = promptCacheBreakpoints,
+            let ttls = promptCacheBreakpointTTLs
+        {
+            for (index, position) in positions.enumerated() where index < ttls.count {
+                if let ttl = ttls[index] {
+                    promptCacheTTLByPosition[position] = max(
+                        promptCacheTTLByPosition[position] ?? ttl, ttl)
+                }
+            }
+        }
         if cachedPrefixLen == 0 {
             runtime.backend.resetForNewRequest()
         }
@@ -503,12 +900,12 @@ public enum ServeCommand {
             backend: runtime.backend,
             transport: runtime.coordinatedTransport,
             layerExecutor: runtime.executor,
-            configuration: config
+            configuration: runnerConfig
         )
         if cachedPrefixLen > 0 {
             runner.setPrefixCachePosition(cachedPrefixLen)
         }
-        let mtpState = mtpDraftK > 0 ? MTPDraftState() : nil
+        let mtpState = effectiveMTPDraftK > 0 ? MTPDraftState() : nil
         var generated: [Int] = []
         generated.reserveCapacity(maxTokens)
         var stopped = false
@@ -516,35 +913,48 @@ public enum ServeCommand {
         func append(_ step: DistributedModelStepResult) throws {
             guard generated.count < maxTokens else { return }
             generated.append(step.outputToken)
+            onProgress()
+            onDecodeProgress(generated.count)
             try onToken(step.outputToken)
             if step.shouldStop { stopped = true }
         }
 
         let prefillResults: [DistributedModelStepResult]
-        if cachedPrefixLen > 0 {
-            runtime.backend.beginSampling(sampling, history: promptIDs)
-            prefillResults = try runner.prefill(
-                tokens: Array(promptIDs[cachedPrefixLen...]),
-                mediaEmbeddings: mediaEmbeddings
-            )
-        } else if prefixCacheEnabled {
+        if prefixCacheEnabled {
             let prefixSlice = Array(promptIDs[0..<(promptIDs.count - 1)])
-            let prefixRunner = try DistributedModelRunner(
-                backend: runtime.backend,
-                transport: runtime.coordinatedTransport,
-                layerExecutor: runtime.executor,
-                configuration: config
-            )
             // Keep greedy active while prefilling the discarded prefix slice so
             // `samplingDraw` and `samplingSeenTokens` are untouched until the
             // terminal prompt token's real decision.
-            _ = try prefixRunner.prefill(tokens: prefixSlice, mediaEmbeddings: mediaEmbeddings)
-            runtime.backend.capturePrefixCache(tokens: prefixSlice)
+            let breakpoints = Array(
+                Set((promptCacheBreakpoints ?? []).filter {
+                    $0 > 0 && $0 <= prefixSlice.count
+                })
+            ).sorted()
+            var cursor = cachedPrefixLen
+            for endpoint in breakpoints + [prefixSlice.count] where endpoint > cursor {
+                _ = try runner.prefill(
+                    tokens: Array(prefixSlice[cursor..<endpoint]),
+                    mediaEmbeddings: mediaEmbeddings,
+                    onProgress: onProgress,
+                    onPrefillProgress: { completed in
+                        onPrefillProgress((cursor - cachedPrefixLen) + completed)
+                    },
+                    finalizesLastToken: false
+                )
+                runtime.backend.capturePrefixCache(
+                    tokens: Array(prefixSlice[0..<endpoint]),
+                    ttlSeconds: promptCacheTTLByPosition[endpoint] ?? promptCacheTTL)
+                cursor = endpoint
+            }
             runner.setPrefixCachePosition(prefixSlice.count)
             runtime.backend.beginSampling(sampling, history: promptIDs)
             prefillResults = try runner.prefill(
                 tokens: [promptIDs[promptIDs.count - 1]],
-                mediaEmbeddings: mediaEmbeddings
+                mediaEmbeddings: mediaEmbeddings,
+                onProgress: onProgress,
+                onPrefillProgress: { _ in
+                    onPrefillProgress((prefixSlice.count - cachedPrefixLen) + 1)
+                }
             )
         } else {
             runtime.backend.beginSampling(sampling, history: promptIDs)
@@ -569,11 +979,14 @@ public enum ServeCommand {
                         state: mtpState,
                         lmHead: { _ in [0] }
                     )
-                }
+                },
+                onProgress: onProgress,
+                onPrefillProgress: onPrefillProgress
             )
         }
+        onPrefillProgress(promptIDs.count - cachedPrefixLen)
         guard let last = prefillResults.last else { throw DistributedModelRunnerError.missingGeneratedToken }
-        if mtpDraftK == 0 {
+        if effectiveMTPDraftK == 0 {
             runtime.backend.releasePrefillBatchScratchBuffers()
         }
         let prefillWallMs = Double(DispatchTime.now().uptimeNanoseconds &- prefillWallStart) / 1_000_000.0
@@ -598,7 +1011,9 @@ public enum ServeCommand {
             cp.recordPreCalibration(preCalib)
         }
         let decodeWallStart = DispatchTime.now().uptimeNanoseconds
-        let promptLookupK = max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
+        let promptLookupK = constrained
+            ? 0
+            : max(0, min(4, Int(ProcessInfo.processInfo.environment["TTDD_PROMPT_LOOKUP_K"] ?? "0") ?? 0))
         var tokenHistory: [Int] = promptIDs + generated
         var lookupRounds = 0
         var lookupProposed = 0
@@ -613,10 +1028,10 @@ public enum ServeCommand {
             }
             let emitted: [DistributedModelStepResult]
             let draftCount = mtpDraftCount(
-                mtpDraftK: mtpDraftK, remainingTokens: maxTokens - generated.count
+                mtpDraftK: effectiveMTPDraftK, remainingTokens: maxTokens - generated.count
             )
             let lookupMax = min(promptLookupK, max(0, maxTokens - generated.count - 1))
-            if promptLookupK > 0 && mtpDraftK == 0 && lookupMax > 0 {
+            if promptLookupK > 0 && effectiveMTPDraftK == 0 && lookupMax > 0 {
                 // Exact Prompt-Lookup Speculative Decoding (0 MB RAM, 0 MoE MTP overhead, deterministic on all 4 ranks).
                 // Only speculates on a >=3-token exact suffix match; otherwise runs fast K=0 decode!
                 var candidates: [Int] = []
@@ -764,6 +1179,7 @@ public enum ServeCommand {
             let l2Tel = runtime.backend.l2CacheTelemetry
             let pfTel = runtime.backend.prefetchTelemetry
             let pfCanc = runtime.backend.prefetchCancelledTelemetry
+            let dlTel = runtime.backend.decodeLookaheadTelemetry
             let aneCount = runtime.backend.aneSpecTelemetry
             let syncTel = runtime.backend.gpuSyncTelemetry
             let missTel = runtime.backend.missSchedulerTelemetry
@@ -777,11 +1193,12 @@ public enum ServeCommand {
             print(
                 String(
                     format:
-                        "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
+                        "[TP4-FAST rank=%d] wall=%.2f ms/tok (%.2f tok/s) hits=%llu/%llu l2=%llu/%llu(ins=%llu) pf=%d/%d(-%d) dl=%llu/%llu/%llu ane=%llu sync=%@:%llu(to=%llu) missSched=epf:%llu,w1:%llu/%llu | %@",
                     runtime.rank.rawValue, wallMs, 1000.0 / wallMs,
                     cacheTel.hits, max(1, cacheTel.hits + cacheTel.misses),
                     l2Tel.hits, max(1, l2Tel.hits + l2Tel.misses), l2Tel.inserts,
-                    pfTel.served, pfTel.scheduled, pfCanc, aneCount,
+                    pfTel.served, pfTel.scheduled, pfCanc,
+                    dlTel.probes, dlTel.harvests, dlTel.submitted, aneCount,
                     syncTel.mode.rawValue, activeSyncWaits, syncTel.timeoutFallbacks,
                     missTel.earlyPrefetchLaunches, missTel.wave1Dispatches, missTel.wave1Slices,
                     snap
@@ -850,17 +1267,31 @@ public enum ServeCommand {
                     lookupRounds, lookupAccepted, lookupProposed, pct, generated.count))
             fflush(stdout)
         }
-        return (generated, stopped ? .stop : .length)
+        return (generated, stopped ? .stop : .length, cacheReadTokens, cacheWriteTokens)
     }
 
     public static func run(options: ServeOptions) async throws {
+        if options.engine == .mistral {
+            try await Mistral5NanoServeCommand.run(options: options)
+            return
+        }
+        if options.anePrefillBatchMode != .off {
+            setenv("TTDD_ANE_PREFILL_BATCH", "1", 1)
+            setenv(
+                "TTDD_ANE_PREFILL_EXACT",
+                options.anePrefillBatchMode == .exact ? "1" : "0", 1)
+        }
+        if let cap = options.anePrefillBandwidthCapGBs {
+            setenv("TTDD_ANE_PREFILL_BW_CAP_GBS", String(cap), 1)
+        }
         let runtime = try ProductionRuntime.loadAndConnect(
             rank: options.rank,
             packagesRoot: options.packagesDirectory,
             cacheCapacity: options.cacheCapacity,
-            timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds) : 300,
+            timeoutSeconds: options.timeoutSeconds > 0 ? Int(options.timeoutSeconds.rounded(.up)) : 300,
             persistentChannels: true,
             observeRoutedActivations: false,
+            anePrefillRoot: options.anePrefillRoot,
             maxSeqLen: options.maxContextLength
         )
         runtime.backend.enableExpertRollbackBackups = false
@@ -870,9 +1301,25 @@ public enum ServeCommand {
             perTokenRollbackCheckpoint: false,
             skipNonTerminalPrefillDecisions: options.mtpDraftK == 0
         )
+        let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
+            !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
+        }
+        let liveMetrics = TTDDLiveMetrics(
+            rank: Int(options.rank.rawValue), directory: metricsDirectory)
         let prewarmStart = DispatchTime.now().uptimeNanoseconds
         try runtime.backend.prewarmDenseWeightsForServing(vocabularySize: config.vocabularySize)
         let prewarmedExperts = try runtime.backend.prewarmExpertSlabForServing(cache: runtime.executor.cache)
+        if ProcessInfo.processInfo.environment["TTDD_ANE_REPREWARM"] == "1" {
+            let anePrewarmStart = DispatchTime.now().uptimeNanoseconds
+            try runtime.backend.prewarmANEPrefill()
+            let anePrewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- anePrewarmStart) / 1_000_000.0
+            print(String(format: "[serve rank=%d] ANE prefill re-prewarmed in %.1f ms", options.rank.rawValue, anePrewarmMs))
+            fflush(stdout)
+        }
         let prewarmMs = Double(DispatchTime.now().uptimeNanoseconds &- prewarmStart) / 1_000_000.0
         let mtlMiB = Double(runtime.backend.metalContext.device.currentAllocatedSize) / 1_048_576.0
         let maxWsMiB = Double(runtime.backend.metalContext.device.recommendedMaxWorkingSetSize) / 1_048_576.0
@@ -904,17 +1351,386 @@ public enum ServeCommand {
             mtpAdapter = nil
         }
 
-        // Synchronize all 4 ranks after dense-weight prewarm so Rank 0 never opens HTTP :8080
-        // before worker ranks 1..3 enter their control-frame receive loop.
-        try runtime.coordinatedTransport.checkpointBarrier(position: 0)
-
-        if options.rank.rawValue != 0 {
-            print("TTDD worker rank \(options.rank.rawValue) ready and awaiting cluster requests...")
+        if options.rank.rawValue == 0 {
+            // Rank 0 loads the tokenizer and binds HTTP before the shared barrier. Any
+            // failure aborts the coordinated transport so worker ranks waiting at the
+            // barrier fail promptly instead of blocking in a ring collective.
+            let tokenizer: QwenRawTokenizer
+            let server: OpenAIHTTPServer
+            do {
+                tokenizer = try await QwenRawTokenizer(tokenizerDirectory: options.tokenizerPath)
+                var nextRequestID = 1
+                let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
+                let advertisedCapabilities = OpenAIModelCapabilities(
+                    vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
+                    tools: true, reasoning: true, temperature: true,
+                    contextWindow: ServeCommand.maxPromptTokens)
+                let samplingBox = ServeSamplingBox()
+                let constraintBox = ServeConstraintBox()
+                let promptCacheBox = ServePromptCacheBox()
+                let grammarEngine: XGrammarConstraintEngine?
+                do {
+                    grammarEngine = try XGrammarConstraintEngine(
+                        tokenizer: tokenizer,
+                        vocabularySize: config.vocabularySize,
+                        stopTokenIDs: config.stoppingTokenIDs)
+                } catch {
+                    grammarEngine = nil
+                    FileHandle.standardError.write(
+                        Data("constraint grammar engine unavailable: \(error)\n".utf8))
+                }
+                let router = OpenAIClusterRouter(
+                    modelCapabilities: advertisedCapabilities,
+                    readinessCheck: { lifecycle.isReady },
+                    chatPromptFormatter: { messages, templateOptions in
+                        try tokenizer.formatChatPrompt(
+                            messages: messages.map {
+                                QwenChatMessage(
+                                    role: $0.role, content: $0.content,
+                                    reasoningContent: $0.reasoningContent,
+                                    toolCalls: $0.toolCalls, toolCallID: $0.toolCallID)
+                            },
+                            options: templateOptions)
+                    },
+                    applySampling: { samplingBox.set($0) },
+                    generateTextWithEvents: { prompt, attachments, maxTokens, emit in
+                        let cancellation = OpenAIGenerationCancellation.current
+                        if cancellation?.isCancelled == true {
+                            throw OpenAIServerError.cancelled
+                        }
+                        cancellation?.setCancelHandler {
+                            try? runtime.coordinatedTransport.abort()
+                        }
+                        defer { cancellation?.clearCancelHandler() }
+                        let prepared: (tokens: [Int], mediaPositions: [Int], mediaRows: [[Float]])
+                        do {
+                            prepared = try prepareMultimodalPrompt(
+                                prompt: prompt,
+                                attachments: attachments,
+                                tokenizer: tokenizer,
+                                packagesRoot: options.packagesDirectory
+                            )
+                        } catch let error as OpenAIServerError {
+                            throw error
+                        } catch {
+                            throw OpenAIServerError.invalidRequest("invalid or unsupported media input")
+                        }
+                        let (promptIDs, mediaPositions, mediaRows) = prepared
+                        if cancellation?.isCancelled == true {
+                            throw OpenAIServerError.cancelled
+                        }
+                        guard !promptIDs.isEmpty else {
+                            throw OpenAIServerError.invalidRequest("prompt produced no tokens")
+                        }
+                        guard promptIDs.count < config.maxContextLength else {
+                            throw OpenAIServerError.payloadTooLarge(promptIDs.count)
+                        }
+                        let effectiveMaxTokens = min(maxTokens, config.maxContextLength - promptIDs.count)
+                        try validateContext(
+                            promptCount: promptIDs.count,
+                            maxTokens: effectiveMaxTokens,
+                            maxContextLength: config.maxContextLength
+                        )
+                        let activeConstraint = constraintBox.current
+                        let preparedConstraint: PreparedTokenConstraint?
+                        if let activeConstraint {
+                            guard let grammarEngine else {
+                                throw TokenConstraintError.compilationFailed
+                            }
+                            preparedConstraint = try grammarEngine.prepare(activeConstraint)
+                        } else {
+                            preparedConstraint = nil
+                        }
+                        final class AsyncSSEState: @unchecked Sendable {
+                            var detokenizer: QwenIncrementalDetokenizer
+                            let emitFn: (OpenAIGeneratedDelta) throws -> Void
+                            var firstError: (any Error)?
+                            var emittedToken = false
+                            var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
+                            let lock = NSLock()
+                            init(
+                                tokenizer: QwenRawTokenizer,
+                                emit: @escaping (OpenAIGeneratedDelta) throws -> Void
+                            ) {
+                                self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
+                                self.emitFn = emit
+                            }
+                            func markTokenEmitted() {
+                                lock.lock()
+                                emittedToken = true
+                                lock.unlock()
+                            }
+                            var hasEmittedToken: Bool {
+                                lock.lock()
+                                defer { lock.unlock() }
+                                return emittedToken
+                            }
+                        }
+                        let sseQueue = DispatchQueue(label: "ttdd.serve.sse", qos: .utility)
+                        let sseState = AsyncSSEState(tokenizer: tokenizer, emit: emit)
+                        let stallTimeoutSeconds = max(
+                            1.0,
+                            Double(ProcessInfo.processInfo.environment["TTDD_STALL_TIMEOUT_SECONDS"] ?? "60")
+                                ?? 60.0)
+                        let maxStallAttempts = max(
+                            1,
+                            Int(ProcessInfo.processInfo.environment["TTDD_STALL_MAX_ATTEMPTS"] ?? "3") ?? 3)
+                        var stallAttempt = 0
+                        while true {
+                            stallAttempt += 1
+                            let stallWatchdog = ServeRequestStallWatchdog(
+                                timeoutSeconds: stallTimeoutSeconds
+                            ) {
+                                try? runtime.coordinatedTransport.abort()
+                            }
+                            defer { stallWatchdog.stop() }
+                            let requestID = nextRequestID
+                            nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
+                            let frames = try encodeControlFrames(
+                                promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
+                            )
+                            liveMetrics.beginAttempt(
+                                promptTokens: promptIDs.count,
+                                maxTokens: effectiveMaxTokens,
+                                attempt: stallAttempt,
+                                maxAttempts: maxStallAttempts
+                            )
+                            do {
+                                let execution = try withRequestWatchdog(
+                                    lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
+                                ) {
+                                    let maskSource = try preparedConstraint?.makeSource()
+                                    runtime.backend.beginTokenMasking(
+                                        active: preparedConstraint != nil, source: maskSource)
+                                    defer { runtime.backend.beginTokenMasking(active: false) }
+                                    var promptCacheFrame = encodePromptCacheFrame(
+                                        promptCacheBox.current)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheFrame, root: rootRank)
+                                    var promptCacheTTLFrame = encodePromptCacheTTLFrame(
+                                        promptCacheBox.currentTTL)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheTTLFrame, root: rootRank)
+                                    var promptCacheBreakpointsFrame =
+                                        encodePromptCacheBreakpointsFrame(
+                                            promptCacheBox.currentBreakpoints)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheBreakpointsFrame, root: rootRank)
+                                    var promptCacheBreakpointTTLsFrame =
+                                        encodePromptCacheBreakpointTTLsFrame(
+                                            promptCacheBox.currentBreakpointTTLs)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &promptCacheBreakpointTTLsFrame, root: rootRank)
+                                    var constraintFrame = encodeConstraintFrame(
+                                        active: preparedConstraint != nil)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &constraintFrame, root: rootRank)
+                                    var samplingFrame = encodeSamplingFrame(samplingBox.current)
+                                    try runtime.coordinatedTransport.broadcastFP32(
+                                        &samplingFrame, root: rootRank)
+                                    stallWatchdog.progress()
+                                    for var frame in frames {
+                                        try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
+                                        stallWatchdog.progress()
+                                    }
+                                    let mediaEmbeddings = try broadcastMediaEmbeddings(
+                                        positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
+                                        transport: runtime.coordinatedTransport, root: rootRank
+                                    )
+                                    stallWatchdog.progress()
+                                    return try executeRequest(
+                                        runtime: runtime,
+                                        config: config,
+                                        promptIDs: promptIDs,
+                                        mediaEmbeddings: mediaEmbeddings,
+                                        maxTokens: effectiveMaxTokens,
+                                        mtpDraftK: options.mtpDraftK,
+                                        mtpAdapter: mtpAdapter,
+                                        sampling: samplingBox.current,
+                                        promptCache: promptCacheBox.current,
+                                        promptCacheTTL: promptCacheBox.currentTTL,
+                                        promptCacheBreakpoints: promptCacheBox.currentBreakpoints,
+                                        promptCacheBreakpointTTLs:
+                                            promptCacheBox.currentBreakpointTTLs,
+                                        onToken: { token in
+                                            sseState.lock.lock()
+                                            let err = sseState.firstError
+                                            sseState.lock.unlock()
+                                            if let err { throw err }
+                                            sseState.markTokenEmitted()
+                                            // Read the engine's record for this token now; the
+                                            // next step overwrites it.
+                                            let logprob = runtime.backend.lastTokenLogprob
+                                            let topLogprobs = runtime.backend.lastTopLogprobs
+                                            sseQueue.async {
+                                                sseState.lock.lock()
+                                                if sseState.firstError != nil {
+                                                    sseState.lock.unlock()
+                                                    return
+                                                }
+                                                sseState.lock.unlock()
+                                                do {
+                                                    let delta = try sseState.detokenizer.append(token)
+                                                    if !delta.isEmpty {
+                                                        let tokenLogprob: OpenAITokenLogprob? = logprob.map { value in
+                                                            OpenAITokenLogprob(
+                                                                token: delta, logprob: value,
+                                                                top: topLogprobs.map {
+                                                                    OpenAITopLogprob(
+                                                                        token: tokenizer.decode([$0.0]),
+                                                                        logprob: $0.1)
+                                                                })
+                                                        }
+                                                        try sseState.emitFn(
+                                                            OpenAIGeneratedDelta(
+                                                                text: delta, logprob: tokenLogprob))
+                                                    }
+                                                    // A token the detokenizer suppresses (EOS) emits
+                                                    // nothing, so it gets no logprob entry either.
+                                                    if let logprob, !delta.isEmpty {
+                                                        sseState.lock.lock()
+                                                        sseState.collectedLogprobs.append(
+                                                            (delta, logprob, topLogprobs))
+                                                        sseState.lock.unlock()
+                                                    }
+                                                } catch {
+                                                    sseState.lock.lock()
+                                                    if sseState.firstError == nil { sseState.firstError = error }
+                                                    sseState.lock.unlock()
+                                                }
+                                            }
+                                        },
+                                        onProgress: { stallWatchdog.progress() },
+                                        onPrefillProgress: { completed in
+                                            liveMetrics.prefillProgress(completed: completed)
+                                        },
+                                        onDecodeProgress: { generated in
+                                            liveMetrics.decodeProgress(generated: generated)
+                                        }
+                                    )
+                                }
+                                sseQueue.sync {}
+                                if let err = sseState.firstError { throw err }
+                                let finalDelta = try sseState.detokenizer.finish()
+                                if !finalDelta.isEmpty {
+                                    try sseState.emitFn(OpenAIGeneratedDelta(text: finalDelta))
+                                }
+                                let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
+                                    guard !sseState.collectedLogprobs.isEmpty else { return nil }
+                                    return sseState.collectedLogprobs.map { entry in
+                                        OpenAITokenLogprob(
+                                            token: entry.delta,
+                                            logprob: entry.logprob,
+                                            top: entry.top.map {
+                                                OpenAITopLogprob(
+                                                    token: tokenizer.decode([$0.0]),
+                                                    logprob: $0.1)
+                                            })
+                                    }
+                                }
+                                liveMetrics.finish(error: nil)
+                                return OpenAIGenerationResult(
+                                    text: sseState.detokenizer.text,
+                                    promptTokens: promptIDs.count,
+                                    completionTokens: execution.tokens.count,
+                                    finishReason: execution.finishReason,
+                                    tokenLogprobs: tokenLogprobs,
+                                    cacheReadTokens: execution.cacheReadTokens,
+                                    cacheWriteTokens: execution.cacheWriteTokens
+                                )
+                            } catch OpenAIServerError.socketFailed(let operation, let code) {
+                                // A streaming client that stops reading must end only its own
+                                // connection. Abort the shared prefill/decode so the next
+                                // request is not queued behind work nobody is waiting for.
+                                if cancellation != nil {
+                                    cancellation?.cancel()
+                                    runtime.backend.resetForNewRequest()
+                                    liveMetrics.finish(error: "cancelled")
+                                    throw OpenAIServerError.cancelled
+                                }
+                                liveMetrics.finish(error: "socket failed")
+                                throw OpenAIServerError.socketFailed(operation, code)
+                            } catch {
+                                if cancellation?.isCancelled == true {
+                                    runtime.backend.resetForNewRequest()
+                                    liveMetrics.finish(error: "cancelled")
+                                    throw OpenAIServerError.cancelled
+                                }
+                                if stallWatchdog.didTimeout {
+                                    runtime.backend.resetForNewRequest()
+                                    if !sseState.hasEmittedToken, stallAttempt < maxStallAttempts {
+                                        FileHandle.standardError.write(
+                                            Data(
+                                                "generation stalled; restarting request (attempt \(stallAttempt + 1)/\(maxStallAttempts))\n"
+                                                    .utf8))
+                                        liveMetrics.stalled(
+                                            attempt: stallAttempt, maxAttempts: maxStallAttempts)
+                                        continue
+                                    }
+                                    FileHandle.standardError.write(
+                                        Data("generation stalled after \(stallAttempt) attempt(s)\n".utf8))
+                                    liveMetrics.finish(error: "stalled")
+                                    throw OpenAIServerError.stalled
+                                }
+                                liveMetrics.finish(error: "server error")
+                                try lifecycle.fail(error)
+                            }
+                        }
+                    }
+                )
+                router.applyConstraint = { constraintBox.set($0) }
+                router.supportsTokenConstraints = grammarEngine != nil
+                liveMetrics.setModel(router.modelID)
+                router.usageLedger = OpenAITokenUsageLedger(directory: metricsDirectory)
+                router.countPromptTokens = { tokenizer.encode($0).count }
+                router.applyPromptCache = { promptCacheBox.set($0) }
+                router.applyPromptCacheTTL = { promptCacheBox.setTTL($0) }
+                router.applyPromptCacheBreakpoints = { promptCacheBox.setBreakpoints($0) }
+                router.applyPromptCacheBreakpointTTLs = {
+                    promptCacheBox.setBreakpointTTLs($0)
+                }
+                router.tokenizePrompt = { tokenizer.encode($0) }
+                do {
+                    if let cloud = try QwenCloudGatewayConfiguration.fromEnvironment() {
+                        router.qwenCloudGateway = QwenCloudGateway(configuration: cloud)
+                        FileHandle.standardError.write(
+                            Data(
+                                "Qwen Cloud gateway enabled for model \(cloud.model); hosted-tool and cloud-model requests are forwarded to \(cloud.openAIBaseURL.absoluteString)\n"
+                                    .utf8))
+                    }
+                } catch {
+                    FileHandle.standardError.write(
+                        Data("Qwen Cloud gateway disabled: \(error)\n".utf8))
+                }
+                server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
+            } catch {
+                try lifecycle.fail(error)
+            }
+            // Synchronize after rank-0 setup so workers either observe a ready server
+            // or a coordinated abort, never an unbounded ring wait.
+            try runtime.coordinatedTransport.checkpointBarrier(position: 0)
+            print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
             fflush(stdout)
             try lifecycle.run {
-                var assembler = ServeControlAssembler()
-                var sampling = SamplingConfiguration.greedy
-                while true {
+                try server.acceptConnections()
+            }
+            return
+        }
+
+        // Worker ranks wait at the same barrier that rank 0 reaches after setup.
+        try runtime.coordinatedTransport.checkpointBarrier(position: 0)
+        print("TTDD worker rank \(options.rank.rawValue) ready and awaiting cluster requests...")
+        fflush(stdout)
+        try lifecycle.run {
+            var assembler = ServeControlAssembler()
+            var sampling = SamplingConfiguration.greedy
+            var constraintActive = false
+            var promptCacheOverride: Bool?
+            var promptCacheTTLOverride: TimeInterval?
+            var promptCacheBreakpointsOverride: [Int] = []
+            var promptCacheBreakpointTTLOverrides: [TimeInterval?] = []
+            while true {
+                do {
                     var frame = [Float](repeating: 0, count: controlFrameLength)
                     try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
                     switch try assembler.accept(frame) {
@@ -925,11 +1741,34 @@ public enum ServeCommand {
                     case .sampling(let configuration):
                         sampling = configuration
                         continue
+                    case .constraint(let active):
+                        constraintActive = active
+                        continue
+                    case .promptCache(let value):
+                        promptCacheOverride = value
+                        continue
+                    case .promptCacheTTL(let value):
+                        promptCacheTTLOverride = value
+                        continue
+                    case .promptCacheBreakpoints(let value):
+                        promptCacheBreakpointsOverride = value
+                        continue
+                    case .promptCacheBreakpointTTLs(let value):
+                        promptCacheBreakpointTTLOverrides = value
+                        continue
                     case .request(let request):
                         let mediaEmbeddings = try broadcastMediaEmbeddings(
                             positions: [], rows: [], promptCount: request.promptIDs.count,
                             transport: runtime.coordinatedTransport, root: rootRank
                         )
+                        liveMetrics.beginAttempt(
+                            promptTokens: request.promptIDs.count,
+                            maxTokens: request.maxTokens,
+                            attempt: 1,
+                            maxAttempts: 0
+                        )
+                        runtime.backend.beginTokenMasking(active: constraintActive)
+                        defer { runtime.backend.beginTokenMasking(active: false) }
                         _ = try withRequestWatchdog(
                             lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
                         ) {
@@ -942,168 +1781,36 @@ public enum ServeCommand {
                                 mtpDraftK: options.mtpDraftK,
                                 mtpAdapter: mtpAdapter,
                                 sampling: sampling,
-                                onToken: { _ in }
+                                promptCache: promptCacheOverride,
+                                promptCacheTTL: promptCacheTTLOverride,
+                                promptCacheBreakpoints: promptCacheBreakpointsOverride,
+                                promptCacheBreakpointTTLs: promptCacheBreakpointTTLOverrides,
+                                onToken: { _ in },
+                                onPrefillProgress: { completed in
+                                    liveMetrics.prefillProgress(completed: completed)
+                                },
+                                onDecodeProgress: { generated in
+                                    liveMetrics.decodeProgress(generated: generated)
+                                }
                             )
                         }
+                        liveMetrics.finish(error: nil)
+                        constraintActive = false
                     }
-                }
-            }
-            return
-        }
-
-        let tokenizer = try await QwenRawTokenizer(tokenizerDirectory: options.tokenizerPath)
-        var nextRequestID = 1
-        let visionAvailable = Qwen38VisionEncoder.isAvailable(in: options.packagesDirectory)
-        let advertisedCapabilities = OpenAIModelCapabilities(
-            vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
-            tools: true, reasoning: true, temperature: true,
-            contextWindow: ServeCommand.maxPromptTokens)
-        let samplingBox = ServeSamplingBox()
-        let router = OpenAIClusterRouter(
-            modelCapabilities: advertisedCapabilities,
-            readinessCheck: { lifecycle.isReady },
-            chatPromptFormatter: { messages, templateOptions in
-                try tokenizer.formatChatPrompt(
-                    messages: messages.map {
-                        QwenChatMessage(
-                            role: $0.role, content: $0.content,
-                            reasoningContent: $0.reasoningContent,
-                            toolCalls: $0.toolCalls, toolCallID: $0.toolCallID)
-                    },
-                    options: templateOptions)
-            },
-            applySampling: { samplingBox.set($0) },
-            generateMultimodal: { prompt, attachments, maxTokens, emit in
-                let (promptIDs, mediaPositions, mediaRows) = try prepareMultimodalPrompt(
-                    prompt: prompt,
-                    attachments: attachments,
-                    tokenizer: tokenizer,
-                    packagesRoot: options.packagesDirectory
-                )
-                guard !promptIDs.isEmpty else {
-                    throw OpenAIServerError.invalidRequest("prompt produced no tokens")
-                }
-                guard promptIDs.count < config.maxContextLength else {
-                    throw OpenAIServerError.payloadTooLarge(promptIDs.count)
-                }
-                let effectiveMaxTokens = min(maxTokens, config.maxContextLength - promptIDs.count)
-                try validateContext(
-                    promptCount: promptIDs.count,
-                    maxTokens: effectiveMaxTokens,
-                    maxContextLength: config.maxContextLength
-                )
-                let requestID = nextRequestID
-                nextRequestID = nextRequestID == maxControlRequestID ? 1 : nextRequestID + 1
-                let frames = try encodeControlFrames(
-                    promptIDs: promptIDs, maxTokens: effectiveMaxTokens, requestID: requestID
-                )
-                do {
-                    final class AsyncSSEState: @unchecked Sendable {
-                        var detokenizer: QwenIncrementalDetokenizer
-                        let emitFn: (String) throws -> Void
-                        var firstError: (any Error)?
-                        var collectedLogprobs: [(delta: String, logprob: Double, top: [(Int, Double)])] = []
-                        let lock = NSLock()
-                        init(tokenizer: QwenRawTokenizer, emit: @escaping (String) throws -> Void) {
-                            self.detokenizer = QwenIncrementalDetokenizer(tokenizer: tokenizer)
-                            self.emitFn = emit
-                        }
-                    }
-                    let sseQueue = DispatchQueue(label: "ttdd.serve.sse", qos: .utility)
-                    let sseState = AsyncSSEState(tokenizer: tokenizer, emit: emit)
-                    let execution = try withRequestWatchdog(
-                        lifecycle: lifecycle, timeoutSeconds: options.timeoutSeconds
-                    ) {
-                        var samplingFrame = encodeSamplingFrame(samplingBox.current)
-                        try runtime.coordinatedTransport.broadcastFP32(
-                            &samplingFrame, root: rootRank)
-                        for var frame in frames {
-                            try runtime.coordinatedTransport.broadcastFP32(&frame, root: rootRank)
-                        }
-                        let mediaEmbeddings = try broadcastMediaEmbeddings(
-                            positions: mediaPositions, rows: mediaRows, promptCount: promptIDs.count,
-                            transport: runtime.coordinatedTransport, root: rootRank
-                        )
-                        return try executeRequest(
-                            runtime: runtime,
-                            config: config,
-                            promptIDs: promptIDs,
-                            mediaEmbeddings: mediaEmbeddings,
-                            maxTokens: effectiveMaxTokens,
-                            mtpDraftK: options.mtpDraftK,
-                            mtpAdapter: mtpAdapter,
-                            sampling: samplingBox.current,
-                            onToken: { token in
-                                sseState.lock.lock()
-                                let err = sseState.firstError
-                                sseState.lock.unlock()
-                                if let err { throw err }
-                                // Read the engine's record for this token now; the
-                                // next step overwrites it.
-                                let logprob = runtime.backend.lastTokenLogprob
-                                let topLogprobs = runtime.backend.lastTopLogprobs
-                                sseQueue.async {
-                                    sseState.lock.lock()
-                                    if sseState.firstError != nil {
-                                        sseState.lock.unlock()
-                                        return
-                                    }
-                                    sseState.lock.unlock()
-                                    do {
-                                        let delta = try sseState.detokenizer.append(token)
-                                        if !delta.isEmpty { try sseState.emitFn(delta) }
-                                        // A token the detokenizer suppresses (EOS) emits
-                                        // nothing, so it gets no logprob entry either.
-                                        if let logprob, !delta.isEmpty {
-                                            sseState.lock.lock()
-                                            sseState.collectedLogprobs.append(
-                                                (delta, logprob, topLogprobs))
-                                            sseState.lock.unlock()
-                                        }
-                                    } catch {
-                                        sseState.lock.lock()
-                                        if sseState.firstError == nil { sseState.firstError = error }
-                                        sseState.lock.unlock()
-                                    }
-                                }
-                            }
-                        )
-                    }
-                    sseQueue.sync {}
-                    if let err = sseState.firstError { throw err }
-                    let finalDelta = try sseState.detokenizer.finish()
-                    if !finalDelta.isEmpty { try sseState.emitFn(finalDelta) }
-                    let tokenLogprobs: [OpenAITokenLogprob]? = sseState.lock.withLock {
-                        guard !sseState.collectedLogprobs.isEmpty else { return nil }
-                        return sseState.collectedLogprobs.map { entry in
-                            OpenAITokenLogprob(
-                                token: entry.delta,
-                                logprob: entry.logprob,
-                                top: entry.top.map {
-                                    OpenAITopLogprob(
-                                        token: tokenizer.decode([$0.0]),
-                                        logprob: $0.1)
-                                })
-                        }
-                    }
-                    return OpenAIGenerationResult(
-                        text: sseState.detokenizer.text,
-                        promptTokens: promptIDs.count,
-                        completionTokens: execution.tokens.count,
-                        finishReason: execution.finishReason,
-                        tokenLogprobs: tokenLogprobs
-                    )
                 } catch {
-                    try lifecycle.fail(error)
+                    // Rank 0 aborts the ring transport when a client
+                    // disconnects. Rejoin the control path on the next
+                    // request instead of exiting the worker process.
+                    FileHandle.standardError.write(
+                        Data("worker request interrupted; recovering: \(String(describing: error))\n".utf8))
+                    liveMetrics.finish(error: "worker recovery")
+                    try? runtime.coordinatedTransport.abort()
+                    runtime.backend.resetForNewRequest()
+                    assembler = ServeControlAssembler()
+                    sampling = .greedy
+                    constraintActive = false
+                    continue
                 }
-            }
-        )
-        let server = try OpenAIHTTPServer(host: options.host, port: options.port, router: router)
-        print("TTDD OpenAI cluster server listening on http://\(options.host):\(server.port)")
-        fflush(stdout)
-        try lifecycle.run {
-            while true {
-                try server.acceptOne()
             }
         }
     }
@@ -1171,9 +1878,7 @@ public enum ServeCommand {
             return (tokenizer.encode(prompt), [], [])
         }
         guard Qwen38VisionEncoder.isAvailable(in: packagesRoot) else {
-            throw OpenAIServerError.invalidRequest(
-                "vision sidecar not installed at \(Qwen38VisionEncoder.sidecar(in: packagesRoot).path)"
-            )
+            throw OpenAIServerError.invalidRequest("vision support is not installed on this server")
         }
         let visionStartIDs = tokenizer.encode(Qwen38VisionEncoder.visionStartToken)
         let visionEndIDs = tokenizer.encode(Qwen38VisionEncoder.visionEndToken)

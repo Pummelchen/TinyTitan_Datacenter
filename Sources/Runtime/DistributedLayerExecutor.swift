@@ -300,6 +300,8 @@ public final class DistributedLayerExecutor {
     private let allReduce: any DistributedFP32AllReducing
     private let layout = SlicedExpertLayout()
     private let prefetcher = PredictivePrefetcher()
+    private let decodeRouteRecorder: DecodeRouteRecorder?
+    private let decodeRouteOracle: DecodeRouteOracle?
     /// Predictive expert prefetch depth (Phase B1). Zero preserves the
     /// measurement-qualified demand-only profile; positive values are an
     /// opt-in experiment and must be validated by paired A/B.
@@ -316,6 +318,7 @@ public final class DistributedLayerExecutor {
     private var preEncodedNextGDNCB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
     private var preEncodedNextQSACB: (layer: Int, position: Int, cb: MTLCommandBuffer)? = nil
     private var preCommittedNextLayerCB: PreCommittedLayerAttnRouterCB? = nil
+    private var activePreCommittedLayerCB: PreCommittedLayerAttnRouterCB? = nil
     private var activeMegaChunk: PreCommittedDecodeMegaChunk? = nil
     private var nextMegaChunk: PreCommittedDecodeMegaChunk? = nil
     public static let fastAuditEnabled =
@@ -351,6 +354,64 @@ public final class DistributedLayerExecutor {
         cacheHitTotal = 0
         cacheMissTotal = 0
         cacheMissBytesTotal = 0
+    }
+
+    /// Releases every pre-committed speculative command buffer held by the
+    /// executor. Committed buffers are drained by satisfying their remaining
+    /// host tickets; uncommitted buffers are dropped. Called on layer-0 reset
+    /// and on any decode error so a stale buffer can never execute against
+    /// later state.
+    private func discardPendingSpeculativeCommandBuffers() {
+        let gdn = preEncodedNextGDNCB
+        let qsa = preEncodedNextQSACB
+        let layerCB = preCommittedNextLayerCB
+        let activeLayerCB = activePreCommittedLayerCB
+        let active = activeMegaChunk
+        let next = nextMegaChunk
+        preEncodedNextGDNCB = nil
+        preEncodedNextQSACB = nil
+        preCommittedNextLayerCB = nil
+        activePreCommittedLayerCB = nil
+        activeMegaChunk = nil
+        nextMegaChunk = nil
+        guard let concrete = backend as? DistributedBackend else { return }
+        var maxHostTicket: UInt64 = 0
+        if let layerCB, layerCB.commandBuffer.status != .notEnqueued {
+            maxHostTicket = max(
+                maxHostTicket, layerCB.hostAttnReady, layerCB.hostRouterReady
+            )
+        }
+        if let activeLayerCB, activeLayerCB.commandBuffer.status != .notEnqueued {
+            maxHostTicket = max(
+                maxHostTicket, activeLayerCB.hostAttnReady, activeLayerCB.hostRouterReady
+            )
+        }
+        for chunk in [active, next].compactMap({ $0 }) where chunk.commandBuffer.status != .notEnqueued {
+            for ticket in chunk.layers {
+                maxHostTicket = max(
+                    maxHostTicket, ticket.hostAttnReady, ticket.hostRouterReady,
+                    ticket.hostMoE1Ready, ticket.hostMoE2Ready
+                )
+            }
+        }
+        if maxHostTicket > 0 {
+            concrete.context.signalHostToGPU(maxHostTicket)
+        }
+        if let gdn, gdn.cb.status != .notEnqueued {
+            gdn.cb.waitUntilCompleted()
+        }
+        if let qsa, qsa.cb.status != .notEnqueued {
+            qsa.cb.waitUntilCompleted()
+        }
+        if let layerCB, layerCB.commandBuffer.status != .notEnqueued {
+            layerCB.commandBuffer.waitUntilCompleted()
+        }
+        if let activeLayerCB, activeLayerCB.commandBuffer.status != .notEnqueued {
+            activeLayerCB.commandBuffer.waitUntilCompleted()
+        }
+        for chunk in [active, next].compactMap({ $0 }) where chunk.commandBuffer.status != .notEnqueued {
+            chunk.commandBuffer.waitUntilCompleted()
+        }
     }
 
     func recordFastAuditLayerMisses(layer: Int, count: Int) {
@@ -396,6 +457,36 @@ public final class DistributedLayerExecutor {
         self.allReduce = allReduce
         self.cache = cache
         self.observeRoutedActivations = observeRoutedActivations
+        let root = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD", directoryHint: .isDirectory)
+        if let path = ProcessInfo.processInfo.environment["TTDD_DECODE_ROUTE_RECORD"],
+            !path.isEmpty
+        {
+            self.decodeRouteRecorder = try? DecodeRouteRecorder(root: root, path: path, rank: rank)
+        } else {
+            self.decodeRouteRecorder = nil
+        }
+        if let path = ProcessInfo.processInfo.environment["TTDD_DECODE_ORACLE_L2"],
+            !path.isEmpty
+        {
+            self.decodeRouteOracle = try? DecodeRouteOracle(root: root, path: path)
+        } else {
+            self.decodeRouteOracle = nil
+        }
+    }
+
+    private func recordDecodeRoutes(
+        layer: Int, position: Int, routes: [UnshardedRoute]
+    ) {
+        decodeRouteRecorder?.record(layer: layer, position: position, routes: routes)
+        guard let concrete = backend as? DistributedBackend else { return }
+        if DistributedBackend.decodeLookaheadGPUEnabled || decodeRouteOracle != nil {
+            concrete.lookaheadStager?.cancelLayersBelow(UInt8(layer))
+        }
+        guard let oracle = decodeRouteOracle, layer + 2 < 48 else { return }
+        concrete.submitLookahead(
+            oracle.union(position: position, layer: layer + 2),
+            generation: UInt64(position + 1), priority: 2)
     }
 
     public convenience init(
@@ -564,6 +655,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -686,6 +780,30 @@ public final class DistributedLayerExecutor {
         pendingMLPWriteLayer: Int?,
         pendingMOEBuf: MTLBuffer?
     ) throws -> MTLBuffer {
+        do {
+            return try executeDecodeGPUBufferImpl(
+                layer: layer, position: position, kind: kind,
+                pendingMLPWriteLayer: pendingMLPWriteLayer, pendingMOEBuf: pendingMOEBuf
+            )
+        } catch {
+            if let concrete = backend as? DistributedBackend {
+                _ = try? concrete.drainPendingClaimedIO()
+            }
+            discardPendingSpeculativeCommandBuffers()
+            if let concrete = backend as? DistributedBackend {
+                concrete.discardPendingPrecommittedCommandBuffers()
+            }
+            throw error
+        }
+    }
+
+    private func executeDecodeGPUBufferImpl(
+        layer: Int,
+        position: Int,
+        kind: Qwen38Geometry.LayerKind,
+        pendingMLPWriteLayer: Int?,
+        pendingMOEBuf: MTLBuffer?
+    ) throws -> MTLBuffer {
         guard layer >= 0 && layer < Int(SlicedExpertLayout.layerCount) else {
             throw DistributedLayerError.invalidLayer(layer)
         }
@@ -702,9 +820,7 @@ public final class DistributedLayerExecutor {
             let fa = Self.fastAuditEnabled
             let megaChunkCfg = DistributedBackend.megaCBChunkSize
             if layer == 0 {
-                activeMegaChunk = nil
-                nextMegaChunk = nil
-                preCommittedNextLayerCB = nil
+                discardPendingSpeculativeCommandBuffers()
             } else if !prof && megaChunkCfg >= 2 {
                 // Promote `nextMegaChunk` if we just crossed a chunk boundary!
                 if let active = activeMegaChunk,
@@ -782,17 +898,13 @@ public final class DistributedLayerExecutor {
                         if kind == .gdn { fastGdnNs &+= t1 &- t0 } else { fastQsaNs &+= t1 &- t0 }
                     }
                     let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
-                    let isRingAR = allReduce.validatesFiniteReductionOutput
                     do {
                         try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
                     } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                         throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
                     }
-                    if !isRingAR {
-                        for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
-                            throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
-                        }
-                    }
+                    try validateFiniteReductionOutput(
+                        attnPtr, count: Self.hiddenDim, step: .attentionAllReduce)
                     let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastAttnARNs &+= t2 &- t1 }
 
@@ -800,6 +912,7 @@ public final class DistributedLayerExecutor {
                         ticket: ticket, topK: Self.topK, commandBuffer: chunk.commandBuffer
                     )
                     guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+                    recordDecodeRoutes(layer: layer, position: position, routes: routes)
                     let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastRouterNs &+= t3 &- t2 }
 
@@ -857,11 +970,8 @@ public final class DistributedLayerExecutor {
                     } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                         throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
                     }
-                    if !isRingAR {
-                        for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
-                            throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
-                        }
-                    }
+                    try validateFiniteReductionOutput(
+                        moePtr, count: Self.hiddenDim, step: .moeAllReduce)
                     let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
                     if fa { fastMoEARNs &+= t6 &- t5 }
                     if remainingMisses == 0 {
@@ -896,6 +1006,7 @@ public final class DistributedLayerExecutor {
                     activePreCommittedLayer = preN
                 }
                 preCommittedNextLayerCB = nil
+                activePreCommittedLayerCB = activePreCommittedLayer
             }
             let attnBuf: MTLBuffer
             do {
@@ -981,17 +1092,13 @@ public final class DistributedLayerExecutor {
                 cp.record(op: .ringLocalComputeDone, flags: CausalEventFlags.instant | CausalEventFlags.ringPhaseAttn, layer: layerID)
             }
             let attnPtr = attnBuf.contents().assumingMemoryBound(to: Float.self)
-            let isRingAR = allReduce.validatesFiniteReductionOutput
             do {
                 try allReduce.allReduceFP32Buffer(inPlace: attnPtr, count: Self.hiddenDim, layer: layerID, phase: .attention)
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
             }
-            if !isRingAR {
-                for i in 0..<Self.hiddenDim where !attnPtr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(.attentionAllReduce)
-                }
-            }
+            try validateFiniteReductionOutput(
+                attnPtr, count: Self.hiddenDim, step: .attentionAllReduce)
             let t2 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastAttnARNs &+= t2 &- t1 }
             let (routes, sharedAlreadyDispatched): ([UnshardedRoute], Bool)
@@ -1005,6 +1112,7 @@ public final class DistributedLayerExecutor {
                 )
             }
             guard routes.count == Self.topK else { throw DistributedLayerError.invalidRouteCount(routes.count) }
+            recordDecodeRoutes(layer: layer, position: position, routes: routes)
             let t3 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastRouterNs &+= t3 &- t2 }
             scratchRoutedSlices.removeAll(keepingCapacity: true)
@@ -1116,17 +1224,15 @@ public final class DistributedLayerExecutor {
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
             }
-            if !isRingAR {
-                for i in 0..<Self.hiddenDim where !moePtr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(.moeAllReduce)
-                }
-            }
+            try validateFiniteReductionOutput(
+                moePtr, count: Self.hiddenDim, step: .moeAllReduce)
             let t6 = fa ? DispatchTime.now().uptimeNanoseconds : 0
             if fa { fastMoEARNs &+= t6 &- t5 }
             if let asyncSpecProbe {
-                concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+                try concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
             }
             if fa { fastSpecHarvNs &+= DispatchTime.now().uptimeNanoseconds &- t6 }
+            activePreCommittedLayerCB = nil
             return moeBuf
         }
         var trace: [DistributedLayerTraceEntry] = []
@@ -1163,6 +1269,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -1217,7 +1326,7 @@ public final class DistributedLayerExecutor {
         }
         try reduceBufferInPlace(moeBuf, count: Self.hiddenDim, layer: layerID, phase: .moe, trace: &trace)
         if let asyncSpecProbe {
-            concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
+            try concrete.harvestAsyncSpecProbeAndPrefetch(layer: layer, probe: asyncSpecProbe, cache: cache)
         }
         backend.commitExpertSlices()
         cache.commit(reservation)
@@ -1272,6 +1381,9 @@ public final class DistributedLayerExecutor {
         let (reservation, routedSlices) = try perform(.cacheResolve, trace: &trace) {
             let plan = try RoutePlan(layer: layerID, expertIDs: routes.map { UInt16($0.expertID) })
             let reservation = cache.reserve(plan: plan)
+            guard reservation.isAdmitted else {
+                throw GlobalExpertCacheError.capacityExhausted
+            }
             cacheReservation = reservation
             let slices = try zip(routes, reservation.lookups).map { route, lookup in
                 DistributedRoutedSlice(
@@ -1372,6 +1484,7 @@ public final class DistributedLayerExecutor {
 
     public func restoreCheckpointState(from data: Data) throws {
         try validateCheckpointState(data)
+        discardPendingSpeculativeCommandBuffers()
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
         let savedCacheState = cache.captureFullState()
         do {
@@ -1385,6 +1498,7 @@ public final class DistributedLayerExecutor {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
+        discardPendingSpeculativeCommandBuffers()
         let saved = try JSONDecoder().decode(DistributedLayerExecutorState.self, from: data)
         guard let backendState = saved.backendState else {
             throw DistributedLayerError.invalidCheckpoint
@@ -1470,11 +1584,20 @@ public final class DistributedLayerExecutor {
             } catch TransportError.ioFailed(let op, _) where op == "allReduceFP32.nonFinite" {
                 throw DistributedLayerError.nonFiniteOutput(step)
             }
-            if !allReduce.validatesFiniteReductionOutput {
-                for i in 0..<count where !ptr[i].isFinite {
-                    throw DistributedLayerError.nonFiniteOutput(step)
-                }
-            }
+            try validateFiniteReductionOutput(ptr, count: count, step: step)
+        }
+    }
+
+    /// Applies the fallback finite scan only when the reducer cannot guarantee
+    /// finite output itself. Kept internal so the skip branch is directly testable.
+    func validateFiniteReductionOutput(
+        _ pointer: UnsafeMutablePointer<Float>,
+        count: Int,
+        step: DistributedLayerStep
+    ) throws {
+        guard !allReduce.validatesFiniteReductionOutput else { return }
+        for index in 0..<count where !pointer[index].isFinite {
+            throw DistributedLayerError.nonFiniteOutput(step)
         }
     }
 

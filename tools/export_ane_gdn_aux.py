@@ -34,21 +34,47 @@ def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
     """
     if dimension != 0:
         raise ValueError("promoted bf16 records are row-sliced only")
+    root = root.resolve()
     parts = []
+    coverage_start = None
+    expected_start = 0
     for p in placements:
         span = p.get("logicalRange") or {"offset": 0, "length": rows}
-        count = span["length"]
-        if count <= 0 or count > rows:
+        if not isinstance(span, dict):
+            raise ValueError("invalid bf16 logical range")
+        count = span.get("length")
+        start = span.get("offset", 0)
+        if not isinstance(count, int) or not isinstance(start, int):
+            raise ValueError("invalid bf16 logical range")
+        if start < 0 or count <= 0 or count > rows:
             raise ValueError("invalid bf16 slice length")
-        relative = Path(p["payloadPath"])
-        if relative.is_absolute() or ".." in relative.parts:
+        if coverage_start is None:
+            coverage_start = start
+            expected_start = start
+        if start != expected_start:
+            raise ValueError("non-contiguous bf16 logical coverage")
+        payload_path = p.get("payloadPath")
+        if not isinstance(payload_path, str):
+            raise ValueError("invalid bf16 payload path")
+        relative = Path(payload_path)
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
             raise ValueError("payload path escapes rank package")
         path = root
         for part in relative.parts:
             path = path / part
+            if path.is_symlink():
+                raise ValueError("symlink in rank payload path")
+        if not path.is_relative_to(root):
+            raise ValueError("payload path escapes rank package")
         need = count * global_columns * 2
-        offset = p["payloadRange"]["offset"]
-        if not path.is_file() or need > p["payloadRange"]["length"]:
+        payload_range = p.get("payloadRange")
+        if not isinstance(payload_range, dict):
+            raise ValueError("invalid bf16 payload extent")
+        offset = payload_range.get("offset")
+        length = payload_range.get("length")
+        if not isinstance(offset, int) or not isinstance(length, int):
+            raise ValueError("invalid bf16 payload extent")
+        if not path.is_file() or offset < 0 or need > length:
             raise ValueError("invalid bf16 payload extent")
         with path.open("rb") as handle:
             handle.seek(offset)
@@ -57,8 +83,13 @@ def _bf16_effective(placements, root, rows, global_columns, dimension, rank):
             raise ValueError("truncated bf16 payload")
         words = np.frombuffer(data, dtype="<u2").reshape(count, global_columns)
         parts.append((words.astype(np.uint32) << 16).view(np.float32))
+        expected_start += count
     effective = np.concatenate(parts, axis=0)
-    if effective.shape[0] != rows:
+    if (
+        coverage_start is None
+        or effective.shape[0] != rows
+        or expected_start - coverage_start != rows
+    ):
         raise ValueError("incomplete bf16 logical coverage")
     return effective
 

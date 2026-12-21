@@ -120,6 +120,11 @@ package enum VisionImage {
         guard height > 0, width > 0 else {
             throw VisionTowerError.badGeometry("image has no pixels")
         }
+        guard factor > 0, minPixels > 0, maxPixels >= minPixels,
+            height <= Int.max / width
+        else {
+            throw VisionTowerError.badGeometry("invalid resize limits")
+        }
         guard Double(max(height, width)) / Double(min(height, width)) <= 200 else {
             throw VisionTowerError.badGeometry(
                 "aspect ratio \(height):\(width) exceeds the processor's limit of 200")
@@ -129,7 +134,10 @@ package enum VisionImage {
         }
         var targetHeight = roundToFactor(height)
         var targetWidth = roundToFactor(width)
-        let area = targetHeight * targetWidth
+        let (area, overflow) = targetHeight.multipliedReportingOverflow(by: targetWidth)
+        guard !overflow else {
+            throw VisionTowerError.badGeometry("image area overflows")
+        }
         if area > maxPixels {
             let beta = (Double(height * width) / Double(maxPixels)).squareRoot()
             targetHeight = max(
@@ -246,15 +254,31 @@ package enum VisionImage {
 
     /// Decode, smart-resize and patch in one call. `minPixels`/`maxPixels` are
     /// the checkpoint's `shortest_edge`/`longest_edge`.
+    /// The shipped tower's attention cost is quadratic in patch tokens, so the
+    /// processor is capped at one megapixel (about 4,096 patch tokens at
+    /// patch size 16) even if a caller requests a larger budget.
+    package static let maximumPixels = 1_048_576
+
     package static func patches(
         data: Data, config: VisionTowerConfig,
         minPixels: Int = 65_536, maxPixels: Int = 16_777_216
     ) throws -> (patches: [Float], grid: VisionPreprocessor.PatchGrid) {
-        let decoded = try decode(data)
+        guard minPixels > 0, maxPixels > 0, minPixels <= maximumPixels else {
+            throw VisionTowerError.badGeometry("invalid image pixel limits")
+        }
+        let effectiveMaxPixels = min(maxPixels, maximumPixels)
+        guard minPixels <= effectiveMaxPixels else {
+            throw VisionTowerError.badGeometry(
+                "image minimum pixels exceed the supported maximum")
+        }
+        let decodeEdge = min(
+            8_192,
+            max(256, Int((2 * Double(effectiveMaxPixels).squareRoot()).rounded(.up))))
+        let decoded = try decode(data, maxPixelSize: decodeEdge)
         let factor = config.patchSize * config.spatialMergeSize
         let size = try smartResize(
             height: decoded.height, width: decoded.width, factor: factor,
-            minPixels: minPixels, maxPixels: maxPixels)
+            minPixels: minPixels, maxPixels: effectiveMaxPixels)
         let resized = resizeBicubic(decoded, height: size.height, width: size.width)
         return try VisionPreprocessor.patches(
             rgb: resized.bytes, width: resized.width, height: resized.height,

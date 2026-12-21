@@ -1,0 +1,128 @@
+{
+  "date": "2026-12-16",
+  "status": "preliminary decode POC; full goal still active",
+  "decode_profile": {
+    "note": "TTDD_GPU_PROFILE=1 TTDD_GPU_PROFILE_SPLIT=1; profiling disables fused router/shared and adds overhead; use for stage proportions, not production tok/s",
+    "tokens": 127,
+    "wall_ms_per_token": 128.95,
+    "tok_per_s": 7.76,
+    "gpu_ms_per_token": 58.76,
+    "host_oh_ms_per_token": 45.57,
+    "steps_ms_per_token": {
+      "cacheLoad": 28.35,
+      "gdn": 22.85,
+      "qsa": 21.08,
+      "routerTop10": 18.16,
+      "moeAllReduce": 13.56,
+      "routedQ4Partial": 11.88,
+      "attentionAllReduce": 7.29
+    },
+    "gpu_ms_per_token_by_stage": {
+      "gdn.fused": 14.68,
+      "hc.write_read_router": 8.55,
+      "moe.routed_and_shared": 7.13,
+      "qsa.sub.pooled_score": 3.78,
+      "qsa.hc_qkv_kv8": 3.71,
+      "qsa.sub.sparse_attn": 1.85,
+      "final.mlp_mixer_lm_head": 1.97
+    }
+  },
+  "shared_stage_batch1": {
+    "note": "one layer, rank 0, real package + B1 shared artifacts; test ANEDecodeSharedBenchTests",
+    "gpu_full_ms": 0.2022,
+    "ane_gateup_scalar_ms": 0.5131,
+    "ane_gpu_down_ms": 0.132,
+    "ane_full_ms": 0.6806,
+    "gpu_x48_ms_per_token": 9.71,
+    "ane_x48_ms_per_token": 32.67,
+    "gpu_gateup_scalar_inferred_ms": 0.0702
+  },
+  "fused_shared_models": {
+    "single_gemm": {
+      "median_ms_per_layer": 0.041,
+      "x48_ms_per_token": 1.97,
+      "load_ms": 22.92,
+      "parity_vs_separate_ane": {
+        "violations": 10,
+        "worst_diff_over_tol": 1.9088
+      }
+    },
+    "single_gemm_gateup_only": {
+      "median_ms_per_layer": 0.040458,
+      "x48_ms_per_token": 1.94,
+      "load_ms": 25.1,
+      "parity_vs_separate_ane": {
+        "violations": 10,
+        "worst_diff_over_tol": 1.9088
+      }
+    },
+    "three_linear_graph": {
+      "median_ms_per_layer": 0.215166,
+      "x48_ms_per_token": 10.33,
+      "load_ms": 88.96,
+      "parity_vs_separate_ane": {
+        "violations": 0
+      }
+    },
+    "theoretical_if_single_gemm_parity_fixed": {
+      "sequential_gain_ms_per_token": 1.4,
+      "fully_overlapped_gain_ms_per_token": 3.37
+    }
+  },
+  "dense_projection_b8_baseline": {
+    "note": "existing layer-0 GDN and layer-3 QSA artifacts; not batch1 and not fused",
+    "gdn_layer0_input_projections_ms": {
+      "qkv": 0.3998,
+      "z": 0.3373,
+      "out": 0.3373,
+      "sum": 1.0744
+    },
+    "qsa_layer3_projections_ms": {
+      "q": 0.4681,
+      "k": 0.1674,
+      "v": 0.1662,
+      "o": 0.3364,
+      "index_q": 0.231,
+      "index_k": 0.2003,
+      "sum": 1.5694
+    },
+    "hc_up_per_layer_ms": [
+      1.9135,
+      1.9248
+    ],
+    "router_per_layer_ms": [
+      0.241,
+      0.2388
+    ]
+  },
+  "conclusion": "The fused shared ANE path is numerically valid against the GPU decode reference (max diff 0.000004) but does not improve the layer. In interleaved paired rounds the GPU baseline was 0.2746-0.2800 ms/layer while the one-command-buffer ANE schedule was 0.3371-0.3423 ms/layer (deltas +0.0585 to +0.0677 ms/layer; all rounds slower). A naive split schedule was worse still. Dense QSA/GDN unfused projections are too slow, and the LM head has only a 1.97 ms/token GPU stage with no same-token overlap opportunity.",
+  "overlap_schedule": {
+    "paired_rounds": 3,
+    "iterations_per_arm_per_round": 10,
+    "order": "alternating baseline/ANE and ANE/baseline",
+    "gpu_baseline_ms_by_round": [
+      0.2746,
+      0.2786,
+      0.28
+    ],
+    "one_command_buffer_ane_ms_by_round": [
+      0.3423,
+      0.3371,
+      0.3385
+    ],
+    "paired_delta_ms_by_round": [
+      0.0677,
+      0.0585,
+      0.0585
+    ],
+    "gpu_parity_max_diff": 4e-06,
+    "earlier_unpaired": {
+      "gpu_baseline_ms": 0.3275,
+      "one_command_buffer_ane_ms": 0.3231,
+      "naive_split_overlap_ms": 0.4001,
+      "routed_only_ms": 0.2793,
+      "ane_ms": 0.0639,
+      "shared_down_ms": 0.1206
+    }
+  }
+}

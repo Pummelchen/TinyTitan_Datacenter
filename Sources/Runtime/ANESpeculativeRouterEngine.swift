@@ -51,7 +51,7 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
     private var busy = false
     private var dispatchedLayers: UInt64 = 0
 
-    public static func loadIfAvailable(packageRoot: URL, rank: Rank) -> ANESpeculativeRouterEngine? {
+    public static func loadIfAvailable(packageRoot: URL, rank: Rank) throws -> ANESpeculativeRouterEngine? {
         let mode = configuredMode
         guard mode != .disabled else { return nil }
         let candidates: [URL] = [
@@ -70,7 +70,7 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
         else {
             return nil
         }
-        return try? ANESpeculativeRouterEngine(modelsDirectory: dir, mode: mode, rank: rank)
+        return try ANESpeculativeRouterEngine(modelsDirectory: dir, mode: mode, rank: rank)
     }
 
     public init(modelsDirectory: URL, mode: Mode, rank: Rank) throws {
@@ -96,18 +96,35 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
             candidateLayers = Array(1..<48)
         }
         var loaded: [Int: MLModel] = [:]
+        var candidateModels: [(layer: Int, url: URL)] = []
         let cap = min(candidateLayers.count, Self.maxLoadedModels)
         loaded.reserveCapacity(cap)
+        candidateModels.reserveCapacity(cap)
         for layer in candidateLayers.prefix(cap) {
             let url = modelsDirectory.appending(path: "layer_\(layer).mlmodelc", directoryHint: .isDirectory)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            loaded[layer] = try MLModel(contentsOf: url, configuration: cfg)
+            candidateModels.append((layer: layer, url: url))
         }
-        guard let sampleModel = loaded.values.first else {
+        guard !candidateModels.isEmpty else {
             throw NSError(domain: "ANESpeculativeRouterEngine", code: 1)
         }
+        try ANEPlacementVerifier.validateSynchronously(candidateModels.map { $0.url })
+        for candidate in candidateModels {
+            loaded[candidate.layer] = try MLModel(contentsOf: candidate.url, configuration: cfg)
+        }
 
-        let hasWideInput = sampleModel.modelDescription.inputDescriptionsByName["wide"] != nil
+        var formats = Set<Bool>()
+        for (layer, model) in loaded {
+            formats.insert(
+                try Self.validateModelDescription(
+                    model.modelDescription, layer: layer, rank: rank
+                ))
+        }
+        guard formats.count == 1, let format = formats.first else {
+            throw ANEPrefillError.invalidModel("mixed ane-spec-router input schemas")
+        }
+
+        let hasWideInput = format
         self.usesSingleWideConvInput = hasWideInput
         var dict: [String: MLFeatureValue] = [:]
         let out: MLMultiArray
@@ -152,6 +169,58 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
             "[ANE-SPEC rank=\(rank.rawValue)] loaded \(loaded.count)/47 neuralEngine router models (mode=\(mode), format=\(hasWideInput ? "conv_s1" : "linear_b8"))"
         )
         fflush(stdout)
+    }
+
+    /// Verifies the router model's fixed input/output schema (FP16, expected
+    /// shapes) and any `ttdd.*` binding metadata that is present. Returns
+    /// `true` for the single-wide-conv input format and `false` for the four
+    /// streamed linear inputs.
+    private static func validateModelDescription(
+        _ description: MLModelDescription, layer: Int, rank: Rank
+    ) throws -> Bool {
+        func shape(_ feature: MLFeatureDescription?) -> (values: [Int], type: MLMultiArrayDataType)? {
+            guard let constraint = feature?.multiArrayConstraint else { return nil }
+            return (constraint.shape.map(\.intValue), constraint.dataType)
+        }
+        let streamNames = ["w0", "w1", "w2", "w3"]
+        let wideInput = description.inputDescriptionsByName["wide"]
+        let hasStreams = streamNames.allSatisfy {
+            description.inputDescriptionsByName[$0] != nil
+        }
+        guard (wideInput != nil) != hasStreams else {
+            throw ANEPrefillError.invalidModel("ane-spec-router input schema layer \(layer)")
+        }
+        let isWide = wideInput != nil
+        if isWide {
+            guard let input = shape(wideInput),
+                input.values == [1, 10_240, 1, 1], input.type == .float16
+            else {
+                throw ANEPrefillError.invalidModel("ane-spec-router wide schema layer \(layer)")
+            }
+        } else {
+            for name in streamNames {
+                guard let input = shape(description.inputDescriptionsByName[name]),
+                    input.values == [8, 2_560], input.type == .float16
+                else {
+                    throw ANEPrefillError.invalidModel("ane-spec-router \(name) schema layer \(layer)")
+                }
+            }
+        }
+        let expectedOutput = isWide ? [1, 512, 1, 1] : [8, 512]
+        guard let logits = shape(description.outputDescriptionsByName["logits"]),
+            logits.values == expectedOutput, logits.type == .float16
+        else {
+            throw ANEPrefillError.invalidModel("ane-spec-router logits schema layer \(layer)")
+        }
+        if let metadata = description.metadata[.creatorDefinedKey] as? [String: String] {
+            if let layerText = metadata["ttdd.layer"], layerText != String(layer) {
+                throw ANEPrefillError.invalidModel("ane-spec-router layer metadata \(layerText) != \(layer)")
+            }
+            if let rankText = metadata["ttdd.rank"], rankText != String(rank.rawValue) {
+                throw ANEPrefillError.invalidModel("ane-spec-router rank metadata \(rankText) != \(rank.rawValue)")
+            }
+        }
+        return isWide
     }
 
     deinit {

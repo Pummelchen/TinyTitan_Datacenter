@@ -130,6 +130,33 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
             return (r, list)
         }
         guard let parsed else { return nil }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: binURL.path),
+            let sizeNumber = attributes[.size] as? NSNumber
+        else { return nil }
+        let fileSize = sizeNumber.uint64Value
+        let layout = SlicedExpertLayout()
+        let maxStagingBytes = 835_584
+        for (index, entry) in parsed.entries.enumerated() {
+            let layer = UInt8(index / 512)
+            let expert = UInt16(index % 512)
+            guard let slice = try? layout.routedSlice(
+                    layer: layer, expert: expert, rank: expectedRank),
+                Int(entry.channelCount) == Int(slice.channelCount),
+                entry.physAlignedBytes == Int(slice.alignedRecordBytes),
+                entry.physAlignedBytes > 0,
+                entry.physAlignedBytes <= maxStagingBytes,
+                entry.compressedBytes >= 0,
+                entry.compressedBytes <= entry.physAlignedBytes,
+                entry.rawUnpaddedBytes > 0,
+                entry.fileOffset <= fileSize,
+                entry.fileOffset <= UInt64(Int.max),
+                UInt64(entry.physAlignedBytes) <= fileSize - entry.fileOffset
+            else { return nil }
+            let channels = Int(entry.channelCount)
+            let expectedRawBytes =
+                channels * 2 * (2560 / 64) * 36 + 2560 * (channels / 64) * 36
+            guard entry.rawUnpaddedBytes == expectedRawBytes else { return nil }
+        }
         let needsLZMESHDecode = parsed.entries.contains { $0.compressedBytes > 0 }
         guard
             let rdr = try? NVMeSliceReader(

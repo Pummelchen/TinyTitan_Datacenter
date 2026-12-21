@@ -37,7 +37,11 @@ lets this run without any dependency on the third-party repack.
 
 Usage:
     tools/prepare_qwen38.py --plan                    # validate, download nothing
-    tools/prepare_qwen38.py --output DIR --work DIR   # convert
+    tools/prepare_qwen38.py --output DIR --work DIR   # convert; the pinned
+                                                      # network revision uses the
+                                                      # shipped shard manifest
+    tools/prepare_qwen38.py --output DIR --work DIR --sha256-manifest FILE
+                                                      # custom revision/mirror
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -58,6 +63,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue
+from urllib.parse import urlsplit
 
 # The progress line lives beside the shell helpers, not in this file, because
 # prepare_agentworld.py draws the identical line: a whole install has to read as
@@ -80,23 +86,93 @@ except ImportError as exc:  # pragma: no cover - environment, not logic
         "   files with, and this file does not read it)"
     )
 REPO = "Qwen/Qwen3.8-Flash-Next"
+# The same immutable checkpoint revision extract_qwen38_vision.py pins. Local
+# loopback HTTP fixtures (the test suite) keep using `main` because they do not
+# serve revision-addressed paths; every network endpoint defaults to this pin.
+DEFAULT_REVISION = "812d96e10a0dd82b69d749e68693698cf6c36daa"
+# `lfs.oid` values from the Hub tree API at the pinned revision (131 shards).
+# Custom revisions still require an explicit --sha256-manifest.
+DEFAULT_SHA256_MANIFEST = Path(__file__).resolve().with_name("qwen38_shards.sha256.json")
 # `HF_ENDPOINT` (the Hub's own variable) and `--endpoint` point every fetch at a
 # mirror. The path below the host is the Hub's -- `/<repo>/resolve/main/<file>`
 # for weights and `/<repo>/raw/main/<file>` for the small JSON ones -- so a
 # mirror that serves that layout works unchanged, and no provider-specific code
 # is needed for one.
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-BASE = f"{HF_ENDPOINT}/{REPO}/resolve/main"
+HF_REVISION = "main"
+BASE = f"{HF_ENDPOINT}/{REPO}/resolve/{HF_REVISION}"
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def endpoint_hostname(endpoint: str) -> str | None:
+    try:
+        return urlsplit(endpoint).hostname
+    except ValueError as exc:
+        raise SystemExit(f"invalid endpoint {endpoint!r}: {exc}") from exc
+
+
+def is_loopback_endpoint(endpoint: str) -> bool:
+    return endpoint_hostname(endpoint) in LOOPBACK_HOSTS
+
+
+def validated_endpoint(endpoint: str) -> str:
+    """Accept HTTPS, plus plain HTTP only for a loopback test fixture."""
+    endpoint = endpoint.rstrip("/")
+    parsed = urlsplit(endpoint)
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise SystemExit("--endpoint must not contain credentials, a query, or a fragment")
+    if not parsed.hostname:
+        raise SystemExit("--endpoint has no host")
+    if parsed.scheme == "https":
+        pass
+    elif parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS:
+        pass
+    else:
+        raise SystemExit("--endpoint must use https:// (http:// is allowed only for loopback test fixtures)")
+    return endpoint
+
+
+def validated_revision(revision: str) -> str:
+    if (
+        not isinstance(revision, str)
+        or not revision
+        or revision in {".", ".."}
+        or ".." in revision
+        or any(
+            character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+            for character in revision
+        )
+    ):
+        raise SystemExit(f"invalid revision {revision!r}; use a full commit hash or a simple tag/branch name")
+    return revision
+
+
+def curl_transport_args() -> list[str]:
+    """Restrict curl's initial and redirected schemes to the validated endpoint's."""
+    scheme = "https" if urlsplit(HF_ENDPOINT).scheme == "https" else "http"
+    return ["--proto", f"={scheme}", "--proto-redir", f"={scheme}"]
+
+
+def validated_shard_name(shard: str) -> str:
+    """Return a checkpoint index shard name only when it is one safe path component."""
+    if (
+        not isinstance(shard, str)
+        or not shard
+        or shard in {".", ".."}
+        or any(character in shard for character in ("/", "\\", "\x00", "?", "#", "\r", "\n"))
+    ):
+        raise ValueError(f"invalid shard name in checkpoint index: {shard!r}")
+    return shard
 
 
 def raw_url(remote: str) -> str:
     """The mirror's URL for one of the repo's small text files."""
-    return f"{HF_ENDPOINT}/{REPO}/raw/main/{remote}"
+    return f"{HF_ENDPOINT}/{REPO}/raw/{HF_REVISION}/{remote}"
 
 
 def endpoint_base(endpoint: str) -> str:
     """The weights base URL for a Hub endpoint or mirror."""
-    return f"{endpoint.rstrip('/')}/{REPO}/resolve/main"
+    return f"{endpoint.rstrip('/')}/{REPO}/resolve/{HF_REVISION}"
 
 
 GROUP_SIZE = 64
@@ -662,8 +738,14 @@ def fetch_header(shard: str) -> dict:
     clear error rather than a confusing one: a mirror has to serve ranges for
     this tool at all, and the first read's length is how that is detected.
     """
+    shard = validated_shard_name(shard)
     url = f"{BASE}/{shard}"
-    raw = subprocess.run(["curl", "-sfL", "--max-time", "60", "-r", "0-7", url], capture_output=True, check=True).stdout
+    transport = curl_transport_args()
+    raw = subprocess.run(
+        ["curl", "--disable", *transport, "-sfL", "--max-time", "60", "-r", "0-7", url],
+        capture_output=True,
+        check=True,
+    ).stdout
     if len(raw) != 8:
         raise RuntimeError(
             f"{url}: asked for 8 bytes and got {len(raw)}; the endpoint does not "
@@ -672,7 +754,7 @@ def fetch_header(shard: str) -> dict:
         )
     size = struct.unpack("<Q", raw[:8])[0]
     body = subprocess.run(
-        ["curl", "-sfL", "--max-time", "180", "-r", f"8-{8 + size - 1}", url],
+        ["curl", "--disable", *transport, "-sfL", "--max-time", "180", "-r", f"8-{8 + size - 1}", url],
         capture_output=True,
         check=True,
     ).stdout
@@ -706,10 +788,11 @@ def remote_size(shard: str) -> int | None:
     does not answer with a length simply leaves the line without a percentage
     rather than guessing one.
     """
+    shard = validated_shard_name(shard)
     url = f"{BASE}/{shard}"
     try:
         result = subprocess.run(
-            ["curl", "-sIL", "--http1.1", "--max-time", "60", url],
+            ["curl", "--disable", *curl_transport_args(), "-sIL", "--http1.1", "--max-time", "60", url],
             capture_output=True,
             text=True,
             check=True,
@@ -748,6 +831,7 @@ def download(
     base: float = 0.0,
     expected_size: int | None = None,
     logger: ChecksumLogger | None = None,
+    expected_sha256: str | None = None,
 ) -> Path:
     """Fetch one shard, resuming a partial file rather than restarting it.
 
@@ -779,9 +863,23 @@ def download(
         else:
             print(text, file=sys.stderr, flush=True)
 
+    shard = validated_shard_name(shard)
     dest = work / shard
     dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def verify_digest(path: Path) -> None:
+        if expected_sha256 is None:
+            return
+        digest, _ = sha256_file(path)
+        if digest != expected_sha256.lower():
+            path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"{shard}: SHA-256 {digest} does not match the expected {expected_sha256.lower()}; "
+                "the corrupted file was removed"
+            )
+
     if expected_size is not None and dest.is_file() and dest.stat().st_size == expected_size:
+        verify_digest(dest)
         if logger is not None:
             logger.log_file("INPUT", dest, shard)
         if progress is not None:
@@ -799,6 +897,8 @@ def download(
             result = subprocess.run(
                 [
                     "curl",
+                    "--disable",
+                    *curl_transport_args(),
                     "-fL",
                     "--retry",
                     str(CURL_RETRY_ATTEMPTS),
@@ -823,11 +923,19 @@ def download(
             if watcher is not None:
                 watcher.join(timeout=2)
         if result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
-            if logger is not None:
-                logger.log_file("INPUT", dest, shard)
-            if progress is not None:
-                progress.set(base + dest.stat().st_size)
-            return dest
+            if expected_size is not None and dest.stat().st_size != expected_size:
+                tell(
+                    f"    {shard}: downloaded {dest.stat().st_size} bytes but expected "
+                    f"{expected_size}; discarding and retrying"
+                )
+                dest.unlink(missing_ok=True)
+            else:
+                verify_digest(dest)
+                if logger is not None:
+                    logger.log_file("INPUT", dest, shard)
+                if progress is not None:
+                    progress.set(base + dest.stat().st_size)
+                return dest
         if result.returncode == 33 and dest.exists():
             tell(f"    {shard}: the endpoint will not serve a range request; downloading it from the start")
             dest.unlink()
@@ -900,6 +1008,7 @@ class OutputWriter:
         self.total = 0
         self.shard_no = 0
         self.discarded = 0
+        self._final_index: dict[str, str] | None = None
         self._resume()
 
     def _resume(self) -> None:
@@ -914,8 +1023,17 @@ class OutputWriter:
         """
         for partial in sorted(self.out.glob("model-*.safetensors.partial")):
             partial.unlink()
+        candidates: list[tuple[int, Path]] = []
+        for shard_path in sorted(self.out.iterdir()):
+            match = re.fullmatch(r"model-(\d{5})(?:-of-(\d{5}))?\.safetensors", shard_path.name)
+            if match is not None and shard_path.is_file():
+                candidates.append((int(match.group(1)), shard_path))
         survivors: list[tuple[Path, dict]] = []
-        for shard_path in sorted(self.out.glob("model-[0-9][0-9][0-9][0-9][0-9].safetensors")):
+        seen: set[int] = set()
+        for number, shard_path in sorted(candidates):
+            if number in seen:
+                raise ValueError(f"output shard number {number} exists twice in {self.out}")
+            seen.add(number)
             header = read_shard_header(shard_path)
             if header is None:
                 print(f"  discarding an incomplete output shard: {shard_path.name}", flush=True)
@@ -991,19 +1109,38 @@ class OutputWriter:
         self.block.clear()
         self.bytes = 0
 
-    def finish(self) -> None:
+    def finish(self, *, publish: bool = True) -> None:
+        """Flush and compute final names; publish the index only when asked.
+
+        The conversion driver delays the rename/index publication until the
+        n-gram table, config and tokenizer exist, so a crash can never leave an
+        index that announces an incomplete snapshot. `finish()` still publishes
+        by default for callers such as `--local-tensors` that have nothing else
+        to write.
+        """
         self.flush()
         # Rename to the N-of-M form the loaders expect now that M is known.
         final = {}
         for old_key, old_name in self.index.items():
             n = int(old_name.split("-")[1].split(".")[0])
             final[old_key] = f"model-{n:05d}-of-{self.shard_no:05d}.safetensors"
+        self._final_index = final
+        if publish:
+            self.publish()
+
+    def publish(self) -> None:
+        if self._final_index is None:
+            raise ValueError("finish must be called before publish")
         for n in range(1, self.shard_no + 1):
             src = self.out / f"model-{n:05d}.safetensors"
-            src.rename(self.out / f"model-{n:05d}-of-{self.shard_no:05d}.safetensors")
+            dst = self.out / f"model-{n:05d}-of-{self.shard_no:05d}.safetensors"
+            if src.exists():
+                os.replace(src, dst)
+            elif not dst.exists():
+                raise FileNotFoundError(f"output shard {n} is missing")
         write_text_atomic(
             self.out / "model.safetensors.index.json",
-            json.dumps({"metadata": {"total_size": self.total}, "weight_map": final}, indent=1),
+            json.dumps({"metadata": {"total_size": self.total}, "weight_map": self._final_index}, indent=1),
         )
 
 
@@ -1392,7 +1529,11 @@ def fetch_tokenizer(out: Path, logger: ChecksumLogger | None = None) -> None:
     """Copy the tokenizer beside the weights, so the snapshot stands alone."""
     for name, required in TOKENIZER_FILES:
         url = f"{BASE}/{name}"
-        result = subprocess.run(["curl", "-sfL", "--max-time", "300", url], capture_output=True, check=False)
+        result = subprocess.run(
+            ["curl", "--disable", *curl_transport_args(), "-sfL", "--max-time", "300", url],
+            capture_output=True,
+            check=False,
+        )
         if result.returncode != 0 or not result.stdout:
             if required:
                 raise SystemExit(f"cannot fetch {name} from {REPO}; the snapshot would be rejected at repack")
@@ -1405,7 +1546,7 @@ def fetch_tokenizer(out: Path, logger: ChecksumLogger | None = None) -> None:
 
 def plan(index: dict, width: int = BITS_4) -> None:
     wm = index["weight_map"]
-    shards = sorted(set(wm.values()))
+    shards = sorted({validated_shard_name(shard) for shard in wm.values()})
     text = {n: s for n, s in wm.items() if not is_multimodal(n)}
     ngram = [n for n in text if is_ngram(n)]
     print(f"repo     : {REPO}")
@@ -1504,8 +1645,12 @@ def rebuild_finished_index(out: Path) -> dict | None:
     shards.sort()
     numbers = [shard for shard, _, _ in shards]
     of = {total for _, total, _ in shards}
-    if len(of) != 1 or numbers != list(range(1, len(shards) + 1)):
+    if len(of) != 1:
         raise ValueError(f"shards are numbered {numbers}, not one finished 1..M generation")
+    total = next(iter(of))
+    if total <= 0 or len(shards) != total or numbers != list(range(1, total + 1)):
+        raise ValueError(
+            f"shards are numbered {numbers}, not one finished 1..{total} generation")
     weight_map = {}
     total_size = 0
     for _, _, path in shards:
@@ -1518,6 +1663,46 @@ def rebuild_finished_index(out: Path) -> dict | None:
     index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
     write_text_atomic(out / "model.safetensors.index.json", json.dumps(index, indent=1))
     return index
+
+
+def snapshot_completion_problem(out: Path, index: dict | None = None) -> str | None:
+    """Why `out` is not a complete snapshot despite having a parsable index.
+
+    The index is the final publication step now, but older interrupted runs may
+    already carry one. Completion therefore checks every artifact the repacker
+    consumes, not just the index, so such a directory is resumed instead of
+    being accepted as finished.
+    """
+    if index is None:
+        index = read_json_file(out / "model.safetensors.index.json")
+    if not isinstance(index, dict):
+        return "model.safetensors.index.json is missing or unreadable"
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        return "the model index has no weight_map"
+    for shard in sorted(set(weight_map.values())):
+        if not isinstance(shard, str):
+            return "the model index names a non-string shard"
+        try:
+            validated_shard_name(shard)
+        except ValueError:
+            return f"the model index names an unsafe shard {shard!r}"
+        if read_shard_header(out / shard) is None:
+            return f"{shard} is missing or not a whole safetensors shard"
+    finished = {path.name for path in out.iterdir() if _finished_shard(path) is not None}
+    if set(weight_map.values()) != finished:
+        return "the model index does not cover the finished shard set"
+    if not (out / "ngram_table.bin").is_file():
+        return "ngram_table.bin is missing"
+    config = read_json_file(out / "config.json")
+    if not isinstance(config, dict) or not isinstance(config.get("quantization"), dict):
+        return "config.json lacks the quantization block"
+    if not (out / "ple_constants.json").is_file():
+        return "ple_constants.json is missing"
+    for name, required in TOKENIZER_FILES:
+        if required and not (out / name).is_file():
+            return f"{name} is missing"
+    return None
 
 
 def reusable_local_table(
@@ -1646,21 +1831,66 @@ def main() -> int:
         "/<repo>/resolve/main/<file> for weights and "
         "/<repo>/raw/main/<file> for the small JSON files",
     )
+    ap.add_argument(
+        "--revision",
+        default=os.environ.get("HF_REVISION"),
+        help="checkpoint revision (full commit hash or tag). Network endpoints "
+        f"default to the pinned {DEFAULT_REVISION}; loopback HTTP fixtures default to main.",
+    )
+    ap.add_argument(
+        "--sha256-manifest",
+        type=Path,
+        help="JSON object mapping checkpoint shard names to expected SHA-256 "
+        "digests; every resumed, downloaded and already-present shard is verified. "
+        "For the pinned network revision this defaults to the shipped "
+        "tools/qwen38_shards.sha256.json",
+    )
     args = ap.parse_args()
 
-    global HF_ENDPOINT, BASE, REST_BF16, REST_8BIT, PROMOTED_STEMS
+    global HF_ENDPOINT, HF_REVISION, BASE, REST_BF16, REST_8BIT, PROMOTED_STEMS
     if args.rest_bf16 and args.rest_8bit:
         ap.error("--rest-bf16 and --rest-8bit are exclusive")
     REST_BF16 = args.rest_bf16
     REST_8BIT = args.rest_8bit
-    HF_ENDPOINT = args.endpoint.rstrip("/")
+    HF_ENDPOINT = validated_endpoint(args.endpoint)
+    selected_revision = args.revision
+    if selected_revision is None:
+        selected_revision = "main" if is_loopback_endpoint(HF_ENDPOINT) else DEFAULT_REVISION
+    HF_REVISION = validated_revision(selected_revision)
     BASE = endpoint_base(HF_ENDPOINT)
+    if (
+        args.sha256_manifest is None
+        and HF_REVISION == DEFAULT_REVISION
+        and not is_loopback_endpoint(HF_ENDPOINT)
+    ):
+        args.sha256_manifest = DEFAULT_SHA256_MANIFEST
 
     groups = [g.strip() for g in args.promote.split(",") if g.strip()]
     unknown = [g for g in groups if g not in PROMOTE_GROUPS]
     if unknown:
         ap.error(f"unknown --promote group(s): {', '.join(unknown)}; choose from {', '.join(sorted(PROMOTE_GROUPS))}")
     PROMOTED_STEMS = tuple(stem for g in groups for stem in PROMOTE_GROUPS[g])
+
+    expected_sha256: dict[str, str] = {}
+    if args.sha256_manifest is not None:
+        try:
+            checksum_manifest = json.loads(args.sha256_manifest.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            ap.error(f"cannot read --sha256-manifest: {exc}")
+        if not isinstance(checksum_manifest, dict):
+            ap.error("--sha256-manifest must contain a JSON object")
+        for shard, value in checksum_manifest.items():
+            try:
+                validated_shard_name(shard)
+            except ValueError as exc:
+                ap.error(f"--sha256-manifest has an invalid shard name: {exc}")
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(character not in "0123456789abcdefABCDEF" for character in value)
+            ):
+                ap.error(f"--sha256-manifest has an invalid SHA-256 for {shard!r}")
+            expected_sha256[shard] = value.lower()
 
     if args.local_tensors is not None:
         if args.output is None:
@@ -1686,7 +1916,7 @@ def main() -> int:
             raw = path.read_bytes()
         else:
             raw = subprocess.run(
-                ["curl", "-sfL", "--max-time", "60", raw_url(remote)],
+                ["curl", "--disable", *curl_transport_args(), "-sfL", "--max-time", "60", raw_url(remote)],
                 capture_output=True,
                 check=True,
             ).stdout
@@ -1701,7 +1931,7 @@ def main() -> int:
         cfg = (
             json.loads(
                 subprocess.run(
-                    ["curl", "-sfL", "--max-time", "60", raw_url("config.json")],
+                    ["curl", "--disable", *curl_transport_args(), "-sfL", "--max-time", "60", raw_url("config.json")],
                     capture_output=True,
                     check=True,
                 ).stdout
@@ -1719,40 +1949,61 @@ def main() -> int:
         plan(index, args.bits)
         return 0
 
-    # A finished snapshot is not a resume target: `finish` renames its shards to
-    # the N-of-M form and writes the index, so converting into that directory
+    # A finished snapshot is not a resume target: publication renames its shards
+    # to the N-of-M form and writes the index, so converting into that directory
     # again would lay a second generation of shards beside the first and orphan
     # the older one. The installer skips this case; refuse it here as well.
     index_path = args.output / "model.safetensors.index.json"
-    if index_path.exists() and read_json_file(index_path) is not None:
-        raise SystemExit(
-            f"{args.output} already holds a finished snapshot "
-            "(model.safetensors.index.json is present). Converting into it would "
-            "leave two generations of shards behind; delete the directory or "
-            "point --output at a new one."
-        )
-    # `finish` renames the shards before it writes the index, so a process
-    # killed (or a disk that filled) during either step leaves finished N-of-M
-    # shards with a missing or torn index. That is a complete snapshot, not a
-    # resume target: the index is derivable from the shards, so rebuild it
-    # instead of refusing (AUD-0077). An unparseable index is treated as absent.
     if index_path.exists():
-        index_path.unlink()
-    if args.output.exists():
-        try:
-            rebuilt = rebuild_finished_index(args.output)
-        except (OSError, ValueError) as exc:
-            raise SystemExit(
-                f"{args.output} holds output shards that are not a complete finished "
-                f"generation ({exc}); delete the directory or point --output at a "
-                "new one."
-            ) from exc
-        if rebuilt is not None:
+        existing_index = read_json_file(index_path)
+        if existing_index is not None:
+            problem = snapshot_completion_problem(args.output, existing_index)
+            if problem is None:
+                raise SystemExit(
+                    f"{args.output} already holds a finished snapshot "
+                    "(model.safetensors.index.json is present). Converting into it would "
+                    "leave two generations of shards behind; delete the directory or "
+                    "point --output at a new one."
+                )
             print(
-                f"{args.output} already held a finished snapshot; rebuilt model.safetensors.index.json from its shards",
+                f"{args.output} has a published index but is incomplete ({problem}); resuming",
                 flush=True,
             )
-            return 0
+        # A published index from an interrupted older run, or an unparseable
+        # one, does not make the snapshot finished. Remove it and resume; the
+        # final publication recreates it only after every artifact exists.
+        index_path.unlink(missing_ok=True)
+    if args.output.exists():
+        plain_shards = list(args.output.glob("model-[0-9][0-9][0-9][0-9][0-9].safetensors"))
+        finished_shards = list(args.output.glob("model-*-of-*.safetensors"))
+        try:
+            rebuilt = rebuild_finished_index(args.output)
+        except ValueError as exc:
+            # A publish interrupted while renaming leaves both naming forms; the
+            # writer adopts either form and compacts it. Anything else (a torn
+            # shard, duplicate tensors) is still refused rather than published.
+            if not (plain_shards and finished_shards) or "two shards" in str(exc):
+                raise SystemExit(
+                    f"{args.output} holds output shards that are not a complete finished "
+                    f"generation ({exc}); delete the directory or point --output at a "
+                    "new one."
+                ) from exc
+            print(f"{args.output} has a partially renamed shard generation ({exc}); resuming", flush=True)
+            rebuilt = None
+        if rebuilt is not None:
+            problem = snapshot_completion_problem(args.output, rebuilt)
+            if problem is None:
+                print(
+                    f"{args.output} already held a finished snapshot; rebuilt "
+                    "model.safetensors.index.json from its shards",
+                    flush=True,
+                )
+                return 0
+            print(
+                f"{args.output} is incomplete despite complete shards ({problem}); resuming",
+                flush=True,
+            )
+            index_path.unlink(missing_ok=True)
 
     config = fetch_json(args.config, "config.json")
     text_config = config["text_config"]
@@ -1772,10 +2023,17 @@ def main() -> int:
     table_bytes = padded * constants["ple_head_dim"] * 2
 
     wm = index["weight_map"]
-    shards = sorted(set(wm.values()))
+    shards = sorted({validated_shard_name(shard) for shard in wm.values()})
+    if expected_sha256:
+        missing_digests = sorted(set(shards) - set(expected_sha256))
+        if missing_digests:
+            raise SystemExit(
+                "--sha256-manifest does not cover every checkpoint shard: "
+                + ", ".join(missing_digests[:5])
+            )
     by_shard: dict[str, list[str]] = {}
     for name, shard in wm.items():
-        by_shard.setdefault(shard, []).append(name)
+        by_shard.setdefault(validated_shard_name(shard), []).append(name)
 
     # A resume adopts output shards without looking inside them, and a
     # safetensors file does not record the quantization width it was written
@@ -1784,7 +2042,11 @@ def main() -> int:
     # possible; a run from before the marker existed has none and is assumed to
     # match, which is the migration case the resume path exists for.
     marker = args.output / "conversion.json"
-    adoptable = list(args.output.glob("model-[0-9][0-9][0-9][0-9][0-9].safetensors"))
+    adoptable = [
+        path
+        for path in args.output.iterdir()
+        if re.fullmatch(r"model-\d{5}(?:-of-\d{5})?\.safetensors", path.name)
+    ]
     previous_bits = read_json_file(marker)
     recipe = {"bits": args.bits, "rest_bf16": REST_BF16, "rest_8bit": REST_8BIT}
     previous_recipe = (
@@ -1915,6 +2177,20 @@ def main() -> int:
     # finishes. Two bars would fight over the same terminal row.
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         sizes = list(pool.map(remote_size, shards))
+    if not is_loopback_endpoint(HF_ENDPOINT) and not expected_sha256:
+        pending_downloads = [
+            shard
+            for shard, size in zip(shards, sizes, strict=True)
+            if size is None
+                or not (work / shard).is_file()
+                or (work / shard).stat().st_size != size
+        ]
+        if pending_downloads:
+            raise SystemExit(
+                "network weight downloads require --sha256-manifest covering every "
+                "checkpoint shard; HTTPS and a pinned revision alone are not treated "
+                "as weight integrity verification"
+            )
     total = sum(size for size in sizes if size) if all(sizes) else None
     progress = Progress("converting", total)
     workers = max(1, args.fetch_workers)
@@ -1926,13 +2202,31 @@ def main() -> int:
 
     def fetch_bounded(shard: str) -> Path:
         on_disk.acquire()
-        return download(shard, work, None, 0.0, size_of.get(shard), logger=logger)
+        return download(
+            shard,
+            work,
+            None,
+            0.0,
+            size_of.get(shard),
+            logger=logger,
+            expected_sha256=expected_sha256.get(shard),
+        )
 
     def fetcher() -> None:
         base = 0.0
         for shard, size in zip(shards, sizes, strict=True):
             try:
-                queue.put(download(shard, work, progress, base, size, logger=logger))
+                queue.put(
+                    download(
+                        shard,
+                        work,
+                        progress,
+                        base,
+                        size,
+                        logger=logger,
+                        expected_sha256=expected_sha256.get(shard),
+                    )
+                )
             except Exception as exc:  # noqa: BLE001
                 queue.put(exc)
                 return
@@ -2001,17 +2295,24 @@ def main() -> int:
             on_disk.release()
     progress.finish(f"  fetched and converted {done} of {len(shards)} shards")
 
-    writer.finish()
+    # Flush and remember the final shard names, but do not rename or publish the
+    # index yet. The index is the snapshot's completion marker and must appear
+    # only after the n-gram table, config and tokenizer are all durable.
+    writer.finish(publish=False)
     ngram.finish()
     # The completion point, after the table is written too: no source has a
     # reader left. Not earlier, so a kill during the table write still leaves
     # the sources a retry rebuilds it from.
     release_durable_sources()
-    # Written last: the quantization block lists every tensor whose width
-    # differs from the base, which is only known once they have all been seen.
+    # The quantization block lists every tensor whose width differs from the
+    # base, which is only known once they have all been seen.
     write_config(config, args.output, writer.index.keys(), args.bits)
     print("tokenizer:")
     fetch_tokenizer(args.output, logger=logger)
+    # Rename the shards to N-of-M and publish the index last. A crash before
+    # this leaves the earlier model-N names, which the next run adopts; an
+    # index therefore never announces an incomplete snapshot.
+    writer.publish()
     if logger is not None:
         for item in sorted(args.output.iterdir()):
             if item.is_file() and not item.name.startswith(".") and not item.name.endswith((".partial", ".tmp")):

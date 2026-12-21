@@ -50,9 +50,16 @@ public indirect enum SendableJSON: Equatable, Sendable, Codable {
     public var renderValue: any Sendable {
         switch self {
         case .string(let value): return value
-        case .number(let value): return value
+        case .number(let value):
+            // Keep JSON integers as integers for the chat template; a tool
+            // schema's `"minimum": 0` must not turn into the float 0.0.
+            if let integer = Int(exactly: value) { return integer }
+            return value
         case .bool(let value): return value
-        case .null: return ""
+        case .null:
+            // Tokenizers' Jinja bridge converts a nil optional to its `.null`
+            // value. An empty string would be a different JSON value.
+            return Optional<any Sendable>.none as any Sendable
         case .array(let values): return values.map(\.renderValue)
         case .object(let values):
             var dictionary: [String: any Sendable] = [:]
@@ -71,7 +78,9 @@ public indirect enum SendableJSON: Equatable, Sendable, Codable {
     public var anyValue: Any {
         switch self {
         case .string(let value): return value
-        case .number(let value): return value
+        case .number(let value):
+            if let integer = Int(exactly: value) { return integer }
+            return value
         case .bool(let value): return value
         case .null: return NSNull()
         case .array(let values): return values.map(\.anyValue)

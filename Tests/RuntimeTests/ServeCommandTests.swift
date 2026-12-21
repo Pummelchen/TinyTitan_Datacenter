@@ -1,9 +1,31 @@
+import Foundation
 import XCTest
 import Core
 @testable import CLI
 @testable import Runtime
 
 final class ServeCommandTests: XCTestCase {
+    func testStallWatchdogFiresWithoutProgressAndStaysQuietWithProgress() {
+        let stalled = expectation(description: "stalled")
+        let watchdog = ServeRequestStallWatchdog(timeoutSeconds: 0.2) {
+            stalled.fulfill()
+        }
+        wait(for: [stalled], timeout: 2.0)
+        watchdog.stop()
+
+        let quiet = expectation(description: "progress prevents stall")
+        quiet.isInverted = true
+        let progressing = ServeRequestStallWatchdog(timeoutSeconds: 0.3) {
+            quiet.fulfill()
+        }
+        for _ in 0..<20 {
+            progressing.progress()
+            Thread.sleep(forTimeInterval: 0.075)
+        }
+        progressing.stop()
+        wait(for: [quiet], timeout: 0.5)
+    }
+
     func testParseDefaultsAndCustomOptions() throws {
         let defaults = try ServeOptions.parse([
             "--rank", "0",
@@ -12,12 +34,15 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(defaults.rank.rawValue, 0)
         XCTAssertEqual(defaults.packagesDirectory.path, "/tmp/pkg")
         XCTAssertEqual(defaults.tokenizerPath.path, "/tmp/pkg/tokenizer")
-        XCTAssertEqual(defaults.host, "127.0.0.1")
+        XCTAssertEqual(defaults.host, "100.121.201.101")
         XCTAssertEqual(defaults.port, 8080)
         XCTAssertEqual(defaults.cacheCapacity, 3_392)
         XCTAssertEqual(defaults.mtpDraftK, 0)
         XCTAssertEqual(defaults.timeoutSeconds, ServeOptions.defaultRequestTimeoutSeconds)
         XCTAssertEqual(defaults.timeoutSeconds, 0)
+        XCTAssertNil(defaults.anePrefillRoot)
+        XCTAssertEqual(defaults.anePrefillBatchMode, .off)
+        XCTAssertNil(defaults.anePrefillBandwidthCapGBs)
 
         let custom = try ServeOptions.parse([
             "--rank", "0",
@@ -27,7 +52,10 @@ final class ServeCommandTests: XCTestCase {
             "--port", "9090",
             "--cache-capacity", "1024",
             "--mtp-k", "2",
-            "--timeout", "120"
+            "--timeout", "120",
+            "--ane-prefill", "/tmp/ane-prefill",
+            "--ane-prefill-batch", "shared",
+            "--ane-prefill-bw-cap-gbs", "75"
         ])
         XCTAssertEqual(custom.tokenizerPath.path, "/tmp/tok")
         XCTAssertEqual(custom.host, "0.0.0.0")
@@ -35,6 +63,9 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(custom.cacheCapacity, 1024)
         XCTAssertEqual(custom.mtpDraftK, 2)
         XCTAssertEqual(custom.timeoutSeconds, 120)
+        XCTAssertEqual(custom.anePrefillRoot?.path, "/tmp/ane-prefill")
+        XCTAssertEqual(custom.anePrefillBatchMode, .shared)
+        XCTAssertEqual(custom.anePrefillBandwidthCapGBs, 75)
     }
 
     func testParseRejectsMissingOrInvalidOptions() {
@@ -44,6 +75,9 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--mtp-k", "4"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--port", "99999"]))
         XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--timeout", "inf"]))
+        XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--ane-prefill"]))
+        XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--ane-prefill-batch", "bogus"]))
+        XCTAssertThrowsError(try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--ane-prefill-bw-cap-gbs", "-1"]))
     }
 
     func testPersistentServeSeparatesIdleChannelsFromActiveRequestTimeout() {
@@ -155,6 +189,19 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertThrowsError(try assembler.accept(badToken))
     }
 
+    func testConstraintFrameRoundTripsAndFailsClosed() throws {
+        var assembler = ServeControlAssembler()
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodeConstraintFrame(active: true)),
+            .constraint(true))
+        XCTAssertEqual(
+            try assembler.accept(ServeCommand.encodeConstraintFrame(active: false)),
+            .constraint(false))
+        var invalid = ServeCommand.encodeConstraintFrame(active: true)
+        invalid[1] = Float(bitPattern: 2)
+        XCTAssertThrowsError(try assembler.accept(invalid))
+    }
+
     func testControlShutdownIsExplicit() throws {
         var assembler = ServeControlAssembler()
         let frame = [Float](repeating: 0, count: ServeCommand.controlFrameLength)
@@ -207,5 +254,39 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(abortCount, 1)
         XCTAssertThrowsError(try lifecycle.run { throw RunModelCLIError.invalidOptionValue("test", "again") })
         XCTAssertEqual(abortCount, 1)
+    }
+
+    func testLiveMetricsPrefillRateUsesActuallyPrefilledTokens() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-live-metrics-" + UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let metrics = TTDDLiveMetrics(rank: 0, directory: directory)
+        metrics.beginAttempt(
+            promptTokens: 411, maxTokens: 4, attempt: 1, maxAttempts: 0)
+        Thread.sleep(forTimeInterval: 0.1)
+        metrics.prefillProgress(completed: 1)
+        metrics.decodeProgress(generated: 1)
+
+        let path = directory.appendingPathComponent("ttdd-rank0.metrics.json")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var snapshot: TTDDLiveMetricsSnapshot?
+        for _ in 0..<40 {
+            if let data = try? Data(contentsOf: path),
+                let decoded = try? decoder.decode(
+                    TTDDLiveMetricsSnapshot.self, from: data),
+                decoded.state == "decode"
+            {
+                snapshot = decoded
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let decoded = try XCTUnwrap(snapshot)
+        XCTAssertEqual(decoded.promptTokens, 411)
+        XCTAssertEqual(decoded.prefillTokens, 1)
+        XCTAssertLessThan(decoded.prefillTokPerSec, 1_000)
     }
 }

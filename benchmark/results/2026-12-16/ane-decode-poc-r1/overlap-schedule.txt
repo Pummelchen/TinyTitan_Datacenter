@@ -1,0 +1,2 @@
+OVERLAP-SHARED-POC gpu_baseline_ms=0.3275 routed_ms=0.2793 ane_ms=0.0639 down_ms=0.1206 overlap_ms=0.4001 parity_max_diff=0.000004 one_cb_ane_ms=0.3231 one_cb_parity=0.000004
+PAIRED-OVERLAP baseline_ms=0.2746,0.2786,0.2800 ane_ms=0.3423,0.3371,0.3385 deltas_ms=0.0677,0.0585,0.0585

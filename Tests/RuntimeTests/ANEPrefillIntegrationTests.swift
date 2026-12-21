@@ -5,6 +5,77 @@ import Packer
 @testable import Runtime
 
 final class ANEPrefillIntegrationTests: XCTestCase {
+    /// Opt-in physical test for the fused batch HC-up/router offload. Run with
+    /// `TTDD_ANE_PREFILL_BATCH=1 TTDD_ANE_PREFILL_EXACT=0` and the package path;
+    /// it compares the ANE offload against the all-Metal path for B=2 tokens.
+    /// This validates the fused projection boundary before using it in serve.
+    func testANEPrefillBatchRouterOffloadMatchesMetal() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["TTDD_ANE_PREFILL_BATCH"] == "1",
+            environment["TTDD_ANE_PREFILL_EXACT"] == "0",
+            let packagePath = environment["TTDD_ANE_TEST_PACKAGE"]
+        else {
+            throw XCTSkip("set TTDD_ANE_TEST_PACKAGE and enable ANE batch offload")
+        }
+        let package = try PackageLoader.loadVerifiedNodePackage(
+            root: URL(fileURLWithPath: packagePath, isDirectory: true)
+        )
+        let backend = try DistributedBackend(package: package)
+        XCTAssertTrue(backend.hasANEPrefillBatchRouter)
+        let batchSize = Int(environment["TTDD_ANE_TEST_BATCH"] ?? "2") ?? 2
+        XCTAssertTrue((1...64).contains(batchSize), "TTDD_ANE_TEST_BATCH must be 1...64")
+        let requestedLayers = environment["TTDD_ANE_TEST_LAYERS"]?
+            .split(separator: ",")
+            .compactMap { Int($0) } ?? [0, 3]
+        XCTAssertFalse(requestedLayers.isEmpty, "TTDD_ANE_TEST_LAYERS must not be empty")
+        for layer in requestedLayers {
+            let wide = 4 * 2560
+            let residuals: [[Float16]] = (0..<batchSize).map { token in
+                (0..<wide).map { index in Float16((index % 97) - 48) * Float16(token + 1) / 128 }
+            }
+            let normalized: [[Float]] = (0..<batchSize).map { token in
+                (0..<wide).map { index in Float((index % 89) - 44) * Float(token + 1) / 256 }
+            }
+            let blockOutputs: [[Float]] = (0..<batchSize).map { token in
+                (0..<2560).map { index in Float((index % 83) - 41) * Float(token + 1) / 512 }
+            }
+            backend.anePrefillActive = false
+            let gpu = try backend.hcWriteReadRouterBatch(
+                layer: layer,
+                residuals: residuals,
+                attnNormalized: normalized,
+                attnBlockOutputs: blockOutputs
+            )
+            backend.anePrefillActive = true
+            let ane = try backend.hcWriteReadRouterBatch(
+                layer: layer,
+                residuals: residuals,
+                attnNormalized: normalized,
+                attnBlockOutputs: blockOutputs
+            )
+            let tolerance = ReferenceTolerance.fp16
+            XCTAssertEqual(ane.count, gpu.count)
+            for token in 0..<batchSize {
+                for (observed, wanted) in zip(ane[token].mlpRead.input, gpu[token].mlpRead.input) {
+                    let delta = abs(observed - wanted)
+                    XCTAssertLessThanOrEqual(
+                        delta,
+                        tolerance.absolute + tolerance.relative * max(abs(observed), abs(wanted)),
+                        "batch HC input layer \(layer) token \(token)"
+                    )
+                }
+                for (observed, wanted) in zip(ane[token].routerLogits, gpu[token].routerLogits) {
+                    let delta = abs(observed - wanted)
+                    XCTAssertLessThanOrEqual(
+                        delta,
+                        tolerance.absolute + tolerance.relative * max(abs(observed), abs(wanted)),
+                        "batch router layer \(layer) token \(token)"
+                    )
+                }
+            }
+        }
+    }
+
     func testHCWriteReadRouterBatchMatchesMetalOnQualifiedStages() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let packagePath = environment["TTDD_ANE_TEST_PACKAGE"],
@@ -39,7 +110,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
             ),
             layers: [0, 3]
         )
-        XCTAssertEqual(registry.count, 15)
+        XCTAssertEqual(registry.count, 16)
         XCTAssertNotNil(registry.partition(layer: 3, stage: .hcMLPUp))
         XCTAssertEqual(registry.partition(layer: 3, stage: .hcMLPUp)?.descriptor.batchSize, 8)
         XCTAssertEqual(registry.partition(layer: 3, stage: .hcMLPUp)?.descriptor.inputCols, 4096)
@@ -149,7 +220,7 @@ final class ANEPrefillIntegrationTests: XCTestCase {
     /// composition exists to qualify on this path.
     func testQSAAttentionHCUpIsMetalByOwnerDecision() throws {
         throw XCTSkip(
-            "QSA attention hybrid rejected by owner decision (frozen qsaScore "
+            "QSA attention hybrid rejected by the frozen qsaScore "
                 + "tolerance); evidence: benchmark/results/2026-12-04/ane-attention-hybrid.json"
         )
     }

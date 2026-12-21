@@ -4,11 +4,50 @@ import Metal
 enum ProbeError: Error {
     case unavailable(String)
     case commandFailed
+    case verificationFailed(String)
 }
 
 func require<T>(_ value: T?, _ name: String) throws -> T {
     guard let value else { throw ProbeError.unavailable(name) }
     return value
+}
+
+struct DeterministicWords {
+    var state: UInt64
+
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt32 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return UInt32(truncatingIfNeeded: state >> 32)
+    }
+
+    mutating func unit() -> Float {
+        Float(next() >> 8) / Float(UInt32.max >> 8)
+    }
+}
+
+func initializeWords(_ buffer: MTLBuffer, seed: UInt64) {
+    let count = buffer.length / MemoryLayout<UInt32>.stride
+    let pointer = buffer.contents().bindMemory(to: UInt32.self, capacity: count)
+    var generator = DeterministicWords(seed: seed)
+    for index in 0..<count { pointer[index] = generator.next() }
+}
+
+func initializeHalfs(_ buffer: MTLBuffer, seed: UInt64, base: Float, span: Float) {
+    let count = buffer.length / MemoryLayout<UInt16>.stride
+    let pointer = buffer.contents().bindMemory(to: UInt16.self, capacity: count)
+    var generator = DeterministicWords(seed: seed)
+    for index in 0..<count {
+        pointer[index] = Float16(base + generator.unit() * span).bitPattern
+    }
+}
+
+func initializeFloats(_ buffer: MTLBuffer, seed: UInt64) {
+    let count = buffer.length / MemoryLayout<Float>.stride
+    let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
+    var generator = DeterministicWords(seed: seed)
+    for index in 0..<count { pointer[index] = generator.unit() * 2 - 1 }
 }
 
 // Reproducible M2 Metal benchmark for TTDD Plan V3 (Qwen 3.8 Flash Next `--bits 4 --rest-8bit`).
@@ -161,6 +200,46 @@ let ops: [OpSpec] = [
     OpSpec(name: "V3_Fused10_gate_up (Q4)", M: 3200, K: 2560, bits: 4, countPerToken: 48)
 ]
 
+func referenceRow(
+    _ op: OpSpec, row: Int, bank: Int,
+    wBufs: [MTLBuffer], sBufs: [MTLBuffer], bBufs: [MTLBuffer], xBuf: MTLBuffer
+) -> Float {
+    let groups = op.K / 64
+    let wordsPerRow = op.bits == 8 ? op.K / 4 : op.K / 8
+    let wPtr = wBufs[bank].contents().bindMemory(to: UInt32.self, capacity: op.M * wordsPerRow)
+    let sPtr = sBufs[bank].contents().bindMemory(to: UInt16.self, capacity: op.M * groups)
+    let bPtr = bBufs[bank].contents().bindMemory(to: UInt16.self, capacity: op.M * groups)
+    let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: op.K)
+    let rowBase = row * wordsPerRow
+    var sum = 0.0
+    for group in 0..<groups {
+        let scale = Float(Float16(bitPattern: sPtr[row * groups + group]))
+        let bias = Float(Float16(bitPattern: bPtr[row * groups + group]))
+        if op.bits == 8 {
+            for wordIndex in 0..<16 {
+                let word = wPtr[rowBase + group * 16 + wordIndex]
+                for byteIndex in 0..<4 {
+                    let quantized = Float((word >> UInt32(8 * byteIndex)) & 0xFF)
+                    let column = group * 64 + wordIndex * 4 + byteIndex
+                    let weight = Double(quantized * scale + bias)
+                    sum += weight * Double(xPtr[column])
+                }
+            }
+        } else {
+            for wordIndex in 0..<8 {
+                let word = wPtr[rowBase + group * 8 + wordIndex]
+                for nibble in 0..<8 {
+                    let quantized = Float((word >> UInt32(4 * nibble)) & 0xF)
+                    let column = group * 64 + wordIndex * 8 + nibble
+                    let weight = Double(quantized * scale + bias)
+                    sum += weight * Double(xPtr[column])
+                }
+            }
+        }
+    }
+    return Float(sum)
+}
+
 @MainActor func benchOp(_ op: OpSpec) throws -> (gpuUs: Double, bwGiBs: Double) {
     let wBytes = op.M * op.K * op.bits / 8
     let sBytes = op.M * (op.K / 64) * 2
@@ -172,6 +251,15 @@ let ops: [OpSpec] = [
     let bBufs = try (0..<bankCount).map { _ in try require(dev.makeBuffer(length: sBytes, options: .storageModeShared), "bBufs") }
     let xBuf = try require(dev.makeBuffer(length: op.K * 4, options: .storageModeShared), "xBuf")
     let yBuf = try require(dev.makeBuffer(length: op.M * 4, options: .storageModeShared), "yBuf")
+    let seed = (UInt64(op.M) << 32) | UInt64(op.K)
+    for bank in 0..<bankCount {
+        initializeWords(wBufs[bank], seed: seed &+ 1)
+        initializeHalfs(sBufs[bank], seed: seed &+ 2, base: 0.001, span: 0.010)
+        initializeHalfs(bBufs[bank], seed: seed &+ 3, base: -0.001, span: 0.002)
+    }
+    initializeFloats(xBuf, seed: seed &+ 4)
+    let yInit = yBuf.contents().bindMemory(to: Float.self, capacity: op.M)
+    for row in 0..<op.M { yInit[row] = 0 }
 
     let pso = op.bits == 8 ? psoQ8 : psoQ4
     var mU32 = UInt32(op.M)
@@ -204,6 +292,23 @@ let ops: [OpSpec] = [
         guard cb.status == .completed else { throw ProbeError.commandFailed }
         if run > 0 {
             samples.append((cb.gpuEndTime - cb.gpuStartTime) * 1e6 / Double(iters))
+        }
+    }
+    let lastBank = (iters - 1) % bankCount
+    let yPtr = yBuf.contents().bindMemory(to: Float.self, capacity: op.M)
+    let nonFinite = (0..<op.M).filter { !yPtr[$0].isFinite }.count
+    guard nonFinite == 0 else {
+        throw ProbeError.verificationFailed("\(op.name): \(nonFinite) non-finite outputs")
+    }
+    let sampleRows = Set<Int>([0, op.M / 3, op.M / 2, op.M - 1]).sorted()
+    for row in sampleRows {
+        let expected = referenceRow(
+            op, row: row, bank: lastBank, wBufs: wBufs, sBufs: sBufs, bBufs: bBufs, xBuf: xBuf)
+        let actual = yPtr[row]
+        let tolerance = 1e-2 + 1e-2 * max(abs(expected), abs(actual))
+        guard abs(expected - actual) <= tolerance else {
+            throw ProbeError.verificationFailed(
+                "\(op.name) row \(row): expected \(expected), got \(actual)")
         }
     }
     samples.sort()

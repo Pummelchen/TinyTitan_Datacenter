@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Core
 import Package
@@ -61,20 +62,25 @@ public enum PackageLoader {
     ) throws -> VerifiedNodePackage {
         let manifestRel = try PackagePath(rawValue: "manifest.json")
         let receiptRel = try PackagePath(rawValue: "receipt.json")
-        let manifestURL = try PathContainment.resolveContainedFile(relativePath: manifestRel, under: root)
-        let receiptURL = try PathContainment.resolveContainedFile(relativePath: receiptRel, under: root)
+        let manifestResult = try readContainedData(manifestRel, under: root)
+        let receiptResult = try readContainedData(receiptRel, under: root)
 
         let decoder = JSONDecoder()
-        let manifest = try decoder.decode(NodePackageManifest.self, from: Data(contentsOf: manifestURL))
+        let manifest = try decoder.decode(NodePackageManifest.self, from: manifestResult.data)
         guard manifest.verificationState == .verified else {
             throw PackerError.unverifiedPackageState(manifest.verificationState)
         }
         try manifest.validate()
         if let clusterManifests {
             try NodePackageManifest.validateCluster(clusterManifests)
+            guard let supplied = clusterManifests.first(where: {
+                $0.rank == manifest.rank && $0.node == manifest.node
+            }), supplied == manifest else {
+                throw PackageError.clusterIdentityMismatch
+            }
         }
 
-        let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
+        let receipt = try decoder.decode(PackageReceipt.self, from: receiptResult.data)
         let actualIdentity = try V3PackageIdentity.digest(manifest: manifest, receipt: receipt)
         guard let expectedIdentity = manifest.clusterIdentity.nodePackageDigests[manifest.node],
             expectedIdentity == actualIdentity
@@ -90,9 +96,12 @@ public enum PackageLoader {
             throw PackerError.missingReceiptEntry(path.rawValue)
         }
         var resolved: [PackagePath: URL] = [:]
+        var fileSizes: [PackagePath: UInt64] = [:]
         for (relPath, expectedDigest) in receipt.fileDigests {
-            let fileURL = try PathContainment.resolveContainedFile(relativePath: relPath, under: root)
-            let actualDigest = try StreamingFileSHA256.digest(ofFile: fileURL)
+            let result = try PathContainment.withContainedFile(relativePath: relPath, under: root) { fd, url, size in
+                (try StreamingFileSHA256.digest(fileDescriptor: fd), size, url)
+            }
+            let actualDigest = result.0
             guard actualDigest == expectedDigest else {
                 throw PackerError.payloadDigestMismatch(
                     path: relPath.rawValue,
@@ -100,8 +109,10 @@ public enum PackageLoader {
                     actual: actualDigest.hex
                 )
             }
-            if uniquePaths.contains(relPath) { resolved[relPath] = fileURL }
+            fileSizes[relPath] = result.1
+            if uniquePaths.contains(relPath) { resolved[relPath] = result.2 }
         }
+        try manifest.validatePayloadRanges(fileSizes: fileSizes)
 
         return VerifiedNodePackage(
             root: root,
@@ -109,5 +120,30 @@ public enum PackageLoader {
             receipt: receipt,
             resolvedPayloads: resolved
         )
+    }
+
+    private static func readContainedData(
+        _ relativePath: PackagePath,
+        under root: URL
+    ) throws -> (data: Data, size: UInt64) {
+        try PathContainment.withContainedFile(relativePath: relativePath, under: root) { fd, _, size in
+            guard size <= UInt64(Int.max) else {
+                throw V3PackerError.ioFailed("Package metadata is too large: \(relativePath.rawValue)")
+            }
+            var data = Data(count: Int(size))
+            try data.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var moved = 0
+                while moved < raw.count {
+                    let count = pread(fd, base.advanced(by: moved), raw.count - moved, off_t(moved))
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0 else {
+                        throw V3PackerError.ioFailed("Short read for \(relativePath.rawValue)")
+                    }
+                    moved += count
+                }
+            }
+            return (data: data, size: size)
+        }
     }
 }

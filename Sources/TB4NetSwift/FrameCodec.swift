@@ -34,6 +34,7 @@ public enum SwiftL2FrameCodec {
 
     public static func encode(_ frame: SwiftL2Frame) -> Data {
         precondition(frame.payload.count <= Int(UInt16.max))
+        precondition(frame.reserved == 0, "SwiftL2Frame reserved field must be zero")
         var data = Data(capacity: headerBytes + frame.payload.count)
         append(magic, to: &data)
         append(frame.transferID, to: &data)

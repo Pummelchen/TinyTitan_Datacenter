@@ -10,6 +10,71 @@ public enum OpenAIServerError: Error, Equatable, Sendable {
     case socketFailed(String, Int32)
     case readTimeout
     case stopped
+    case cancelled
+    case stalled
+}
+
+/// One cancellable OpenAI request. The HTTP server installs the current token
+/// in the request thread; the model-generation closure reads it and registers
+/// the transport abort handler. A disconnected client can then cancel the
+/// in-flight prefill/decode instead of leaving the single generation slot
+/// wedged until the model finishes work nobody is waiting for.
+public final class OpenAIGenerationCancellation: @unchecked Sendable {
+    private static let threadKey = "ttdd.openai.generationCancellation"
+    private let lock = NSLock()
+    private var cancelled = false
+    private var cancelHandler: (() -> Void)?
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    public func setCancelHandler(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            handler()
+            return
+        }
+        cancelHandler = handler
+        lock.unlock()
+    }
+
+    public func clearCancelHandler() {
+        lock.lock()
+        cancelHandler = nil
+        lock.unlock()
+    }
+
+    public func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let handler = cancelHandler
+        lock.unlock()
+        handler?()
+    }
+
+    public static var current: OpenAIGenerationCancellation? {
+        Thread.current.threadDictionary.object(forKey: threadKey as NSString)
+            as? OpenAIGenerationCancellation
+    }
+
+    static func setCurrent(_ cancellation: OpenAIGenerationCancellation?) {
+        let dictionary = Thread.current.threadDictionary
+        if let cancellation {
+            dictionary.setObject(cancellation, forKey: threadKey as NSString)
+        } else {
+            dictionary.removeObject(forKey: threadKey as NSString)
+        }
+    }
 }
 
 public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
@@ -17,6 +82,8 @@ public enum OpenAIFinishReason: String, Codable, Equatable, Sendable {
     case length
     /// The model asked for one or more tools instead of answering.
     case toolCalls = "tool_calls"
+    /// Legacy OpenAI `functions` / `function_call` response.
+    case functionCall = "function_call"
 }
 
 /// One alternative token and its log probability.
@@ -43,6 +110,19 @@ public struct OpenAITokenLogprob: Equatable, Sendable {
     }
 }
 
+/// One generated token delta with the log probability when the request asked
+/// for it. The HTTP service supplies the log-probability path; tests and
+/// deterministic callers that do not need streaming logprobs may omit it.
+public struct OpenAIGeneratedDelta: Equatable, Sendable {
+    public let text: String
+    public let logprob: OpenAITokenLogprob?
+
+    public init(text: String, logprob: OpenAITokenLogprob? = nil) {
+        self.text = text
+        self.logprob = logprob
+    }
+}
+
 public struct OpenAIGenerationResult: Equatable, Sendable {
     public let text: String
     public let promptTokens: Int
@@ -50,19 +130,27 @@ public struct OpenAIGenerationResult: Equatable, Sendable {
     public let finishReason: OpenAIFinishReason
     /// Only when the request asked for logprobs and the engine captured them.
     public let tokenLogprobs: [OpenAITokenLogprob]?
+    /// Prompt tokens restored from the local prefix cache for this generation.
+    public let cacheReadTokens: Int
+    /// Prompt tokens written into the local prefix cache for this generation.
+    public let cacheWriteTokens: Int
 
     public init(
         text: String,
         promptTokens: Int,
         completionTokens: Int,
         finishReason: OpenAIFinishReason,
-        tokenLogprobs: [OpenAITokenLogprob]? = nil
+        tokenLogprobs: [OpenAITokenLogprob]? = nil,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.finishReason = finishReason
         self.tokenLogprobs = tokenLogprobs
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
     }
 }
 
@@ -267,25 +355,88 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let toolCalls: [SendableJSON]?
     /// The call a `tool` message answers.
     public let toolCallID: String?
+    /// Legacy OpenAI `function` role name.
+    public let name: String?
+    /// Legacy OpenAI assistant `function_call` object.
+    public let functionCall: SendableJSON?
 
     public init(
         role: String, content: String, attachments: [OpenAIMediaAttachment] = [],
         reasoningContent: String? = nil, toolCalls: [SendableJSON]? = nil,
-        toolCallID: String? = nil
+        toolCallID: String? = nil, name: String? = nil, functionCall: SendableJSON? = nil
     ) {
         self.role = role
         self.content = content
         self.attachments = attachments
         self.reasoningContent = reasoningContent
-        self.toolCalls = toolCalls
+        self.toolCalls = Self.normalizedToolCalls(toolCalls)
         self.toolCallID = toolCallID
+        self.name = name
+        self.functionCall = functionCall
+    }
+
+    /// OpenAI history carries `function.arguments` as a JSON string, while the
+    /// Qwen chat template iterates it with `|items` and therefore needs an
+    /// object. Parsing here keeps prior tool calls from rendering with empty
+    /// parameter lists (which trains the model to emit `{}` arguments).
+    private static func normalizedToolCalls(
+        _ calls: [SendableJSON]?
+    ) -> [SendableJSON]? {
+        guard let calls else { return nil }
+        return calls.map { call in
+            guard case .object(var object) = call else { return call }
+            if case .string(let type)? = object["type"], type == "custom" {
+                let custom: [String: SendableJSON]
+                if case .object(let nested)? = object["custom"] {
+                    custom = nested
+                } else {
+                    custom = object
+                }
+                if case .string(let name)? = custom["name"], !name.isEmpty {
+                    let input: SendableJSON
+                    if case .string(let raw)? = custom["input"] {
+                        input = .string(raw)
+                    } else {
+                        input = .string("")
+                    }
+                    object.removeValue(forKey: "custom")
+                    object["type"] = .string("function")
+                    object["function"] = .object([
+                        "name": .string(name),
+                        "arguments": .object(["input": input])
+                    ])
+                    return .object(object)
+                }
+            }
+            if case .object(var function)? = object["function"] {
+                function["arguments"] = Self.normalizedArguments(function["arguments"])
+                object["function"] = .object(function)
+            } else {
+                object["arguments"] = Self.normalizedArguments(object["arguments"])
+            }
+            return .object(object)
+        }
+    }
+
+    private static func normalizedArguments(_ value: SendableJSON?) -> SendableJSON? {
+        guard let value else { return nil }
+        if case .string(let text) = value,
+            let parsed = SendableJSON.parse(text),
+            case .object = parsed
+        {
+            return parsed
+        }
+        return value
     }
 
     private enum CodingKeys: String, CodingKey {
         case role, content
         case reasoningContent = "reasoning_content"
+        case reasoning
         case toolCalls = "tool_calls"
         case toolCallID = "tool_call_id"
+        case name
+        case functionCall = "function_call"
     }
 
     private struct ContentPart: Decodable {
@@ -315,12 +466,18 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.role = try container.decode(String.self, forKey: .role)
-        self.reasoningContent = try? container.decodeIfPresent(
+        let reasoningContent = try? container.decodeIfPresent(
             String.self, forKey: .reasoningContent)
-        self.toolCalls = try? container.decodeIfPresent(
-            [SendableJSON].self, forKey: .toolCalls)
+        let reasoningAlias = try? container.decodeIfPresent(
+            String.self, forKey: .reasoning)
+        self.reasoningContent = reasoningContent ?? reasoningAlias
+        self.toolCalls = Self.normalizedToolCalls(
+            try? container.decodeIfPresent([SendableJSON].self, forKey: .toolCalls))
         self.toolCallID = try? container.decodeIfPresent(
             String.self, forKey: .toolCallID)
+        self.name = try? container.decodeIfPresent(String.self, forKey: .name)
+        self.functionCall = try? container.decodeIfPresent(
+            SendableJSON.self, forKey: .functionCall)
         if let str = try? container.decode(String.self, forKey: .content) {
             self.content = str
             self.attachments = []
@@ -344,18 +501,48 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                 case "image_url", "input_image":
                     if let raw = part.image_url?.url ?? part.url {
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: "image/png")
-                        if mime.contains("pdf") {
-                            media.append(.pdf(data))
-                        } else {
+                        guard let category = Self.mimeCategory(mime) else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported image media type; send an image or PDF"))
+                        }
+                        switch category {
+                        case "image":
                             media.append(.image(data))
+                        case "pdf":
+                            media.append(.pdf(data))
+                        default:
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported image media type; send an image or PDF"))
                         }
                         pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "image part is missing image_url"))
                     }
                 case "video_url", "input_video":
                     if let raw = part.video_url?.url ?? part.url {
-                        let (_, data) = try Self.decodeMediaPayload(raw, defaultMime: "video/mp4")
+                        let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: "video/mp4")
+                        guard Self.mimeCategory(mime) == "video" else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription: "unsupported video media type"))
+                        }
                         media.append(.video(data))
                         pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "video part is missing video_url"))
                     }
                 case "file", "input_file":
                     if let raw = part.file?.file_data ?? part.file?.data
@@ -367,16 +554,29 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
                             ?? part.mediaType ?? part.mimeType
                             ?? "application/pdf"
                         let (mime, data) = try Self.decodeMediaPayload(raw, defaultMime: defaultMime)
-                        if mime.contains("video") {
+                        guard let category = Self.mimeCategory(mime) else {
+                            throw DecodingError.dataCorrupted(
+                                .init(
+                                    codingPath: [CodingKeys.content],
+                                    debugDescription:
+                                        "unsupported file media type; send an image, PDF, or video"))
+                        }
+                        switch category {
+                        case "video":
                             media.append(.video(data))
                             pieces.append("<|vision_start|><|video_pad|><|vision_end|>")
-                        } else if mime.contains("image") {
+                        case "image":
                             media.append(.image(data))
                             pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
-                        } else {
+                        default:
                             media.append(.pdf(data))
                             pieces.append("<|vision_start|><|image_pad|><|vision_end|>")
                         }
+                    } else {
+                        throw DecodingError.dataCorrupted(
+                            .init(
+                                codingPath: [CodingKeys.content],
+                                debugDescription: "file part is missing media data"))
                     }
                 case "input_audio", "audio_url", "input_audio_url":
                     throw DecodingError.dataCorrupted(
@@ -400,6 +600,22 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(role, forKey: .role)
         try container.encode(content, forKey: .content)
+        try container.encodeIfPresent(name, forKey: .name)
+        try container.encodeIfPresent(functionCall, forKey: .functionCall)
+    }
+
+    private static func mimeCategory(_ mime: String) -> String? {
+        let normalized = mime.lowercased().split(separator: ";").first.map(String.init) ?? ""
+        if normalized.hasPrefix("image/") { return "image" }
+        if normalized.hasPrefix("video/") { return "video" }
+        if normalized.contains("pdf") { return "pdf" }
+        return nil
+    }
+
+    private static func decodeBase64(_ raw: String) -> Data? {
+        let stripped = raw.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !stripped.isEmpty else { return nil }
+        return Data(base64Encoded: stripped)
     }
 
     private static func decodeMediaPayload(_ raw: String, defaultMime: String) throws -> (mime: String, data: Data) {
@@ -407,19 +623,29 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
             let meta = String(raw[raw.index(raw.startIndex, offsetBy: 5)..<comma]).lowercased()
             let mime = meta.split(separator: ";").first.map(String.init) ?? defaultMime
             let b64 = String(raw[raw.index(after: comma)...])
-            guard let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+            guard let decoded = decodeBase64(b64), !decoded.isEmpty else {
                 throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid base64 media data URL"))
             }
             return (mime, decoded)
         }
         if raw.contains("://") {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: [],
-                    debugDescription:
-                        "remote media URLs are not fetched; send a data: base64 URL"))
+            do {
+                let fetched = try RemoteMediaFetcher.fetch(raw, defaultMime: defaultMime)
+                guard !fetched.data.isEmpty else {
+                    throw DecodingError.dataCorrupted(
+                        .init(codingPath: [], debugDescription: "remote media is empty"))
+                }
+                return (fetched.mime, fetched.data)
+            } catch let error as DecodingError {
+                throw error
+            } catch {
+                throw DecodingError.dataCorrupted(
+                    .init(
+                        codingPath: [],
+                        debugDescription: String(describing: error)))
+            }
         }
-        if let decoded = Data(base64Encoded: raw, options: .ignoreUnknownCharacters) {
+        if let decoded = decodeBase64(raw), !decoded.isEmpty {
             return (defaultMime, decoded)
         }
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "unsupported media URL (expected data: base64 URL)"))
@@ -471,13 +697,36 @@ public struct OpenAIStreamOptions: Codable, Equatable, Sendable {
     }
 }
 
-/// Only `{"type":"text"}` is accepted; structured output needs constrained
-/// decoding, which this engine does not have.
+/// `{"type":"text"}`, `{"type":"json_object"}` or a named `json_schema`.
+public struct OpenAIJSONSchema: Codable, Equatable, Sendable {
+    public let name: String?
+    public let description: String?
+    public let schema: SendableJSON?
+    public let strict: Bool?
+
+    public init(
+        name: String? = nil, description: String? = nil,
+        schema: SendableJSON? = nil, strict: Bool? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.schema = schema
+        self.strict = strict
+    }
+}
+
 public struct OpenAIResponseFormat: Codable, Equatable, Sendable {
     public let type: String?
+    public let jsonSchema: OpenAIJSONSchema?
 
-    public init(type: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case type
+        case jsonSchema = "json_schema"
+    }
+
+    public init(type: String? = nil, jsonSchema: OpenAIJSONSchema? = nil) {
         self.type = type
+        self.jsonSchema = jsonSchema
     }
 }
 
@@ -486,10 +735,13 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let messages: [OpenAIChatMessage]
     public let maxTokens: Int?
     public let stream: Bool?
-    /// Qwen 3.8 template knob: `xhigh` (model default), `medium`, or `low`.
+    /// Template knob: Qwen 3.8 uses `xhigh`/`medium`/`low`; Qwen 4 uses
+    /// `xhigh`/`high`/`low`/`off`.
     public let reasoningEffort: String?
-    /// Qwen 3.8 template knob: `false` renders a prompt without the scratchpad.
+    /// Template knob: `false` renders a prompt without the scratchpad.
     public let enableThinking: Bool?
+    /// Qwen4 template knob: keep prior assistant reasoning in history.
+    public let preserveThinking: Bool?
     /// vLLM-style passthrough for any other `chat_template.jinja` variable.
     public let chatTemplateKwargs: [String: ChatTemplateValue]?
     public let temperature: Float?
@@ -508,16 +760,22 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
     public let tools: [SendableJSON]?
     public let toolChoice: SendableJSON?
     public let parallelToolCalls: Bool?
+    /// Deprecated OpenAI `functions` and `function_call` request surface.
+    public let functions: [SendableJSON]?
+    public let functionCall: SendableJSON?
     public let logprobs: Bool?
     public let topLogprobs: Int?
     public let seed: Int?
+    public let store: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, temperature, seed, stop, n, tools, logprobs
+        case model, messages, stream, temperature, seed, stop, n, tools, functions, logprobs
+        case store
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case reasoningEffort = "reasoning_effort"
         case enableThinking = "enable_thinking"
+        case preserveThinking = "preserve_thinking"
         case chatTemplateKwargs = "chat_template_kwargs"
         case topP = "top_p"
         case topK = "top_k"
@@ -530,6 +788,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         case responseFormat = "response_format"
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
+        case functionCall = "function_call"
         case topLogprobs = "top_logprobs"
     }
 
@@ -540,6 +799,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         stream: Bool?,
         reasoningEffort: String? = nil,
         enableThinking: Bool? = nil,
+        preserveThinking: Bool? = nil,
         chatTemplateKwargs: [String: ChatTemplateValue]? = nil,
         temperature: Float? = nil, topP: Float? = nil, topK: Int? = nil,
         minP: Float? = nil, presencePenalty: Float? = nil, repetitionPenalty: Float? = nil,
@@ -547,8 +807,9 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         maxCompletionTokens: Int? = nil, stop: OpenAIStopSequence? = nil, n: Int? = nil,
         streamOptions: OpenAIStreamOptions? = nil, responseFormat: OpenAIResponseFormat? = nil,
         tools: [SendableJSON]? = nil, toolChoice: SendableJSON? = nil,
-        parallelToolCalls: Bool? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
-        seed: Int? = nil
+        parallelToolCalls: Bool? = nil, functions: [SendableJSON]? = nil,
+        functionCall: SendableJSON? = nil, logprobs: Bool? = nil, topLogprobs: Int? = nil,
+        seed: Int? = nil, store: Bool? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -556,6 +817,7 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.stream = stream
         self.reasoningEffort = reasoningEffort
         self.enableThinking = enableThinking
+        self.preserveThinking = preserveThinking
         self.chatTemplateKwargs = chatTemplateKwargs
         self.temperature = temperature
         self.topP = topP
@@ -573,19 +835,22 @@ public struct OpenAIChatCompletionRequest: Codable, Equatable, Sendable {
         self.tools = tools
         self.toolChoice = toolChoice
         self.parallelToolCalls = parallelToolCalls
+        self.functions = functions
+        self.functionCall = functionCall
         self.logprobs = logprobs
         self.topLogprobs = topLogprobs
         self.seed = seed
+        self.store = store
     }
 
-    /// Template variables for this request. `preserve_thinking` is pinned on —
+    /// Template variables for this request. `preserve_thinking` defaults on —
     /// the model card's default — so prior assistant reasoning is rendered back
-    /// into the prompt instead of being dropped; `chat_template_kwargs` can still
-    /// turn it off.
+    /// into the prompt instead of being dropped. A top-level
+    /// `preserve_thinking` or `chat_template_kwargs` can turn it off.
     public var templateOptions: ChatTemplateOptions {
         var options = ChatTemplateOptions(
             enableThinking: enableThinking, reasoningEffort: reasoningEffort,
-            preserveThinking: true)
+            preserveThinking: preserveThinking ?? true)
         if let chatTemplateKwargs {
             options.merge(kwargs: chatTemplateKwargs)
         }
@@ -702,18 +967,60 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     public static let maxGenerationTokens = 262_144
 
     let sessionLock = NSLock()
+    /// When false, concurrent HTTP requests may enter generation at once.
+    /// Mistral serving uses this to let its own scheduler batch requests.
+    public var serializeGeneration = true
     let readinessCheck: () -> Bool
     let generateText:
         (
             String, [OpenAIMediaAttachment], Int, @escaping (String) throws -> Void
         ) throws -> OpenAIGenerationResult
+    /// Present in the production service and in tests that exercise streaming
+    /// logprobs; wraps a callback carrying the token's log probability.
+    var generateTextWithEvents:
+        (
+            (
+                String, [OpenAIMediaAttachment], Int,
+                @escaping (OpenAIGeneratedDelta) throws -> Void
+            ) throws -> OpenAIGenerationResult
+        )? = nil
     let chatPromptFormatter: ([OpenAIChatMessage], ChatTemplateOptions) throws -> String
     /// Arms or clears sampling on the decoder for one request. A no-op here
     /// keeps every test and the deterministic CLI paths greedy.
     let applySampling: (SamplingConfiguration) -> Void
+    /// Arms or clears the rank-0 grammar for one generation. The production
+    /// service installs this; tests and standalone routers keep the no-op.
+    var applyConstraint: (GenerationConstraint?) -> Void = { _ in }
+    /// True only when the production service has an active XGrammar engine and
+    /// can therefore guarantee the structural constraints used by the live
+    /// streaming paths.
+    var supportsTokenConstraints = false
+    /// Encodes the exact rendered prompt with the model tokenizer. Tests and
+    /// standalone routers fall back to the character estimate.
+    var countPromptTokens: ((String) -> Int)?
+    /// Tokenizes the rendered prompt for exact prompt-cache breakpoint lookup.
+    var tokenizePrompt: ((String) -> [Int])?
+    /// Optional per-request enable/disable switch for the production local
+    /// prefix cache. `nil` restores the service's environment default.
+    var applyPromptCache: ((Bool?) -> Void)?
+    var applyPromptCacheTTL: ((TimeInterval?) -> Void)?
+    var applyPromptCacheBreakpoints: (([Int]?) -> Void)?
+    var applyPromptCacheBreakpointTTLs: (([TimeInterval?]?) -> Void)?
+    /// Opt-in bridge for Qwen Cloud's provider-managed tools. Local requests
+    /// never use it unless the request selects a hosted tool or the configured
+    /// cloud model.
+    var qwenCloudGateway: QwenCloudGateway?
     let modelID: String
     let modelCreated: Int
     let modelCapabilities: OpenAIModelCapabilities?
+    var responseStore = OpenAIResponseStore()
+    var conversationStore = OpenAIConversationStore()
+    var anthropicThreadStore = AnthropicThreadStore()
+    var fileStore = OpenAIFileStore()
+    var vectorStoreStore = OpenAIVectorStoreStore()
+    var chatStore = OpenAIChatStore()
+    var backgroundResponses = OpenAIBackgroundResponseStore()
+    var usageLedger = OpenAITokenUsageLedger()
 
     public init(
         modelID: String = OpenAIModelIdentity.current,
@@ -783,15 +1090,59 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.generateText = generateMultimodal
     }
 
+    public init(
+        modelID: String = OpenAIModelIdentity.current,
+        modelCapabilities: OpenAIModelCapabilities? = nil,
+        readinessCheck: @escaping () -> Bool,
+        chatPromptFormatter: (([OpenAIChatMessage], ChatTemplateOptions) throws -> String)? = nil,
+        applySampling: @escaping (SamplingConfiguration) -> Void = { _ in },
+        generateTextWithEvents:
+            @escaping (
+                String, [OpenAIMediaAttachment], Int,
+                @escaping (OpenAIGeneratedDelta) throws -> Void
+            ) throws -> OpenAIGenerationResult
+    ) {
+        self.modelID = modelID
+        self.modelCreated = Int(Date().timeIntervalSince1970)
+        self.modelCapabilities = modelCapabilities
+        self.readinessCheck = readinessCheck
+        self.chatPromptFormatter = chatPromptFormatter ?? Self.defaultChatPrompt
+        self.applySampling = applySampling
+        self.generateText = { prompt, attachments, maxTokens, emit in
+            try generateTextWithEvents(prompt, attachments, maxTokens) { delta in
+                try emit(delta.text)
+            }
+        }
+        self.generateTextWithEvents = generateTextWithEvents
+    }
+
     public func handle(
         method: String,
         path: String,
         body: Data,
+        query: String = "",
+        headers: [String: String] = [:],
         streamEventWriter: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         let path = path.routePath
+        if let allowed = knownMethods(for: path),
+            !allowed.contains(method.uppercased())
+        {
+            return errorResponse(
+                405, "Method Not Allowed",
+                "\(method) is not supported for \(path); supported methods: \(allowed.joined(separator: ", "))",
+                code: "method_not_supported")
+        }
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
+        }
+        let usageSession = OpenAITokenUsageSession(endpoint: path)
+        let previousUsageSession = installOpenAIUsageSession(usageSession)
+        defer {
+            installOpenAIUsageSession(previousUsageSession)
+            if let draft = usageSession.makeDraft() {
+                usageLedger.record(draft)
+            }
         }
         if ProcessInfo.processInfo.environment["TTDD_OPENAI_TRACE_BODY"] == "1",
             path == "/v1/chat/completions",
@@ -809,6 +1160,63 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
             }
         }
+        do {
+            if let plan = try QwenCloudRoutePlanner.plan(
+                method: method, path: path, body: body,
+                cloudModel: qwenCloudGateway?.configuration.model)
+            {
+                guard let gateway = qwenCloudGateway else {
+                    return errorResponse(
+                        503, "Service Unavailable",
+                        "Qwen Cloud hosted tools are not configured; set TTDD_QWENCLOUD_API_KEY or DASHSCOPE_API_KEY",
+                        type: "server_error", code: "provider_not_configured")
+                }
+                do {
+                    let response = try gateway.forward(plan, writer: streamEventWriter)
+                    recordQwenCloudTokenUsage(
+                        body: response.body, streamed: plan.stream,
+                        exclusiveInput: plan.kind == .anthropicMessages,
+                        endpoint: path,
+                        defaultModel: gateway.configuration.model)
+                    return response
+                } catch let error as QwenCloudGatewayError {
+                    return errorResponse(
+                        502, "Bad Gateway", error.description, type: "server_error",
+                        code: error.errorCode)
+                }
+            }
+        } catch let error as QwenCloudGatewayError {
+            return errorResponse(
+                400, "Bad Request", error.description, code: error.errorCode)
+        } catch {
+            return errorResponse(
+                400, "Bad Request", "invalid Qwen Cloud tool request",
+                code: "invalid_request")
+        }
+        if isAnthropicSurface(headers),
+            let response = handleAnthropicModels(path: path, query: query)
+        {
+            return response
+        }
+        if let response = handleOpenAIConversations(
+            method: method, path: path, query: query, body: body)
+        {
+            return response
+        }
+        if let response = handleOpenAIFiles(
+            method: method, path: path, query: query, headers: headers, body: body)
+        {
+            return response
+        }
+        if let response = handleQwenCloudProviderRoute(
+            method: method, path: path, body: body)
+        {
+            return response
+        }
+        if path == "/v1/vector_stores" || path.hasPrefix("/v1/vector_stores/") {
+            return handleVectorStores(
+                method: method, path: path, query: query, body: body)
+        }
         switch (method.uppercased(), path) {
         case ("GET", "/health"):
             return jsonResponse(200, "OK", ["status": "ok"])
@@ -819,22 +1227,30 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         case ("GET", _) where path.hasPrefix("/v1/models/"):
             let requested = String(path.dropFirst("/v1/models/".count))
-            guard OpenAIModelIdentity.accepts(requested, configured: modelID) else {
+            let cloudInfo: OpenAIModelInfo? =
+                qwenCloudGateway?.configuration.model == requested
+                ? qwenCloudModelInfo() : nil
+            guard OpenAIModelIdentity.accepts(requested, configured: modelID) || cloudInfo != nil
+            else {
                 return errorResponse(
                     404, "Not Found", "model '\(requested)' does not exist", code: "model_not_found")
             }
-            let info = OpenAIModelInfo(
-                id: modelID, created: modelCreated,
-                modelCapabilities: modelCapabilities)
+            let info =
+                cloudInfo
+                ?? OpenAIModelInfo(
+                    id: modelID, created: modelCreated,
+                    modelCapabilities: modelCapabilities)
             guard let data = try? JSONEncoder().encode(info) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model")
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
         case ("GET", "/v1/models"):
-            let model = OpenAIModelInfo(
+            let local = OpenAIModelInfo(
                 id: modelID, created: modelCreated,
                 modelCapabilities: modelCapabilities)
-            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: [model])) else {
+            var models = [local]
+            if let cloud = qwenCloudModelInfo() { models.append(cloud) }
+            guard let data = try? JSONEncoder().encode(OpenAIModelList(models: models)) else {
                 return errorResponse(500, "Internal Server Error", "failed to encode model list", type: "server_error")
             }
             return OpenAIHTTPResponse(statusCode: 200, statusText: "OK", body: data)
@@ -844,13 +1260,80 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleChatCompletion(body: body, streamEventWriter: streamEventWriter)
         case ("POST", "/v1/responses"):
             return handleResponses(body: body, streamEventWriter: streamEventWriter)
+        case ("POST", "/v1/responses/compact"):
+            return handleResponsesCompact(body: body)
+        case ("POST", "/v1/responses/input_tokens"):
+            return handleResponsesInputTokens(body: body)
+        case ("GET", _) where path.hasPrefix("/v1/chat/completions/"):
+            if let response = handleStoredChatMessages(path: path, query: query) {
+                return response
+            }
+            return errorResponse(
+                404, "Not Found", "unknown route \(method) \(path)",
+                code: "endpoint_not_found")
+        case ("GET", _) where path.hasPrefix("/v1/responses/"):
+            return handleResponsesGet(path: path, query: query)
+        case ("DELETE", _) where path.hasPrefix("/v1/responses/"):
+            return handleResponsesDelete(path: path)
+        case ("POST", _) where path.hasPrefix("/v1/responses/") && path.hasSuffix("/cancel"):
+            return handleResponsesCancel(path: path)
         case ("POST", "/v1/messages"):
-            return handleAnthropicMessages(body: body, streamEventWriter: streamEventWriter)
+            return handleAnthropicMessages(
+                body: body, streamEventWriter: streamEventWriter, headers: headers)
         case ("POST", "/v1/messages/count_tokens"):
             return handleAnthropicCountTokens(body: body)
+        case ("GET", "/v1/usage"):
+            return handleTokenUsage(path: path, query: query)
+        case ("GET", _) where path.hasPrefix("/v1/usage/"):
+            return handleTokenUsage(path: path, query: query)
         default:
-            return errorResponse(404, "Not Found", "unknown route \(method) \(path)")
+            if let allowed = knownMethods(for: path),
+                !allowed.contains(method.uppercased())
+            {
+                return errorResponse(
+                    405, "Method Not Allowed",
+                    "\(method) is not supported for \(path); supported methods: \(allowed.joined(separator: ", "))",
+                    code: "method_not_supported")
+            }
+            return errorResponse(
+                404, "Not Found", "unknown route \(method) \(path)",
+                code: "endpoint_not_found")
         }
+    }
+
+    private func knownMethods(for path: String) -> [String]? {
+        switch path {
+        case "/health", "/ready", "/v1/models", "/v1/usage":
+            return ["GET"]
+        case "/v1/completions", "/v1/chat/completions", "/v1/responses",
+            "/v1/responses/compact", "/v1/responses/input_tokens",
+            "/v1/messages", "/v1/messages/count_tokens",
+            "/v1/embeddings", "/v1/images/generations", "/v1/images/edits":
+            return ["POST"]
+        default:
+            break
+        }
+        if path.hasPrefix("/v1/models/") || path.hasPrefix("/v1/usage/") {
+            return ["GET"]
+        }
+        if path.hasPrefix("/v1/chat/completions/"), path.hasSuffix("/messages") {
+            return ["GET"]
+        }
+        if path.hasPrefix("/v1/responses/") {
+            if path.hasSuffix("/cancel") { return ["POST"] }
+            if path.hasSuffix("/input_items") { return ["GET"] }
+            return ["GET", "DELETE"]
+        }
+        return nil
+    }
+
+    private func qwenCloudModelInfo() -> OpenAIModelInfo? {
+        guard let gateway = qwenCloudGateway else { return nil }
+        return OpenAIModelInfo(
+            id: gateway.configuration.model,
+            created: modelCreated,
+            ownedBy: "qwencloud",
+            modelCapabilities: gateway.configuration.modelCapabilities)
     }
 
     private func handleCompletion(
@@ -894,6 +1377,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             stopSequences: options.stopSequences,
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
+            promptCache: Self.openAIPromptCachePolicy(body: body),
+            promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
             streamEventWriter: streamEventWriter
         )
     }
@@ -905,7 +1390,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard readinessCheck() else {
             return errorResponse(503, "Service Unavailable", "cluster not ready", type: "service_unavailable")
         }
-        guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body),
+        let resolvedBody = resolveChatFileIDs(body)
+        guard let req = try? JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: resolvedBody),
             !req.messages.isEmpty
         else {
             return errorResponse(400, "Bad Request", "invalid chat completion request JSON")
@@ -913,12 +1399,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         guard OpenAIModelIdentity.accepts(req.model, configured: modelID) else {
             return errorResponse(404, "Not Found", "model '\(req.model)' does not exist", code: "model_not_found")
         }
-        guard req.messages.allSatisfy({ ["system", "user", "assistant", "tool"].contains($0.role) }),
+        guard req.messages.allSatisfy(
+            { ["system", "developer", "user", "assistant", "tool", "function"].contains($0.role) }),
             req.messages.enumerated().allSatisfy({ $0.offset == 0 || $0.element.role != "system" })
         else {
             return errorResponse(
                 400, "Bad Request",
-                "roles must be system, user, assistant, or tool; system must be first")
+                "roles must be system, developer, user, assistant, tool, or function; system must be first")
         }
         let options: OpenAICommonOptions
         do {
@@ -936,8 +1423,48 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         } catch {
             return errorResponse(400, "Bad Request", bounded(error))
         }
+        let structuredOutput: StructuredOutputSpec?
+        do {
+            structuredOutput = try Self.structuredOutput(for: req.responseFormat)
+        } catch {
+            return errorResponse(400, "Bad Request", bounded(error))
+        }
+        let legacyFunctionCalling =
+            req.tools == nil && (req.functions != nil || req.functionCall != nil)
+        let requestTools = req.tools ?? OpenAILegacyFunctions.tools(from: req.functions)
+        let requestToolChoice =
+            req.toolChoice ?? OpenAILegacyFunctions.toolChoice(from: req.functionCall)
+        let toolPlan: ToolChoicePlan
+        let chatToolCatalog: OpenAIToolCatalog?
+        do {
+            toolPlan = try ToolChoicePlan.openAI(
+                requestToolChoice, tools: requestTools,
+                parallel: legacyFunctionCalling ? false : req.parallelToolCalls)
+            let filtered = try toolPlan.filtering(requestTools)
+            chatToolCatalog = try OpenAIToolCatalogBuilder.build(filtered)
+        } catch {
+            return errorResponse(
+                400, "Bad Request", bounded(error),
+                code: (error as? ToolChoiceError)?.errorCode)
+        }
+        let effectiveTools = chatToolCatalog?.modelTools
+        let generationConstraint = GenerationConstraint.make(
+            structuredOutput: structuredOutput, tools: effectiveTools,
+            requiresToolCall: toolPlan.requiresToolCall,
+            toolCallPrefill: toolPlan.toolCallPrefill,
+            allowedToolNames: toolPlan.allowedToolNames,
+            maxToolCalls: toolPlan.maxToolCalls)
         var templateOptions = req.templateOptions
-        templateOptions.tools = req.tools
+        templateOptions.tools = effectiveTools
+        let toolCallPrefill = toolPlan.toolCallPrefill
+        if toolCallPrefill != nil {
+            templateOptions.enableThinking = false
+        }
+        if generationConstraint?.constrainsStructuredOutput == true {
+            // Grammar-constrained JSON starts at the first generated token, so
+            // the prompt must end with a closed thinking block.
+            templateOptions.enableThinking = false
+        }
         if let effort = templateOptions.reasoningEffort,
             !ChatTemplateOptions.supportedReasoningEfforts.contains(effort),
             !ChatTemplateOptions.turnsThinkingOff(effort)
@@ -949,13 +1476,19 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 400, "Bad Request",
                 "reasoning_effort must be one of \(accepted.joined(separator: ", "))")
         }
-        let prompt: String
+        let instruction = [toolPlan.instruction, structuredOutput?.instruction]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let promptMessages = OpenAILegacyFunctions.reorderToolResults(
+            OpenAILegacyFunctions.normalizeHistory(req.messages))
+            .addingSystemInstruction(instruction.isEmpty ? nil : instruction)
+        var prompt: String
         do {
-            prompt = try chatPromptFormatter(req.messages, templateOptions)
+            prompt = try chatPromptFormatter(promptMessages, templateOptions)
+            if let toolCallPrefill { prompt += toolCallPrefill }
         } catch {
-            return errorResponse(400, "Bad Request", "unable to render chat prompt: \(bounded(error))")
+            return errorResponse(400, "Bad Request", "unable to render chat prompt")
         }
-        let attachments = req.messages.flatMap(\.attachments)
+        let attachments = promptMessages.flatMap(\.attachments)
         return performGeneration(
             prompt: prompt,
             attachments: attachments,
@@ -966,7 +1499,22 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             stopSequences: options.stopSequences,
             choiceCount: options.choiceCount,
             includeUsage: options.includeUsage,
-            toolsProvided: !(req.tools?.isEmpty ?? true),
+            toolsProvided: !(effectiveTools?.isEmpty ?? true),
+            maxToolCalls: toolPlan.maxToolCalls,
+            toolDefinitions: effectiveTools,
+            legacyFunctionCalling: legacyFunctionCalling,
+            allowedToolNames: toolPlan.allowedToolNames,
+            customToolNames: chatToolCatalog?.customNames ?? [],
+            customGrammars: chatToolCatalog?.customGrammars ?? [:],
+            requiresToolCall: toolPlan.requiresToolCall,
+            toolCallPrefill: toolCallPrefill,
+            structuredOutput: structuredOutput,
+            constraint: generationConstraint,
+            storedChatInput: (req.store ?? true) ? req.messages : nil,
+            promptCache: Self.openAIPromptCachePolicy(body: body),
+            promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
+            promptCacheBreakpoints:
+                Self.openAIChatPromptCacheBreakpointSpecs(body: body),
             streamEventWriter: streamEventWriter
         )
     }
@@ -982,17 +1530,55 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         choiceCount: Int = 1,
         includeUsage: Bool = true,
         toolsProvided: Bool = false,
+        maxToolCalls: Int? = nil,
+        toolDefinitions: [SendableJSON]? = nil,
+        legacyFunctionCalling: Bool = false,
+        allowedToolNames: Set<String>? = nil,
+        customToolNames: Set<String> = [],
+        customGrammars: [String: OpenAICustomToolGrammar] = [:],
+        requiresToolCall: Bool = false,
+        toolCallPrefill: String? = nil,
+        structuredOutput: StructuredOutputSpec? = nil,
+        constraint: GenerationConstraint? = nil,
+        storedChatInput: [OpenAIChatMessage]? = nil,
+        promptCache: Bool? = nil,
+        promptCacheTTL: TimeInterval? = nil,
+        promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
         streamEventWriter: ((Data) throws -> Void)?
     ) -> OpenAIHTTPResponse {
         let id = "\(isChat ? "chatcmpl" : "cmpl")-\(UUID().uuidString.lowercased())"
         let created = Int(Date().timeIntervalSince1970)
+        if stream, sampling.captureLogprobs, generateTextWithEvents == nil {
+            return errorResponse(
+                400, "Bad Request",
+                "logprobs is not supported together with stream=true by this router")
+        }
         var streamBody = Data()
         var streamStarted = false
         defer { applySampling(.greedy) }
+        applyPromptCache?(promptCache)
+        applyPromptCacheTTL?(promptCacheTTL)
+        defer { applyPromptCache?(nil) }
+        defer { applyPromptCacheTTL?(nil) }
+        defer { applyPromptCacheBreakpoints?(nil) }
+        defer { applyPromptCacheBreakpointTTLs?(nil) }
+        if !promptCacheBreakpoints.isEmpty, let tokenizePrompt {
+            let placements = Self.promptCacheBreakpointPlacements(
+                prompt: prompt, messages: [], templateOptions: ChatTemplateOptions(),
+                specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
+                formatter: chatPromptFormatter, tokenize: tokenizePrompt)
+            let positions = placements.map(\.position)
+            let ttls = placements.map(\.ttlSeconds)
+            applyPromptCacheBreakpoints?(positions.isEmpty ? nil : positions)
+            applyPromptCacheBreakpointTTLs?(ttls.isEmpty ? nil : ttls)
+        }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []
+        var storedAssistant: OpenAIChatMessage?
         var totalPromptTokens = 0
         var totalCompletionTokens = 0
+        var totalCacheReadTokens = 0
+        var totalCacheWriteTokens = 0
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
@@ -1004,25 +1590,34 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             try send("data: \(object)\n\n")
         }
 
-        func emitChat(index: Int, field: String, value: String) throws {
+        func emitChat(
+            index: Int, field: String, value: String, logprobs: String? = nil
+        ) throws {
             try sendObject(
                 self.chatChunk(
                     id: id, created: created,
                     delta: "\"\(field)\":\(self.jsonString(value))",
-                    finishReason: nil, usage: nil, index: index
+                    finishReason: nil, usage: nil, index: index,
+                    logprobs: field == "content" ? logprobs : nil
                 ))
         }
 
-        func emitText(index: Int, text: String) throws {
+        func emitText(
+            index: Int, text: String, logprobs: String? = nil
+        ) throws {
             try sendObject(
                 self.completionChunk(
                     id: id, created: created, text: text,
-                    finishReason: nil, usage: nil, index: index
+                    finishReason: nil, usage: nil, index: index,
+                    logprobs: logprobs
                 ))
         }
 
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
+        let lockHeld = serializeGeneration
+        if lockHeld { sessionLock.lock() }
+        defer { if lockHeld { sessionLock.unlock() } }
+        applyConstraint(constraint)
+        defer { applyConstraint(nil) }
         do {
             for index in 0..<choiceCount {
                 var choiceSampling = sampling
@@ -1032,20 +1627,99 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     choiceSampling.seed = sampling.seed &+ UInt64(index)
                 }
                 applySampling(choiceSampling)
-                // A tool call is assembled from the whole answer, so the choice
-                // is buffered instead of streamed token by token.
-                let buffered = isChat && toolsProvided
+                // Chat tool calls are parsed from the live content stream. A
+                // complete block emits its call before the rest of the answer
+                // finishes; non-tool output continues to stream token by token.
+                let grammarBuffered = !customGrammars.isEmpty
+                let toolChoiceBuffered = requiresToolCall || grammarBuffered
+                let streamingTools =
+                    stream && isChat && toolsProvided && structuredOutput == nil
+                    && !toolChoiceBuffered
+                let buffered =
+                    isChat
+                    && (toolsProvided || structuredOutput != nil || toolChoiceBuffered)
+                    && !streamingTools
                 var splitter = QwenReasoningSplitter(startsInScratchpad: promptOpensScratchpad)
                 var stopFilter = StopSequenceFilter(stopSequences)
+                var streamToolParser = QwenStreamingToolCallParser(tools: toolDefinitions)
+                var streamedToolCalls: [ParsedToolCall] = []
 
-                if stream, isChat {
-                    streamStarted = true
-                    try emitChat(index: index, field: "role", value: "assistant")
+                func handleStreamToolEvents(
+                    _ events: [QwenStreamingEvent], logprob: OpenAITokenLogprob? = nil
+                ) throws {
+                    var pendingLogprob = logprob
+                    for event in events {
+                        switch event {
+                        case .content(let text):
+                            guard !text.isEmpty else { continue }
+                            let logprobsField = pendingLogprob.map {
+                                self.chatLogprobsObject([$0])
+                            }
+                            pendingLogprob = nil
+                            try emitChat(
+                                index: index, field: "content", value: text,
+                                logprobs: logprobsField)
+                        case .toolCall(let call):
+                            if let allowedToolNames, !allowedToolNames.contains(call.name) {
+                                continue
+                            }
+                            let limit = legacyFunctionCalling ? 1 : maxToolCalls
+                            if let limit, streamedToolCalls.count >= limit { continue }
+                            streamedToolCalls.append(call)
+                            if legacyFunctionCalling {
+                                try sendObject(
+                                    self.chatChunk(
+                                        id: id, created: created,
+                                        delta: "\"function_call\":"
+                                            + self.legacyFunctionCallJSON(call),
+                                        finishReason: nil, usage: nil, index: index))
+                            } else {
+                                try sendObject(
+                                    self.chatChunk(
+                                        id: id, created: created,
+                                        delta: "\"tool_calls\":"
+                                            + self.toolCallsJSON(
+                                                [call],
+                                                startingIndex: streamedToolCalls.count - 1,
+                                                includeIndex: true,
+                                                customToolNames: customToolNames),
+                                        finishReason: nil, usage: nil, index: index))
+                            }
+                        }
+                    }
                 }
 
-                let result = try generateText(prompt, attachments, maxTokens) { delta in
+                var completionOffset = 0
+
+                func emitContent(
+                    _ text: String, logprob: OpenAITokenLogprob? = nil
+                ) throws {
+                    if streamingTools {
+                        try handleStreamToolEvents(
+                            streamToolParser.consume(text), logprob: logprob)
+                    } else if isChat {
+                        let logprobsField = logprob.map {
+                            self.chatLogprobsObject([$0])
+                        }
+                        try emitChat(
+                            index: index, field: "content", value: text,
+                            logprobs: logprobsField)
+                    } else {
+                        let logprobsField = logprob.map {
+                            self.completionLogprobsObject(
+                                [$0], startingOffset: completionOffset)
+                        }
+                        try emitText(index: index, text: text, logprobs: logprobsField)
+                        completionOffset += text.count
+                    }
+                }
+
+                func processDelta(
+                    _ delta: String, logprob: OpenAITokenLogprob?
+                ) throws {
                     guard stream, !buffered, !delta.isEmpty else { return }
                     streamStarted = true
+                    var pendingLogprob = logprob
                     for event in splitter.consume(delta) {
                         switch event {
                         case .reasoning(let text):
@@ -1054,12 +1728,28 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         case .content(let text):
                             let safe = stopFilter.feed(text)
                             guard !safe.isEmpty else { continue }
-                            if isChat {
-                                try emitChat(index: index, field: "content", value: safe)
-                            } else {
-                                try emitText(index: index, text: safe)
-                            }
+                            try emitContent(safe, logprob: pendingLogprob)
+                            pendingLogprob = nil
                         }
+                    }
+                }
+
+                if stream, isChat, !buffered {
+                    streamStarted = true
+                    try emitChat(index: index, field: "role", value: "assistant")
+                }
+                if stream, isChat, let toolCallPrefill {
+                    try processDelta(toolCallPrefill, logprob: nil)
+                }
+
+                let result: OpenAIGenerationResult
+                if stream, sampling.captureLogprobs, let events = generateTextWithEvents {
+                    result = try events(prompt, attachments, maxTokens) { delta in
+                        try processDelta(delta.text, logprob: delta.logprob)
+                    }
+                } else {
+                    result = try generateText(prompt, attachments, maxTokens) { delta in
+                        try processDelta(delta, logprob: nil)
                     }
                 }
                 for event in (buffered ? [] : splitter.finish()) {
@@ -1071,54 +1761,157 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         guard stream else { continue }
                         let safe = stopFilter.feed(text)
                         guard !safe.isEmpty else { continue }
-                        if isChat {
-                            try emitChat(index: index, field: "content", value: safe)
-                        } else {
-                            try emitText(index: index, text: safe)
-                        }
+                        try emitContent(safe)
                     }
                 }
 
                 let split: QwenReasoningSplit
                 if buffered {
                     split = QwenReasoningSplitter.split(
-                        result.text, startsInScratchpad: promptOpensScratchpad)
+                        (toolCallPrefill ?? "") + result.text,
+                        startsInScratchpad: promptOpensScratchpad)
                 } else if stream {
                     split = splitter.split
                 } else {
                     split = QwenReasoningSplitter.split(
-                        result.text, startsInScratchpad: promptOpensScratchpad)
+                        (toolCallPrefill ?? "") + result.text,
+                        startsInScratchpad: promptOpensScratchpad)
                 }
                 var content = split.content
                 if !stopSequences.isEmpty {
-                    if stream {
+                    if stream, !buffered {
                         let tail = stopFilter.finish()
                         if !tail.isEmpty {
-                            if isChat {
-                                try emitChat(index: index, field: "content", value: tail)
-                            } else {
-                                try emitText(index: index, text: tail)
-                            }
+                            try emitContent(tail)
                         }
                     } else {
                         content = stopFilter.feed(split.content) + stopFilter.finish()
                     }
                 }
+                if streamingTools {
+                    try handleStreamToolEvents(streamToolParser.finish())
+                }
+
                 var toolCalls: [ParsedToolCall] = []
-                if toolsProvided {
-                    let parsed = QwenToolCallParser.parse(content)
+                if streamingTools {
+                    toolCalls = streamedToolCalls
+                } else if toolsProvided {
+                    let parsed = QwenToolCallParser.parse(content, tools: toolDefinitions)
                     content = parsed.content
                     toolCalls = parsed.calls
+                }
+                if let allowedToolNames {
+                    toolCalls = toolCalls.filter { allowedToolNames.contains($0.name) }
+                }
+                if let maxToolCalls, toolCalls.count > maxToolCalls {
+                    toolCalls = Array(toolCalls.prefix(maxToolCalls))
+                }
+                if legacyFunctionCalling, toolCalls.count > 1 {
+                    toolCalls = Array(toolCalls.prefix(1))
+                }
+                if requiresToolCall {
+                    if toolCalls.isEmpty {
+                        return errorResponse(
+                            500, "Internal Server Error",
+                            "tool_choice required a tool call, but none was produced",
+                            code: "tool_call_unavailable")
+                    }
+                    let known = Set(
+                        (toolDefinitions ?? []).compactMap { ToolChoicePlan.name(of: $0) })
+                    if !known.isEmpty,
+                        !toolCalls.allSatisfy({ known.contains($0.name) })
+                    {
+                        return errorResponse(
+                            500, "Internal Server Error",
+                            "tool_choice produced an unknown tool call",
+                            code: "tool_not_available")
+                    }
+                }
+                if let invalid = firstCustomGrammarViolation(
+                    in: toolCalls, grammars: customGrammars)
+                {
+                    return errorResponse(
+                        500, "Internal Server Error",
+                        "custom tool '\(invalid.name)' input does not match its grammar",
+                        code: "invalid_tool_call")
+                }
+                if let invalid = firstStrictToolSchemaViolation(
+                    in: toolCalls, tools: toolDefinitions)
+                {
+                    return errorResponse(
+                        500, "Internal Server Error",
+                        "tool '\(invalid.name)' input does not match its strict schema",
+                        code: "invalid_tool_call")
+                }
+                if let structuredOutput, toolCalls.isEmpty {
+                    guard let normalized = structuredOutput.normalizedJSON(from: content) else {
+                        return errorResponse(
+                            500, "Internal Server Error",
+                            "structured output validation failed",
+                            code: "invalid_structured_output")
+                    }
+                    content = normalized
                 }
                 let finish: OpenAIFinishReason =
                     toolCalls.isEmpty
                     ? (stopFilter.stopped ? .stop : result.finishReason)
-                    : .toolCalls
+                    : (legacyFunctionCalling ? .functionCall : .toolCalls)
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
+                totalCacheReadTokens = result.cacheReadTokens
+                totalCacheWriteTokens = result.cacheWriteTokens
+                if isChat, index == 0 {
+                    let storedToolCalls: [SendableJSON]? =
+                        toolCalls.isEmpty
+                        ? nil
+                        : toolCalls.map { call in
+                            if customToolNames.contains(call.name) {
+                                return .object([
+                                    "id": .string(
+                                        "call_" + String(
+                                            UUID().uuidString
+                                                .replacingOccurrences(of: "-", with: "")
+                                                .prefix(24))),
+                                    "type": .string("function"),
+                                    "function": .object([
+                                        "name": .string(call.name),
+                                        "arguments": .object([
+                                            "input": .string(
+                                                OpenAIToolCatalogBuilder.customInput(
+                                                    call.arguments))
+                                        ])
+                                    ])
+                                ])
+                            }
+                            return .object([
+                                "id": .string(
+                                    "call_" + String(
+                                        UUID().uuidString
+                                            .replacingOccurrences(of: "-", with: "")
+                                            .prefix(24))),
+                                "type": .string("function"),
+                                "function": .object([
+                                    "name": .string(call.name),
+                                    "arguments": .string(call.arguments)
+                                ])
+                            ])
+                        }
+                    storedAssistant = OpenAIChatMessage(
+                        role: "assistant", content: content,
+                        reasoningContent: split.optionalReasoning,
+                        toolCalls: storedToolCalls,
+                        functionCall: legacyFunctionCalling && !toolCalls.isEmpty
+                            ? .object([
+                                "name": .string(toolCalls[0].name),
+                                "arguments": .string(toolCalls[0].arguments)
+                            ]) : nil)
+                }
 
                 if stream, buffered {
                     streamStarted = true
+                    if isChat {
+                        try emitChat(index: index, field: "role", value: "assistant")
+                    }
                     if !split.reasoning.isEmpty {
                         try emitChat(index: index, field: "reasoning_content", value: split.reasoning)
                     }
@@ -1126,10 +1919,17 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         try emitChat(index: index, field: "content", value: content)
                     }
                     if !toolCalls.isEmpty {
+                        let delta: String
+                        if legacyFunctionCalling {
+                            delta =
+                                "\"function_call\":"
+                                + self.legacyFunctionCallJSON(toolCalls[0])
+                        } else {
+                            delta = "\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
+                        }
                         try sendObject(
                             self.chatChunk(
-                                id: id, created: created,
-                                delta: "\"tool_calls\":\(self.toolCallsJSON(toolCalls))",
+                                id: id, created: created, delta: delta,
                                 finishReason: nil, usage: nil, index: index))
                     }
                 }
@@ -1153,7 +1953,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     split.optionalReasoning.map {
                         ",\"reasoning_content\":\(self.jsonString($0))"
                     } ?? ""
-                let calls = toolCalls.isEmpty ? "" : ",\"tool_calls\":\(self.toolCallsJSON(toolCalls))"
+                let calls: String
+                if toolCalls.isEmpty {
+                    calls = ""
+                } else if legacyFunctionCalling {
+                    calls = ",\"function_call\":\(self.legacyFunctionCallJSON(toolCalls[0]))"
+                } else {
+                    calls = ",\"tool_calls\":\(self.toolCallsJSON(toolCalls, customToolNames: customToolNames))"
+                }
                 let logprobs = self.logprobsJSON(result.tokenLogprobs, isChat: isChat)
                 if isChat {
                     choicePayloads.append(
@@ -1166,8 +1973,38 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
             }
 
+            if isChat, let storedChatInput, let storedAssistant {
+                var messages: [OpenAIChatStoreMessage] = []
+                for (index, message) in storedChatInput.enumerated() {
+                    messages.append(
+                        OpenAIChatStoreMessage(
+                            id: "\(id)-\(index)", role: message.role,
+                            content: message.content, name: message.name,
+                            toolCalls: message.toolCalls))
+                }
+                messages.append(
+                    OpenAIChatStoreMessage(
+                        id: "\(id)-\(messages.count)", role: "assistant",
+                        content: storedAssistant.content,
+                        name: storedAssistant.name,
+                        toolCalls: storedAssistant.toolCalls))
+                chatStore.store(id: id, messages: messages)
+            }
             let usage = usageJSON(
-                promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens)
+                promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheWriteTokens: totalCacheWriteTokens)
+            recordTokenUsage(
+                id: id,
+                endpoint: isChat ? "/v1/chat/completions" : "/v1/completions",
+                model: modelID,
+                inputTokens: Self.disjointInputTokens(
+                    promptTokens: totalPromptTokens,
+                    cacheReadTokens: totalCacheReadTokens,
+                    cacheWriteTokens: totalCacheWriteTokens),
+                outputTokens: totalCompletionTokens,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheWriteTokens: totalCacheWriteTokens)
             if stream {
                 if includeUsage {
                     // OpenAI sends a final chunk with an empty choices array.
@@ -1225,6 +2062,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return errorResponse(503, "Service Unavailable", "server stopped", type: "service_unavailable")
         case .socketFailed:
             return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
+        case .cancelled:
+            return errorResponse(499, "Client Closed Request", "client disconnected", type: "cancelled")
+        case .stalled:
+            return errorResponse(504, "Gateway Timeout", "generation stalled after automatic restart", type: "server_error")
         }
     }
 
@@ -1320,10 +2161,6 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             throw OpenAIServerError.invalidRequest(
                 "max tokens must be in 1...\(Self.maxGenerationTokens)")
         }
-        if let type = responseFormat?.type, !type.isEmpty, type != "text" {
-            throw OpenAIServerError.invalidRequest(
-                "response_format '\(type)' needs structured outputs, which this server does not implement")
-        }
         let choiceCount = n ?? 1
         guard (1...8).contains(choiceCount) else {
             throw OpenAIServerError.invalidRequest("n must be in 1...8")
@@ -1340,10 +2177,6 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             guard (0...20).contains(alternatives) else {
                 throw OpenAIServerError.invalidRequest("logprobs must be in 0...20")
             }
-            guard !stream else {
-                throw OpenAIServerError.invalidRequest(
-                    "logprobs is not supported together with stream=true")
-            }
             sampling.captureLogprobs = true
             sampling.topLogprobs = alternatives
         }
@@ -1351,6 +2184,31 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             maxTokens: maxTokens, sampling: sampling, stopSequences: stopSequences,
             choiceCount: choiceCount,
             includeUsage: streamOptions?.includeUsage ?? false)
+    }
+
+    private static func structuredOutput(
+        for format: OpenAIResponseFormat?
+    ) throws -> StructuredOutputSpec? {
+        guard let format, let type = format.type, !type.isEmpty else { return nil }
+        switch type {
+        case "text":
+            return nil
+        case "json_object":
+            return StructuredOutputSpec()
+        case "json_schema":
+            guard let jsonSchema = format.jsonSchema,
+                let schema = jsonSchema.schema
+            else {
+                throw OpenAIServerError.invalidRequest(
+                    "response_format.json_schema.schema is required")
+            }
+            return StructuredOutputSpec(
+                jsonSchema: schema, name: jsonSchema.name,
+                description: jsonSchema.description, strict: jsonSchema.strict)
+        default:
+            throw OpenAIServerError.invalidRequest(
+                "response_format type '\(type)' is not supported")
+        }
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {
@@ -1362,22 +2220,32 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     /// `logprobs` in the shape each endpoint uses, or "" when none were captured.
     private func logprobsJSON(_ logprobs: [OpenAITokenLogprob]?, isChat: Bool) -> String {
         guard let logprobs, !logprobs.isEmpty else { return "" }
+        if isChat {
+            return ",\"logprobs\":" + chatLogprobsObject(logprobs)
+        }
+        return ",\"logprobs\":" + completionLogprobsObject(logprobs, startingOffset: 0)
+    }
+
+    private func chatLogprobsObject(_ logprobs: [OpenAITokenLogprob]) -> String {
         func bytes(_ token: String) -> String {
             "[" + [UInt8](token.utf8).map(String.init).joined(separator: ",") + "]"
         }
-        if isChat {
-            let items = logprobs.map { entry in
-                let top = entry.top.map {
-                    "{\"token\":\(jsonString($0.token)),\"logprob\":\($0.logprob),\"bytes\":\(bytes($0.token))}"
-                }.joined(separator: ",")
-                return
-                    "{\"token\":\(jsonString(entry.token)),\"logprob\":\(entry.logprob),\"bytes\":\(bytes(entry.token)),\"top_logprobs\":[\(top)]}"
+        let items = logprobs.map { entry in
+            let top = entry.top.map {
+                "{\"token\":\(jsonString($0.token)),\"logprob\":\($0.logprob),\"bytes\":\(bytes($0.token))}"
             }.joined(separator: ",")
-            return ",\"logprobs\":{\"content\":[\(items)]}"
-        }
+            return
+                "{\"token\":\(jsonString(entry.token)),\"logprob\":\(entry.logprob),\"bytes\":\(bytes(entry.token)),\"top_logprobs\":[\(top)]}"
+        }.joined(separator: ",")
+        return "{\"content\":[\(items)]}"
+    }
+
+    private func completionLogprobsObject(
+        _ logprobs: [OpenAITokenLogprob], startingOffset: Int
+    ) -> String {
         let tokens = logprobs.map { jsonString($0.token) }.joined(separator: ",")
         let values = logprobs.map { String($0.logprob) }.joined(separator: ",")
-        var cursor = 0
+        var cursor = startingOffset
         var offsetValues: [String] = []
         offsetValues.reserveCapacity(logprobs.count)
         for entry in logprobs {
@@ -1392,25 +2260,45 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }.joined(separator: ",") + "}"
         }.joined(separator: ",")
         return
-            ",\"logprobs\":{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
+            "{\"tokens\":[\(tokens)],\"token_logprobs\":[\(values)],\"top_logprobs\":[\(tops)],\"text_offset\":[\(offsets)]}"
+    }
+
+    /// Legacy `function_call` object for one call.
+    private func legacyFunctionCallJSON(_ call: ParsedToolCall) -> String {
+        "{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}"
     }
 
     /// `tool_calls` in OpenAI shape, each call with a fresh id.
-    private func toolCallsJSON(_ calls: [ParsedToolCall]) -> String {
-        let encoded = calls.enumerated().map { index, call in
+    private func toolCallsJSON(
+        _ calls: [ParsedToolCall], startingIndex: Int = 0, includeIndex: Bool = false,
+        customToolNames: Set<String> = []
+    ) -> String {
+        let encoded = calls.enumerated().map { offset, call in
             let id = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
+            let index = includeIndex ? ",\"index\":\(startingIndex + offset)" : ""
+            if customToolNames.contains(call.name) {
+                let input = OpenAIToolCatalogBuilder.customInput(call.arguments)
+                return
+                    "{\"id\":\(jsonString(String(id)))\(index),\"type\":\"custom\",\"custom\":{\"name\":\(jsonString(call.name)),\"input\":\(jsonString(input))}}"
+            }
             return
-                "{\"id\":\(jsonString(String(id))),\"index\":\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
+                "{\"id\":\(jsonString(String(id)))\(index),\"type\":\"function\",\"function\":{\"name\":\(jsonString(call.name)),\"arguments\":\(jsonString(call.arguments))}}"
         }
         return "[" + encoded.joined(separator: ",") + "]"
     }
 
     private func usageJSON(_ result: OpenAIGenerationResult) -> String {
-        usageJSON(promptTokens: result.promptTokens, completionTokens: result.completionTokens)
+        usageJSON(
+            promptTokens: result.promptTokens, completionTokens: result.completionTokens,
+            cacheReadTokens: result.cacheReadTokens,
+            cacheWriteTokens: result.cacheWriteTokens)
     }
 
-    private func usageJSON(promptTokens: Int, completionTokens: Int) -> String {
-        "{\"prompt_tokens\":\(promptTokens),\"completion_tokens\":\(completionTokens),\"total_tokens\":\(promptTokens + completionTokens)}"
+    private func usageJSON(
+        promptTokens: Int, completionTokens: Int,
+        cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0
+    ) -> String {
+        "{\"prompt_tokens\":\(promptTokens),\"completion_tokens\":\(completionTokens),\"total_tokens\":\(promptTokens + completionTokens),\"prompt_tokens_details\":{\"cached_tokens\":\(cacheReadTokens),\"cache_write_tokens\":\(cacheWriteTokens)}}"
     }
 
     private func completionChunk(
@@ -1419,12 +2307,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         text: String,
         finishReason: String?,
         usage: String?,
-        index: Int = 0
+        index: Int = 0,
+        logprobs: String? = nil
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
+        let lp = logprobs.map { "\"logprobs\":\($0)," } ?? ""
         return
-            "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":\(index),\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+            "{\"id\":\(jsonString(id)),\"object\":\"text_completion\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"text\":\(jsonString(text)),\"index\":\(index),\(lp)\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private func chatChunk(
@@ -1433,12 +2323,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         delta: String,
         finishReason: String?,
         usage: String?,
-        index: Int = 0
+        index: Int = 0,
+        logprobs: String? = nil
     ) -> String {
         let finish = finishReason.map(jsonString) ?? "null"
         let usage = usage ?? "null"
+        let lp = logprobs.map { "\"logprobs\":\($0)," } ?? ""
         return
-            "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":\(index),\"delta\":{\(delta)},\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
+            "{\"id\":\(jsonString(id)),\"object\":\"chat.completion.chunk\",\"created\":\(created),\"model\":\(jsonString(modelID)),\"choices\":[{\"index\":\(index),\"delta\":{\(delta)},\(lp)\"finish_reason\":\(finish)}],\"usage\":\(usage)}"
     }
 
     private static func defaultChatPrompt(
@@ -1465,17 +2357,19 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         type: String = "invalid_request_error",
         code errorCode: String? = nil
     ) -> OpenAIHTTPResponse {
-        let codeField = errorCode.map { ",\"code\":\(jsonString($0))" } ?? ""
-        let payload = "{\"error\":{\"message\":\(jsonString(bounded(message))),\"type\":\(jsonString(type))\(codeField)}}"
+        let formattedCode = APIErrorFeedback.code(status: code, legacy: errorCode)
+        let legacyField = errorCode.map { ",\"legacy_code\":\(jsonString($0))" } ?? ""
+        let payload =
+            "{\"error\":{\"message\":\(jsonString(bounded(message))),\"type\":\(jsonString(type)),\"code\":\(jsonString(formattedCode))\(legacyField)}}"
         return OpenAIHTTPResponse(statusCode: code, statusText: text, body: Data(payload.utf8))
-    }
-
-    private func bounded(_ error: any Error) -> String {
-        bounded(String(describing: error))
     }
 
     private func bounded(_ value: String) -> String {
         String(value.prefix(512))
+    }
+
+    private func bounded(_ error: any Error) -> String {
+        bounded(String(describing: error))
     }
 
     private func jsonString(_ value: String) -> String {
@@ -1498,6 +2392,8 @@ enum OpenAIHTTPRequestError: Error, Equatable {
 struct OpenAIHTTPRequest: Equatable {
     let method: String
     let path: String
+    let query: String
+    let headers: [String: String]
     let body: Data
 
     static func parse(_ raw: Data) throws -> OpenAIHTTPRequest {
@@ -1505,7 +2401,8 @@ struct OpenAIHTTPRequest: Equatable {
             throw OpenAIHTTPRequestError.malformedRequest
         }
         let header = Data(raw[..<headerEnd.lowerBound])
-        let contentLength = try parseHeader(header)
+        let parsedHeader = try parseHeaderParts(header)
+        let contentLength = parsedHeader.contentLength
         let available = raw.count - headerEnd.upperBound
         guard available >= contentLength else { throw OpenAIHTTPRequestError.incompleteBody }
         guard available == contentLength else { throw OpenAIHTTPRequestError.malformedRequest }
@@ -1513,21 +2410,26 @@ struct OpenAIHTTPRequest: Equatable {
         return OpenAIHTTPRequest(
             method: parts.method,
             path: parts.path,
+            query: parts.query,
+            headers: parsedHeader.headers,
             body: Data(raw[headerEnd.upperBound..<raw.count])
         )
     }
 
     static func bodyLength(header: Data) throws -> Int {
-        try parseHeader(header)
+        try parseHeaderParts(header).contentLength
     }
 
-    private static func parseHeader(_ header: Data) throws -> Int {
+    private static func parseHeaderParts(
+        _ header: Data
+    ) throws -> (contentLength: Int, headers: [String: String]) {
         let request = try requestLine(header)
         guard let text = String(data: header, encoding: .utf8) else {
             throw OpenAIHTTPRequestError.malformedRequest
         }
         let lines = text.split(separator: "\r\n", omittingEmptySubsequences: false).dropFirst()
         var contentLengths: [String] = []
+        var headers: [String: String] = [:]
         for line in lines {
             guard let colon = line.firstIndex(of: ":"), colon != line.startIndex else {
                 throw OpenAIHTTPRequestError.malformedRequest
@@ -1536,16 +2438,23 @@ struct OpenAIHTTPRequest: Equatable {
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             if name == "content-length" {
                 contentLengths.append(value)
-            }
-            if name == "transfer-encoding", value.lowercased() != "identity" {
-                throw OpenAIHTTPRequestError.unsupportedTransferEncoding
+            } else if name == "transfer-encoding" {
+                if value.lowercased() != "identity" {
+                    throw OpenAIHTTPRequestError.unsupportedTransferEncoding
+                }
+            } else if !name.isEmpty {
+                if let previous = headers[name], !previous.isEmpty {
+                    headers[name] = previous + ", " + value
+                } else {
+                    headers[name] = value
+                }
             }
         }
         guard contentLengths.count <= 1, let value = contentLengths.first else {
             if contentLengths.count > 1 || request.method.uppercased() == "POST" {
                 throw OpenAIHTTPRequestError.invalidContentLength
             }
-            return 0
+            return (0, headers)
         }
         guard !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }), let length = Int(value) else {
             throw OpenAIHTTPRequestError.invalidContentLength
@@ -1553,10 +2462,12 @@ struct OpenAIHTTPRequest: Equatable {
         guard length <= OpenAIClusterRouter.maxRequestBytes else {
             throw OpenAIHTTPRequestError.payloadTooLarge
         }
-        return length
+        return (length, headers)
     }
 
-    private static func requestLine(_ header: Data) throws -> (method: String, path: String) {
+    private static func requestLine(
+        _ header: Data
+    ) throws -> (method: String, path: String, query: String) {
         guard let text = String(data: header, encoding: .utf8),
             let line = text.split(separator: "\r\n", omittingEmptySubsequences: false).first
         else { throw OpenAIHTTPRequestError.malformedRequest }
@@ -1564,7 +2475,76 @@ struct OpenAIHTTPRequest: Equatable {
         guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"),
             parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
         else { throw OpenAIHTTPRequestError.malformedRequest }
-        return (String(parts[0]), String(parts[1]).routePath)
+        let target = String(parts[1])
+        let path = target.routePath
+        let query: String
+        if let question = target.firstIndex(of: "?") {
+            query = String(target[target.index(after: question)...])
+        } else {
+            query = ""
+        }
+        return (String(parts[0]), path, query)
+    }
+}
+
+private final class OpenAIClientDisconnectWatcher: @unchecked Sendable {
+    private let fd: Int32
+    private let cancellation: OpenAIGenerationCancellation
+    private let queue = DispatchQueue(label: "ttdd.openai.disconnect", qos: .utility)
+    private let done = DispatchGroup()
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(fd: Int32, cancellation: OpenAIGenerationCancellation) {
+        self.fd = fd
+        self.cancellation = cancellation
+        done.enter()
+        queue.async { [self] in
+            watch()
+            done.leave()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        done.wait()
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func watch() {
+        while !isStopped {
+            var descriptor = pollfd(
+                fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let result = Darwin.poll(&descriptor, 1, 200)
+            if result < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if result == 0 { continue }
+            if descriptor.revents & Int16(POLLHUP | POLLERR) != 0 {
+                cancellation.cancel()
+                return
+            }
+            if descriptor.revents & Int16(POLLIN) != 0 {
+                var byte: UInt8 = 0
+                let count = Darwin.recv(fd, &byte, 1, MSG_PEEK)
+                if count == 0 {
+                    cancellation.cancel()
+                    return
+                }
+                if count < 0, errno != EINTR, errno != EAGAIN, errno != EWOULDBLOCK {
+                    cancellation.cancel()
+                    return
+                }
+            }
+        }
     }
 }
 
@@ -1643,14 +2623,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    public func acceptOne() throws {
-        let client: Int32
+    private func acceptClient() throws -> Int32 {
         while true {
             let accepted = Darwin.accept(listenFD, nil, nil)
-            if accepted >= 0 {
-                client = accepted
-                break
-            }
+            if accepted >= 0 { return accepted }
             if errno == EINTR { continue }
             lock.lock()
             let wasStopped = stopped
@@ -1658,6 +2634,27 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             if wasStopped { throw OpenAIServerError.stopped }
             throw OpenAIServerError.socketFailed("accept", errno)
         }
+    }
+
+    /// Production accept loop: accepts connections while generation is in
+    /// progress and serves each one on its own thread. The model state itself
+    /// remains serialized by `OpenAIClusterRouter.sessionLock`, but status
+    /// probes stay responsive and queued clients can cancel when they leave.
+    public func acceptConnections() throws {
+        while true {
+            let client = try acceptClient()
+            Thread.detachNewThread { [self] in
+                handleClient(client)
+            }
+        }
+    }
+
+    public func acceptOne() throws {
+        let client = try acceptClient()
+        handleClient(client)
+    }
+
+    private func handleClient(_ client: Int32) {
         defer { _ = Darwin.close(client) }
         var yes: Int32 = 1
         _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -1666,13 +2663,30 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         do {
             request = try Self.readRequest(client, readTimeoutSeconds: readTimeoutSeconds)
         } catch let error as OpenAIHTTPRequestError {
-            try Self.writeAll(to: client, data: Self.response(for: error).serialize())
+            Self.writeBestEffort(to: client, data: Self.response(for: error).serialize())
             return
         } catch OpenAIServerError.readTimeout {
-            let body = Data("{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\"}}".utf8)
+            let code = APIErrorFeedback.code(status: 408)
+            let body = Data(
+                "{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\",\"code\":\(Self.jsonString(code))}}"
+                    .utf8)
             let response = OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body)
-            try Self.writeAll(to: client, data: response.serialize())
+            Self.writeBestEffort(to: client, data: response.serialize())
             return
+        } catch OpenAIServerError.socketFailed(_, _) {
+            // A peer that resets while sending a request ends only its own connection.
+            return
+        } catch {
+            FileHandle.standardError.write(
+                Data("client request read failed: \(String(describing: error))\n".utf8))
+            return
+        }
+        let cancellation = OpenAIGenerationCancellation()
+        OpenAIGenerationCancellation.setCurrent(cancellation)
+        let watcher = OpenAIClientDisconnectWatcher(fd: client, cancellation: cancellation)
+        defer {
+            watcher.stop()
+            OpenAIGenerationCancellation.setCurrent(nil)
         }
         var streamStarted = false
         do {
@@ -1680,6 +2694,8 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 method: request.method,
                 path: request.path,
                 body: request.body,
+                query: request.query,
+                headers: request.headers,
                 streamEventWriter: { event in
                     if !streamStarted {
                         let header = OpenAIHTTPResponse(
@@ -1697,10 +2713,15 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         } catch OpenAIServerError.socketFailed(let operation, let code)
             where code == EPIPE || code == ECONNRESET || code == ENOTCONN
         {
-            // A coding client that stops reading must not abort the cluster's
-            // ring collectives. Closing this one connection is enough.
+            // The client is gone. Abort the active request so the single
+            // generation slot returns to the next caller.
+            cancellation.cancel()
             _ = operation
             return
+        } catch {
+            cancellation.cancel()
+            FileHandle.standardError.write(
+                Data("client connection failed: \(String(describing: error))\n".utf8))
         }
     }
 
@@ -1779,7 +2800,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             status = 400
         }
         let text = status == 413 ? "Payload Too Large" : status == 431 ? "Request Header Fields Too Large" : "Bad Request"
-        let payload = "{\"error\":{\"message\":\(jsonString(message)),\"type\":\"invalid_request_error\"}}"
+        let code = APIErrorFeedback.code(status: status)
+        let payload =
+            "{\"error\":{\"message\":\(Self.jsonString(message)),\"type\":\"invalid_request_error\",\"code\":\(Self.jsonString(code))}}"
         return OpenAIHTTPResponse(statusCode: status, statusText: text, body: Data(payload.utf8))
     }
 
@@ -1797,6 +2820,17 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                     throw OpenAIServerError.socketFailed("write", written == 0 ? EPIPE : errno)
                 }
             }
+        }
+    }
+
+    private static func writeBestEffort(to client: Int32, data: Data) {
+        do {
+            try Self.writeAll(to: client, data: data)
+        } catch OpenAIServerError.socketFailed(_, _) {
+            // The peer is already gone; the request error response needs no further handling.
+        } catch {
+            // Preserve unexpected internal errors for the serving loop.
+            FileHandle.standardError.write(Data("client error response write failed\n".utf8))
         }
     }
 

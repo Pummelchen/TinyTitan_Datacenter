@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pummelchen.tinytitan-monitor-agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/ssh</string>
+        <string>-F</string>
+        <string>/dev/null</string>
+        <string>-T</string>
+        <string>-o</string>
+        <string>BatchMode=yes</string>
+        <string>-o</string>
+        <string>StrictHostKeyChecking=yes</string>
+        <string>-o</string>
+        <string>UserKnownHostsFile=/Users/node4/.ssh/known_hosts</string>
+        <string>-o</string>
+        <string>IdentitiesOnly=yes</string>
+        <string>-o</string>
+        <string>ControlMaster=no</string>
+        <string>-o</string>
+        <string>ConnectTimeout=5</string>
+        <string>-o</string>
+        <string>LogLevel=ERROR</string>
+        <string>-i</string>
+        <string>/Users/node4/.ssh/id_ed25519</string>
+        <string>node4@127.0.0.1</string>
+        <string>/usr/bin/pkill -x ttdd-monitor 2&gt;/dev/null || true; exec /Users/node4/Downloads/TTDD/bin/ttdd-monitor --agent --rank 3 &gt;&gt; /Users/node4/Downloads/TTDD/logs/ttdd-monitor-agent-rank3.log 2&gt;&amp;1</string>
+    </array>
+    <key>UserName</key>
+    <string>node4</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/node4</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
+</dict>
+</plist>

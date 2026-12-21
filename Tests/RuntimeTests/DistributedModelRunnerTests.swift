@@ -59,6 +59,20 @@ final class DistributedModelRunnerTests: XCTestCase {
         XCTAssertEqual(fixture.state.embeddedTokens, [2, 3, 4])
     }
 
+    func testNonFinalPrefillSegmentDoesNotFinishOnStopToken() throws {
+        let fixture = SyntheticRunnerFixture()
+        fixture.state.forcedOutputToken = 248044
+        let runner = try fixture.makeRunner()
+
+        let prefix = try runner.prefill(tokens: [2, 3], finalizesLastToken: false)
+        XCTAssertEqual(prefix.map(\.shouldStop), [false, false])
+        XCTAssertEqual(runner.phase, .ready)
+
+        let final = try runner.prefill(tokens: [4])
+        XCTAssertEqual(final.map(\.shouldStop), [true])
+        XCTAssertEqual(runner.phase, .finished)
+    }
+
     func testDecodeConsumesLastPrefillOutputAtNextPosition() throws {
         let fixture = SyntheticRunnerFixture()
         fixture.state.outputByInput = [2: 4, 3: 5, 4: 6, 5: 7]
@@ -685,6 +699,7 @@ private final class SyntheticBatchExecutor: DistributedModelBatchExecuting {
 
 private final class SyntheticRunnerBackend: DistributedModelRunnerBackend {
     var anePrefillActive = false
+    var aneSharePrefillWarm = false
     let state: SyntheticRunnerState
     var vocabularySize = 248320
     var logitsOverride: [Float]?

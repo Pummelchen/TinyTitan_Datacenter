@@ -80,20 +80,17 @@ public enum PipelineQ3Packer {
         }
         let layerStart = stage * 12
         let layerEnd = layerStart + 12
-        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let parentDirectory = outputDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        let stagingDirectory = parentDirectory.appendingPathComponent(
+            ".\(outputDirectory.lastPathComponent).staging-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: stagingDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
 
         let reader = try SSDAIReader(rootDirectory: sourceDirectory)
-        let expURL = outputDirectory.appendingPathComponent(expertsFileName)
-        let denseURL = outputDirectory.appendingPathComponent(denseFileName)
-        let manifestURL = outputDirectory.appendingPathComponent(manifestFileName)
-
-        let expFd = Darwin.open(expURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard expFd >= 0 else { throw V3PackerError.ioFailed("open \(expURL.path)") }
-        defer { Darwin.close(expFd) }
-
-        let denseFd = Darwin.open(denseURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard denseFd >= 0 else { throw V3PackerError.ioFailed("open \(denseURL.path)") }
-        defer { Darwin.close(denseFd) }
+        let expertOutput = try StagedFile(directory: stagingDirectory, fileName: expertsFileName)
+        let denseOutput = try StagedFile(directory: stagingDirectory, fileName: denseFileName)
 
         var expertEntries: [PipelineStageExpertEntry] = []
         var expOffset: UInt64 = 0
@@ -154,7 +151,7 @@ public enum PipelineQ3Packer {
                         try packRows(dW, dS, dB, rows: 2560, groups: dnGroups, offset: dnBase, stride: dnRowQ3Bytes)
                     }
 
-                    try writeAll(fd: expFd, data: q3Record)
+                    try expertOutput.write(q3Record)
                     expertEntries.append(
                         PipelineStageExpertEntry(
                             layer: UInt8(layer), expert: UInt16(exp),
@@ -184,7 +181,7 @@ public enum PipelineQ3Packer {
             } else {
                 raw = try reader.readTensorBytes(named: name)
             }
-            try writeAll(fd: denseFd, data: raw)
+            try denseOutput.write(raw)
             denseEntries.append(
                 PipelineStageDenseEntry(
                     name: name, dtype: info.bits == 8 ? "Q8_INLINE" : info.dtype, shape: info.shape,
@@ -199,8 +196,142 @@ public enum PipelineQ3Packer {
             experts: expertEntries, dense: denseEntries
         )
         let data = try JSONEncoder().encode(manifest)
-        try data.write(to: manifestURL, options: .atomic)
+        let manifestOutput = try StagedFile(directory: stagingDirectory, fileName: manifestFileName)
+        try manifestOutput.write(data)
+        try expertOutput.seal()
+        try denseOutput.seal()
+        try manifestOutput.seal()
+        try expertOutput.publish()
+        try denseOutput.publish()
+        try manifestOutput.publish()
+        try syncDirectory(stagingDirectory)
+
+        // Publish the complete generation as one directory swap. Consumers see
+        // either the old bin/manifest set or the new one, never a mixed pair.
+        var isDirectory: ObjCBool = false
+        let outputExists = FileManager.default.fileExists(
+            atPath: outputDirectory.path, isDirectory: &isDirectory)
+        if outputExists, !isDirectory.boolValue {
+            throw V3PackerError.ioFailed(
+                "output path is not a directory: \(outputDirectory.path)")
+        }
+        if outputExists {
+            guard Darwin.renamex_np(
+                stagingDirectory.path, outputDirectory.path, UInt32(RENAME_SWAP)) == 0
+            else {
+                throw V3PackerError.ioFailed(
+                    "atomic stage swap failed for \(outputDirectory.path): errno=\(errno)")
+            }
+            try? FileManager.default.removeItem(at: stagingDirectory)
+        } else {
+            guard Darwin.rename(stagingDirectory.path, outputDirectory.path) == 0 else {
+                throw V3PackerError.ioFailed(
+                    "atomic stage publish failed for \(outputDirectory.path): errno=\(errno)")
+            }
+        }
+        try syncDirectory(parentDirectory)
         return manifest
+    }
+
+    private final class StagedFile {
+        let finalURL: URL
+        let temporaryURL: URL
+        private let fd: Int32
+        private var isSealed = false
+        private var isPublished = false
+
+        init(directory: URL, fileName: String) throws {
+            finalURL = directory.appendingPathComponent(fileName)
+            temporaryURL = directory.appendingPathComponent(".\(fileName).staging-\(UUID().uuidString)")
+            let opened = Darwin.open(
+                temporaryURL.path,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o644
+            )
+            fd = opened
+            guard opened >= 0 else {
+                throw V3PackerError.ioFailed("open \(temporaryURL.path): errno=\(errno)")
+            }
+        }
+
+        func write(_ bytes: [UInt8]) throws {
+            guard !isSealed, !isPublished else {
+                throw V3PackerError.ioFailed("staged output is no longer writable: \(temporaryURL.path)")
+            }
+            try bytes.withUnsafeBytes { raw in
+                var written = 0
+                while written < bytes.count {
+                    guard let base = raw.baseAddress else {
+                        throw V3PackerError.ioFailed("missing write buffer")
+                    }
+                    let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                    if n < 0, errno == EINTR { continue }
+                    guard n > 0 else {
+                        throw V3PackerError.ioFailed("write failed errno=\(errno)")
+                    }
+                    written += n
+                }
+            }
+        }
+
+        func write(_ data: Data) throws {
+            guard !isSealed, !isPublished else {
+                throw V3PackerError.ioFailed("staged output is no longer writable: \(temporaryURL.path)")
+            }
+            try data.withUnsafeBytes { raw in
+                var written = 0
+                while written < data.count {
+                    guard let base = raw.baseAddress else {
+                        throw V3PackerError.ioFailed("missing write buffer")
+                    }
+                    let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                    if n < 0, errno == EINTR { continue }
+                    guard n > 0 else {
+                        throw V3PackerError.ioFailed("write failed errno=\(errno)")
+                    }
+                    written += n
+                }
+            }
+        }
+
+        func seal() throws {
+            guard !isPublished, !isSealed else { return }
+            guard Darwin.fsync(fd) == 0 else {
+                throw V3PackerError.ioFailed("fsync failed for \(temporaryURL.path): errno=\(errno)")
+            }
+            let closeResult = Darwin.close(fd)
+            isSealed = true
+            guard closeResult == 0 else {
+                throw V3PackerError.ioFailed("close failed for \(temporaryURL.path): errno=\(errno)")
+            }
+        }
+
+        func publish() throws {
+            guard isSealed else {
+                throw V3PackerError.ioFailed("cannot publish unsealed output: \(finalURL.path)")
+            }
+            guard !isPublished else { return }
+            guard Darwin.rename(temporaryURL.path, finalURL.path) == 0 else {
+                throw V3PackerError.ioFailed("atomic replace failed for \(finalURL.path): errno=\(errno)")
+            }
+            isPublished = true
+        }
+
+        deinit {
+            if !isSealed { _ = Darwin.close(fd) }
+            if !isPublished { _ = Darwin.unlink(temporaryURL.path) }
+        }
+    }
+
+    private static func syncDirectory(_ directory: URL) throws {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw V3PackerError.ioFailed("open output directory \(directory.path): errno=\(errno)")
+        }
+        defer { Darwin.close(fd) }
+        guard Darwin.fsync(fd) == 0 else {
+            throw V3PackerError.ioFailed("fsync output directory \(directory.path): errno=\(errno)")
+        }
     }
 
     private static func shouldIncludeDense(name: String, stage: Int, layerStart: Int, layerEnd: Int) -> Bool {
@@ -268,27 +399,4 @@ public enum PipelineQ3Packer {
         }
     }
 
-    private static func writeAll(fd: Int32, data: [UInt8]) throws {
-        try data.withUnsafeBytes { raw in
-            var written = 0
-            while written < data.count {
-                guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing write buffer") }
-                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
-                written += n
-            }
-        }
-    }
-
-    private static func writeAll(fd: Int32, data: Data) throws {
-        try data.withUnsafeBytes { raw in
-            var written = 0
-            while written < data.count {
-                guard let base = raw.baseAddress else { throw V3PackerError.ioFailed("missing write buffer") }
-                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                guard n > 0 else { throw V3PackerError.ioFailed("write failed errno=\(errno)") }
-                written += n
-            }
-        }
-    }
 }

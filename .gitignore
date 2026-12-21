@@ -57,6 +57,9 @@ node_modules/
 # Standalone release binaries
 Binary/
 bin/
+# Node provisioning files intentionally mirror /usr/local/bin targets.
+!node/**/usr/local/bin/
+!node/**/usr/local/bin/*.sh
 
 # 72-combo harness mock (test scaffolding)
 benchmark/mock/

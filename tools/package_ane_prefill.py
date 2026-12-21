@@ -25,6 +25,7 @@ SOURCES = {
     ".runtime/ane-qsa-kv/moe-router-residual.mlmodelc": (0, "mlp.gate.weight"),
     ".runtime/ane-qsa-kv/layer3-moe-router-residual.mlmodelc": (3, "mlp.gate.weight"),
     ".runtime/ane-qsa-kv/moe-shared-gate.mlmodelc": (0, "mlp.shared_expert_gate.weight"),
+    ".runtime/ane-prefill/shared-gate-proj-l0.mlmodelc": (0, "mlp.shared_expert.gate_proj.weight"),
     ".runtime/ane-prefill/shared-up-l0.mlmodelc": (0, "mlp.shared_expert.up_proj.weight"),
 }
 STAGE_VALUES = {
@@ -43,6 +44,7 @@ STAGE_VALUES = {
     "mlp_hyper_connection.input_mix_weight_up.weight",
     "mlp.gate.weight",
     "mlp.shared_expert_gate.weight",
+    "mlp.shared_expert.gate_proj.weight",
     "mlp.shared_expert.up_proj.weight",
     "mlp.shared_expert.down_proj.weight",
 }
@@ -50,6 +52,7 @@ EXPORT_STAGES = {spec[0]: name for name, spec in export_ane_qsa.PROJECTION_SPECS
 EXPORT_STAGES.update(
     {
         "mlp.shared_expert.up_proj.weight": "moeSharedUp",
+        "mlp.shared_expert.gate_proj.weight": "moeSharedGateProj",
         "mlp.shared_expert.down_proj.weight": "moeSharedDown",
     }
 )

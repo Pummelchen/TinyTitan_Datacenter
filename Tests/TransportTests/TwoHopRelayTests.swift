@@ -13,7 +13,7 @@ final class TwoHopRelayTests: XCTestCase {
     }
 
     func testSplitRelayDoesNotWaitForSlowerFirstHopDirection() throws {
-        try checkRelay(bytes: 10_240, nextHopZeroDelayMicroseconds: 200_000, expectSplit: true)
+        try checkRelay(bytes: 10_240, holdNextHopZeroReceiveForRelay: true, expectSplit: true)
     }
 
     func testMixedPeersAndMissingHandshakePreserveFullSecondHop() throws {
@@ -26,7 +26,7 @@ final class TwoHopRelayTests: XCTestCase {
     private func checkRelay(
         bytes: Int, previousAdvertises: Bool = true, neighborVotesYes: Bool = true,
         localSupportsInline: Bool = true, performHandshake: Bool = true,
-        nextHopZeroDelayMicroseconds: UInt32 = 0, expectSplit: Bool
+        holdNextHopZeroReceiveForRelay: Bool = false, expectSplit: Bool
     ) throws {
         let rankPayloads = (0..<4).map { rank in
             Data((0..<bytes).map { i in UInt8(truncatingIfNeeded: rank * 17 + (i >> 8) * 7 + i) })
@@ -34,7 +34,7 @@ final class TwoHopRelayTests: XCTestCase {
         let digest = Digest.sha256(Data("relay-negotiation".utf8))
         let previous = RelayPeer(rank: 3, advertises: previousAdvertises)
         let next = RelayPeer(rank: 1, advertises: true)
-        next.hopZeroDelayMicroseconds = nextHopZeroDelayMicroseconds
+        next.holdNextHopZeroReceiveForRelay = holdNextHopZeroReceiveForRelay
         for peer in [previous, next] {
             peer.supportsNonBlockingInlineSend = localSupportsInline
             peer.digest = digest.bytes
@@ -54,10 +54,11 @@ final class TwoHopRelayTests: XCTestCase {
             }
         }
         XCTAssertEqual(result, rankPayloads.reduce(Data(), +))
-        if nextHopZeroDelayMicroseconds > 0 {
-            let relayTime = try XCTUnwrap(next.hopOneSendNanoseconds)
-            let firstHopCompletion = try XCTUnwrap(next.hopZeroCompletionNanoseconds)
-            XCTAssertLessThan(relayTime, firstHopCompletion)
+        if holdNextHopZeroReceiveForRelay {
+            XCTAssertTrue(
+                next.relaySentWhileHopZeroReceiveHeld,
+                "split relay must send hop 1 while the next hop's hop-0 receive is still held"
+            )
         }
         let collectiveSequence: UInt64 = performHandshake ? 2 : 1
         for peer in [previous, next] {
@@ -102,9 +103,9 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
     var digest = Data()
     var neighborPayload = Data()
     var oppositePayload = Data()
-    var hopZeroDelayMicroseconds: UInt32 = 0
-    private(set) var hopZeroCompletionNanoseconds: UInt64?
-    private(set) var hopOneSendNanoseconds: UInt64?
+    var holdNextHopZeroReceiveForRelay = false
+    private let relaySent = DispatchSemaphore(value: 0)
+    private(set) var relaySentWhileHopZeroReceiveHeld = false
     // Each direction's sends are serialized by the ring; the test inspects them after the join.
     private(set) var sentFrames: [(header: WireFrameHeader, body: Data)] = []
 
@@ -115,7 +116,7 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
 
     func sendFrame(header: WireFrameHeader, payload: UnsafeRawPointer?) throws {
         if header.messageType == WireMessageType.allGather.rawValue && header.hopIndex == 1 {
-            hopOneSendNanoseconds = DispatchTime.now().uptimeNanoseconds
+            relaySent.signal()
         }
         let data = payload.map { Data(bytes: $0, count: Int(header.payloadLength)) } ?? Data()
         sentFrames.append((header, data))
@@ -127,9 +128,9 @@ private final class RelayPeer: FrameChannel, @unchecked Sendable {
         payloadBuffer: UnsafeMutableRawPointer, expectedSenderRank: UInt8?
     ) throws -> WireFrameHeader {
         XCTAssertEqual(expectedSenderRank, rank)
-        if expectedType == .allGather && expectedHop == 0 && hopZeroDelayMicroseconds > 0 {
-            usleep(hopZeroDelayMicroseconds)
-            hopZeroCompletionNanoseconds = DispatchTime.now().uptimeNanoseconds
+        if expectedType == .allGather && expectedHop == 0 && holdNextHopZeroReceiveForRelay {
+            relaySentWhileHopZeroReceiveHeld =
+                relaySent.wait(timeout: .now() + .seconds(2)) == .success
         }
         var flags: UInt8 = 0
         let payload: Data

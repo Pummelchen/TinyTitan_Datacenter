@@ -76,6 +76,10 @@ public final class PipelineStageStreamState: @unchecked Sendable {
     }
 
     public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions <= maxSeqLen else {
+            throw PipelineFullEngineError.invalidShape(
+                "sequence position \(requiredPositions) exceeds maxSeqLen \(maxSeqLen)")
+        }
         guard requiredPositions > allocatedSeqLen else { return }
         var newLen = max(allocatedSeqLen, 2048)
         while newLen < requiredPositions && newLen < maxSeqLen {
@@ -119,7 +123,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             memcpy(gdnConvStates[i].contents(), src.gdnConvStates[i].contents(), gdnConvStates[i].length)
         }
         let kvBytes = src.position * PipelineStageFullEngine.qsaKVHeads * PipelineStageFullEngine.qsaHeadDim
-        let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * 2
+        let affineGroups = (PipelineStageFullEngine.qsaHeadDim + 63) / 64
+        let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * affineGroups * 2
         let pooledBytes = (src.position / PipelineStageFullEngine.indexerCompressRatio + 1) * PipelineStageFullEngine.indexerHeadDim * 2
         for i in 0..<qsaKCache.count {
             if kvBytes > 0 {
@@ -693,6 +698,13 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
         try resolveAndLoadExpertsInternal(layer: layer, expertIDs: expertIDs, async: true, resetPin: resetPin)
     }
 
+    /// Waits for an expert MTLIO submission before its destination slab is
+    /// handed to a GPU command buffer, preserving the ping-pong overlap while
+    /// still surfacing device I/O errors before stale data is consumed.
+    func waitForAsyncExpertIO(_ value: UInt64) throws {
+        try expertReader.waitForAsyncRead(value: value)
+    }
+
     private func resolveAndLoadExpertsInternal(
         layer: UInt8,
         expertIDs: [Int],
@@ -724,16 +736,40 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             }
         }
 
+        // Validate every miss and the aggregate victim capacity before changing
+        // any slot mapping. A mid-loop capacity failure would otherwise leave
+        // earlier experts recorded as resident even though the slab I/O is only
+        // issued after this loop.
+        for idx in pendingMissIndices {
+            let key = (UInt32(layer) << 16) | UInt32(expertIDs[idx])
+            guard expertLookup[key] != nil else {
+                throw PipelineFullEngineError.missingTensor(
+                    "expert_l\(layer)_e\(expertIDs[idx])")
+            }
+        }
+        let usedSlots = min(max(0, freeSlotCursor), cacheCapacity)
+        let freeSlots = max(0, cacheCapacity - usedSlots)
+        let evictableUsed = (0..<usedSlots).filter { slotPinnedStamp[$0] != gen }.count
+        guard pendingMissIndices.count <= freeSlots + evictableUsed else {
+            throw PipelineFullEngineError.invalidShape(
+                "expert cache capacity exhausted for layer \(layer): "
+                    + "\(pendingMissIndices.count) misses, "
+                    + "\(freeSlots + evictableUsed) available slots")
+        }
+
         for idx in pendingMissIndices {
             let eid = expertIDs[idx]
             let key = (UInt32(layer) << 16) | UInt32(eid)
+            guard let entry = expertLookup[key] else {
+                throw PipelineFullEngineError.missingTensor("expert_l\(layer)_e\(eid)")
+            }
             cacheMisses += 1
             let slot: Int
             if freeSlotCursor < cacheCapacity {
                 slot = freeSlotCursor
                 freeSlotCursor += 1
             } else {
-                var bestSlot = 0
+                var bestSlot: Int?
                 var bestFreq = UInt16.max
                 var bestStamp = UInt64.max
                 for s in 0..<cacheCapacity where slotPinnedStamp[s] != gen {
@@ -745,7 +781,11 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
                         if f == 0 { break }
                     }
                 }
-                slot = bestSlot
+                guard let victim = bestSlot else {
+                    throw PipelineFullEngineError.invalidShape(
+                        "expert cache has no unpinned slot for layer \(layer) expert \(eid)")
+                }
+                slot = victim
             }
             if let oldKey = slotToKey[slot] {
                 keyToSlot.removeValue(forKey: oldKey)
@@ -755,9 +795,6 @@ public final class PipelineStageFullEngine: @unchecked Sendable {
             slotFreq[slot] = 1
             slotStamp[slot] = accessCounter
             slotPinnedStamp[slot] = gen
-            guard let entry = expertLookup[key] else {
-                throw PipelineFullEngineError.missingTensor("expert_l\(layer)_e\(eid)")
-            }
             misses.append((entry: entry, bufferOffset: slot * expertSlotStride))
             slots[idx] = slot
         }

@@ -11,6 +11,68 @@ import TB4Net
 /// directly over the 40 Gbps TB4Net L2 ring from the 4 nodes' existing local `experts_q3.bin` 1/4 slices.
 /// Eliminates transferring 56 GiB over Wi-Fi.
 public enum PipelineStageAssembler {
+    private static func makeTemporaryOutput(in directory: URL, name: String) throws -> (url: URL, fd: Int32) {
+        let url = directory.appendingPathComponent(".\(name).\(getpid()).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+        guard fd >= 0 else { throw V3PackerError.ioFailed("open temporary output \(name) errno=\(errno)") }
+        return (url, fd)
+    }
+
+    private static func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let count = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                if count > 0 {
+                    written += count
+                } else if count < 0, errno == EINTR {
+                    continue
+                } else {
+                    throw V3PackerError.ioFailed("write temporary output errno=\(errno)")
+                }
+            }
+        }
+    }
+
+    private static func writeTemporaryOutput(
+        data: Data, in directory: URL, name: String
+    ) throws -> URL {
+        let temporary = try makeTemporaryOutput(in: directory, name: name)
+        var fd = temporary.fd
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        try writeAll(fd: fd, data: data)
+        guard Darwin.fsync(fd) == 0 else {
+            throw V3PackerError.ioFailed("fsync temporary output \(name) errno=\(errno)")
+        }
+        guard Darwin.close(fd) == 0 else {
+            throw V3PackerError.ioFailed("close temporary output \(name) errno=\(errno)")
+        }
+        fd = -1
+        return temporary.url
+    }
+
+    private static func syncDirectory(_ directory: URL) throws {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else {
+            throw V3PackerError.ioFailed("open output directory errno=\(errno)")
+        }
+        defer { Darwin.close(fd) }
+        guard Darwin.fsync(fd) == 0 else {
+            throw V3PackerError.ioFailed("fsync output directory errno=\(errno)")
+        }
+    }
+
+    private static func removeIfExists(_ url: URL) {
+        _ = Darwin.unlink(url.path)
+    }
+
+    private static func publish(temporary: URL, destination: URL) throws {
+        guard Darwin.rename(temporary.path, destination.path) == 0 else {
+            throw V3PackerError.ioFailed("publish \(destination.lastPathComponent) errno=\(errno)")
+        }
+    }
+
     /// Complete a rank's entire slice before allowing it into the collective.
     /// Only the unused tail of the fixed-size transfer buffer may be zero-padded.
     static func readSlice(
@@ -48,18 +110,30 @@ public enum PipelineStageAssembler {
         timeoutSeconds: Int = 60
     ) throws {
         try FileManager.default.createDirectory(at: outputStageDirectory, withIntermediateDirectories: true)
+        let manifestPath = try PackagePath(rawValue: ExpertQ3Store.manifestFileName)
+        let binaryPath = try PackagePath(rawValue: ExpertQ3Store.binaryFileName)
+        _ = try PathContainment.resolveContainedFile(relativePath: manifestPath, under: sourcePackageRoot)
+        let srcBinURL = try PathContainment.resolveContainedFile(
+            relativePath: binaryPath, under: sourcePackageRoot)
         guard let q3Store = ExpertQ3Store(packageRoot: sourcePackageRoot, metalDevice: nil) else {
             throw V3PackerError.ioFailed("missing experts_q3.bin in \(sourcePackageRoot.path)")
         }
-        let srcBinURL = sourcePackageRoot.appendingPathComponent(ExpertQ3Store.binaryFileName)
         let srcFd = Darwin.open(srcBinURL.path, O_RDONLY)
         guard srcFd >= 0 else { throw V3PackerError.ioFailed("open \(srcBinURL.path)") }
         defer { Darwin.close(srcFd) }
 
         let outBinURL = outputStageDirectory.appendingPathComponent(PipelineQ3Packer.expertsFileName)
-        let outFd = Darwin.open(outBinURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard outFd >= 0 else { throw V3PackerError.ioFailed("open \(outBinURL.path)") }
-        defer { Darwin.close(outFd) }
+        let temporaryBin = try makeTemporaryOutput(
+            in: outputStageDirectory, name: PipelineQ3Packer.expertsFileName)
+        var outFd = temporaryBin.fd
+        var temporaryManifestURL: URL?
+        var publishedBin = false
+        var publishedManifest = false
+        defer {
+            if outFd >= 0 { Darwin.close(outFd) }
+            if !publishedBin { removeIfExists(temporaryBin.url) }
+            if !publishedManifest, let url = temporaryManifestURL { removeIfExists(url) }
+        }
 
         let digest = Digest.sha256(Data("TTDD-PlanV4-Assemble-Q3-v1".utf8))
         let ring = try BidirectionalRingTransport.connect(
@@ -181,7 +255,22 @@ public enum PipelineStageAssembler {
             experts: entries, dense: []
         )
         let manifestURL = outputStageDirectory.appendingPathComponent("stage_experts_q3.json")
-        try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+        let manifestTemp = try writeTemporaryOutput(
+            data: try JSONEncoder().encode(manifest), in: outputStageDirectory,
+            name: manifestURL.lastPathComponent)
+        temporaryManifestURL = manifestTemp
+        guard Darwin.fsync(outFd) == 0 else {
+            throw V3PackerError.ioFailed("fsync \(outBinURL.lastPathComponent) errno=\(errno)")
+        }
+        guard Darwin.close(outFd) == 0 else {
+            throw V3PackerError.ioFailed("close \(outBinURL.lastPathComponent) errno=\(errno)")
+        }
+        outFd = -1
+        try publish(temporary: temporaryBin.url, destination: outBinURL)
+        publishedBin = true
+        try publish(temporary: manifestTemp, destination: manifestURL)
+        publishedManifest = true
+        try syncDirectory(outputStageDirectory)
         let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         print(
             "rank \(stage): assembled \(entries.count) whole Q3 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s"
@@ -200,10 +289,12 @@ public enum PipelineStageAssembler {
         timeoutSeconds: Int = 60
     ) throws {
         try FileManager.default.createDirectory(at: outputStageDirectory, withIntermediateDirectories: true)
-        let manifestData = try Data(contentsOf: sourcePackageRoot.appendingPathComponent("manifest.json"))
+        let sourceManifestURL = try PathContainment.resolveContainedFile(
+            relativePath: try PackagePath(rawValue: "manifest.json"), under: sourcePackageRoot)
+        let manifestData = try Data(contentsOf: sourceManifestURL)
         let nodeManifest = try JSONDecoder().decode(NodePackageManifest.self, from: manifestData)
 
-        var sliceLookup: [UInt32: (path: String, offset: UInt64, length: Int)] = [:]
+        var sliceLookup: [UInt32: (path: PackagePath, offset: UInt64, length: Int)] = [:]
         sliceLookup.reserveCapacity(48 * 512)
         for p in nodeManifest.placements {
             let name = p.tensor.rawValue
@@ -213,10 +304,10 @@ public enum PipelineStageAssembler {
                 let layer = UInt8(parts[2]),
                 let expert = UInt16(parts[4])
             else { continue }
-            let len = Int(p.payloadRange.length)
+            guard let len = Int(exactly: p.payloadRange.length) else { continue }
             guard len == 557_056 || len == 835_584 else { continue }
             sliceLookup[(UInt32(layer) << 16) | UInt32(expert)] = (
-                p.payloadPath.rawValue,
+                p.payloadPath,
                 p.payloadRange.offset,
                 len
             )
@@ -226,9 +317,17 @@ public enum PipelineStageAssembler {
         defer { for fd in openInFds.values { Darwin.close(fd) } }
 
         let outBinURL = outputStageDirectory.appendingPathComponent("stage_experts_q4.bin")
-        let outFd = Darwin.open(outBinURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard outFd >= 0 else { throw V3PackerError.ioFailed("open \(outBinURL.path)") }
-        defer { Darwin.close(outFd) }
+        let temporaryBin = try makeTemporaryOutput(
+            in: outputStageDirectory, name: outBinURL.lastPathComponent)
+        var outFd = temporaryBin.fd
+        var temporaryManifestURL: URL?
+        var publishedBin = false
+        var publishedManifest = false
+        defer {
+            if outFd >= 0 { Darwin.close(outFd) }
+            if !publishedBin { removeIfExists(temporaryBin.url) }
+            if !publishedManifest, let url = temporaryManifestURL { removeIfExists(url) }
+        }
 
         let digest = Digest.sha256(Data("TTDD-PlanV4-Assemble-Q4-v1".utf8))
         let ring = try BidirectionalRingTransport.connect(
@@ -261,13 +360,16 @@ public enum PipelineStageAssembler {
                     throw V3PackerError.missingExpertTensors(layer: layer, expert: exp)
                 }
                 let inFd: Int32
-                if let existing = openInFds[info.path] {
+                if let existing = openInFds[info.path.rawValue] {
                     inFd = existing
                 } else {
-                    let fullPath = sourcePackageRoot.appendingPathComponent(info.path).path
-                    let fd = Darwin.open(fullPath, O_RDONLY)
-                    guard fd >= 0 else { throw V3PackerError.ioFailed("open \(fullPath)") }
-                    openInFds[info.path] = fd
+                    let resolved = try PathContainment.resolveContainedFile(
+                        relativePath: info.path, under: sourcePackageRoot)
+                    let fd = Darwin.open(resolved.path, O_RDONLY)
+                    guard fd >= 0 else {
+                        throw V3PackerError.ioFailed("open \(info.path.rawValue) errno=\(errno)")
+                    }
+                    openInFds[info.path.rawValue] = fd
                     inFd = fd
                 }
                 try readSlice(fd: inFd, offset: info.offset, length: info.length, into: &localSlice)
@@ -355,7 +457,22 @@ public enum PipelineStageAssembler {
             experts: entries, dense: []
         )
         let manifestURL = outputStageDirectory.appendingPathComponent("stage_experts_q4.json")
-        try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+        let manifestTemp = try writeTemporaryOutput(
+            data: try JSONEncoder().encode(manifest), in: outputStageDirectory,
+            name: manifestURL.lastPathComponent)
+        temporaryManifestURL = manifestTemp
+        guard Darwin.fsync(outFd) == 0 else {
+            throw V3PackerError.ioFailed("fsync \(outBinURL.lastPathComponent) errno=\(errno)")
+        }
+        guard Darwin.close(outFd) == 0 else {
+            throw V3PackerError.ioFailed("close \(outBinURL.lastPathComponent) errno=\(errno)")
+        }
+        outFd = -1
+        try publish(temporary: temporaryBin.url, destination: outBinURL)
+        publishedBin = true
+        try publish(temporary: manifestTemp, destination: manifestURL)
+        publishedManifest = true
+        try syncDirectory(outputStageDirectory)
         let totalSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         print(
             "rank \(stage): assembled \(entries.count) whole Q4 experts (\(outOffset / (1024*1024)) MiB) over TB4Net L2 in \(String(format: "%.1f", totalSec))s"

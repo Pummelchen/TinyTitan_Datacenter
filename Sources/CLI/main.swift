@@ -69,27 +69,12 @@ struct CLI {
         case "assemble-pipeline-q3":
             do {
                 let arguments = Array(args.dropFirst())
-                var rankVal: UInt8?
-                var source: String?
-                var output: String?
-                var idx = 0
-                while idx + 1 < arguments.count {
-                    switch arguments[idx] {
-                    case "--rank": rankVal = UInt8(arguments[idx + 1])
-                    case "--source": source = arguments[idx + 1]
-                    case "--output": output = arguments[idx + 1]
-                    default: break
-                    }
-                    idx += 2
-                }
-                guard let rv = rankVal, let rank = Rank(rawValue: rv), let s = source, let o = output else {
-                    throw RunModelCLIError.invalidOptionValue(
-                        "assemble-pipeline-q3", "usage: ttdd assemble-pipeline-q3 --rank <0..3> --source <nodeDir> --output <stageDir>")
-                }
+                let options = try parsePipelineAssembleOptions(
+                    arguments, command: "assemble-pipeline-q3")
                 try PipelineStageAssembler.assemble(
-                    rank: rank,
-                    sourcePackageRoot: URL(fileURLWithPath: s),
-                    outputStageDirectory: URL(fileURLWithPath: o)
+                    rank: options.rank,
+                    sourcePackageRoot: URL(fileURLWithPath: options.source),
+                    outputStageDirectory: URL(fileURLWithPath: options.output)
                 )
             } catch {
                 fputs("assemble-pipeline-q3 failed: \(error)\n", stderr)
@@ -98,27 +83,12 @@ struct CLI {
         case "assemble-pipeline-q4":
             do {
                 let arguments = Array(args.dropFirst())
-                var rankVal: UInt8?
-                var source: String?
-                var output: String?
-                var idx = 0
-                while idx + 1 < arguments.count {
-                    switch arguments[idx] {
-                    case "--rank": rankVal = UInt8(arguments[idx + 1])
-                    case "--source": source = arguments[idx + 1]
-                    case "--output": output = arguments[idx + 1]
-                    default: break
-                    }
-                    idx += 2
-                }
-                guard let rv = rankVal, let rank = Rank(rawValue: rv), let s = source, let o = output else {
-                    throw RunModelCLIError.invalidOptionValue(
-                        "assemble-pipeline-q4", "usage: ttdd assemble-pipeline-q4 --rank <0..3> --source <nodeDir> --output <stageDir>")
-                }
+                let options = try parsePipelineAssembleOptions(
+                    arguments, command: "assemble-pipeline-q4")
                 try PipelineStageAssembler.assembleQ4(
-                    rank: rank,
-                    sourcePackageRoot: URL(fileURLWithPath: s),
-                    outputStageDirectory: URL(fileURLWithPath: o)
+                    rank: options.rank,
+                    sourcePackageRoot: URL(fileURLWithPath: options.source),
+                    outputStageDirectory: URL(fileURLWithPath: options.output)
                 )
             } catch {
                 fputs("assemble-pipeline-q4 failed: \(error)\n", stderr)
@@ -131,32 +101,22 @@ struct CLI {
                 fputs("run-pipeline-q4 failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "run-mistral":
+            do {
+                try Mistral5NanoRunCommand.run(arguments: Array(args.dropFirst()))
+            } catch {
+                fputs("run-mistral failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "pack-pipeline-q3":
             do {
                 let arguments = Array(args.dropFirst())
-                var source: String?
-                var output: String?
-                var stage: Int?
-                var idx = 0
-                while idx + 1 < arguments.count {
-                    switch arguments[idx] {
-                    case "--source": source = arguments[idx + 1]
-                    case "--output": output = arguments[idx + 1]
-                    case "--stage": stage = Int(arguments[idx + 1])
-                    default: break
-                    }
-                    idx += 2
-                }
-                guard let s = source, let o = output, let st = stage else {
-                    throw RunModelCLIError.invalidOptionValue(
-                        "pack-pipeline-q3", "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3>")
-                }
-                let denseOnly = arguments.contains("--dense-only")
+                let options = try parsePipelinePackOptions(arguments)
                 let manifest = try PipelineQ3Packer.packStage(
-                    sourceDirectory: URL(fileURLWithPath: s),
-                    outputDirectory: URL(fileURLWithPath: o),
-                    stage: st,
-                    denseOnly: denseOnly
+                    sourceDirectory: URL(fileURLWithPath: options.source),
+                    outputDirectory: URL(fileURLWithPath: options.output),
+                    stage: options.stage,
+                    denseOnly: options.denseOnly
                 )
                 print(
                     "Packed Plan V4 stage \(manifest.stage) (layers \(manifest.layerStart)..<\(manifest.layerEnd)): \(manifest.experts.count) whole Q3 experts, \(manifest.dense.count) dense tensors"
@@ -426,6 +386,8 @@ struct CLI {
             }
         case "bench-ring":
             do {
+                AppleSiliconThreading.configureProcessThreading()
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
                 let options = try parseRingBenchmarkOptions(Array(args.dropFirst()))
                 let report = try TB4NetRingBenchmark.run(
                     configuration: TB4NetRingBenchmarkConfiguration(
@@ -466,6 +428,99 @@ struct CLI {
             printUsage()
             exit(1)
         }
+    }
+
+    static func parsePipelineAssembleOptions(
+        _ args: [String], command: String
+    ) throws -> (rank: Rank, source: String, output: String) {
+        var rank: Rank?
+        var source: String?
+        var output: String?
+        var seen = Set<String>()
+        var index = 0
+        while index < args.count {
+            let option = args[index]
+            guard index + 1 < args.count else {
+                throw RunModelCLIError.invalidOptionValue(option, "missing value")
+            }
+            guard seen.insert(option).inserted else {
+                throw RunModelCLIError.invalidOptionValue(option, "duplicate option")
+            }
+            let value = args[index + 1]
+            switch option {
+            case "--rank":
+                guard let raw = UInt8(value), let parsed = Rank(rawValue: raw) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 0...3")
+                }
+                rank = parsed
+            case "--source":
+                source = value
+            case "--output":
+                output = value
+            default:
+                throw RunModelCLIError.unknownOption(option)
+            }
+            index += 2
+        }
+        guard let rank, let source, let output else {
+            throw RunModelCLIError.invalidOptionValue(
+                command,
+                "usage: ttdd \(command) --rank <0..3> --source <nodeDir> --output <stageDir>")
+        }
+        return (rank, source, output)
+    }
+
+    static func parsePipelinePackOptions(
+        _ args: [String]
+    ) throws -> (source: String, output: String, stage: Int, denseOnly: Bool) {
+        var source: String?
+        var output: String?
+        var stage: Int?
+        var denseOnly = false
+        var seen = Set<String>()
+        var index = 0
+        while index < args.count {
+            let option = args[index]
+            if option == "--dense-only" {
+                guard seen.insert(option).inserted else {
+                    throw RunModelCLIError.invalidOptionValue(option, "duplicate option")
+                }
+                guard !denseOnly else {
+                    throw RunModelCLIError.invalidOptionValue(option, "duplicate option")
+                }
+                denseOnly = true
+                index += 1
+                continue
+            }
+            guard option == "--source" || option == "--output" || option == "--stage" else {
+                throw RunModelCLIError.unknownOption(option)
+            }
+            guard index + 1 < args.count else {
+                throw RunModelCLIError.invalidOptionValue(option, "missing value")
+            }
+            guard seen.insert(option).inserted else {
+                throw RunModelCLIError.invalidOptionValue(option, "duplicate option")
+            }
+            let value = args[index + 1]
+            switch option {
+            case "--source":
+                source = value
+            case "--output":
+                output = value
+            default:
+                guard let parsed = Int(value), (0..<4).contains(parsed) else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected 0...3")
+                }
+                stage = parsed
+            }
+            index += 2
+        }
+        guard let source, let output, let stage else {
+            throw RunModelCLIError.invalidOptionValue(
+                "pack-pipeline-q3",
+                "usage: ttdd pack-pipeline-q3 --source <dir> --output <dir> --stage <0..3> [--dense-only]")
+        }
+        return (source, output, stage, denseOnly)
     }
 
     static func parsePackOptions(_ args: [String]) throws -> (source: String, output: String) {
@@ -675,6 +730,7 @@ struct CLI {
               bench-ring    Verify/benchmark TB4Net with --rank and optional rounds/payload/warmup/timeout
               run           Execute full 48-layer distributed inference with --rank and --prompt-tokens
               run-layer     Execute one layer against --expected with --rank and --layer
+              run-mistral   Execute the Mistral 5 Nano ring runner
               compare       Compare --expected and --actual TT, JSON, or JSONL captures
               pack          Pack --source <verified-ssdai> into --output <local-root>
               verify        Verify four packages under --packages <local-root>

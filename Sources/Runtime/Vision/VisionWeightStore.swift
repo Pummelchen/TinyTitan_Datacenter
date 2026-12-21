@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Darwin
 
@@ -9,6 +10,11 @@ import Darwin
 /// the only mutable state is `metadata`, populated once during init. Callers
 /// read tensors concurrently without mutating the file.
 package final class VisionWeightStore: @unchecked Sendable {
+    package let path: URL
+    /// Lowercase hex SHA-256 of the safetensors JSON header. It names the exact
+    /// tensor layout and offsets, so derived artifacts (ANE MLP models) can bind
+    /// to the sidecar they were exported from without hashing the whole file.
+    package let headerSHA256: String
     private let descriptor: Int32
     private let base: UnsafeMutableRawPointer
     private let length: Int
@@ -23,6 +29,7 @@ package final class VisionWeightStore: @unchecked Sendable {
     }
 
     package init(path: URL) throws {
+        self.path = path
         let fd = open(path.path, O_RDONLY)
         guard fd >= 0 else {
             throw VisionTowerError.io("cannot open \(path.path)")
@@ -55,6 +62,8 @@ package final class VisionWeightStore: @unchecked Sendable {
         }
         let dataStart = 8 + headerBytes
         let headerData = Data(bytes: mapped.advanced(by: 8), count: headerBytes)
+        self.headerSHA256 = SHA256.hash(data: headerData)
+            .map { String(format: "%02x", $0) }.joined()
         guard let object = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
             throw VisionTowerError.io("safetensors header is not a JSON object")
         }

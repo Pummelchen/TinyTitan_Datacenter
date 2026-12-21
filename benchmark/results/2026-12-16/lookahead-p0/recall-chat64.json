@@ -1,0 +1,1374 @@
+{
+  "results": {
+    "10": {
+      "overall": {
+        "actual_union_bytes": 5236883456,
+        "precision": 0.8139691067830759,
+        "predicted_unused_bytes": 957300736,
+        "union_recall": 0.8031809145129225,
+        "unused_to_actual_ratio": 0.18279970215934474,
+        "weighted_recall": 0.9410081707103229
+      },
+      "per_layer": {
+        "1": {
+          "actual_union_bytes": 145113088,
+          "precision": 0.5534883720930233,
+          "predicted_unused_bytes": 67682304,
+          "union_recall": 0.569377990430622,
+          "weighted_recall": 0.6206759173096419
+        },
+        "10": {
+          "actual_union_bytes": 102219776,
+          "precision": 0.8507462686567164,
+          "predicted_unused_bytes": 14204928,
+          "union_recall": 0.7651006711409396,
+          "weighted_recall": 0.9495207566806045
+        },
+        "11": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.8582089552238806,
+          "predicted_unused_bytes": 13090816,
+          "union_recall": 0.8518518518518519,
+          "weighted_recall": 0.9644127570266272
+        },
+        "12": {
+          "actual_union_bytes": 128122880,
+          "precision": 0.8896103896103896,
+          "predicted_unused_bytes": 11976704,
+          "union_recall": 0.7486338797814208,
+          "weighted_recall": 0.9053449123206785
+        },
+        "13": {
+          "actual_union_bytes": 94142464,
+          "precision": 0.8549618320610687,
+          "predicted_unused_bytes": 12533760,
+          "union_recall": 0.8296296296296296,
+          "weighted_recall": 0.9560787073994568
+        },
+        "14": {
+          "actual_union_bytes": 102776832,
+          "precision": 0.8211920529801324,
+          "predicted_unused_bytes": 18382848,
+          "union_recall": 0.8435374149659864,
+          "weighted_recall": 0.949902260556192
+        },
+        "15": {
+          "actual_union_bytes": 70189056,
+          "precision": 0.6106870229007634,
+          "predicted_unused_bytes": 34816000,
+          "union_recall": 0.7692307692307693,
+          "weighted_recall": 0.9650753907124262
+        },
+        "16": {
+          "actual_union_bytes": 76595200,
+          "precision": 0.8585858585858586,
+          "predicted_unused_bytes": 10027008,
+          "union_recall": 0.7798165137614679,
+          "weighted_recall": 0.9609217012697865
+        },
+        "17": {
+          "actual_union_bytes": 100270080,
+          "precision": 0.9024390243902439,
+          "predicted_unused_bytes": 8077312,
+          "union_recall": 0.7655172413793103,
+          "weighted_recall": 0.9353829642708565
+        },
+        "18": {
+          "actual_union_bytes": 132579328,
+          "precision": 0.8647058823529412,
+          "predicted_unused_bytes": 16433152,
+          "union_recall": 0.7616580310880829,
+          "weighted_recall": 0.9017091847360522
+        },
+        "19": {
+          "actual_union_bytes": 111132672,
+          "precision": 0.9183673469387755,
+          "predicted_unused_bytes": 8634368,
+          "union_recall": 0.8544303797468354,
+          "weighted_recall": 0.9566493227200823
+        },
+        "2": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.7213930348258707,
+          "predicted_unused_bytes": 38715392,
+          "union_recall": 0.7397959183673469,
+          "weighted_recall": 0.9221826973605859
+        },
+        "20": {
+          "actual_union_bytes": 116703232,
+          "precision": 0.8241758241758241,
+          "predicted_unused_bytes": 22282240,
+          "union_recall": 0.9036144578313253,
+          "weighted_recall": 0.9724421239034382
+        },
+        "21": {
+          "actual_union_bytes": 122552320,
+          "precision": 0.8497109826589595,
+          "predicted_unused_bytes": 16990208,
+          "union_recall": 0.84,
+          "weighted_recall": 0.9620415380469672
+        },
+        "22": {
+          "actual_union_bytes": 165445632,
+          "precision": 0.9192825112107623,
+          "predicted_unused_bytes": 12255232,
+          "union_recall": 0.8686440677966102,
+          "weighted_recall": 0.9630470634425846
+        },
+        "23": {
+          "actual_union_bytes": 97484800,
+          "precision": 0.6081871345029239,
+          "predicted_unused_bytes": 46235648,
+          "union_recall": 0.7323943661971831,
+          "weighted_recall": 0.9296065379489377
+        },
+        "24": {
+          "actual_union_bytes": 106676224,
+          "precision": 0.7898089171974523,
+          "predicted_unused_bytes": 21725184,
+          "union_recall": 0.7898089171974523,
+          "weighted_recall": 0.9285171881658024
+        },
+        "25": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.8333333333333334,
+          "predicted_unused_bytes": 17268736,
+          "union_recall": 0.8275862068965517,
+          "weighted_recall": 0.9739956855754656
+        },
+        "26": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.906832298136646,
+          "predicted_unused_bytes": 9469952,
+          "union_recall": 0.8795180722891566,
+          "weighted_recall": 0.9707106309358706
+        },
+        "27": {
+          "actual_union_bytes": 98877440,
+          "precision": 0.8714285714285714,
+          "predicted_unused_bytes": 12255232,
+          "union_recall": 0.8652482269503546,
+          "weighted_recall": 0.972606254010046
+        },
+        "28": {
+          "actual_union_bytes": 132857856,
+          "precision": 0.9090909090909091,
+          "predicted_unused_bytes": 10862592,
+          "union_recall": 0.837696335078534,
+          "weighted_recall": 0.9470481411102545
+        },
+        "29": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.8378378378378378,
+          "predicted_unused_bytes": 16154624,
+          "union_recall": 0.8157894736842105,
+          "weighted_recall": 0.9622999202674833
+        },
+        "3": {
+          "actual_union_bytes": 100827136,
+          "precision": 0.5847953216374269,
+          "predicted_unused_bytes": 48185344,
+          "union_recall": 0.6896551724137931,
+          "weighted_recall": 0.9008987915576525
+        },
+        "30": {
+          "actual_union_bytes": 110018560,
+          "precision": 0.8023952095808383,
+          "predicted_unused_bytes": 23117824,
+          "union_recall": 0.8535031847133758,
+          "weighted_recall": 0.9697624837822081
+        },
+        "31": {
+          "actual_union_bytes": 68796416,
+          "precision": 0.5524475524475524,
+          "predicted_unused_bytes": 43450368,
+          "union_recall": 0.7596153846153846,
+          "weighted_recall": 0.9527793584650414
+        },
+        "32": {
+          "actual_union_bytes": 76316672,
+          "precision": 0.7787610619469026,
+          "predicted_unused_bytes": 18382848,
+          "union_recall": 0.8073394495412844,
+          "weighted_recall": 0.9667363246105247
+        },
+        "33": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.8538461538461538,
+          "predicted_unused_bytes": 12812288,
+          "union_recall": 0.7254901960784313,
+          "weighted_recall": 0.9082811972210099
+        },
+        "34": {
+          "actual_union_bytes": 130629632,
+          "precision": 0.8654970760233918,
+          "predicted_unused_bytes": 16433152,
+          "union_recall": 0.7872340425531915,
+          "weighted_recall": 0.9231431494496464
+        },
+        "35": {
+          "actual_union_bytes": 115589120,
+          "precision": 0.8258064516129032,
+          "predicted_unused_bytes": 18939904,
+          "union_recall": 0.7852760736196319,
+          "weighted_recall": 0.956805710074543
+        },
+        "36": {
+          "actual_union_bytes": 112525312,
+          "precision": 0.8087431693989071,
+          "predicted_unused_bytes": 24510464,
+          "union_recall": 0.9192546583850931,
+          "weighted_recall": 0.978747941277138
+        },
+        "37": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.9032258064516129,
+          "predicted_unused_bytes": 9469952,
+          "union_recall": 0.8187134502923976,
+          "weighted_recall": 0.9544371911373521
+        },
+        "38": {
+          "actual_union_bytes": 161546240,
+          "precision": 0.8837209302325582,
+          "predicted_unused_bytes": 17547264,
+          "union_recall": 0.8260869565217391,
+          "weighted_recall": 0.9501379373610804
+        },
+        "39": {
+          "actual_union_bytes": 93585408,
+          "precision": 0.6428571428571429,
+          "predicted_unused_bytes": 38158336,
+          "union_recall": 0.7279411764705882,
+          "weighted_recall": 0.8944950361374827
+        },
+        "4": {
+          "actual_union_bytes": 96370688,
+          "precision": 0.7397260273972602,
+          "predicted_unused_bytes": 25067520,
+          "union_recall": 0.7769784172661871,
+          "weighted_recall": 0.9251925248267912
+        },
+        "40": {
+          "actual_union_bytes": 89407488,
+          "precision": 0.8818897637795275,
+          "predicted_unused_bytes": 10584064,
+          "union_recall": 0.8549618320610687,
+          "weighted_recall": 0.9773000047501232
+        },
+        "41": {
+          "actual_union_bytes": 110297088,
+          "precision": 0.8461538461538461,
+          "predicted_unused_bytes": 16990208,
+          "union_recall": 0.8354430379746836,
+          "weighted_recall": 0.973102265933956
+        },
+        "42": {
+          "actual_union_bytes": 127287296,
+          "precision": 0.8514285714285714,
+          "predicted_unused_bytes": 17825792,
+          "union_recall": 0.8142076502732241,
+          "weighted_recall": 0.9334082270099011
+        },
+        "43": {
+          "actual_union_bytes": 97206272,
+          "precision": 0.8041958041958042,
+          "predicted_unused_bytes": 18661376,
+          "union_recall": 0.8041958041958042,
+          "weighted_recall": 0.9596956813168691
+        },
+        "44": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.8766233766233766,
+          "predicted_unused_bytes": 13926400,
+          "union_recall": 0.8181818181818182,
+          "weighted_recall": 0.9496120628743094
+        },
+        "45": {
+          "actual_union_bytes": 114475008,
+          "precision": 0.8571428571428571,
+          "predicted_unused_bytes": 15040512,
+          "union_recall": 0.7636363636363637,
+          "weighted_recall": 0.9525035334895137
+        },
+        "46": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.7942857142857143,
+          "predicted_unused_bytes": 26181632,
+          "union_recall": 0.7988505747126436,
+          "weighted_recall": 0.9430179009216823
+        },
+        "47": {
+          "actual_union_bytes": 119209984,
+          "precision": 0.8986486486486487,
+          "predicted_unused_bytes": 10584064,
+          "union_recall": 0.7777777777777778,
+          "weighted_recall": 0.9547876658850665
+        },
+        "5": {
+          "actual_union_bytes": 125059072,
+          "precision": 0.7764705882352941,
+          "predicted_unused_bytes": 26181632,
+          "union_recall": 0.7374301675977654,
+          "weighted_recall": 0.8805920296470036
+        },
+        "6": {
+          "actual_union_bytes": 141492224,
+          "precision": 0.7916666666666666,
+          "predicted_unused_bytes": 32030720,
+          "union_recall": 0.8260869565217391,
+          "weighted_recall": 0.9425203825794521
+        },
+        "7": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.93717277486911,
+          "predicted_unused_bytes": 8634368,
+          "union_recall": 0.895,
+          "weighted_recall": 0.9682022885216571
+        },
+        "8": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.8741721854304636,
+          "predicted_unused_bytes": 12533760,
+          "union_recall": 0.8918918918918919,
+          "weighted_recall": 0.9739586413733187
+        },
+        "9": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.8548387096774194,
+          "predicted_unused_bytes": 11976704,
+          "union_recall": 0.8091603053435115,
+          "weighted_recall": 0.9670932010828421
+        }
+      }
+    },
+    "12": {
+      "overall": {
+        "actual_union_bytes": 5236883456,
+        "precision": 0.768936678614098,
+        "predicted_unused_bytes": 1339441152,
+        "union_recall": 0.8530152418820411,
+        "unused_to_actual_ratio": 0.25577066269545795,
+        "weighted_recall": 0.9556832335823202
+      },
+      "per_layer": {
+        "1": {
+          "actual_union_bytes": 145113088,
+          "precision": 0.5274261603375527,
+          "predicted_unused_bytes": 78823424,
+          "union_recall": 0.5980861244019139,
+          "weighted_recall": 0.6832699140408472
+        },
+        "10": {
+          "actual_union_bytes": 102219776,
+          "precision": 0.8079470198675497,
+          "predicted_unused_bytes": 20611072,
+          "union_recall": 0.8187919463087249,
+          "weighted_recall": 0.9615908952589096
+        },
+        "11": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.7933333333333333,
+          "predicted_unused_bytes": 22003712,
+          "union_recall": 0.8814814814814815,
+          "weighted_recall": 0.9749312877584189
+        },
+        "12": {
+          "actual_union_bytes": 128122880,
+          "precision": 0.8554913294797688,
+          "predicted_unused_bytes": 16990208,
+          "union_recall": 0.8087431693989071,
+          "weighted_recall": 0.9284245644254171
+        },
+        "13": {
+          "actual_union_bytes": 94142464,
+          "precision": 0.7806451612903226,
+          "predicted_unused_bytes": 23953408,
+          "union_recall": 0.8962962962962963,
+          "weighted_recall": 0.9704974893628586
+        },
+        "14": {
+          "actual_union_bytes": 102776832,
+          "precision": 0.7823529411764706,
+          "predicted_unused_bytes": 24788992,
+          "union_recall": 0.9047619047619048,
+          "weighted_recall": 0.9717456053604826
+        },
+        "15": {
+          "actual_union_bytes": 70189056,
+          "precision": 0.5944055944055944,
+          "predicted_unused_bytes": 39550976,
+          "union_recall": 0.8173076923076923,
+          "weighted_recall": 0.9752996233768383
+        },
+        "16": {
+          "actual_union_bytes": 76595200,
+          "precision": 0.808695652173913,
+          "predicted_unused_bytes": 15597568,
+          "union_recall": 0.8532110091743119,
+          "weighted_recall": 0.9774629062257413
+        },
+        "17": {
+          "actual_union_bytes": 100270080,
+          "precision": 0.85,
+          "predicted_unused_bytes": 13926400,
+          "union_recall": 0.8206896551724138,
+          "weighted_recall": 0.9534629548061022
+        },
+        "18": {
+          "actual_union_bytes": 132579328,
+          "precision": 0.8177083333333334,
+          "predicted_unused_bytes": 24788992,
+          "union_recall": 0.8134715025906736,
+          "weighted_recall": 0.925460007039932
+        },
+        "19": {
+          "actual_union_bytes": 111132672,
+          "precision": 0.8834355828220859,
+          "predicted_unused_bytes": 13926400,
+          "union_recall": 0.9113924050632911,
+          "weighted_recall": 0.9777062106088771
+        },
+        "2": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.6832579185520362,
+          "predicted_unused_bytes": 48463872,
+          "union_recall": 0.7704081632653061,
+          "weighted_recall": 0.9280364116056824
+        },
+        "20": {
+          "actual_union_bytes": 116703232,
+          "precision": 0.7560975609756098,
+          "predicted_unused_bytes": 34537472,
+          "union_recall": 0.9337349397590361,
+          "weighted_recall": 0.9769558688048524
+        },
+        "21": {
+          "actual_union_bytes": 122552320,
+          "precision": 0.8095238095238095,
+          "predicted_unused_bytes": 23953408,
+          "union_recall": 0.8742857142857143,
+          "weighted_recall": 0.9683434704676723
+        },
+        "22": {
+          "actual_union_bytes": 165445632,
+          "precision": 0.8790322580645161,
+          "predicted_unused_bytes": 20054016,
+          "union_recall": 0.923728813559322,
+          "weighted_recall": 0.9829019561773079
+        },
+        "23": {
+          "actual_union_bytes": 97484800,
+          "precision": 0.6043956043956044,
+          "predicted_unused_bytes": 50135040,
+          "union_recall": 0.7746478873239436,
+          "weighted_recall": 0.9418014243764697
+        },
+        "24": {
+          "actual_union_bytes": 106676224,
+          "precision": 0.76,
+          "predicted_unused_bytes": 28409856,
+          "union_recall": 0.8471337579617835,
+          "weighted_recall": 0.9379590925862609
+        },
+        "25": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.8113207547169812,
+          "predicted_unused_bytes": 20889600,
+          "union_recall": 0.8896551724137931,
+          "weighted_recall": 0.985046863536361
+        },
+        "26": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.8579545454545454,
+          "predicted_unused_bytes": 15597568,
+          "union_recall": 0.9096385542168675,
+          "weighted_recall": 0.981105163333151
+        },
+        "27": {
+          "actual_union_bytes": 98877440,
+          "precision": 0.8152866242038217,
+          "predicted_unused_bytes": 19218432,
+          "union_recall": 0.9078014184397163,
+          "weighted_recall": 0.982967898268953
+        },
+        "28": {
+          "actual_union_bytes": 132857856,
+          "precision": 0.8783068783068783,
+          "predicted_unused_bytes": 15876096,
+          "union_recall": 0.8691099476439791,
+          "weighted_recall": 0.9573362495199856
+        },
+        "29": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.7894736842105263,
+          "predicted_unused_bytes": 24788992,
+          "union_recall": 0.8881578947368421,
+          "weighted_recall": 0.9765013315431369
+        },
+        "3": {
+          "actual_union_bytes": 100827136,
+          "precision": 0.5482233502538071,
+          "predicted_unused_bytes": 60162048,
+          "union_recall": 0.7448275862068966,
+          "weighted_recall": 0.9289316114259786
+        },
+        "30": {
+          "actual_union_bytes": 110018560,
+          "precision": 0.7608695652173914,
+          "predicted_unused_bytes": 30359552,
+          "union_recall": 0.89171974522293,
+          "weighted_recall": 0.9783250891911369
+        },
+        "31": {
+          "actual_union_bytes": 68796416,
+          "precision": 0.5212121212121212,
+          "predicted_unused_bytes": 53477376,
+          "union_recall": 0.8269230769230769,
+          "weighted_recall": 0.9661528858110857
+        },
+        "32": {
+          "actual_union_bytes": 76316672,
+          "precision": 0.7054263565891473,
+          "predicted_unused_bytes": 28409856,
+          "union_recall": 0.8348623853211009,
+          "weighted_recall": 0.9748377860440303
+        },
+        "33": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.8133333333333334,
+          "predicted_unused_bytes": 20054016,
+          "union_recall": 0.7973856209150327,
+          "weighted_recall": 0.9458628346822766
+        },
+        "34": {
+          "actual_union_bytes": 130629632,
+          "precision": 0.8186528497409327,
+          "predicted_unused_bytes": 25346048,
+          "union_recall": 0.8404255319148937,
+          "weighted_recall": 0.9411835531052688
+        },
+        "35": {
+          "actual_union_bytes": 115589120,
+          "precision": 0.8068181818181818,
+          "predicted_unused_bytes": 23117824,
+          "union_recall": 0.8711656441717791,
+          "weighted_recall": 0.9751120362377378
+        },
+        "36": {
+          "actual_union_bytes": 112525312,
+          "precision": 0.7524752475247525,
+          "predicted_unused_bytes": 35094528,
+          "union_recall": 0.9440993788819876,
+          "weighted_recall": 0.9818295219702927
+        },
+        "37": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.8705882352941177,
+          "predicted_unused_bytes": 14204928,
+          "union_recall": 0.8654970760233918,
+          "weighted_recall": 0.9646159567370968
+        },
+        "38": {
+          "actual_union_bytes": 161546240,
+          "precision": 0.819672131147541,
+          "predicted_unused_bytes": 30638080,
+          "union_recall": 0.8695652173913043,
+          "weighted_recall": 0.9631513405039468
+        },
+        "39": {
+          "actual_union_bytes": 93585408,
+          "precision": 0.5976331360946746,
+          "predicted_unused_bytes": 48185344,
+          "union_recall": 0.7426470588235294,
+          "weighted_recall": 0.900801668706922
+        },
+        "4": {
+          "actual_union_bytes": 96370688,
+          "precision": 0.6727272727272727,
+          "predicted_unused_bytes": 36208640,
+          "union_recall": 0.7985611510791367,
+          "weighted_recall": 0.9300191210871599
+        },
+        "40": {
+          "actual_union_bytes": 89407488,
+          "precision": 0.8287671232876712,
+          "predicted_unused_bytes": 18382848,
+          "union_recall": 0.9236641221374046,
+          "weighted_recall": 0.9889420672606981
+        },
+        "41": {
+          "actual_union_bytes": 110297088,
+          "precision": 0.8033707865168539,
+          "predicted_unused_bytes": 24788992,
+          "union_recall": 0.9050632911392406,
+          "weighted_recall": 0.9868503463460168
+        },
+        "42": {
+          "actual_union_bytes": 127287296,
+          "precision": 0.7817258883248731,
+          "predicted_unused_bytes": 30081024,
+          "union_recall": 0.8415300546448088,
+          "weighted_recall": 0.9427125552014598
+        },
+        "43": {
+          "actual_union_bytes": 97206272,
+          "precision": 0.7251461988304093,
+          "predicted_unused_bytes": 31752192,
+          "union_recall": 0.8671328671328671,
+          "weighted_recall": 0.976848525015734
+        },
+        "44": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.8238636363636364,
+          "predicted_unused_bytes": 21725184,
+          "union_recall": 0.8787878787878788,
+          "weighted_recall": 0.9610541889593918
+        },
+        "45": {
+          "actual_union_bytes": 114475008,
+          "precision": 0.8034682080924855,
+          "predicted_unused_bytes": 23953408,
+          "union_recall": 0.8424242424242424,
+          "weighted_recall": 0.9680319442439733
+        },
+        "46": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.7475247524752475,
+          "predicted_unused_bytes": 36487168,
+          "union_recall": 0.867816091954023,
+          "weighted_recall": 0.9692142268445068
+        },
+        "47": {
+          "actual_union_bytes": 119209984,
+          "precision": 0.8563218390804598,
+          "predicted_unused_bytes": 17547264,
+          "union_recall": 0.8713450292397661,
+          "weighted_recall": 0.9772358195967582
+        },
+        "5": {
+          "actual_union_bytes": 125059072,
+          "precision": 0.7405405405405405,
+          "predicted_unused_bytes": 33423360,
+          "union_recall": 0.7653631284916201,
+          "weighted_recall": 0.8850480581014626
+        },
+        "6": {
+          "actual_union_bytes": 141492224,
+          "precision": 0.7478991596638656,
+          "predicted_unused_bytes": 42057728,
+          "union_recall": 0.8599033816425121,
+          "weighted_recall": 0.9517291759649377
+        },
+        "7": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.9043062200956937,
+          "predicted_unused_bytes": 14204928,
+          "union_recall": 0.945,
+          "weighted_recall": 0.9807778460029507
+        },
+        "8": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.813953488372093,
+          "predicted_unused_bytes": 21168128,
+          "union_recall": 0.9459459459459459,
+          "weighted_recall": 0.9844561513356843
+        },
+        "9": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.7777777777777778,
+          "predicted_unused_bytes": 21725184,
+          "union_recall": 0.8549618320610687,
+          "weighted_recall": 0.9745791282139682
+        }
+      }
+    },
+    "14": {
+      "overall": {
+        "actual_union_bytes": 5236883456,
+        "precision": 0.7200990418774895,
+        "predicted_unused_bytes": 1805139968,
+        "union_recall": 0.886547382372432,
+        "unused_to_actual_ratio": 0.34469737261993405,
+        "weighted_recall": 0.9647295256120053
+      },
+      "per_layer": {
+        "1": {
+          "actual_union_bytes": 145113088,
+          "precision": 0.5254901960784314,
+          "predicted_unused_bytes": 84672512,
+          "union_recall": 0.6411483253588517,
+          "weighted_recall": 0.7092625706156284
+        },
+        "10": {
+          "actual_union_bytes": 102219776,
+          "precision": 0.7543859649122807,
+          "predicted_unused_bytes": 29802496,
+          "union_recall": 0.8657718120805369,
+          "weighted_recall": 0.9722422096815607
+        },
+        "11": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.7212121212121212,
+          "predicted_unused_bytes": 32587776,
+          "union_recall": 0.8814814814814815,
+          "weighted_recall": 0.9749312877584189
+        },
+        "12": {
+          "actual_union_bytes": 128122880,
+          "precision": 0.7733990147783252,
+          "predicted_unused_bytes": 30638080,
+          "union_recall": 0.8579234972677595,
+          "weighted_recall": 0.9517354802773713
+        },
+        "13": {
+          "actual_union_bytes": 94142464,
+          "precision": 0.7454545454545455,
+          "predicted_unused_bytes": 29802496,
+          "union_recall": 0.9111111111111111,
+          "weighted_recall": 0.9758184935710117
+        },
+        "14": {
+          "actual_union_bytes": 102776832,
+          "precision": 0.7248677248677249,
+          "predicted_unused_bytes": 35373056,
+          "union_recall": 0.9319727891156463,
+          "weighted_recall": 0.9801917877463224
+        },
+        "15": {
+          "actual_union_bytes": 70189056,
+          "precision": 0.5617283950617284,
+          "predicted_unused_bytes": 48185344,
+          "union_recall": 0.875,
+          "weighted_recall": 0.9843289149067264
+        },
+        "16": {
+          "actual_union_bytes": 76595200,
+          "precision": 0.7348484848484849,
+          "predicted_unused_bytes": 24510464,
+          "union_recall": 0.8899082568807339,
+          "weighted_recall": 0.9832792688372406
+        },
+        "17": {
+          "actual_union_bytes": 100270080,
+          "precision": 0.7911392405063291,
+          "predicted_unused_bytes": 22839296,
+          "union_recall": 0.8620689655172413,
+          "weighted_recall": 0.9603075634949713
+        },
+        "18": {
+          "actual_union_bytes": 132579328,
+          "precision": 0.7630331753554502,
+          "predicted_unused_bytes": 35373056,
+          "union_recall": 0.8341968911917098,
+          "weighted_recall": 0.9320450731157188
+        },
+        "19": {
+          "actual_union_bytes": 111132672,
+          "precision": 0.8268156424581006,
+          "predicted_unused_bytes": 22282240,
+          "union_recall": 0.9367088607594937,
+          "weighted_recall": 0.9836675606116196
+        },
+        "2": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.6527196652719666,
+          "predicted_unused_bytes": 57098240,
+          "union_recall": 0.7959183673469388,
+          "weighted_recall": 0.9402054237188131
+        },
+        "20": {
+          "actual_union_bytes": 116703232,
+          "precision": 0.7194570135746606,
+          "predicted_unused_bytes": 43171840,
+          "union_recall": 0.9578313253012049,
+          "weighted_recall": 0.9896411797547497
+        },
+        "21": {
+          "actual_union_bytes": 122552320,
+          "precision": 0.7799043062200957,
+          "predicted_unused_bytes": 32030720,
+          "union_recall": 0.9314285714285714,
+          "weighted_recall": 0.986049535451834
+        },
+        "22": {
+          "actual_union_bytes": 165445632,
+          "precision": 0.8222222222222222,
+          "predicted_unused_bytes": 32866304,
+          "union_recall": 0.940677966101695,
+          "weighted_recall": 0.9861172868218374
+        },
+        "23": {
+          "actual_union_bytes": 97484800,
+          "precision": 0.5763546798029556,
+          "predicted_unused_bytes": 59883520,
+          "union_recall": 0.823943661971831,
+          "weighted_recall": 0.9477310239681086
+        },
+        "24": {
+          "actual_union_bytes": 106676224,
+          "precision": 0.7354497354497355,
+          "predicted_unused_bytes": 33423360,
+          "union_recall": 0.8853503184713376,
+          "weighted_recall": 0.9591274405144131
+        },
+        "25": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.7627118644067796,
+          "predicted_unused_bytes": 28966912,
+          "union_recall": 0.9310344827586207,
+          "weighted_recall": 0.9917864799942248
+        },
+        "26": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.8148148148148148,
+          "predicted_unused_bytes": 23396352,
+          "union_recall": 0.927710843373494,
+          "weighted_recall": 0.9862993301221068
+        },
+        "27": {
+          "actual_union_bytes": 98877440,
+          "precision": 0.7485714285714286,
+          "predicted_unused_bytes": 29802496,
+          "union_recall": 0.9290780141843972,
+          "weighted_recall": 0.9863472343737044
+        },
+        "28": {
+          "actual_union_bytes": 132857856,
+          "precision": 0.8186046511627907,
+          "predicted_unused_bytes": 26181632,
+          "union_recall": 0.9214659685863874,
+          "weighted_recall": 0.9755368939187523
+        },
+        "29": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.7319587628865979,
+          "predicted_unused_bytes": 35651584,
+          "union_recall": 0.9342105263157895,
+          "weighted_recall": 0.9814445860671328
+        },
+        "3": {
+          "actual_union_bytes": 100827136,
+          "precision": 0.5116279069767442,
+          "predicted_unused_bytes": 71024640,
+          "union_recall": 0.7586206896551724,
+          "weighted_recall": 0.9307869874395848
+        },
+        "30": {
+          "actual_union_bytes": 110018560,
+          "precision": 0.7128712871287128,
+          "predicted_unused_bytes": 39829504,
+          "union_recall": 0.9171974522292994,
+          "weighted_recall": 0.9829160351785695
+        },
+        "31": {
+          "actual_union_bytes": 68796416,
+          "precision": 0.47058823529411764,
+          "predicted_unused_bytes": 68239360,
+          "union_recall": 0.8461538461538461,
+          "weighted_recall": 0.9674880212787137
+        },
+        "32": {
+          "actual_union_bytes": 76316672,
+          "precision": 0.6642857142857143,
+          "predicted_unused_bytes": 34258944,
+          "union_recall": 0.8532110091743119,
+          "weighted_recall": 0.9764823970124504
+        },
+        "33": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.7514450867052023,
+          "predicted_unused_bytes": 30638080,
+          "union_recall": 0.8496732026143791,
+          "weighted_recall": 0.9574223071824682
+        },
+        "34": {
+          "actual_union_bytes": 130629632,
+          "precision": 0.7523364485981309,
+          "predicted_unused_bytes": 37879808,
+          "union_recall": 0.8563829787234043,
+          "weighted_recall": 0.947386804666233
+        },
+        "35": {
+          "actual_union_bytes": 115589120,
+          "precision": 0.7616580310880829,
+          "predicted_unused_bytes": 30638080,
+          "union_recall": 0.901840490797546,
+          "weighted_recall": 0.9806456088095332
+        },
+        "36": {
+          "actual_union_bytes": 112525312,
+          "precision": 0.7013574660633484,
+          "predicted_unused_bytes": 46514176,
+          "union_recall": 0.9627329192546584,
+          "weighted_recall": 0.9842714213626147
+        },
+        "37": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.8115183246073299,
+          "predicted_unused_bytes": 23396352,
+          "union_recall": 0.9064327485380117,
+          "weighted_recall": 0.9730833603484048
+        },
+        "38": {
+          "actual_union_bytes": 161546240,
+          "precision": 0.7636363636363637,
+          "predicted_unused_bytes": 45678592,
+          "union_recall": 0.9130434782608695,
+          "weighted_recall": 0.9741052777642389
+        },
+        "39": {
+          "actual_union_bytes": 93585408,
+          "precision": 0.5625,
+          "predicted_unused_bytes": 59604992,
+          "union_recall": 0.7941176470588235,
+          "weighted_recall": 0.9267696784563597
+        },
+        "4": {
+          "actual_union_bytes": 96370688,
+          "precision": 0.6373626373626373,
+          "predicted_unused_bytes": 43728896,
+          "union_recall": 0.8345323741007195,
+          "weighted_recall": 0.9434372211520647
+        },
+        "40": {
+          "actual_union_bytes": 89407488,
+          "precision": 0.7621951219512195,
+          "predicted_unused_bytes": 29245440,
+          "union_recall": 0.9541984732824428,
+          "weighted_recall": 0.9930543402173284
+        },
+        "41": {
+          "actual_union_bytes": 110297088,
+          "precision": 0.7474747474747475,
+          "predicted_unused_bytes": 34816000,
+          "union_recall": 0.9367088607594937,
+          "weighted_recall": 0.991087017205061
+        },
+        "42": {
+          "actual_union_bytes": 127287296,
+          "precision": 0.7361111111111112,
+          "predicted_unused_bytes": 39829504,
+          "union_recall": 0.8688524590163934,
+          "weighted_recall": 0.9484745344652628
+        },
+        "43": {
+          "actual_union_bytes": 97206272,
+          "precision": 0.6565656565656566,
+          "predicted_unused_bytes": 46514176,
+          "union_recall": 0.9090909090909091,
+          "weighted_recall": 0.9811972944511514
+        },
+        "44": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.7688442211055276,
+          "predicted_unused_bytes": 32030720,
+          "union_recall": 0.9272727272727272,
+          "weighted_recall": 0.9779397352961405
+        },
+        "45": {
+          "actual_union_bytes": 114475008,
+          "precision": 0.7258883248730964,
+          "predicted_unused_bytes": 37322752,
+          "union_recall": 0.8666666666666667,
+          "weighted_recall": 0.9722672038569509
+        },
+        "46": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.7104072398190046,
+          "predicted_unused_bytes": 45957120,
+          "union_recall": 0.9022988505747126,
+          "weighted_recall": 0.9771452683122049
+        },
+        "47": {
+          "actual_union_bytes": 119209984,
+          "precision": 0.7989690721649485,
+          "predicted_unused_bytes": 28688384,
+          "union_recall": 0.9064327485380117,
+          "weighted_recall": 0.9840041095238293
+        },
+        "5": {
+          "actual_union_bytes": 125059072,
+          "precision": 0.7178217821782178,
+          "predicted_unused_bytes": 39272448,
+          "union_recall": 0.8100558659217877,
+          "weighted_recall": 0.9038728110636657
+        },
+        "6": {
+          "actual_union_bytes": 141492224,
+          "precision": 0.7153846153846154,
+          "predicted_unused_bytes": 52084736,
+          "union_recall": 0.8985507246376812,
+          "weighted_recall": 0.963411831223444
+        },
+        "7": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.8398268398268398,
+          "predicted_unused_bytes": 27017216,
+          "union_recall": 0.97,
+          "weighted_recall": 0.9910073774860403
+        },
+        "8": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.7473684210526316,
+          "predicted_unused_bytes": 33144832,
+          "union_recall": 0.9594594594594594,
+          "weighted_recall": 0.9910002270297789
+        },
+        "9": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.7361963190184049,
+          "predicted_unused_bytes": 29245440,
+          "union_recall": 0.916030534351145,
+          "weighted_recall": 0.984933254202969
+        }
+      }
+    },
+    "16": {
+      "overall": {
+        "actual_union_bytes": 5236883456,
+        "precision": 0.676189537976554,
+        "predicted_unused_bytes": 2288107520,
+        "union_recall": 0.9097415506958251,
+        "unused_to_actual_ratio": 0.43692160408467184,
+        "weighted_recall": 0.9720622785502414
+      },
+      "per_layer": {
+        "1": {
+          "actual_union_bytes": 145113088,
+          "precision": 0.5223880597014925,
+          "predicted_unused_bytes": 89128960,
+          "union_recall": 0.6698564593301436,
+          "weighted_recall": 0.7289929189238912
+        },
+        "10": {
+          "actual_union_bytes": 102219776,
+          "precision": 0.7258064516129032,
+          "predicted_unused_bytes": 36208640,
+          "union_recall": 0.9060402684563759,
+          "weighted_recall": 0.9827473739982011
+        },
+        "11": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.648936170212766,
+          "predicted_unused_bytes": 45957120,
+          "union_recall": 0.9037037037037037,
+          "weighted_recall": 0.9789567394076173
+        },
+        "12": {
+          "actual_union_bytes": 128122880,
+          "precision": 0.75,
+          "predicted_unused_bytes": 36208640,
+          "union_recall": 0.8852459016393442,
+          "weighted_recall": 0.962126616567768
+        },
+        "13": {
+          "actual_union_bytes": 94142464,
+          "precision": 0.671957671957672,
+          "predicted_unused_bytes": 43728896,
+          "union_recall": 0.9407407407407408,
+          "weighted_recall": 0.9846163419953974
+        },
+        "14": {
+          "actual_union_bytes": 102776832,
+          "precision": 0.6731707317073171,
+          "predicted_unused_bytes": 45957120,
+          "union_recall": 0.9387755102040817,
+          "weighted_recall": 0.9826327072308312
+        },
+        "15": {
+          "actual_union_bytes": 70189056,
+          "precision": 0.5287356321839081,
+          "predicted_unused_bytes": 55984128,
+          "union_recall": 0.8846153846153846,
+          "weighted_recall": 0.9855229023483567
+        },
+        "16": {
+          "actual_union_bytes": 76595200,
+          "precision": 0.6688741721854304,
+          "predicted_unused_bytes": 33980416,
+          "union_recall": 0.926605504587156,
+          "weighted_recall": 0.9900089977670131
+        },
+        "17": {
+          "actual_union_bytes": 100270080,
+          "precision": 0.75,
+          "predicted_unused_bytes": 30081024,
+          "union_recall": 0.8896551724137931,
+          "weighted_recall": 0.9722663166393433
+        },
+        "18": {
+          "actual_union_bytes": 132579328,
+          "precision": 0.7272727272727273,
+          "predicted_unused_bytes": 45121536,
+          "union_recall": 0.8704663212435233,
+          "weighted_recall": 0.9562534168201179
+        },
+        "19": {
+          "actual_union_bytes": 111132672,
+          "precision": 0.78125,
+          "predicted_unused_bytes": 29245440,
+          "union_recall": 0.9493670886075949,
+          "weighted_recall": 0.9877015567941622
+        },
+        "2": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.6124031007751938,
+          "predicted_unused_bytes": 69074944,
+          "union_recall": 0.8061224489795918,
+          "weighted_recall": 0.9418428997072849
+        },
+        "20": {
+          "actual_union_bytes": 116703232,
+          "precision": 0.6721991701244814,
+          "predicted_unused_bytes": 56262656,
+          "union_recall": 0.9759036144578314,
+          "weighted_recall": 0.9924497532788442
+        },
+        "21": {
+          "actual_union_bytes": 122552320,
+          "precision": 0.7366071428571429,
+          "predicted_unused_bytes": 40943616,
+          "union_recall": 0.9428571428571428,
+          "weighted_recall": 0.9877695014463814
+        },
+        "22": {
+          "actual_union_bytes": 165445632,
+          "precision": 0.7842465753424658,
+          "predicted_unused_bytes": 43728896,
+          "union_recall": 0.9703389830508474,
+          "weighted_recall": 0.9923615037449153
+        },
+        "23": {
+          "actual_union_bytes": 97484800,
+          "precision": 0.5405405405405406,
+          "predicted_unused_bytes": 71581696,
+          "union_recall": 0.8450704225352113,
+          "weighted_recall": 0.973058241365104
+        },
+        "24": {
+          "actual_union_bytes": 106676224,
+          "precision": 0.7009803921568627,
+          "predicted_unused_bytes": 41500672,
+          "union_recall": 0.910828025477707,
+          "weighted_recall": 0.9691339231238596
+        },
+        "25": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.7025641025641025,
+          "predicted_unused_bytes": 40943616,
+          "union_recall": 0.9448275862068966,
+          "weighted_recall": 0.9929776192138124
+        },
+        "26": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.7607655502392344,
+          "predicted_unused_bytes": 34258944,
+          "union_recall": 0.9578313253012049,
+          "weighted_recall": 0.9932379987839302
+        },
+        "27": {
+          "actual_union_bytes": 98877440,
+          "precision": 0.6907216494845361,
+          "predicted_unused_bytes": 41222144,
+          "union_recall": 0.950354609929078,
+          "weighted_recall": 0.990467573472305
+        },
+        "28": {
+          "actual_union_bytes": 132857856,
+          "precision": 0.7711864406779662,
+          "predicted_unused_bytes": 35930112,
+          "union_recall": 0.9528795811518325,
+          "weighted_recall": 0.9895218742412539
+        },
+        "29": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.6872037914691943,
+          "predicted_unused_bytes": 45678592,
+          "union_recall": 0.9539473684210527,
+          "weighted_recall": 0.9882256913113727
+        },
+        "3": {
+          "actual_union_bytes": 100827136,
+          "precision": 0.4978165938864629,
+          "predicted_unused_bytes": 77987840,
+          "union_recall": 0.7862068965517242,
+          "weighted_recall": 0.9386195258320204
+        },
+        "30": {
+          "actual_union_bytes": 110018560,
+          "precision": 0.6757990867579908,
+          "predicted_unused_bytes": 48463872,
+          "union_recall": 0.9426751592356688,
+          "weighted_recall": 0.98907385365961
+        },
+        "31": {
+          "actual_union_bytes": 68796416,
+          "precision": 0.4354066985645933,
+          "predicted_unused_bytes": 82165760,
+          "union_recall": 0.875,
+          "weighted_recall": 0.9699780489055276
+        },
+        "32": {
+          "actual_union_bytes": 76316672,
+          "precision": 0.6139240506329114,
+          "predicted_unused_bytes": 42614784,
+          "union_recall": 0.8899082568807339,
+          "weighted_recall": 0.9834551851361378
+        },
+        "33": {
+          "actual_union_bytes": 106119168,
+          "precision": 0.7189189189189189,
+          "predicted_unused_bytes": 36765696,
+          "union_recall": 0.869281045751634,
+          "weighted_recall": 0.9640713166774771
+        },
+        "34": {
+          "actual_union_bytes": 130629632,
+          "precision": 0.711864406779661,
+          "predicted_unused_bytes": 47349760,
+          "union_recall": 0.8936170212765957,
+          "weighted_recall": 0.9601583309697809
+        },
+        "35": {
+          "actual_union_bytes": 115589120,
+          "precision": 0.7246376811594203,
+          "predicted_unused_bytes": 38993920,
+          "union_recall": 0.9202453987730062,
+          "weighted_recall": 0.9845470039303621
+        },
+        "36": {
+          "actual_union_bytes": 112525312,
+          "precision": 0.6540084388185654,
+          "predicted_unused_bytes": 57376768,
+          "union_recall": 0.9627329192546584,
+          "weighted_recall": 0.9842714213626147
+        },
+        "37": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.7488372093023256,
+          "predicted_unused_bytes": 36487168,
+          "union_recall": 0.9415204678362573,
+          "weighted_recall": 0.980386331963393
+        },
+        "38": {
+          "actual_union_bytes": 161546240,
+          "precision": 0.7297297297297297,
+          "predicted_unused_bytes": 55984128,
+          "union_recall": 0.9391304347826087,
+          "weighted_recall": 0.9794747192486433
+        },
+        "39": {
+          "actual_union_bytes": 93585408,
+          "precision": 0.5352112676056338,
+          "predicted_unused_bytes": 70467584,
+          "union_recall": 0.8382352941176471,
+          "weighted_recall": 0.9600809620704199
+        },
+        "4": {
+          "actual_union_bytes": 96370688,
+          "precision": 0.6153846153846154,
+          "predicted_unused_bytes": 50413568,
+          "union_recall": 0.8633093525179856,
+          "weighted_recall": 0.9507577020442934
+        },
+        "40": {
+          "actual_union_bytes": 89407488,
+          "precision": 0.7071823204419889,
+          "predicted_unused_bytes": 39272448,
+          "union_recall": 0.9770992366412213,
+          "weighted_recall": 0.9968356860103909
+        },
+        "41": {
+          "actual_union_bytes": 110297088,
+          "precision": 0.6990740740740741,
+          "predicted_unused_bytes": 44843008,
+          "union_recall": 0.9556962025316456,
+          "weighted_recall": 0.9944329620153035
+        },
+        "42": {
+          "actual_union_bytes": 127287296,
+          "precision": 0.6877637130801688,
+          "predicted_unused_bytes": 51806208,
+          "union_recall": 0.8907103825136612,
+          "weighted_recall": 0.9612034353368982
+        },
+        "43": {
+          "actual_union_bytes": 97206272,
+          "precision": 0.6146788990825688,
+          "predicted_unused_bytes": 57933824,
+          "union_recall": 0.9370629370629371,
+          "weighted_recall": 0.9857592107854235
+        },
+        "44": {
+          "actual_union_bytes": 115032064,
+          "precision": 0.7110091743119266,
+          "predicted_unused_bytes": 43450368,
+          "union_recall": 0.9393939393939394,
+          "weighted_recall": 0.9799844452217918
+        },
+        "45": {
+          "actual_union_bytes": 114475008,
+          "precision": 0.6886792452830188,
+          "predicted_unused_bytes": 45400064,
+          "union_recall": 0.8848484848484849,
+          "weighted_recall": 0.9762554622377113
+        },
+        "46": {
+          "actual_union_bytes": 119767040,
+          "precision": 0.6666666666666666,
+          "predicted_unused_bytes": 57933824,
+          "union_recall": 0.9310344827586207,
+          "weighted_recall": 0.9832209811763575
+        },
+        "47": {
+          "actual_union_bytes": 119209984,
+          "precision": 0.7008928571428571,
+          "predicted_unused_bytes": 49020928,
+          "union_recall": 0.9181286549707602,
+          "weighted_recall": 0.9867526246489231
+        },
+        "5": {
+          "actual_union_bytes": 125059072,
+          "precision": 0.6832579185520362,
+          "predicted_unused_bytes": 48463872,
+          "union_recall": 0.8435754189944135,
+          "weighted_recall": 0.9112921340957677
+        },
+        "6": {
+          "actual_union_bytes": 141492224,
+          "precision": 0.6726618705035972,
+          "predicted_unused_bytes": 64339968,
+          "union_recall": 0.9033816425120773,
+          "weighted_recall": 0.9638741305798364
+        },
+        "7": {
+          "actual_union_bytes": 137314304,
+          "precision": 0.7747035573122529,
+          "predicted_unused_bytes": 42057728,
+          "union_recall": 0.98,
+          "weighted_recall": 0.9937548980800819
+        },
+        "8": {
+          "actual_union_bytes": 101105664,
+          "precision": 0.6666666666666666,
+          "predicted_unused_bytes": 50135040,
+          "union_recall": 0.972972972972973,
+          "weighted_recall": 0.9932070167458298
+        },
+        "9": {
+          "actual_union_bytes": 91914240,
+          "precision": 0.7062146892655368,
+          "predicted_unused_bytes": 35651584,
+          "union_recall": 0.9541984732824428,
+          "weighted_recall": 0.9926056262828451
+        }
+      }
+    }
+  },
+  "topk": [
+    10,
+    12,
+    14,
+    16
+  ]
+}

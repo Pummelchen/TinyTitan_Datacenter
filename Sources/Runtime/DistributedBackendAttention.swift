@@ -35,6 +35,7 @@ struct DistributedBackendCheckpoint {
     let first: [UInt8]?
     let second: [UInt8]?
     let qsaRows: [[UInt8]]
+    let qsaRowStrides: [Int]
     let rawIndexKey: [UInt8]?
     let pooledIndexKey: [UInt8]?
     let pleHistory: [UInt8]?
@@ -345,6 +346,7 @@ final class DistributedBackendAdditionalState {
         var first: [UInt8]?
         var second: [UInt8]?
         var rows: [[UInt8]] = []
+        var qsaRowStrides: [Int] = []
         var raw: [UInt8]?
         var pooled: [UInt8]?
         if kind == .gdn {
@@ -357,26 +359,25 @@ final class DistributedBackendAdditionalState {
                 state.qsaKCache[index], state.qsaVCache[index],
                 qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
             ]
-            rows = cacheBuffers.map { buffer in
-                let rowBytes = buffer.length / allocatedSeqLen
+            let rowStrides = cacheBuffers.map { $0.length / allocatedSeqLen }
+            rows = zip(cacheBuffers, rowStrides).map { buffer, rowBytes in
                 guard position < allocatedSeqLen else { return [] }
                 return bytes(buffer, offset: position * rowBytes, count: rowBytes)
             }
             let rawBytes = indexerHeadDim * 2
-            raw =
-                position < maxSeqLen
-                ? bytes(
-                    qsaRawIndexKeys[index], offset: (position % indexerBlockRatio) * rawBytes, count: rawBytes
-                ) : nil
-            pooled =
-                position < maxSeqLen
-                ? bytes(
-                    qsaPooledIndexKeys[index], offset: (position / indexerBlockRatio) * rawBytes, count: rawBytes
-                ) : nil
+            let rawOffset = (position % indexerBlockRatio) * rawBytes
+            if position < maxSeqLen, rawOffset >= 0, rawOffset + rawBytes <= qsaRawIndexKeys[index].length {
+                raw = bytes(qsaRawIndexKeys[index], offset: rawOffset, count: rawBytes)
+            }
+            let pooledOffset = (position / indexerBlockRatio) * rawBytes
+            if pooledOffset >= 0, pooledOffset + rawBytes <= qsaPooledIndexKeys[index].length {
+                pooled = bytes(qsaPooledIndexKeys[index], offset: pooledOffset, count: rawBytes)
+            }
+            qsaRowStrides = rowStrides
         }
         return DistributedBackendCheckpoint(
             layer: layer, kind: kind, position: position, currentPosition: state.currentPosition,
-            first: first, second: second, qsaRows: rows, rawIndexKey: raw,
+            first: first, second: second, qsaRows: rows, qsaRowStrides: qsaRowStrides, rawIndexKey: raw,
             pooledIndexKey: pooled, pleHistory: nil
         )
     }
@@ -384,7 +385,7 @@ final class DistributedBackendAdditionalState {
     func checkpointPLE(state: SessionState) -> DistributedBackendCheckpoint {
         DistributedBackendCheckpoint(
             layer: 1, kind: nil, position: 0, currentPosition: state.currentPosition,
-            first: nil, second: nil, qsaRows: [], rawIndexKey: nil, pooledIndexKey: nil,
+            first: nil, second: nil, qsaRows: [], qsaRowStrides: [], rawIndexKey: nil, pooledIndexKey: nil,
             pleHistory: bytes(pleState.history)
         )
     }
@@ -404,8 +405,10 @@ final class DistributedBackendAdditionalState {
                     state.qsaKCache[index], state.qsaVCache[index],
                     qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
                 ]
-                for (buffer, row) in zip(buffers, checkpoint.qsaRows) where !row.isEmpty {
-                    restore(row, to: buffer, offset: checkpoint.position * (buffer.length / allocatedSeqLen))
+                for ((buffer, row), rowBytes) in zip(zip(buffers, checkpoint.qsaRows), checkpoint.qsaRowStrides)
+                where !row.isEmpty
+                {
+                    restore(row, to: buffer, offset: checkpoint.position * rowBytes)
                 }
                 if let raw = checkpoint.rawIndexKey {
                     restore(
@@ -1052,7 +1055,7 @@ extension DistributedBackend: DistributedQSAObserving {
 
     private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
 
-    /// Owner-approved attention hybrid: HC grouped norm, down, and SiLU-scale
+    /// Attention hybrid: HC grouped norm, down, and SiLU-scale
     /// stay on Metal, the hcUp projection runs on the verified ANE partition,
     /// and the read-mix stays on Metal. The partition resolves before any GPU
     /// encode so a missing artifact fails closed without mutating state.
@@ -1107,7 +1110,7 @@ extension DistributedBackend: DistributedQSAObserving {
             )
         }
         let hcPref = try hcPrefix(layer: layer, phase: .attention)
-        if anePrefillActive && anePrefillRegistry != nil {
+        if aneAttentionHCUpAvailable(layer: layer) {
             // Resolve before any state buffer is written: a missing partition
             // must fail closed without mutating wideResidual or normedWide.
             guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
@@ -1868,7 +1871,7 @@ extension DistributedBackend: DistributedQSAObserving {
         }
         let repeatFactor = localVH / configuration.gdnLocalKeyHeads
         let wide = configuration.hcStreams * configuration.hiddenDim
-        let hcANE = fusedHC != nil && anePrefillActive && anePrefillRegistry != nil
+        let hcANE = fusedHC != nil && aneAttentionHCUpAvailable(layer: layer)
         if hcANE, let hc = fusedHC {
             try aneAttentionHCUp(layer: layer, hc: hc)
         }
@@ -1992,7 +1995,7 @@ extension DistributedBackend: DistributedQSAObserving {
         guard B > 0, B <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("hcReadAndGDNBatch batch")
         }
-        if B == 1 || (anePrefillActive && anePrefillRegistry != nil) {
+        if B == 1 {
             var reads: [DistributedHCRead] = []
             reads.reserveCapacity(B)
             var flat = [Float](repeating: 0, count: B * configuration.hiddenDim)
@@ -2121,6 +2124,51 @@ extension DistributedBackend: DistributedQSAObserving {
             for i in 0..<wide { wideDst[base + i] = Float(row[i]) }
         }
 
+        let useANEHCUp = aneAttentionHCUpAvailable(layer: layer)
+        if useANEHCUp {
+            guard try anePartition(layer: layer, stage: .hcAttnUp, chunkWidth: 1) != nil else {
+                throw DistributedBackendError.anePartitionMissing(
+                    layer: layer, stage: ANEPrefillStage.hcAttnUp.rawValue
+                )
+            }
+            try gpu("gdn.hc_attend_down_silu_batch") { command in
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: command,
+                    wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcDown, x: pb.attnNorm, y: pb.down,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: B
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: pb.down, count: B * configuration.hcLowRank,
+                    streams: configuration.hcStreams
+                )
+            }
+            let downValues = floats(pb.down, count: B * configuration.hcLowRank)
+            let downInputs = (0..<B).map { token in
+                Array(downValues[
+                    token * configuration.hcLowRank..<((token + 1) * configuration.hcLowRank)
+                ])
+            }
+            let upOutput = try aneHCUpBatch(
+                layer: layer, stage: .hcAttnUp, inputs: downInputs
+            )
+            try copy(upOutput.flatMap { $0 }.map(Float.init), to: pb.mixed)
+            try gpu("gdn.hc_attend_read_mix_batch") { command in
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: command,
+                    normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B
+                )
+            }
+        }
+
         func encodeTokenGDNStep(_ command: MTLCommandBuffer, t: Int) throws {
             guard let blit = command.makeBlitCommandEncoder() else {
                 throw MetalBackendError.encoderCreationFailed
@@ -2193,31 +2241,35 @@ extension DistributedBackend: DistributedQSAObserving {
 
         // CB 1: Batched HC Read + Batched Q/K/V/Z/A/B Q8 GEMMs (1x weight read!) + token 0 GDN state step
         try gpu("gdn.batch_proj_step0") { command in
-            try MetalOps.encodeHCGroupedRMSNormBatch(
-                context: context, commandBuffer: command,
-                wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
-                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
-                batchSize: B, roundToFP16: true
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: hcDown, x: pb.attnNorm, y: pb.down,
-                rows: configuration.hcLowRank, cols: wide, tokenCount: B
-            )
-            try MetalOps.encodeHCSiLUScaleFP16(
-                context: context, commandBuffer: command,
-                data: pb.down, count: B * configuration.hcLowRank, streams: configuration.hcStreams
-            )
-            try MetalOps.encodeInlineQ8GEMM(
-                context: context, commandBuffer: command,
-                tiles: hcUp, x: pb.down, y: pb.mixed,
-                rows: wide, cols: configuration.hcLowRank, tokenCount: B
-            )
-            try MetalOps.encodeHCReadMixFP16Batch(
-                context: context, commandBuffer: command,
-                normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
-                hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams, batchSize: B
-            )
+            if !useANEHCUp {
+                try MetalOps.encodeHCGroupedRMSNormBatch(
+                    context: context, commandBuffer: command,
+                    wide: pb.wide, gammaBF16: hcNorm, out: pb.attnNorm,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B, roundToFP16: true
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcDown, x: pb.attnNorm, y: pb.down,
+                    rows: configuration.hcLowRank, cols: wide, tokenCount: B
+                )
+                try MetalOps.encodeHCSiLUScaleFP16(
+                    context: context, commandBuffer: command,
+                    data: pb.down, count: B * configuration.hcLowRank,
+                    streams: configuration.hcStreams
+                )
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context, commandBuffer: command,
+                    tiles: hcUp, x: pb.down, y: pb.mixed,
+                    rows: wide, cols: configuration.hcLowRank, tokenCount: B
+                )
+                try MetalOps.encodeHCReadMixFP16Batch(
+                    context: context, commandBuffer: command,
+                    normalized: pb.attnNorm, mixed: pb.mixed, out: pb.hcOut,
+                    hiddenDim: configuration.hiddenDim, streams: configuration.hcStreams,
+                    batchSize: B
+                )
+            }
             try MetalOps.encodeInlineQ8GEMM(
                 context: context, commandBuffer: command,
                 tiles: fusedInProjBuf.tiles, tilesOffset: 0, x: pb.hcOut, y: gdnBatch.gdnBatchQBuf,
@@ -2320,6 +2372,10 @@ extension DistributedBackend: DistributedQSAObserving {
         guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
             throw DistributedBackendError.invalidShape("QSA layer")
         }
+        guard position >= 0, position < configuration.maxSeqLen else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position)
+        }
         let wide = configuration.hcStreams * configuration.hiddenDim
         guard residual.count == wide else { throw DistributedBackendError.invalidShape("HC residual") }
         guard position == additionalState.qsaPositions[layer] else {
@@ -2341,9 +2397,9 @@ extension DistributedBackend: DistributedQSAObserving {
             logicalRange: nil, logicalDimension: 0,
             expectedBytes: wide * (configuration.hcLowRank / 64) * 68
         )
-        // QSA stays fully Metal (owner decision, 2026-12-04): the ANE hcAttnUp
-        // composition drifted QSA scores beyond the frozen `.qsaScore`
-        // tolerance, so this path consumes no ANE partition.
+        // QSA uses the full Metal HC path: the ANE hcAttnUp composition drifted
+        // QSA scores beyond the frozen `.qsaScore` tolerance, so this path
+        // consumes no ANE partition.
         let wideDst = state.wideResidual.contents().bindMemory(to: Float.self, capacity: wide)
         for i in 0..<wide { wideDst[i] = Float(residual[i]) }
         let (output, observation) = try performQSA(
@@ -2372,7 +2428,13 @@ extension DistributedBackend: DistributedQSAObserving {
         guard B > 0, B <= Self.maxBatchTokens else {
             throw DistributedBackendError.invalidShape("hcReadAndQSABatch batch")
         }
-        if B == 1 || enableQSAObservation || (anePrefillActive && anePrefillRegistry != nil)
+        guard startPosition >= 0, B <= configuration.maxSeqLen,
+            startPosition <= configuration.maxSeqLen - B
+        else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: startPosition)
+        }
+        if B == 1 || enableQSAObservation || aneAttentionHCUpAvailable(layer: layer)
             || (startPosition + B) > configuration.indexerBudget
         {
             var reads: [DistributedHCRead] = []
@@ -2589,6 +2651,10 @@ extension DistributedBackend: DistributedQSAObserving {
     ) throws -> [Float] {
         guard layer >= 0, layer < 48, (layer + 1) % 4 == 0 else {
             throw DistributedBackendError.invalidShape("QSA layer")
+        }
+        guard position >= 0, position < configuration.maxSeqLen else {
+            throw DistributedBackendError.invalidPosition(
+                layer: layer, expected: additionalState.qsaPositions[layer], actual: position)
         }
         let wide = configuration.hcStreams * configuration.hiddenDim
         guard position == additionalState.qsaPositions[layer] else {

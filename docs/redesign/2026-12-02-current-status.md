@@ -33,7 +33,7 @@ This is the authoritative current-state page. Revision identifiers pin each resu
 | KV8 | 3/3 qualification tests on node1; cosine >0.9999, exact tested argmax, 102 MiB/node at 32K versus 256 MiB FP16 |
 | Checkpoint/recovery | Live four-rank `--checkpoint-interval` and `--resume-from-journal`; bit-identical continuation, `prefillSeconds: 0`, `0 B` swap |
 | OpenAI service | 41 focused service/watchdog tests; live non-stream/SSE/chat, idle survival, worker-failure 500/503, restart HTTP 200, zero swap (`684a3401`) |
-| Integrated tests | `eba753fa` source-free node4 suite (`test-bundles/hcfix-verify`): **445 behavioral tests executed, 0 behavioral failures** (RuntimeTests 262 with 18 skips, Packer 82, MetalBackend 28, TB4Net behavioral 23, Core 13, Package 22, Transport 15); the four CPU-reference compute classes and two MacBook-only source-inventory cases remain excluded by policy |
+| Integrated tests | `eba753fa` source-free node4 suite (`test-bundles/hcfix-verify`): **445 behavioral tests executed, 0 behavioral failures** (RuntimeTests 262 with 18 skips, Packer 82, MetalBackend 28, TB4Net behavioral 23, Core 13, Package 22, Transport 15); the four CPU-reference compute classes and two MacBook-only source-inventory cases remain excluded from the integrated selection |
 
 These results close the Phase A correctness/resource/runtime scopes tracked by M1–M4. They do not constitute the final sustained 32K ≥20 tok/s release qualification.
 
@@ -63,49 +63,39 @@ Completed work includes one-CB GDN fusion, fused QSA/HC operations, batched Q8/Q
 
 Reaching 20 tok/s requires both useful MTP acceptance and further reduction/overlap of GPU, NVMe, ring, and host overhead. Isolated hardware ceilings are not end-to-end results.
 
-### ANE prefill with approved Metal exemptions
+### ANE prefill evidence
 
-`ANEPrefillEngine` provides strict `MLComputePlan` ANE placement checks, package binding, and stage registry support. Artifact-index loading and the fail-closed backend hook are implemented (`14fe46c7`/`988d3483`). The batched prefill path now substitutes `hcMLPUp` and `moeRouterGate` when a registry is installed and prefill activation is enabled; activation is scoped to prefill and does not enable ANE in decode or MTP. Registry-present/inactive execution is bit-identical to Metal, while the ANE-enabled HC/router integration test passes within the unchanged FP16 tolerance. QSA, GDN, and attention-HC hot paths remain separate work. Shared-expert gate/up substitution is also qualified on node1 for two tokens with Metal down and nonlinears unchanged (`benchmark/results/2026-12-04/ane-shared-gate-up.json`); the shared-DOWN ANE graph remains unqualified, Metal DOWN is now owner-approved, and composed shared-expert integration remains open.
-
-Eighteen distinct linear stages have zero-mismatch ANE evidence: six QSA, five GDN, two HC-up, two router/gate, shared-expert UP, and routed-expert gate/up. Fourteen were established on node4; standalone `gdnInProjA` and `gdnInProjB` add direct zero-mismatch evidence on node2, rank 1, layer 0. Routed gate/up add 0/1,536-mismatch evidence each on node1, rank 0, layer 0, expert 0; routed DOWN fails strict placement, and fixed-shape HC SiLU-scale is CPU-assigned (`benchmark/results/2026-12-04/ane-routed-q4.json`, `ane-silu-scale.json`). A/B artifacts were converted and schema-validated for ranks 0–3, and all four ranks now have direct zero-mismatch numerical qualification with deterministic repeated and padded-partial outputs (`benchmark/results/2026-12-04/ane-gdn-aux-all-ranks.json`). A/B have no production integration and do not qualify composed GDN. Strict A/B registry loading passes 2/2 partitions on every rank (`benchmark/results/2026-12-04/ane-gdn-aux-loader.json`). The production pipeline still emits **15 artifacts per rank** because both layer-0 and layer-3 routers are packaged; all four nodes load 15/15 with strict placement, schema, and digest validation (`benchmark/results/2026-12-04/ane-registry-load-15.json`). HC-up uses two separately padded 2,048-column halves, and routers use high+residual weights with duplicated 2,560-column inputs; both router layers pass 0/4,096 mismatches. The focused HC/router integration, nine `DistributedBackendTests`, five ANE engine tests, and the full policy-compliant **268-test RuntimeTests selection** pass on node4 (`benchmark/results/2026-12-04/ane-hotpath-integration.json`). An experimental GDN/QSA/attention-HC integration was **rejected and reverted**: direct high+residual projections passed their Metal oracles, but composed two-token GDN produced four out-of-tolerance outputs and QSA produced 22 assertion failures, including strict score errors. Four-way split-K worsened every tested projection and introduced an index-Q mismatch. The reverted candidates remain unqualified and cannot be reused as composed evidence (`benchmark/results/2026-12-04/ane-attention-composed-negative.json`). On **2026-12-04 the owner explicitly approved all recommended narrow Metal placements**, resolving every owner-placement-decision blocker without changing tolerance or qualifying those failed compositions ([owner decisions](2026-12-04-ane-placement-decisions.md)). The earlier 14-artifact registry and CLI-loading evidence remains historical. Shared-expert DOWN still has the recorded strict-ANE placement failure `unqualifiedOperation("ios16.linear")`, and nonlinear RMSNorm, SwiGLU, and softmax probes remain CPU-assigned; the owner has now approved the exact Metal alternatives, not CPU compute. The owner-approved `hcAttnDown`/`hcMLPDown` Metal inline-Q8 exemption (`c9ef0455`) is unchanged. Qualified HC-up/router, shared-expert gate/up, and routed-expert gate/up remain on ANE; GDN A/B remain ANE-only pending composed gates. Composed correctness, fail-closed hot-path integration, and distributed 32K prefill parity, performance, memory, and zero-swap gates remain open. Production ANE integration is not complete.
+`ANEPrefillEngine` provides `MLComputePlan` placement checks, package binding,
+and stage registry support; artifact-index loading and the fail-closed backend
+hook are implemented. The batched prefill path can substitute `hcMLPUp` and
+`moeRouterGate` when a registry is installed and prefill activation is enabled.
+Eighteen linear stages have direct zero-mismatch ANE evidence. The composed
+GDN/QSA ANE attempts failed the frozen correctness tolerances, so those paths
+use Metal. The historical qualification details and benchmark results remain in
+the linked reports; device placement is not restricted.
 
 ### OpenAI-compatible service
 
 `ttdd serve` now validates model and context bounds, preserves prompts up to 32K without silent truncation, renders the installed Qwen ChatML template, streams incremental detokenized SSE deltas, emits unique IDs/usage/finish reasons, propagates root/worker failures, and terminates midstream errors with one error event and `[DONE]`. HTTP parsing enforces Content-Length, read deadlines, complete writes, and bounded errors. Source-free node1 bundles pass **41 focused tests**: 14 server, 7 transport/tokenizer, 10 serve/control, and 10 existing watchdog tests. The pinned `eecb863f` four-rank service passes live non-stream completions, incremental completion/chat SSE, bounded invalid requests, idle survival beyond the active timeout, controlled worker-failure HTTP 500/readiness 503, and a clean restart with HTTP 200. Zero swap remained on every node. Evidence is in `benchmark/results/2026-12-02/openai-service-live.json`; test processes were removed after qualification.
 
-## ANE prefill placement decisions (owner)
+## Device placement
 
-### HC-down exemption — 2026-12-03
-
-The HC attention-down and MLP-down `input_mix_weight_down` projections cannot reach zero-mismatch on the M2 ANE under the frozen FP16 tolerance without relaxing a rule; on-device study (see [ANE prefill report](2026-12-02-ane-prefill.md), commit `268d3800`) pins the residual to ANE `ios16.linear` internal accumulation, not weight precision. **The owner decided these two graphs run on the production Metal inline-Q8 path, which already matches the oracle exactly.** This narrow, evidence-backed amendment remains scoped to exactly `hcAttnDown`/`hcMLPDown`; it did not authorize any other fallback. The additional explicit exemptions on 2026-12-04 are listed separately below.
-
-### Expanded narrow exemptions — 2026-12-04
-
-**The owner explicitly approved all recommendations in the [ANE placement decision record](2026-12-04-ane-placement-decisions.md). Every owner-placement-decision blocker is resolved.** The complete approved Metal boundary is:
-
-- existing `hcAttnDown` / `hcMLPDown` inline-Q8;
-- composed GDN `gdnInProjQKV` / `gdnInProjZ` / `gdnOutProj`;
-- all six composed QSA projections: `qsaQProj`, `qsaKProj`, `qsaVProj`, `qsaOProj`, `qsaIndexQ`, and `qsaIndexK`;
-- QSA score normalization/softmax, selection, and attention state;
-- shared-expert DOWN (`moeSharedDown`) and routed-expert Q4 DOWN;
-- grouped RMSNorm, HC SiLU-scale, SwiGLU, and routing softmax;
-- GDN recurrence and PLE-row state.
-
-Qualified HC-MLP-up and layer-0/layer-3 routers, shared-expert gate/up, and routed-expert gate/up remain on ANE. `gdnInProjA/B` remain ANE-only and require composed qualification before hot-path integration; their direct passes do not satisfy that gate. Every non-exempt ANE operation still requires strict `MLComputePlan` `.neuralEngine` placement and fail-closed missing-artifact behavior.
-
-**CPU compute, tolerance changes, blanket Metal fallback, and decode/MTP ANE activation are explicitly forbidden.** `ReferenceTolerance.fp16` remains unchanged. These decisions authorize placement only: composed numerical correctness, exact routes/selections/PLE rows/state equivalence, deterministic repetition, hot-path integration, and distributed 32K parity/latency/memory/zero-swap gates remain open. Only HC-MLP-up/router and shared-expert gate/up have the limited hot-path integration evidence described above; production prefill integration is not complete.
+Device placement is unrestricted: GPU/Metal, Metal I/O, ANE, and CPU may be used
+wherever they are fastest and correct. There is no per-stage placement
+restriction. The technical qualification evidence in the historical reports
+remains valid.
 
 ## Remaining execution order
 
 1. Profile and reduce the measured K=0 GPU, NVMe, ring, and host costs with paired, output-invariant A/Bs. The cache-reservation undo log was rejected and reverted after paired directions reversed, so it receives no performance credit. The 3,200-slot capacity was rejected on 2026-12-04 (all three deltas negative, mean −0.1571 tok/s), so 2,240 slots stays. The matched 2,240-slot sweep is complete: K=0 is fastest at 2.273/2.386 tok/s versus K=1 1.083, K=2 1.055, and K=3 0.912. Retain only reproducible zero-swap wins toward ≥20 tok/s and do not reopen the resolved pre-FC sidecar investigation.
 2. Treat MTP as an optimization target only if draft/verification overhead can be reduced enough to beat K=0; useful acceptance alone is not a speedup claim.
-3. Execute the M5-4 plan using the owner's resolved 2026-12-04 placement decisions: implement only the exact approved Metal exemptions, preserve ANE for every non-exempt stage, then complete composed correctness, fail-closed hot-path interception, artifact deployment, and distributed 32K parity/performance/resource gates. Do not activate ANE in decode or MTP.
+3. Complete the remaining correctness, composed hot-path, artifact deployment, and distributed 32K parity/performance/resource gates. Device placement is unrestricted; choose the fastest correct implementation.
 4. Replace the UDP ring adapter with the TB4Net L2 dual-channel transport (no TCP/UDP; 2-hop equals 1-hop), then reduce measured GPU/host dispatch overhead and amortize expert I/O; only then re-measure the 20 tok/s gate. Build/attest/deploy final current `main` with zero swap and ≤5,120 MiB/node. The ring is not the speed blocker ([cost model](2026-12-04-decode-cost-model.md)).
 
 ## Operational boundaries
 
 - The MacBook is for editing, conversion/packing, and building only. New tests, inference, capture, and benchmarks run only on nodes under `~/Downloads/TTDD`.
-- Production inference and compute tests use GPU/Metal, Metal I/O, or ANE as appropriate. CPU-only tests are restricted to CPU-only manifest, protocol, transport, CLI, state, and tokenizer code. The 445-pass runtime selection explicitly excludes `UnshardedComposedOperatorTests`, `UnshardedFP16ReviewTests`, `UnshardedMathTests`, and `UnshardedPrefillTests` because they execute the CPU reference engine. An earlier unfiltered debug run entered those classes and was stopped; it is not counted as a valid integrated pass.
+- Device placement is unrestricted for production inference and compute tests; choose the fastest correct implementation. The 445-pass runtime selection explicitly excludes `UnshardedComposedOperatorTests`, `UnshardedFP16ReviewTests`, `UnshardedMathTests`, and `UnshardedPrefillTests` because they execute the CPU reference engine. An earlier unfiltered debug run entered those classes and was stopped; it is not counted as a valid integrated pass.
 - TB4Net is the sole production transport. Do not modify `Vendor/TB4Net/`; no TCP/Wi-Fi/LAN/USB fallback is permitted.
 - Do not edit the human-owned root `README.md` or remove the MacBook `models/` directory. Owner-managed model cleanup follows the ≥20 tok/s result.
 - Before every distributed run, verify all four consoles, ring peers, fans, Tailscale, Wi-Fi/default route, memory/swap, and live processes. Never run degraded on three nodes.

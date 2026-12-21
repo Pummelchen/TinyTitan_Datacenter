@@ -47,34 +47,65 @@ final class DistributedProductionRunnerTests: XCTestCase {
             try XCTUnwrap((entry["key"] as? [String: Any])?["expert"] as? Int)
         }
         XCTAssertEqual(ordered, [3, 5, 17])
-        print("TTDD_CACHE_DIRECTORY_SHA256 \(Core.Digest.sha256(bytes).hex)")
+        let golden = #"{"capacity":4,"freeSlots":[3],"hits":0,"keyToSlot":[{"key":{"expert":3,"layer":2},"slot":1},{"key":{"expert":5,"layer":2},"slot":2},{"key":{"expert":17,"layer":2},"slot":0}],"lruOrder":[0,1,2],"misses":3,"slotToKey":[{"expert":17,"layer":2},{"expert":3,"layer":2},{"expert":5,"layer":2},null]}"#
+        XCTAssertEqual(String(decoding: bytes, as: UTF8.self), golden)
+        XCTAssertEqual(
+            Core.Digest.sha256(bytes).hex,
+            "6dec55e09d63c617317c11d8db439495b57a506cf1f66f57d3192c83955117e8")
+        let decoded = try JSONDecoder().decode(
+            SynchronizedGlobalExpertCacheState.self, from: Data(golden.utf8))
+        XCTAssertEqual(decoded, cache.captureFullState())
+        XCTAssertEqual(try CanonicalJSON.encode(decoded), Data(golden.utf8))
     }
 
     func testBatchAndScalarPrefillUseTheCheckpointedExpertCache() throws {
+        // Keep the production wiring assertion: the batch executor shares the layer
+        // executor's checkpointed expert cache.
         let fixture = try DistributedBackendFixture(configuration: .parity)
-        let slice = try SlicedExpertLayout().routedSlice(layer: 0, expert: 0, rank: Rank.zero)
-        let record = DistributedBackendFixture.q4Record(slice: slice, hiddenDim: 64, seed: 33)
-        try fixture.addExpert(layer: 0, expert: 0, slice: slice, record: record)
         let backend = try fixture.makeBackend(cacheCapacity: 32)
         let transport = SyntheticRunnerTransport()
-        let executor = DistributedLayerExecutor(rank: backend.rank, backend: backend, allReduce: transport, cacheCapacity: 32)
-        let runner = try DistributedModelRunner(backend: backend, transport: transport, layerExecutor: executor)
+        let executor = DistributedLayerExecutor(
+            rank: backend.rank, backend: backend, allReduce: transport, cacheCapacity: 32)
+        let runner = try DistributedModelRunner(
+            backend: backend, transport: transport, layerExecutor: executor)
         let batch = try XCTUnwrap(runner.batchExecutor)
         XCTAssertTrue(batch.cache === executor.cache)
 
-        let original = try runner.checkpoint()
-        let plan = try RoutePlan(layer: 0, expertIDs: [0])
-        let reservation = batch.cache.reserve(plan: plan)
-        let loaded = DistributedRoutedSlice(
-            route: UnshardedRoute(expertID: 0, weight: 1), cache: reservation.lookups[0], slice: slice
-        )
-        try backend.loadExpertSlices([loaded])
-        backend.commitExpertSlices()
-        batch.cache.commit(reservation)
-        XCTAssertTrue(executor.cache.reserve(plan: plan).lookups[0].isHit)
-        XCTAssertNotEqual(try runner.checkpoint().layerExecutorState, original.layerExecutorState)
-        try runner.restore(original)
-        XCTAssertFalse(batch.cache.reserve(plan: plan).lookups[0].isHit)
+        // Two-token chunk: the runner must select the batch prefill path.
+        let batched = try makePrefillHarness(chunkSize: 2)
+        let batchInitial = try batched.runner.checkpoint()
+        let batchResults = try batched.runner.prefill(tokens: [1, 2])
+        XCTAssertEqual(batchResults.map(\.outputToken), [0, 0])
+        XCTAssertEqual(batched.runner.nextPosition, 2)
+        XCTAssertEqual(batched.batch.calls, 48)
+        XCTAssertEqual(batched.batch.batchSizes, Array(repeating: 2, count: 48))
+        XCTAssertEqual(batched.cache.misses, 480)
+        XCTAssertEqual(batched.cache.hits, 480)
+        let batchCheckpoint = try batched.runner.checkpoint()
+        XCTAssertNotEqual(batchCheckpoint.layerExecutorState, batchInitial.layerExecutorState)
+        try batched.runner.restore(batchInitial)
+        XCTAssertEqual(batched.runner.nextPosition, 0)
+        XCTAssertEqual(batched.cache.misses, 0)
+        XCTAssertEqual(batched.cache.hits, 0)
+        XCTAssertFalse(
+            batched.cache.reserve(plan: try RoutePlan(layer: 0, expertIDs: [0])).lookups[0].isHit)
+
+        // One-token chunks: the runner must select the scalar prefill path even when
+        // a batch implementation is available.
+        let scalar = try makePrefillHarness(chunkSize: 1)
+        let scalarInitial = try scalar.runner.checkpoint()
+        let scalarResults = try scalar.runner.prefill(tokens: [1, 2])
+        XCTAssertEqual(scalarResults.map(\.outputToken), [0, 0])
+        XCTAssertEqual(scalar.runner.nextPosition, 2)
+        XCTAssertEqual(scalar.batch.calls, 0)
+        XCTAssertEqual(scalar.cache.misses, 480)
+        XCTAssertEqual(scalar.cache.hits, 480)
+        let scalarCheckpoint = try scalar.runner.checkpoint()
+        XCTAssertNotEqual(scalarCheckpoint.layerExecutorState, scalarInitial.layerExecutorState)
+        try scalar.runner.restore(scalarInitial)
+        XCTAssertEqual(scalar.runner.nextPosition, 0)
+        XCTAssertEqual(scalar.cache.misses, 0)
+        XCTAssertEqual(scalar.cache.hits, 0)
     }
 
     func testCheckpointRejectsForeignRankSetAtSamePositionAndMissingCertificate() throws {
@@ -191,33 +222,49 @@ final class DistributedProductionRunnerTests: XCTestCase {
     }
 
     func testProductionEmbeddingReadsOwnerRowAndBroadcastsFP32() throws {
-        let fixture = try DistributedBackendFixture(configuration: .parity, rank: 1)
+        let configuration = DistributedModelRunConfiguration(
+            maxContextLength: 16, prefillChunkSize: 2, vocabularySize: 8,
+            stoppingTokenIDs: [6, 7]
+        )
+        let ownerFixture = try DistributedBackendFixture(configuration: .parity, rank: 1)
         let tiles = DistributedBackendFixture.q8(rows: 1, columns: 64, seed: 91)
-        try fixture.addQ8(
+        try ownerFixture.addQ8(
             named: "model.language_model.embed_tokens.weight", rows: 1, columns: 64,
             tiles: tiles, shape: [8, 64], logicalRange: (3, 1)
         )
-        let transport = SyntheticRunnerTransport()
-        let backend = try DistributedProductionRunnerBackend(
-            backend: fixture.makeBackend(), transport: transport,
-            configuration: DistributedModelRunConfiguration(
-                maxContextLength: 16, prefillChunkSize: 2, vocabularySize: 8,
-                stoppingTokenIDs: [6, 7]
-            )
+        let ownerTransport = SyntheticRunnerTransport()
+        let ownerBackend = try DistributedProductionRunnerBackend(
+            backend: ownerFixture.makeBackend(), transport: ownerTransport,
+            configuration: configuration
         )
-
-        let output = try backend.embedding(token: 3)
-
-        XCTAssertEqual(transport.broadcastRoots, [Rank.one])
-        XCTAssertEqual(output.count, 256)
-        for column in 0..<64 {
+        let expectedRow = (0..<64).map { column -> Float16 in
             let group = column / 64
             let base = group * 68
             let scale = DistributedBackendFixture.bf16(tiles, base + 64)
             let bias = DistributedBackendFixture.bf16(tiles, base + 66)
-            let expected = Float(tiles[base + column % 64]) * scale + bias
-            XCTAssertEqual(Float(output[column]), expected, accuracy: 0.001)
+            return Float16(Float(tiles[base + column % 64]) * scale + bias)
         }
+        let ownerOutput = try ownerBackend.embedding(token: 3)
+        XCTAssertEqual(ownerTransport.broadcastRoots, [Rank.one])
+        XCTAssertEqual(ownerTransport.broadcastFP16Inputs, [expectedRow])
+        XCTAssertEqual(ownerOutput, (0..<4).flatMap { _ in expectedRow })
+
+        // A non-owner rank has no local row; the broadcast must install the owner
+        // payload, not leave the zero-filled local buffer in place.
+        let receiverFixture = try DistributedBackendFixture(configuration: .parity, rank: 0)
+        let receiverTransport = SyntheticRunnerTransport()
+        let receiverRow = (0..<64).map { Float16(Float($0 + 1) * 0.015625) }
+        receiverTransport.broadcastFP16Source = receiverRow
+        let receiverBackend = try DistributedProductionRunnerBackend(
+            backend: receiverFixture.makeBackend(), transport: receiverTransport,
+            configuration: configuration
+        )
+        let receiverOutput = try receiverBackend.embedding(token: 3)
+        XCTAssertEqual(receiverTransport.broadcastRoots, [Rank.one])
+        XCTAssertEqual(
+            receiverTransport.broadcastFP16Inputs,
+            [[Float16](repeating: 0, count: 64)])
+        XCTAssertEqual(receiverOutput, (0..<4).flatMap { _ in receiverRow })
     }
 
     func testProductionPLEUsesPreviousTokenHistoryAcrossSteps() throws {
@@ -280,22 +327,51 @@ final class DistributedProductionRunnerTests: XCTestCase {
         let prefix = "model.language_model.hyper_connection_mixer"
         let wide = 256
         let norm = (0..<wide).map { BF16.fromFloat(0.8 + Float($0 % 5) * 0.02) }
+        let down = DistributedBackendFixture.q8(rows: 64, columns: wide, seed: 101)
+        let up = DistributedBackendFixture.q8(rows: wide, columns: 64, seed: 102)
+        let lmHead = DistributedBackendFixture.q8(rows: 2, columns: 64, seed: 103)
         try fixture.addBF16(named: prefix + ".hc_norm", shape: [UInt64(wide)], values: norm)
         try fixture.addQ8(
             named: prefix + ".input_mix_weight_down.weight", rows: 64, columns: wide,
-            tiles: DistributedBackendFixture.q8(rows: 64, columns: wide, seed: 101)
+            tiles: down
         )
         try fixture.addQ8(
             named: prefix + ".input_mix_weight_up.weight", rows: wide, columns: 64,
-            tiles: DistributedBackendFixture.q8(rows: wide, columns: 64, seed: 102)
+            tiles: up
         )
         try fixture.addQ8(
             named: "lm_head.weight", rows: 2, columns: 64,
-            tiles: DistributedBackendFixture.q8(rows: 2, columns: 64, seed: 103),
-            shape: [8, 64], logicalRange: (0, 2)
+            tiles: lmHead, shape: [8, 64], logicalRange: (0, 2)
         )
+        let residual = (0..<wide).map { Float16((Float($0 % 11) - 5) * 0.02) }
+        let expectedNormalized = DistributedBackendFixture.groupedNorm(
+            residual.map(Float.init), gamma: norm, dim: 64)
+        let low = DistributedBackendFixture.q8Project(
+            down, rows: 64, columns: wide, input: expectedNormalized)
+        let activated = low.map { value -> Float in
+            let scaled = Float(Float16(value / 4))
+            return Float(Float16(scaled / (1 + exp(-scaled))))
+        }
+        let mixed = DistributedBackendFixture.q8Project(
+            up, rows: wide, columns: 64, input: activated)
+        var expectedHidden = [Float](repeating: 0, count: 64)
+        for stream in 0..<4 {
+            for column in 0..<64 {
+                let index = stream * 64 + column
+                let gate = Float(Float16(1 / (1 + exp(-mixed[index]))))
+                expectedHidden[column] += gate * expectedNormalized[index] / 4
+            }
+        }
+        expectedHidden = expectedHidden.map { Float(Float16($0)) }
+        let expectedLogits = DistributedBackendFixture.q8Project(
+            lmHead, rows: 2, columns: 64, input: expectedHidden)
+        var expectedLocalToken = 0
+        for index in expectedLogits.indices where expectedLogits[index] > expectedLogits[expectedLocalToken] {
+            expectedLocalToken = index
+        }
         let transport = SyntheticRunnerTransport()
-        transport.argmaxResult = (42, 5)
+        let peerLogit = expectedLogits[expectedLocalToken] + 0.5
+        transport.peerArgmax = (logit: peerLogit, token: 7)
         let backend = try DistributedProductionRunnerBackend(
             backend: fixture.makeBackend(), transport: transport,
             configuration: DistributedModelRunConfiguration(
@@ -304,25 +380,119 @@ final class DistributedProductionRunnerTests: XCTestCase {
             )
         )
 
-        let decision = try backend.finalDecision(
-            residual: (0..<wide).map { Float16((Float($0 % 11) - 5) * 0.02) }
-        )
+        let decision = try backend.finalDecision(residual: residual)
 
-        XCTAssertEqual(decision.logit, 42)
-        XCTAssertEqual(decision.token, 5)
-        XCTAssertEqual(transport.localArgmaxTokens.count, 1)
-        XCTAssertTrue(transport.localArgmaxTokens[0] >= 0 && transport.localArgmaxTokens[0] < 2)
+        XCTAssertEqual(transport.localArgmaxLogits.count, 1)
+        XCTAssertEqual(transport.localArgmaxLogits[0], expectedLogits[expectedLocalToken], accuracy: 2e-5)
+        XCTAssertEqual(transport.localArgmaxTokens, [expectedLocalToken])
+        XCTAssertEqual(decision.logit, peerLogit)
+        XCTAssertEqual(decision.token, 7)
     }
+}
+
+private enum PrefillTestError: Error { case unexpectedBatchCall }
+
+private final class PrefillCacheRunnerBackend: DistributedModelRunnerBackend {
+    var anePrefillActive = false
+    var aneSharePrefillWarm = false
+    private var history: [Int] = []
+
+    func embedding(token: Int) throws -> [Float16] {
+        [Float16](repeating: Float16(Float(token % 5 + 1) * 0.01), count: 4 * 2560)
+    }
+
+    func applyPLE(token: Int, position: Int, residual: [Float16]) throws -> [Float16] {
+        history.append(token)
+        return residual
+    }
+
+    func rewindPLEPreviousTokens(to count: Int) {
+        if history.count > count { history.removeLast(history.count - count) }
+    }
+
+    func finalDecision(residual: [Float16]) throws -> (logit: Float, token: Int) {
+        (1, 0)
+    }
+
+    func captureFullState() throws -> Data {
+        try JSONEncoder().encode(history)
+    }
+
+    func validateFullState(_ data: Data) throws {
+        _ = try JSONDecoder().decode([Int].self, from: data)
+    }
+
+    func restoreFullState(from data: Data) throws {
+        history = try JSONDecoder().decode([Int].self, from: data)
+    }
+
+    var requiresCompleteCheckpointIdentity: Bool { false }
+
+    func abort() throws {}
+}
+
+private final class PrefillBatchExecutorSpy: DistributedModelBatchExecuting {
+    let executor: DistributedLayerExecutor?
+    private(set) var calls = 0
+    private(set) var batchSizes: [Int] = []
+
+    init(executor: DistributedLayerExecutor?) {
+        self.executor = executor
+    }
+
+    func executeLayerBatch(
+        layer: Int, startPosition: Int, kind: Qwen38Geometry.LayerKind,
+        residuals: [[Float16]]
+    ) throws -> [[Float16]] {
+        calls += 1
+        batchSizes.append(residuals.count)
+        guard let executor else { throw PrefillTestError.unexpectedBatchCall }
+        return try residuals.enumerated().map { index, residual in
+            try executor.execute(
+                layer: layer, position: startPosition + index, kind: kind, residual: residual
+            ).residual
+        }
+    }
+}
+
+private func makePrefillHarness(chunkSize: Int) throws -> (
+    runner: DistributedModelRunner<PrefillCacheRunnerBackend>,
+    cache: SynchronizedGlobalExpertCache,
+    batch: PrefillBatchExecutorSpy
+) {
+    let syntheticBackend = SyntheticDistributedBackend()
+    let cache = SynchronizedGlobalExpertCache(capacity: 512)
+    let executor = DistributedLayerExecutor(
+        rank: Rank.zero, backend: syntheticBackend, allReduce: SyntheticAllReducer(), cache: cache)
+    let configuration = DistributedModelRunConfiguration(
+        maxContextLength: 16, prefillChunkSize: chunkSize, vocabularySize: 8,
+        stoppingTokenIDs: [6, 7])
+    let runner = try DistributedModelRunner(
+        configuration: configuration, layerExecutor: executor,
+        backend: PrefillCacheRunnerBackend())
+    let spy = PrefillBatchExecutorSpy(executor: chunkSize > 1 ? executor : nil)
+    runner.batchExecutorOverride = spy
+    return (runner, cache, spy)
 }
 
 private final class SyntheticRunnerTransport: DistributedRunnerTransporting, DistributedFP32AllReducing {
     var broadcastRoots: [Rank] = []
+    var broadcastFP16Inputs: [[Float16]] = []
+    var broadcastFP16Source: [Float16]?
     var localArgmaxTokens: [Int] = []
-    var argmaxResult: (logit: Float, token: Int) = (0, 0)
+    var localArgmaxLogits: [Float] = []
+    var peerArgmax: (logit: Float, token: Int)?
     var gatherInputs: [[Float16]] = []
 
     func broadcastFP32(_ values: inout [Float], root: Rank) throws {
         broadcastRoots.append(root)
+        if let broadcastFP16Source { values = broadcastFP16Source.map(Float.init) }
+    }
+
+    func broadcastFP16Fast(_ values: inout [Float16], root: Rank) throws {
+        broadcastRoots.append(root)
+        broadcastFP16Inputs.append(values)
+        if let broadcastFP16Source { values = broadcastFP16Source }
     }
 
     func allGatherPLEFP16(_ local: [Float16]) throws -> [Float16] {
@@ -331,8 +501,10 @@ private final class SyntheticRunnerTransport: DistributedRunnerTransporting, Dis
     }
 
     func globalArgmax(localLogit: Float, localToken: Int) throws -> (logit: Float, token: Int) {
+        localArgmaxLogits.append(localLogit)
         localArgmaxTokens.append(localToken)
-        return argmaxResult
+        if let peerArgmax, peerArgmax.logit > localLogit { return peerArgmax }
+        return (localLogit, localToken)
     }
 
     func allReduceFP32(

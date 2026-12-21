@@ -297,9 +297,11 @@ final class DistributedBackendAttentionTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
+        let baselineDecay = try context.makeSharedBuffer(byteCount: valueHeads * 4)
+        let baselineBeta = try context.makeSharedBuffer(byteCount: valueHeads * 4)
         DistributedBackend.computeBaselineGDNDecayBeta(
             a: aBuffer, b: bBuffer, aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
-            decay: decay, beta: beta, valueHeads: valueHeads
+            decay: baselineDecay, beta: baselineBeta, valueHeads: valueHeads
         )
 
         func values(_ buffer: MTLBuffer) -> [Float] {
@@ -307,6 +309,14 @@ final class DistributedBackendAttentionTests: XCTestCase {
             return Array(UnsafeBufferPointer(start: pointer, count: valueHeads))
         }
         let actualDecay = values(decay), actualBeta = values(beta)
+        let baselineDecayValues = values(baselineDecay), baselineBetaValues = values(baselineBeta)
+        for (name, actual, baseline) in [
+            ("decay", actualDecay, baselineDecayValues), ("beta", actualBeta, baselineBetaValues)
+        ] {
+            XCTAssertEqual(
+                actual.map(\.bitPattern), baseline.map(\.bitPattern),
+                "\(name) differs from the baseline Swift path")
+        }
         for (name, actual, expected) in [
             ("decay", actualDecay, expectedDecay), ("beta", actualBeta, expectedBeta)
         ] {
@@ -363,11 +373,17 @@ final class DistributedBackendAttentionTests: XCTestCase {
             command.commit()
             command.waitUntilCompleted()
             XCTAssertEqual(command.status, .completed)
+            let baselineDecay = try context.makeSharedBuffer(byteCount: 4)
+            let baselineBeta = try context.makeSharedBuffer(byteCount: 4)
             DistributedBackend.computeBaselineGDNDecayBeta(
                 a: aBuffer, b: bBuffer, aLogBF16: aLogBuffer, dtBiasBF16: dtBuffer,
-                decay: decay, beta: beta, valueHeads: 1
+                decay: baselineDecay, beta: baselineBeta, valueHeads: 1
             )
-            return (floats(decay, count: 1)[0], floats(beta, count: 1)[0], expectedDecay, expectedBeta)
+            let actualDecay = floats(decay, count: 1)[0]
+            let actualBeta = floats(beta, count: 1)[0]
+            XCTAssertEqual(actualDecay.bitPattern, floats(baselineDecay, count: 1)[0].bitPattern)
+            XCTAssertEqual(actualBeta.bitPattern, floats(baselineBeta, count: 1)[0].bitPattern)
+            return (actualDecay, actualBeta, expectedDecay, expectedBeta)
         }
         func delta(
             q: [Float], k: [Float], v: [Float], decay: Float, beta: Float, state: MTLBuffer

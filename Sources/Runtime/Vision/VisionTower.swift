@@ -13,6 +13,26 @@ import Foundation
 /// forward pass never holds more than one block's float copy (~60 MB) even
 /// though the full tower is ~1.8 GB in float32.
 package final class VisionTower {
+    /// Upper bound on patch tokens processed by one forward pass. Attention
+    /// scores are `tokens × tokens` floats per head, so an unbounded input can
+    /// allocate gigabytes and take the node down.
+    package static let maximumTokens = 4_096
+
+    private struct Profile {
+        var patchNanoseconds: UInt64 = 0
+        var positionNanoseconds: UInt64 = 0
+        var normNanoseconds: UInt64 = 0
+        var qkvNanoseconds: UInt64 = 0
+        var attentionNanoseconds: UInt64 = 0
+        var projNanoseconds: UInt64 = 0
+        var fc1Nanoseconds: UInt64 = 0
+        var geluNanoseconds: UInt64 = 0
+        var fc2Nanoseconds: UInt64 = 0
+        var releaseNanoseconds: UInt64 = 0
+        var mergerNanoseconds: UInt64 = 0
+        var aneMLPNanoseconds: UInt64 = 0
+    }
+
     private struct BlockNames {
         let norm1Weight: String
         let norm1Bias: String
@@ -32,12 +52,21 @@ package final class VisionTower {
     private let store: VisionWeightStore
     private let metal: VisionMetal?
     private let blockNames: [BlockNames]
+    private let profileEnabled =
+        ProcessInfo.processInfo.environment["TTDD_VISION_PROFILE"] == "1"
+    private let aneMLP: VisionANEMLP?
+    private let aneLayerLimit: Int
+    /// Set when a default (non-explicit) ANE MLP call faults; the remaining
+    /// blocks of this tower then use the Metal MLP.
+    private var aneFaulted = false
+    /// Number of blocks that fell back from the ANE MLP to Metal.
+    package private(set) var aneFallbackBlocks = 0
 
     /// `forceCPU` is the test-only oracle path. Production callers use the
     /// default and fail closed without a Metal device.
     package init(
         config: VisionTowerConfig, store: VisionWeightStore,
-        forceCPU: Bool = false
+        forceCPU: Bool = false, forceMetalMLP: Bool = false
     ) throws {
         self.config = config
         self.store = store
@@ -46,6 +75,14 @@ package final class VisionTower {
             throw VisionTowerError.io(
                 "no Metal device; media encoding requires the GPU")
         }
+        self.aneMLP =
+            forceCPU || forceMetalMLP
+            ? nil : try VisionANEMLP.fromConfiguration(
+                sidecarPath: store.path, hidden: config.hiddenSize,
+                layerCount: config.depth, sidecarHeaderSHA256: store.headerSHA256)
+        let rawLimit = ProcessInfo.processInfo.environment["TTDD_VISION_ANE_LAYER_LIMIT"]
+        self.aneLayerLimit = min(
+            config.depth, max(0, rawLimit.flatMap(Int.init) ?? config.depth))
         self.blockNames = (0..<config.depth).map { layer in
             let prefix = "blocks.\(layer)."
             return BlockNames(
@@ -141,6 +178,10 @@ package final class VisionTower {
         positionIndices: [Int32], positionWeights: [Float],
         positionIDs: [Int32], segmentLengths: [Int]? = nil
     ) throws -> [Float] {
+        guard tokens > 0, tokens <= Self.maximumTokens else {
+            throw VisionTowerError.badGeometry(
+                "vision token count \(tokens) exceeds the limit of \(Self.maximumTokens)")
+        }
         guard patches.count == tokens * config.patchElements,
             positionIndices.count == tokens * config.mergeUnit,
             positionWeights.count == tokens * config.mergeUnit,
@@ -157,24 +198,45 @@ package final class VisionTower {
                     "attention segments do not cover the token sequence")
             }
         }
+        let forwardStart = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+        var profile = Profile()
+        var tick = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         var hidden = try linear(
             patches, rows: tokens, columns: config.patchElements,
             weight: "patch_embed.proj.weight",
             bias: "patch_embed.proj.bias",
             out: config.hiddenSize)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.patchNanoseconds = now &- tick
+            tick = now
+        }
         let position = try positionEmbedding(
             tokens: tokens, indices: positionIndices, weights: positionWeights)
         for index in 0..<hidden.count {
             hidden[index] += position[index]
         }
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.positionNanoseconds = now &- tick
+            tick = now
+        }
 
         for (layer, names) in blockNames.enumerated() {
             hidden = try forwardBlock(
                 hidden, layer: layer, names: names, tokens: tokens,
-                positionIDs: positionIDs, segmentLengths: segmentLengths)
+                positionIDs: positionIDs, segmentLengths: segmentLengths,
+                profile: &profile, tick: &tick)
+            if profileEnabled { tick = DispatchTime.now().uptimeNanoseconds }
             store.releaseResidentPages()
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.releaseNanoseconds &+= now &- tick
+                tick = now
+            }
         }
 
+        let mergerStart = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         let normalized = VisionMath.layerNorm(
             hidden, rows: tokens, columns: config.hiddenSize,
             weight: try store.float(named: "merger.norm.weight"),
@@ -200,6 +262,23 @@ package final class VisionTower {
             bias: "merger.linear_fc2.bias",
             out: config.outHiddenSize)
         store.releaseResidentPages()
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.mergerNanoseconds = now &- mergerStart
+            let total = now &- forwardStart
+            func ms(_ ns: UInt64) -> String {
+                String(format: "%.1f", Double(ns) / 1_000_000.0)
+            }
+            print(
+                "[VISION-PROFILE tokens=\(tokens) patch=\(ms(profile.patchNanoseconds))"
+                    + " pos=\(ms(profile.positionNanoseconds)) norm=\(ms(profile.normNanoseconds))"
+                    + " qkv=\(ms(profile.qkvNanoseconds)) attention=\(ms(profile.attentionNanoseconds))"
+                    + " proj=\(ms(profile.projNanoseconds)) fc1=\(ms(profile.fc1Nanoseconds))"
+                    + " gelu=\(ms(profile.geluNanoseconds)) fc2=\(ms(profile.fc2Nanoseconds))"
+                    + " release=\(ms(profile.releaseNanoseconds)) merger=\(ms(profile.mergerNanoseconds))"
+                    + " aneMLP=\(ms(profile.aneMLPNanoseconds)) total=\(ms(total))]")
+            fflush(stdout)
+        }
         return output
     }
 
@@ -207,7 +286,8 @@ package final class VisionTower {
     /// call, then the mapped pages are dropped before the next block is read.
     private func forwardBlock(
         _ input: [Float], layer: Int, names: BlockNames, tokens: Int,
-        positionIDs: [Int32], segmentLengths: [Int]?
+        positionIDs: [Int32], segmentLengths: [Int]?,
+        profile: inout Profile, tick: inout UInt64
     ) throws -> [Float] {
         var hidden = input
         let normed = VisionMath.layerNorm(
@@ -215,17 +295,37 @@ package final class VisionTower {
             weight: try store.float(named: names.norm1Weight),
             bias: try store.float(named: names.norm1Bias),
             eps: config.layerNormEps)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.normNanoseconds &+= now &- tick
+            tick = now
+        }
         let qkv = try linear(
             normed, rows: tokens, columns: config.hiddenSize,
             weight: names.qkvWeight, bias: names.qkvBias,
             out: config.hiddenSize * 3)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.qkvNanoseconds &+= now &- tick
+            tick = now
+        }
         let attention = try attention(
             qkv, tokens: tokens, positionIDs: positionIDs,
             segmentLengths: segmentLengths)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.attentionNanoseconds &+= now &- tick
+            tick = now
+        }
         let projected = try linear(
             attention, rows: tokens, columns: config.hiddenSize,
             weight: names.projWeight, bias: names.projBias,
             out: config.hiddenSize)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.projNanoseconds &+= now &- tick
+            tick = now
+        }
         for index in 0..<hidden.count { hidden[index] += projected[index] }
 
         let normed2 = VisionMath.layerNorm(
@@ -233,15 +333,62 @@ package final class VisionTower {
             weight: try store.float(named: names.norm2Weight),
             bias: try store.float(named: names.norm2Bias),
             eps: config.layerNormEps)
-        let expanded = try linear(
-            normed2, rows: tokens, columns: config.hiddenSize,
-            weight: names.fc1Weight, bias: names.fc1Bias,
-            out: config.intermediateSize)
-        let activated = VisionMath.geluTanh(expanded)
-        let contracted = try linear(
-            activated, rows: tokens, columns: config.intermediateSize,
-            weight: names.fc2Weight, bias: names.fc2Bias,
-            out: config.hiddenSize)
+        if profileEnabled {
+            let now = DispatchTime.now().uptimeNanoseconds
+            profile.normNanoseconds &+= now &- tick
+            tick = now
+        }
+        let contracted: [Float]
+        var aneRows: [Float]?
+        if let aneMLP, layer < aneLayerLimit, !aneFaulted {
+            let start = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+            do {
+                aneRows = try aneMLP.forward(normed2, tokens: tokens, layer: layer)
+            } catch {
+                // An explicit ANE request must fail; the default backend keeps
+                // the media request alive on the Metal MLP instead.
+                if aneMLP.explicit { throw error }
+                aneFaulted = true
+                print("[VISION-ANE] \(error); falling back to Metal MLP from layer \(layer)")
+                fflush(stdout)
+            }
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.aneMLPNanoseconds &+= now &- start
+                tick = now
+            }
+        }
+        if aneMLP != nil, layer < aneLayerLimit, aneRows == nil {
+            aneFallbackBlocks += 1
+        }
+        if let aneRows {
+            contracted = aneRows
+        } else {
+            let expanded = try linear(
+                normed2, rows: tokens, columns: config.hiddenSize,
+                weight: names.fc1Weight, bias: names.fc1Bias,
+                out: config.intermediateSize)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.fc1Nanoseconds &+= now &- tick
+                tick = now
+            }
+            let activated = VisionMath.geluTanh(expanded)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.geluNanoseconds &+= now &- tick
+                tick = now
+            }
+            contracted = try linear(
+                activated, rows: tokens, columns: config.intermediateSize,
+                weight: names.fc2Weight, bias: names.fc2Bias,
+                out: config.hiddenSize)
+            if profileEnabled {
+                let now = DispatchTime.now().uptimeNanoseconds
+                profile.fc2Nanoseconds &+= now &- tick
+                tick = now
+            }
+        }
         for index in 0..<hidden.count { hidden[index] += contracted[index] }
         return hidden
     }

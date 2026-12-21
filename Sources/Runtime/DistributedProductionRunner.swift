@@ -252,6 +252,15 @@ public final class DistributedProductionRunnerBackend: DistributedModelRunnerBac
         get { backend.anePrefillActive }
         set { backend.anePrefillActive = newValue }
     }
+
+    public var aneShareColdStartEnabled: Bool {
+        backend.aneShareColdStartEnabled
+    }
+
+    public var aneSharePrefillWarm: Bool {
+        get { backend.aneSharePrefillWarm }
+        set { backend.aneSharePrefillWarm = newValue }
+    }
 }
 
 extension DistributedModelRunner where Backend == DistributedProductionRunnerBackend {

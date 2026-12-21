@@ -534,8 +534,22 @@ int main(int argc, char** argv) {
         rank = std::atoi(argv[++i]);
       else if (a == "--experts" && i + 1 < argc)
         num_experts = std::atoi(argv[++i]);
-      else if (a == "--start-idx" && i + 1 < argc)
-        start_idx = static_cast<size_t>(std::atoi(argv[++i]));
+      else if (a == "--start-idx" && i + 1 < argc) {
+        int parsed = std::atoi(argv[++i]);
+        if (parsed < 0) {
+          std::cerr << "--start-idx must be nonnegative\n";
+          return 2;
+        }
+        start_idx = static_cast<size_t>(parsed);
+      }
+    }
+    if (rank < 0 || rank > 3) {
+      std::cerr << "--rank must be in 0..3\n";
+      return 2;
+    }
+    if (num_experts < 8 || num_experts > 48 * 512) {
+      std::cerr << "--experts must be in 8..24576\n";
+      return 2;
     }
 
     uint64_t swap_start = current_swap_used_bytes();

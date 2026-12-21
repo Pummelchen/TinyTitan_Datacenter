@@ -1,4 +1,4 @@
-// swift-tools-version: 6.4
+// swift-tools-version: 6.4.4
 import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
@@ -25,11 +25,12 @@ let strictC99Flags: [String] = [
 let package = Package(
     name: "TinyTitanDatacenter",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v27)
     ],
     products: [
         .library(name: "Core", targets: ["Core"]),
         .library(name: "Package", targets: ["Package"]),
+        .library(name: "Mistral5Nano", targets: ["Mistral5Nano"]),
         .library(name: "Transport", targets: ["Transport"]),
         .library(name: "MetalBackend", targets: ["MetalBackend"]),
         .library(name: "Packer", targets: ["Packer"]),
@@ -37,35 +38,77 @@ let package = Package(
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .executable(name: "ttdd", targets: ["CLI"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
-        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"])
+        .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
+        .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"]),
+        .executable(name: "ttdd-tb4-copy", targets: ["TTDDTB4Copy"])
     ],
     dependencies: [
         .package(
             url: "https://github.com/huggingface/swift-transformers.git",
             revision: "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
+        ),
+        .package(
+            url: "https://github.com/mattt/swift-xgrammar.git",
+            exact: "0.1.1"
         )
     ],
     targets: [
-        .target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)]),
+        .target(
+            name: "TB4NetC",
+            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            linkerSettings: [
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreFoundation"),
+            ]
+        ),
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
         .target(name: "TB4NetSwiftC", cSettings: [.unsafeFlags(strictC99Flags)]),
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
         .target(name: "Core", swiftSettings: swiftSettings),
+        .target(
+            name: "TTDDMemoryBandwidth",
+            path: "Sources/TTDDMemoryBandwidth",
+            publicHeadersPath: "include",
+            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("IOReport"),
+            ]
+        ),
+        .target(
+            name: "TTDDMonitorNative",
+            path: "Sources/TTDDMonitorNative",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("IOReport"),
+            ]
+        ),
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
+        .target(
+            name: "Mistral5Nano",
+            dependencies: ["Package", "MetalBackend", "Core", "Transport", "Runtime"],
+            swiftSettings: swiftSettings
+        ),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(name: "MetalBackend", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
         .target(name: "Packer", dependencies: ["Core", "Package"], swiftSettings: swiftSettings),
         .target(
             name: "Runtime",
             dependencies: [
-                "Core", "Package", "Transport", "MetalBackend", "Packer",
+                "Core", "Package", "Transport", "MetalBackend", "Packer", "TTDDMemoryBandwidth",
                 .product(name: "Transformers", package: "swift-transformers")
             ],
             swiftSettings: swiftSettings
         ),
         .executableTarget(
             name: "CLI",
-            dependencies: ["Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime"],
+            dependencies: [
+                "Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime",
+                "Mistral5Nano",
+                .product(name: "XGrammar", package: "swift-xgrammar"),
+            ],
             swiftSettings: swiftSettings
         ),
         .executableTarget(
@@ -76,6 +119,26 @@ let package = Package(
         .executableTarget(
             name: "SwiftL2Probe",
             dependencies: ["TB4NetSwift"],
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "TTDDMonitor",
+            dependencies: ["TTDDMonitorNative", "TB4Net", "TB4NetSwift"],
+            path: "Sources/TTDDMonitor",
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "TB4BulkC",
+            path: "Vendor/TB4Net/swift",
+            exclude: ["WebTransportTB4Bulk.swift", "WebTransportTB4RingTopology.swift"],
+            sources: ["WebTransportTB4BulkShim.c"],
+            publicHeadersPath: ".",
+            cSettings: [.unsafeFlags(["-O2"])]
+        ),
+        .executableTarget(
+            name: "TTDDTB4Copy",
+            dependencies: ["TB4BulkC"],
+            path: "Sources/TTDDTB4Copy",
             swiftSettings: swiftSettings
         ),
         .testTarget(
@@ -92,6 +155,12 @@ let package = Package(
         .testTarget(
             name: "PackageTests",
             dependencies: ["Package", "Core"],
+            resources: [.copy("Fixtures")],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "Mistral5NanoTests",
+            dependencies: ["Mistral5Nano", "Runtime", "Package", "MetalBackend", "Core", "Transport"],
             swiftSettings: swiftSettings
         ),
         .testTarget(
@@ -111,7 +180,11 @@ let package = Package(
         ),
         .testTarget(
             name: "RuntimeTests",
-            dependencies: ["Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI"],
+            dependencies: [
+                "Runtime", "TB4Net", "MetalBackend", "Package", "Core", "CLI",
+                .product(name: "XGrammar", package: "swift-xgrammar"),
+            ],
+            resources: [.copy("Fixtures")],
             swiftSettings: swiftSettings
         )
     ]

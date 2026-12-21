@@ -17,8 +17,9 @@ else:
 
 
 # The tile assertions below exercise the preserved Q8 layout.
+EXPLICIT_CLUSTER_ROOT = os.environ.get("TTDD_TEST_CLUSTER_ROOT")
 CLUSTER_ROOT = pathlib.Path(
-    os.environ.get("TTDD_TEST_CLUSTER_ROOT", pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8")
+    EXPLICIT_CLUSTER_ROOT or (pathlib.Path.home() / "Downloads/TTDD/models/qwen38-flash-next-hybrid-q8")
 )
 ROOT = CLUSTER_ROOT / "node3"
 EXPORTER = pathlib.Path(__file__).resolve().parents[1] / "export_ane_qsa.py"
@@ -39,11 +40,27 @@ sys.modules.setdefault("coremltools.converters", converters)
 sys.modules.setdefault("coremltools.converters.mil", mil)
 sys.modules.setdefault("coremltools.converters.mil.mil", mil_mil)
 spec = importlib.util.spec_from_file_location("export_ane_qsa", EXPORTER)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"cannot load module spec for {EXPORTER}")
 exporter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(exporter)
+try:
+    spec.loader.exec_module(exporter)
+    DEPS_ERROR = ""
+except ModuleNotFoundError as exc:  # pragma: no cover - environment, not logic
+    if exc.name == "numpy":
+        exporter = None
+        DEPS_ERROR = str(exc)
+    else:
+        raise
 
 
 class ANEProjectionPlacementTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if DEPS_ERROR:
+            raise unittest.SkipTest(f"missing optional dependency: {DEPS_ERROR}")
+        if not EXPLICIT_CLUSTER_ROOT and not (ROOT / "manifest.json").is_file():
+            raise unittest.SkipTest(f"Qwen 3.8 Q8 package fixture not installed at {ROOT}")
     def test_query_projection_preserves_rank_shard(self) -> None:
         tiles, rank, tensor, _ = exporter.load_shard(ROOT, 3, "qsaQProj")
         check.equal(rank, 2)
@@ -109,21 +126,29 @@ class ANEProjectionPlacementTests(unittest.TestCase):
                 if not tensor.endswith(suffix):
                     self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
 
-    def test_shared_stage_cluster_assembles_full_up_and_down(self) -> None:
+    def test_shared_stage_cluster_assembles_full_gate_up_and_down(self) -> None:
         cluster = CLUSTER_ROOT
-        for stage, shape in (("moeSharedUp", (640, 40, 68)), ("moeSharedDown", (2560, 10, 68))):
+        for stage, shape in (
+            ("moeSharedUp", (640, 40, 68)),
+            ("moeSharedGateProj", (640, 40, 68)),
+            ("moeSharedDown", (2560, 10, 68)),
+        ):
             with self.subTest(stage=stage):
                 full, rank, tensor, _ = exporter.load_shared_stage_cluster(cluster, 0, stage)
                 check.equal(rank, 0)
                 check.equal(full.shape, shape)
-                suffix = "shared_expert.up_proj.weight" if stage == "moeSharedUp" else "shared_expert.down_proj.weight"
+                suffix = {
+                    "moeSharedUp": "shared_expert.up_proj.weight",
+                    "moeSharedGateProj": "shared_expert.gate_proj.weight",
+                    "moeSharedDown": "shared_expert.down_proj.weight",
+                }[stage]
                 if not tensor.endswith(suffix):
                     self.fail(f"Expected {suffix!r} suffix on {tensor!r}")
                 for rank_index in range(4):
                     local, _, _, _ = exporter.load_shared_stage(cluster / f"node{rank_index + 1}", 0, stage)
                     start = exporter.shared_channel_start(0, rank_index)
                     channels = exporter.shared_channels(0, rank_index)
-                    if stage == "moeSharedUp":
+                    if stage in ("moeSharedUp", "moeSharedGateProj"):
                         assembled = full[start : start + channels]
                     else:
                         assembled = full[:, start // 64 : (start + channels) // 64]

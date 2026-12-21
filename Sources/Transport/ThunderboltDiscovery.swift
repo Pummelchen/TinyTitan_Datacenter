@@ -82,7 +82,7 @@ public struct ThunderboltLink: Equatable, Sendable {
         // fresh; raw-L2 BPF traffic never refreshes it, so after expiry `route get` returns the
         // connected `/30` subnet route instead. Both are the same direct, gateway-less link.
         let destination = fields["destination"]
-        guard destination == nil || destination == link.peerAddress || destination == link.networkAddress,
+        guard destination == link.peerAddress || destination == link.networkAddress,
             fields["interface"] == link.interface
         else { throw ThunderboltDiscoveryError.routeFailed(link.peerAddress) }
         if let gateway = fields["gateway"], !gateway.isEmpty,

@@ -731,6 +731,7 @@ extension DistributedBackend {
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws -> MTLBuffer {
         let layer = ticket.layer
+        _ = try drainPendingClaimedIO()
         if ticket.kind == .gdn {
             guard position == additionalState.gdnPositions[layer] else {
                 throw DistributedBackendError.invalidPosition(
@@ -787,9 +788,16 @@ extension DistributedBackend {
         commandBuffer: MTLCommandBuffer
     ) throws -> [UnshardedRoute] {
         activeExpertLayer = ticket.layer
+        _ = try drainPendingClaimedIO()
         additionalState.attnInjectPrecomputedLayer = -1
         context.signalHostToGPU(ticket.hostRouterReady)
-        context.waitPreCommitRouterTicket(ticket.routerDoneTicket, fallbackCommandBuffer: commandBuffer)
+        guard context.waitPreCommitRouterTicket(
+            ticket.routerDoneTicket, fallbackCommandBuffer: commandBuffer
+        ) else {
+            throw DistributedBackendError.gpuExecutionFailed(
+                commandBuffer.error?.localizedDescription ?? "mega_router_\(ticket.layer)"
+            )
+        }
         let ptr = scratchRouterOut.contents().assumingMemoryBound(to: Float.self)
         return try UnshardedMath.routeFromPointer(ptr, count: 512, topK: topK)
     }
@@ -801,6 +809,7 @@ extension DistributedBackend {
         whileGPUWaiting: (() throws -> Void)? = nil
     ) throws -> MTLBuffer {
         let layer = ticket.layer
+        _ = try drainPendingClaimedIO()
         prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(layer))
 
         let descBase = scratchMoEDescriptors.contents()
@@ -903,6 +912,7 @@ extension DistributedBackend {
     ) throws -> MTLBuffer {
         let layer = ticket.layer
         let layerU8 = UInt8(layer)
+        _ = try drainPendingClaimedIO()
         activeExpertLayer = layer
 
         let descBase = scratchMoEDescriptors.contents()
@@ -1526,7 +1536,13 @@ extension DistributedBackend {
         }
         context.signalHostToGPU(pre.hostAttnReady)
         if pre.hasLayer1PostPLESpec, let cache = specPrefetchCache {
-            context.waitPreCommitRouterTicket(pre.layer1SpecTicket, fallbackCommandBuffer: pre.commandBuffer)
+            guard context.waitPreCommitRouterTicket(
+                pre.layer1SpecTicket, fallbackCommandBuffer: pre.commandBuffer
+            ) else {
+                throw DistributedBackendError.gpuExecutionFailed(
+                    pre.commandBuffer.error?.localizedDescription ?? "pre_attn_spec_\(pre.layer)"
+                )
+            }
             launchLayer1SpecPrefetch(routerSlot: 51, cache: cache)
         }
         let ok = context.waitPreCommitAttnDoneEventValue(pre.gpuAttnDone, fallbackCommandBuffer: pre.commandBuffer)
@@ -1575,7 +1591,13 @@ extension DistributedBackend {
             )
         }
         context.signalHostToGPU(pre.hostRouterReady)
-        context.waitPreCommitRouterTicket(pre.routerDoneTicket, fallbackCommandBuffer: pre.commandBuffer)
+        guard context.waitPreCommitRouterTicket(
+            pre.routerDoneTicket, fallbackCommandBuffer: pre.commandBuffer
+        ) else {
+            throw DistributedBackendError.gpuExecutionFailed(
+                pre.commandBuffer.error?.localizedDescription ?? "pre_router_\(pre.layer)"
+            )
+        }
         let ptr = scratchRouterOut.contents().assumingMemoryBound(to: Float.self)
         let routes = try UnshardedMath.routeFromPointer(ptr, count: 512, topK: topK)
         return (routes, true)

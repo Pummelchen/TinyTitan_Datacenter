@@ -104,6 +104,14 @@ public struct MTPOverlayManifest: Codable, Equatable, Sendable {
         try CanonicalJSON.encode(self)
     }
 
+    public func validatePayloadRanges(fileSizes: [PackagePath: UInt64]) throws {
+        let nodeManifest = try NodePackageManifest(
+            node: node, rank: rank, clusterIdentity: clusterIdentity.baseClusterIdentity,
+            verificationState: .verified, placements: placements
+        )
+        try nodeManifest.validatePayloadRanges(fileSizes: fileSizes)
+    }
+
     public static func validateCluster(_ manifests: [MTPOverlayManifest]) throws {
         guard manifests.count == 4 else {
             throw MTPIntegrationError.rejected("incomplete MTP overlay cluster: \(manifests.count)/4")
@@ -164,16 +172,45 @@ public enum MTPOverlayPacker {
         }
         for root in finals { try MTPFileIO.requireAbsent(root) }
         try MTPFileIO.requireDirectory(output.deletingLastPathComponent())
-        let digest = try StreamingFileSHA256.digest(ofFile: mtp)
+        let mtpFD = open(mtp.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard mtpFD >= 0 else {
+            throw MTPIntegrationError.ioFailed("cannot open MTP source \(mtp.path): \(errno)")
+        }
+        defer { close(mtpFD) }
+        var mtpStatus = stat()
+        guard fstat(mtpFD, &mtpStatus) == 0,
+            (mtpStatus.st_mode & S_IFMT) == S_IFREG,
+            mtpStatus.st_size >= 0
+        else {
+            throw MTPIntegrationError.rejected("MTP source is not a regular, non-symlink file")
+        }
+        let mtpByteSize = UInt64(mtpStatus.st_size)
+        let digest = try StreamingFileSHA256.digest(
+            fileDescriptor: mtpFD, offset: 0, length: mtpByteSize
+        )
         guard digest == configuration.expectedMTPDigest else {
             throw MTPIntegrationError.rejected("MTP SHA-256 mismatch")
         }
         let tensors = try MTPSafetensorsReader.read(url: mtp, expectedShapes: configuration.expectedMTPShapes)
+        var pathStatus = stat()
+        guard lstat(mtp.path, &pathStatus) == 0,
+            (pathStatus.st_mode & S_IFMT) == S_IFREG,
+            pathStatus.st_dev == mtpStatus.st_dev,
+            pathStatus.st_ino == mtpStatus.st_ino,
+            pathStatus.st_size == mtpStatus.st_size
+        else {
+            throw MTPIntegrationError.rejected("MTP source changed during verification")
+        }
+        let parsedDigest = try StreamingFileSHA256.digest(ofFile: mtp)
+        guard parsedDigest == digest else {
+            throw MTPIntegrationError.rejected("MTP source changed during header verification")
+        }
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let runID = UUID().uuidString
         let staging = finals.map { output.appendingPathComponent(".\($0.lastPathComponent).staging-\(runID)") }
-        let writers = try staging.map { try V3PackageWriter(root: $0) }
+        var published: [Int] = []
         do {
+            let writers = try staging.map { try V3PackageWriter(root: $0) }
             let owner = Rank.zero
             let replicas = Array(V3PackageWriter.allRanks.dropFirst())
             for tensor in tensors {
@@ -186,6 +223,15 @@ public enum MTPOverlayPacker {
                 }
             }
             for writer in writers { try writer.closeFiles() }
+            try verifyCopiedOverlayPayloads(
+                sourceFD: mtpFD, writers: writers, stagingRoots: staging, tensors: tensors
+            )
+            let recheckedDigest = try StreamingFileSHA256.digest(
+                fileDescriptor: mtpFD, offset: 0, length: mtpByteSize
+            )
+            guard recheckedDigest == digest else {
+                throw MTPIntegrationError.rejected("MTP source changed while copying")
+            }
             let capabilityData = try CanonicalJSON.encode(V3PackageCapabilities(mtpStatus: .presentPacked))
             let payloadPath = try PackagePath(rawValue: "payloads/mtp.bin")
             let capabilityPath = try PackagePath(rawValue: "capabilities.json")
@@ -230,6 +276,7 @@ public enum MTPOverlayPacker {
                 if renamex_np(staging[index].path, finals[index].path, UInt32(RENAME_EXCL)) != 0 {
                     throw MTPIntegrationError.ioFailed("MTP overlay publication failed: \(errno)")
                 }
+                published.append(index)
             }
             return try (0..<4).map {
                 try PackageLoader.loadVerifiedMTPOverlay(
@@ -237,18 +284,92 @@ public enum MTPOverlayPacker {
                 )
             }
         } catch {
-            for root in staging where FileManager.default.fileExists(atPath: root.path) {
-                try? FileManager.default.removeItem(at: root)
+            let fm = FileManager.default
+            var rollbackFailures: [String] = []
+            for index in published.reversed() {
+                do {
+                    try fm.moveItem(at: finals[index], to: staging[index])
+                } catch {
+                    rollbackFailures.append("\(finals[index].path): \(error)")
+                }
+            }
+            for root in staging where fm.fileExists(atPath: root.path) {
+                try? fm.removeItem(at: root)
+            }
+            if !rollbackFailures.isEmpty {
+                throw MTPIntegrationError.ioFailed(
+                    "MTP overlay publication failed with rollback errors: \(rollbackFailures.joined(separator: "; "))"
+                )
             }
             throw error
         }
     }
 
+    /// Confirms every copied tensor range in every staged overlay equals the bytes
+    /// read back from the single descriptor whose SHA-256 matched `expectedMTPDigest`.
+    private static func verifyCopiedOverlayPayloads(
+        sourceFD: Int32,
+        writers: [V3PackageWriter],
+        stagingRoots: [URL],
+        tensors: [MTPSourceTensor]
+    ) throws {
+        let tensorsByName = Dictionary(uniqueKeysWithValues: tensors.map { ($0.name, $0) })
+        for (index, writer) in writers.enumerated() {
+            let payloadURL = stagingRoots[index].appendingPathComponent("payloads/mtp.bin")
+            let payloadFD = open(payloadURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard payloadFD >= 0 else {
+                throw MTPIntegrationError.ioFailed("cannot open staged MTP payload: \(errno)")
+            }
+            defer { close(payloadFD) }
+            var verified = Set<String>()
+            for placement in writer.placements {
+                let name = placement.tensor.rawValue
+                guard let tensor = tensorsByName[name],
+                    verified.insert(name).inserted,
+                    placement.payloadRange.length >= tensor.byteLength,
+                    tensor.byteLength <= UInt64(Int64.max),
+                    tensor.payloadOffset <= UInt64(Int64.max) - tensor.byteLength,
+                    placement.payloadRange.offset <= UInt64(Int64.max) - tensor.byteLength
+                else {
+                    throw MTPIntegrationError.rejected(
+                        "MTP overlay placement does not match the verified source tensor: \(name)"
+                    )
+                }
+                var compared: UInt64 = 0
+                while compared < tensor.byteLength {
+                    let chunk = min(UInt64(MTPFileIO.chunkSize), tensor.byteLength - compared)
+                    let sourceBytes = try MTPFileIO.readExact(
+                        fd: sourceFD,
+                        offset: tensor.payloadOffset + compared,
+                        length: chunk,
+                        label: "verified MTP source tensor \(name)"
+                    )
+                    let stagedBytes = try MTPFileIO.readExact(
+                        fd: payloadFD,
+                        offset: placement.payloadRange.offset + compared,
+                        length: chunk,
+                        label: "staged MTP payload"
+                    )
+                    guard sourceBytes == stagedBytes else {
+                        throw MTPIntegrationError.rejected(
+                            "MTP overlay payload no longer matches verified source tensor \(name)"
+                        )
+                    }
+                    compared += chunk
+                }
+            }
+            guard verified.count == tensorsByName.count else {
+                throw MTPIntegrationError.rejected("MTP overlay omits a verified source tensor")
+            }
+        }
+    }
+
     public static func loadBasePackages(root: URL) throws -> [VerifiedNodePackage] {
-        let manifests = try (1...4).map {
-            try JSONDecoder().decode(
+        let manifests = try (1...4).map { nodeIndex in
+            let path = try PackagePath(rawValue: "node\(nodeIndex)/manifest.json")
+            return try JSONDecoder().decode(
                 NodePackageManifest.self,
-                from: Data(contentsOf: root.appendingPathComponent("node\($0)/manifest.json"))
+                from: MTPOverlayIO.readContainedData(path, under: root).data
             )
         }
         try NodePackageManifest.validateCluster(manifests)
@@ -258,8 +379,11 @@ public enum MTPOverlayPacker {
             )
         }
         for package in packages {
-            let capabilitiesURL = package.root.appendingPathComponent("capabilities.json")
-            let capabilities = try JSONDecoder().decode(V3PackageCapabilities.self, from: Data(contentsOf: capabilitiesURL))
+            let capabilityPath = try PackagePath(rawValue: "capabilities.json")
+            let capabilities = try JSONDecoder().decode(
+                V3PackageCapabilities.self,
+                from: MTPOverlayIO.readContainedData(capabilityPath, under: package.root).data
+            )
             guard capabilities == V3PackageCapabilities(mtpStatus: .absentUnavailable),
                 !package.manifest.placements.contains(where: { $0.tensor.rawValue.hasPrefix("mtp.") }),
                 package.receipt.sourceDigest == packages[0].receipt.sourceDigest
@@ -270,10 +394,11 @@ public enum MTPOverlayPacker {
 
     public static func verify(basePackagesDirectory: URL, overlaysDirectory: URL) throws -> [VerifiedMTPOverlay] {
         let base = try loadBasePackages(root: basePackagesDirectory)
-        let manifests = try (1...4).map {
-            try JSONDecoder().decode(
+        let manifests = try (1...4).map { nodeIndex in
+            let path = try PackagePath(rawValue: "node\(nodeIndex)/manifest.json")
+            return try JSONDecoder().decode(
                 MTPOverlayManifest.self,
-                from: Data(contentsOf: overlaysDirectory.appendingPathComponent("node\($0)/manifest.json"))
+                from: MTPOverlayIO.readContainedData(path, under: overlaysDirectory).data
             )
         }
         try MTPOverlayManifest.validateCluster(manifests)
@@ -338,54 +463,78 @@ extension PackageLoader {
         let baseManifests = basePackages.map(\.manifest)
         try NodePackageManifest.validateCluster(baseManifests)
         try MTPOverlayManifest.validateCluster(clusterManifests)
-        let manifestURL = try PathContainment.resolveContainedFile(
-            relativePath: PackagePath(rawValue: "manifest.json"), under: root
-        )
-        let receiptURL = try PathContainment.resolveContainedFile(
-            relativePath: PackagePath(rawValue: "receipt.json"), under: root
-        )
+        let manifestPath = try PackagePath(rawValue: "manifest.json")
+        let receiptPath = try PackagePath(rawValue: "receipt.json")
+        let capabilityPath = try PackagePath(rawValue: "capabilities.json")
+        let payloadPath = try PackagePath(rawValue: "payloads/mtp.bin")
+        let manifestResult = try MTPOverlayIO.readContainedData(manifestPath, under: root)
+        let receiptResult = try MTPOverlayIO.readContainedData(receiptPath, under: root)
         let decoder = JSONDecoder()
-        let manifest = try decoder.decode(MTPOverlayManifest.self, from: Data(contentsOf: manifestURL))
+        let manifest = try decoder.decode(MTPOverlayManifest.self, from: manifestResult.data)
         try manifest.validate()
         guard clusterManifests.contains(manifest),
             manifest.clusterIdentity.baseClusterIdentity == baseManifests[0].clusterIdentity
         else { throw MTPIntegrationError.rejected("MTP overlay is incomplete or bound to the wrong base") }
-        let receipt = try decoder.decode(PackageReceipt.self, from: Data(contentsOf: receiptURL))
+        let receipt = try decoder.decode(PackageReceipt.self, from: receiptResult.data)
         guard receipt.sourceDigest == manifest.clusterIdentity.mtpSourceDigest,
             try manifest.clusterIdentity.nodeOverlayDigests[manifest.node]
                 == MTPOverlayPacker.overlayDigest(
                     manifest: manifest, receipt: receipt
                 )
         else { throw MTPIntegrationError.rejected("MTP overlay identity or source digest mismatch") }
-        let expectedPaths: Set<PackagePath> = [
-            try PackagePath(rawValue: "payloads/mtp.bin"), try PackagePath(rawValue: "capabilities.json")
-        ]
+        let expectedPaths: Set<PackagePath> = [payloadPath, capabilityPath]
         guard Set(receipt.fileDigests.keys) == expectedPaths,
-            Set(manifest.placements.map(\.payloadPath)) == [try PackagePath(rawValue: "payloads/mtp.bin")]
+            Set(manifest.placements.map(\.payloadPath)) == [payloadPath]
         else { throw MTPIntegrationError.rejected("MTP overlay contains missing or base payload entries") }
         var resolved: [PackagePath: URL] = [:]
+        var fileSizes: [PackagePath: UInt64] = [:]
         for (path, expected) in receipt.fileDigests {
-            let url = try PathContainment.resolveContainedFile(relativePath: path, under: root)
-            let actual = try StreamingFileSHA256.digest(ofFile: url)
+            let result = try PathContainment.withContainedFile(relativePath: path, under: root) { fd, url, size in
+                (try StreamingFileSHA256.digest(fileDescriptor: fd), url, size)
+            }
+            let actual = result.0
             guard actual == expected else {
                 throw PackerError.payloadDigestMismatch(
                     path: path.rawValue, expected: expected.hex, actual: actual.hex
                 )
             }
-            if path.rawValue == "payloads/mtp.bin" { resolved[path] = url }
+            fileSizes[path] = result.2
+            if path == payloadPath { resolved[path] = result.1 }
         }
+        try manifest.validatePayloadRanges(fileSizes: fileSizes)
+        let capabilityResult = try MTPOverlayIO.readContainedData(capabilityPath, under: root)
         let capabilities = try decoder.decode(
             V3PackageCapabilities.self,
-            from: Data(contentsOf: root.appendingPathComponent("capabilities.json"))
+            from: capabilityResult.data
         )
         guard capabilities == manifest.capabilities else {
             throw MTPIntegrationError.rejected("MTP overlay capability mismatch")
         }
-        let size = try ["manifest.json", "receipt.json", "capabilities.json", "payloads/mtp.bin"].reduce(UInt64(0)) {
-            try $0 + MTPFileIO.requireRegularFile(root.appendingPathComponent($1))
+        guard let payloadSize = fileSizes[payloadPath] else {
+            throw MTPIntegrationError.rejected("MTP overlay payload is missing from the receipt")
+        }
+        var size: UInt64 = 0
+        for part in [manifestResult.size, receiptResult.size, capabilityResult.size, payloadSize] {
+            let (next, overflow) = size.addingReportingOverflow(part)
+            guard !overflow else {
+                throw MTPIntegrationError.rejected("MTP overlay byte size overflow")
+            }
+            size = next
         }
         return VerifiedMTPOverlay(
             root: root, manifest: manifest, receipt: receipt, resolvedPayloads: resolved, byteSize: size
         )
+    }
+}
+
+private enum MTPOverlayIO {
+    static func readContainedData(
+        _ relativePath: PackagePath,
+        under root: URL
+    ) throws -> (data: Data, size: UInt64) {
+        try PathContainment.withContainedFile(relativePath: relativePath, under: root) { fd, _, size in
+            let data = try MTPFileIO.readExact(fd: fd, offset: 0, length: size, label: relativePath.rawValue)
+            return (data: data, size: size)
+        }
     }
 }

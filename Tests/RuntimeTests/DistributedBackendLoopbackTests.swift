@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 import Core
@@ -15,8 +16,12 @@ final class DistributedBackendLoopbackTests: XCTestCase {
             try fixture.addZeroFullGDNTensors()
             return try fixture.makeBackend(cacheCapacity: 16)
         }
-        let transports = try Self.connect(basePort: 46320)
+        let transports = try Self.connect()
         defer { for transport in transports { transport.close() } }
+        let coordinated = DistributedCoordinatedTransport(
+            transport: transports[0], reconnect: { transports[0] })
+        XCTAssertTrue(transports.allSatisfy(\.validatesFiniteReductionOutput))
+        XCTAssertTrue(coordinated.validatesFiniteReductionOutput)
         let caches = (0..<4).map { _ in SynchronizedGlobalExpertCache(capacity: 16) }
         let executors = (0..<4).map {
             DistributedLayerExecutor(rank: fixtures[$0].rank, backend: backends[$0], allReduce: transports[$0], cache: caches[$0])
@@ -73,7 +78,8 @@ final class DistributedBackendLoopbackTests: XCTestCase {
         XCTAssertEqual(backend.timingLedger.filter { $0.resource == .network }.count, 1)
     }
 
-    private static func connect(basePort: UInt16) throws -> [BidirectionalRingTransport] {
+    private static func connect() throws -> [BidirectionalRingTransport] {
+        let topology = try DistributedLoopbackPortAllocator.topology()
         let group = DispatchGroup()
         let results = DistributedTransportResults()
         for rank in 0..<4 {
@@ -84,17 +90,16 @@ final class DistributedBackendLoopbackTests: XCTestCase {
                     Result {
                         try BidirectionalRingTransport.connect(
                             rank: XCTUnwrap(Rank(rawValue: UInt8(rank))),
-                            topology: .loopback(basePort: basePort),
-                            clusterDigest: Digest.sha256(Data("distributed-backend-loopback".utf8)),
-                            timeoutSeconds: 3
+                            topology: topology,
+                            clusterDigest: Digest.sha256(Data("distributed-backend-loopback".utf8))
                         )
                     })
                 group.leave()
             }
         }
-        guard group.wait(timeout: .now() + 15) == .success else {
-            throw POSIXError(.ETIMEDOUT)
-        }
+        // Each connect is bounded by the transport handshake timeout; wait for all
+        // worker threads to report completion rather than a separate wall-clock deadline.
+        group.wait()
         return try results.get()
     }
 
@@ -118,10 +123,7 @@ final class DistributedBackendLoopbackTests: XCTestCase {
                 group.leave()
             }
         }
-        guard group.wait(timeout: .now() + 15) == .success else {
-            XCTFail("distributed backend execution timed out")
-            return []
-        }
+        group.wait()
         return try results.get()
     }
 }
@@ -259,5 +261,66 @@ extension DistributedBackendFixture {
     private func alignedExpertBytes(channels: Int, hidden: Int, tileBytes: Int) -> Int {
         let raw = channels * 2 * (hidden / 64) * tileBytes + hidden * (channels / 64) * tileBytes
         return (raw + 16_383) / 16_384 * 16_384
+    }
+}
+
+/// Allocates a disjoint set of loopback ports per test instead of sharing a fixed
+/// contiguous port block with every other loopback test or process.
+enum DistributedLoopbackPortAllocator {
+    static func topology() throws -> RingTopology {
+        let ports = try allocate(count: 8)
+        let previousPorts = Array(ports[0..<4])
+        let nextPorts = Array(ports[4..<8])
+        return RingTopology(
+            endpoints: (0..<4).map { index in
+                let next = (index + 1) & 3
+                return RankEndpoints(
+                    rank: Rank.allCases[index],
+                    bindPrevIP: "127.0.0.1", bindPrevPort: previousPorts[index],
+                    bindNextIP: "127.0.0.1", bindNextPort: nextPorts[index],
+                    connectNextIP: "127.0.0.1", connectNextPort: previousPorts[next]
+                )
+            })
+    }
+
+    private static func allocate(count: Int) throws -> [UInt16] {
+        var descriptors: [Int32] = []
+        defer { for descriptor in descriptors { Darwin.close(descriptor) } }
+        var ports: [UInt16] = []
+        ports.reserveCapacity(count)
+        for _ in 0..<count {
+            let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard descriptor >= 0 else { throw POSIXError(.EIO) }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = 0
+            guard inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1 else {
+                Darwin.close(descriptor)
+                throw POSIXError(.EAFNOSUPPORT)
+            }
+            let bound = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0 else {
+                Darwin.close(descriptor)
+                throw POSIXError(.EADDRINUSE)
+            }
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let named = withUnsafeMutablePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(descriptor, $0, &length)
+                }
+            }
+            guard named == 0 else {
+                Darwin.close(descriptor)
+                throw POSIXError(.EIO)
+            }
+            ports.append(UInt16(bigEndian: address.sin_port))
+            descriptors.append(descriptor)
+        }
+        return ports
     }
 }

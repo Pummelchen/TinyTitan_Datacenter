@@ -104,6 +104,10 @@ package final class VisionMetal: @unchecked Sendable {
     ) -> [Float]? {
         autoreleasepool {
             let bytes = MemoryLayout<Float>.stride
+            guard tokens > 0, tokens <= VisionTower.maximumTokens, headDim > 0,
+                q.count == tokens * headDim, k.count == tokens * headDim,
+                v.count == tokens * headDim
+            else { return nil }
             guard let qb = buffer(q), let kb = buffer(k), let vb = buffer(v),
                 let scores = device.makeBuffer(
                     length: tokens * tokens * bytes, options: .storageModeShared),

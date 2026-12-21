@@ -1,6 +1,11 @@
 import Foundation
 import Core
 
+public enum PayloadRangeValidationError: Error, Equatable, Sendable {
+    case missingPayloadFile(String)
+    case payloadRangeExceedsFile(path: String, offset: UInt64, length: UInt64, fileSize: UInt64)
+}
+
 public struct NodePackageManifest: Equatable, Sendable {
     /// Format version 2 corresponds to Plan V3 (4-way group-64 sliced experts + hardened validation).
     public static let currentFormatVersion: UInt16 = 2
@@ -98,6 +103,24 @@ public struct NodePackageManifest: Equatable, Sendable {
 
     public func canonicalDigest() throws -> Digest {
         Digest.sha256(domain: "TTDD.node-package-manifest.v1", content: try canonicalEncoding())
+    }
+
+    /// Verifies that every placement names a payload present on disk and that its
+    /// aligned payload range fits within that file.
+    public func validatePayloadRanges(fileSizes: [PackagePath: UInt64]) throws {
+        for placement in placements {
+            guard let fileSize = fileSizes[placement.payloadPath] else {
+                throw PayloadRangeValidationError.missingPayloadFile(placement.payloadPath.rawValue)
+            }
+            guard placement.payloadRange.end <= fileSize else {
+                throw PayloadRangeValidationError.payloadRangeExceedsFile(
+                    path: placement.payloadPath.rawValue,
+                    offset: placement.payloadRange.offset,
+                    length: placement.payloadRange.length,
+                    fileSize: fileSize
+                )
+            }
+        }
     }
 
     public static func validateCluster(_ manifests: [NodePackageManifest]) throws {

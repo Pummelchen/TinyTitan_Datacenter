@@ -1,4 +1,6 @@
 import Darwin
+import CryptoKit
+import Core
 import Foundation
 import Metal
 import MetalBackend
@@ -25,12 +27,23 @@ public struct ExpertQ3Manifest: Codable, Equatable, Sendable {
     public let rank: UInt8
     public let slotByteStride: Int
     public let entries: [ExpertQ3Entry]
+    public let binarySHA256: String?
+    public let binaryByteLength: Int?
 
-    public init(formatVersion: Int = 1, rank: UInt8, slotByteStride: Int, entries: [ExpertQ3Entry]) {
+    public init(
+        formatVersion: Int = 1,
+        rank: UInt8,
+        slotByteStride: Int,
+        entries: [ExpertQ3Entry],
+        binarySHA256: String? = nil,
+        binaryByteLength: Int? = nil
+    ) {
         self.formatVersion = formatVersion
         self.rank = rank
         self.slotByteStride = slotByteStride
         self.entries = entries
+        self.binarySHA256 = binarySHA256
+        self.binaryByteLength = binaryByteLength
     }
 }
 
@@ -51,17 +64,51 @@ public final class ExpertQ3Store: @unchecked Sendable {
     public let slotByteStride: Int
     private let lookup: [UInt32: ExpertQ3Entry]
     private let reader: NVMeSliceReader
+    private let fileSize: UInt64
 
     public init?(packageRoot: URL, metalDevice: (any MTLDevice)?) {
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
         let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
-        guard FileManager.default.fileExists(atPath: manifestURL.path),
-            FileManager.default.fileExists(atPath: binURL.path),
-            let data = try? Data(contentsOf: manifestURL),
+        guard let data = try? Data(contentsOf: manifestURL),
             let decoded = try? JSONDecoder().decode(ExpertQ3Manifest.self, from: data),
             decoded.formatVersion == 1,
-            let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice)
+            let rank = Rank(rawValue: decoded.rank)
         else { return nil }
+        let binFD = Darwin.open(binURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard binFD >= 0 else { return nil }
+        defer { Darwin.close(binFD) }
+        var binStatus = stat()
+        guard Darwin.fstat(binFD, &binStatus) == 0,
+            (binStatus.st_mode & S_IFMT) == S_IFREG,
+            binStatus.st_size >= 0
+        else { return nil }
+        let fileSize = UInt64(binStatus.st_size)
+        guard Self.validateBinaryBinding(manifest: decoded, fileSize: fileSize, fd: binFD) else {
+            return nil
+        }
+        let expectedStride = Self.alignedExpertBytesQ3(channels: 192)
+        guard decoded.slotByteStride > 0, decoded.slotByteStride == expectedStride,
+            decoded.entries.count <= Int(SlicedExpertLayout.layerCount) * Int(SlicedExpertLayout.expertsPerLayer)
+        else { return nil }
+        let layout = SlicedExpertLayout()
+        var seen = Set<UInt32>()
+        for entry in decoded.entries {
+            let key = (UInt32(entry.layer) << 16) | UInt32(entry.expert)
+            guard entry.layer < SlicedExpertLayout.layerCount,
+                entry.expert < SlicedExpertLayout.expertsPerLayer,
+                entry.channelCount == 128 || entry.channelCount == 192,
+                entry.byteLength > 0,
+                entry.byteLength == Self.alignedExpertBytesQ3(channels: entry.channelCount),
+                entry.byteLength <= decoded.slotByteStride,
+                entry.byteOffset <= fileSize,
+                entry.byteOffset <= UInt64(Int.max),
+                UInt64(entry.byteLength) <= fileSize - entry.byteOffset,
+                seen.insert(key).inserted,
+                let slice = try? layout.routedSlice(layer: entry.layer, expert: entry.expert, rank: rank),
+                Int(slice.channelCount) == entry.channelCount
+            else { return nil }
+        }
+        guard let r = try? NVMeSliceReader(fileURL: binURL, metalDevice: metalDevice) else { return nil }
         self.manifest = decoded
         self.slotByteStride = decoded.slotByteStride
         var map: [UInt32: ExpertQ3Entry] = [:]
@@ -71,6 +118,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
         }
         self.lookup = map
         self.reader = r
+        self.fileSize = fileSize
     }
 
     public func entry(layer: UInt8, expert: UInt16) -> ExpertQ3Entry? {
@@ -79,6 +127,20 @@ public final class ExpertQ3Store: @unchecked Sendable {
 
     public func loadBatch(into slab: MTLBuffer, requests: [(entry: ExpertQ3Entry, bufferOffset: Int)]) throws {
         if requests.isEmpty { return }
+        for request in requests {
+            let entry = request.entry
+            guard request.bufferOffset >= 0,
+                request.bufferOffset <= slab.length,
+                entry.channelCount == 128 || entry.channelCount == 192,
+                entry.byteLength > 0,
+                entry.byteLength == Self.alignedExpertBytesQ3(channels: entry.channelCount),
+                entry.byteLength <= slotByteStride,
+                entry.byteLength <= slab.length - request.bufferOffset,
+                entry.byteOffset <= fileSize,
+                entry.byteOffset <= UInt64(Int.max),
+                UInt64(entry.byteLength) <= fileSize - entry.byteOffset
+            else { throw ExpertQ3StoreError.readFailed("invalid Q3 read bounds") }
+        }
         try reader.readIntoMetalBuffer(
             slab,
             requests: requests.map {
@@ -142,19 +204,125 @@ public final class ExpertQ3Store: @unchecked Sendable {
         return ((raw + 16_383) / 16_384) * 16_384
     }
 
+    /// New manifests bind the binary by length and SHA-256 so a crash between the
+    /// binary and manifest renames fails closed instead of loading a mismatched pair.
+    private static func validateBinaryBinding(
+        manifest: ExpertQ3Manifest,
+        fileSize: UInt64,
+        fd: Int32
+    ) -> Bool {
+        switch (manifest.binaryByteLength, manifest.binarySHA256) {
+        case (nil, nil):
+            // Backward compatibility for manifests written before the binding fields existed.
+            return true
+        case let (length?, expectedSHA256?):
+            guard length >= 0, UInt64(length) == fileSize, expectedSHA256.count == 64 else {
+                return false
+            }
+            guard let actual = sha256Hex(fileDescriptor: fd, byteCount: fileSize) else {
+                return false
+            }
+            return actual == expectedSHA256.lowercased()
+        default:
+            return false
+        }
+    }
+
+    private static func sha256Hex(fileDescriptor fd: Int32, byteCount: UInt64) -> String? {
+        guard byteCount <= UInt64(Int64.max) else { return nil }
+        var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
+        var offset: UInt64 = 0
+        while offset < byteCount {
+            let request = Int(min(UInt64(buffer.count), byteCount - offset))
+            let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                while true {
+                    let result = Darwin.pread(fd, base, request, off_t(offset))
+                    if result < 0, errno == EINTR { continue }
+                    return result
+                }
+            }
+            guard count > 0 else { return nil }
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: count))
+            }
+            offset += UInt64(count)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func writeStagedFile(data: Data, to url: URL) throws {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw ExpertQ3StoreError.openFailed(url.path, errno) }
+        var isOpen = true
+        var completed = false
+        defer {
+            if isOpen { _ = Darwin.close(fd) }
+            if !completed { _ = Darwin.unlink(url.path) }
+        }
+        try data.withUnsafeBytes { raw in
+            var written = 0
+            while written < raw.count {
+                guard let base = raw.baseAddress else {
+                    throw ExpertQ3StoreError.writeFailed(url.path)
+                }
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0, errno == EINTR { continue }
+                guard n > 0 else { throw ExpertQ3StoreError.writeFailed(url.path) }
+                written += n
+            }
+        }
+        guard Darwin.fsync(fd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(url.path)
+        }
+        guard Darwin.close(fd) == 0 else {
+            isOpen = false
+            throw ExpertQ3StoreError.writeFailed(url.path)
+        }
+        isOpen = false
+        completed = true
+    }
+
+    private static func syncDirectory(_ directory: URL) throws {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw ExpertQ3StoreError.openFailed(directory.path, errno)
+        }
+        defer { Darwin.close(fd) }
+        guard Darwin.fsync(fd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(directory.path)
+        }
+    }
+
     public static func quantizePackage(packageRoot: URL) throws -> ExpertQ3Manifest {
         let manifestData = try Data(contentsOf: packageRoot.appendingPathComponent("manifest.json"))
         let nodeManifest = try JSONDecoder().decode(NodePackageManifest.self, from: manifestData)
         let binURL = packageRoot.appendingPathComponent(Self.binaryFileName)
         let manifestURL = packageRoot.appendingPathComponent(Self.manifestFileName)
-        let outFd = Darwin.open(binURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard outFd >= 0 else { throw ExpertQ3StoreError.openFailed(binURL.path, errno) }
-        defer { Darwin.close(outFd) }
+        let temporaryBinURL = packageRoot.appendingPathComponent(
+            ".\(Self.binaryFileName).\(UUID().uuidString).tmp")
+        let temporaryManifestURL = packageRoot.appendingPathComponent(
+            ".\(Self.manifestFileName).\(UUID().uuidString).tmp")
+        let outFd = Darwin.open(
+            temporaryBinURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard outFd >= 0 else { throw ExpertQ3StoreError.openFailed(temporaryBinURL.path, errno) }
+        var outputOpen = true
+        var binPublished = false
+        var manifestStaged = false
+        var manifestPublished = false
+        defer {
+            if outputOpen { _ = Darwin.close(outFd) }
+            if !binPublished { _ = Darwin.unlink(temporaryBinURL.path) }
+            if manifestStaged, !manifestPublished { _ = Darwin.unlink(temporaryManifestURL.path) }
+        }
 
         let maxStride = alignedExpertBytesQ3(channels: 192)
         var entries: [ExpertQ3Entry] = []
         var currentOffset: UInt64 = 0
+        var hasher = SHA256()
         var openInFds: [String: Int32] = [:]
+        var inputSizes: [String: UInt64] = [:]
         defer { for fd in openInFds.values { Darwin.close(fd) } }
 
         var q4Buf = [UInt8](repeating: 0, count: 835_584)
@@ -168,6 +336,9 @@ public final class ExpertQ3Store: @unchecked Sendable {
                 let layer = UInt8(parts[2]),
                 let expert = UInt16(parts[4])
             else { continue }
+            guard p.payloadRange.length <= UInt64(Int.max) else {
+                throw ExpertQ3StoreError.readFailed(name)
+            }
             let q4Len = Int(p.payloadRange.length)
             let channels: Int
             if q4Len == 557_056 {
@@ -183,11 +354,26 @@ public final class ExpertQ3Store: @unchecked Sendable {
             if let existing = openInFds[payloadRel] {
                 inFd = existing
             } else {
-                let path = packageRoot.appendingPathComponent(payloadRel).path
-                let fd = Darwin.open(path, O_RDONLY)
+                let resolved = try PathContainment.resolveContainedFile(
+                    relativePath: p.payloadPath, under: packageRoot
+                )
+                let path = resolved.path
+                let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
                 guard fd >= 0 else { throw ExpertQ3StoreError.openFailed(path, errno) }
+                var inputStatus = stat()
+                guard Darwin.fstat(fd, &inputStatus) == 0,
+                    (inputStatus.st_mode & S_IFMT) == S_IFREG,
+                    inputStatus.st_size >= 0
+                else {
+                    Darwin.close(fd)
+                    throw ExpertQ3StoreError.readFailed(path)
+                }
                 openInFds[payloadRel] = fd
+                inputSizes[payloadRel] = UInt64(inputStatus.st_size)
                 inFd = fd
+            }
+            guard let inputSize = inputSizes[payloadRel], p.payloadRange.end <= inputSize else {
+                throw ExpertQ3StoreError.readFailed(name)
             }
 
             guard q4Len <= q4Buf.count else { throw ExpertQ3StoreError.readFailed(name) }
@@ -222,13 +408,17 @@ public final class ExpertQ3Store: @unchecked Sendable {
             }
 
             try q3Buf.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else {
+                    throw ExpertQ3StoreError.writeFailed(name)
+                }
                 var written = 0
                 while written < q3Len {
-                    guard let base = raw.baseAddress else { throw ExpertQ3StoreError.writeFailed(name) }
                     let n = Darwin.write(outFd, base.advanced(by: written), q3Len - written)
+                    if n < 0, errno == EINTR { continue }
                     guard n > 0 else { throw ExpertQ3StoreError.writeFailed(name) }
                     written += n
                 }
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: q3Len))
             }
 
             entries.append(
@@ -239,13 +429,37 @@ public final class ExpertQ3Store: @unchecked Sendable {
             currentOffset += UInt64(q3Len)
         }
 
+        guard Darwin.fsync(outFd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(temporaryBinURL.path)
+        }
+        guard Darwin.close(outFd) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(temporaryBinURL.path)
+        }
+        outputOpen = false
+        guard currentOffset <= UInt64(Int.max) else {
+            throw ExpertQ3StoreError.writeFailed(temporaryBinURL.path)
+        }
+        let binarySHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         let manifest = ExpertQ3Manifest(
             rank: nodeManifest.rank.rawValue,
             slotByteStride: maxStride,
-            entries: entries
+            entries: entries,
+            binarySHA256: binarySHA256,
+            binaryByteLength: Int(currentOffset)
         )
-        let data = try JSONEncoder().encode(manifest)
-        try data.write(to: manifestURL, options: .atomic)
+        let manifestJSON = try JSONEncoder().encode(manifest)
+        try Self.writeStagedFile(data: manifestJSON, to: temporaryManifestURL)
+        manifestStaged = true
+        guard Darwin.rename(temporaryBinURL.path, binURL.path) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(binURL.path)
+        }
+        binPublished = true
+        try Self.syncDirectory(packageRoot)
+        guard Darwin.rename(temporaryManifestURL.path, manifestURL.path) == 0 else {
+            throw ExpertQ3StoreError.writeFailed(manifestURL.path)
+        }
+        manifestPublished = true
+        try Self.syncDirectory(packageRoot)
         return manifest
     }
 }

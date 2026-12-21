@@ -24,7 +24,7 @@ class BuildCommandTests(unittest.TestCase):
     def test_strict_lint_failure_stops_release_before_artifact_changes(self) -> None:
         def capture(command):
             if command == ["swift", "--version"]:
-                return "Apple Swift version 6.4.2"
+                return "Apple Swift version 6.4.4"
             check.equal(command, ["swiftlint", "lint", "--strict", "--config", ".swiftlint.yml"])
             raise release.BuildVerificationError("lint failed")
 
@@ -46,7 +46,7 @@ class BuildCommandTests(unittest.TestCase):
         check.contains("--configuration", command)
         check.equal(command[command.index("--configuration") + 1], "release")
         check.contains("--triple", command)
-        check.equal(command[command.index("--triple") + 1], "arm64-apple-macosx26.0")
+        check.equal(command[command.index("--triple") + 1], "arm64-apple-macosx27.0")
         check.contains("--product", command, absent=True)
         check.contains("--target", command, absent=True)
         check.contains("-O", release.passed_flags(command, "-Xswiftc"))
@@ -62,7 +62,7 @@ class CompilerLogTests(unittest.TestCase):
     def test_swift_compiler_invocations_require_release_m2_and_arm64(self) -> None:
         valid = (
             "builtin-SwiftDriver -- /usr/bin/swiftc -c -O -warnings-as-errors "
-            "-target arm64-apple-macos26.0 -target-cpu apple-m2 "
+            "-target arm64-apple-macos27.0 -target-cpu apple-m2 "
             "-output-file-map /tmp/TinyTitanDatacenter.build/CLI-output.json\n"
         )
         check.equal(release.verify_compiler_log(valid)["swift"], 1)
@@ -71,7 +71,7 @@ class CompilerLogTests(unittest.TestCase):
             valid.replace("-O ", "-Onone "),
             valid.replace("-warnings-as-errors ", ""),
             valid.replace("-target-cpu apple-m2", "-target-cpu generic"),
-            valid.replace("arm64-apple-macos26.0", "x86_64-apple-macos26.0"),
+            valid.replace("arm64-apple-macos27.0", "x86_64-apple-macos27.0"),
         ):
             with self.subTest(invalid=invalid):
                 with check.raises(release.BuildVerificationError):
@@ -151,7 +151,7 @@ class ArtifactTests(unittest.TestCase):
 
             receipt = release.make_receipt(
                 commit="0123456789abcdef",
-                toolchain="Apple Swift version 6.4.2",
+                toolchain="Apple Swift version 6.4.4",
                 command=command,
                 binary=binary,
                 build_log=build_log,
@@ -162,7 +162,7 @@ class ArtifactTests(unittest.TestCase):
 
         check.equal(receipt["schema_version"], 1)
         check.equal(receipt["commit"], "0123456789abcdef")
-        check.equal(receipt["toolchain"], "Apple Swift version 6.4.2")
+        check.equal(receipt["toolchain"], "Apple Swift version 6.4.4")
         check.equal(receipt["command"], command)
         check.equal(receipt["products"], ["ttdd"])
         check.equal(receipt["artifact"]["path"], "bin/ttdd")

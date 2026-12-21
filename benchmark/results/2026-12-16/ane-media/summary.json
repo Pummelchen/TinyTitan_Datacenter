@@ -1,0 +1,164 @@
+{
+  "corpus": {
+    "gpu": {
+      "image": {
+        "files": 25,
+        "encode_ms": 121605.9,
+        "max_footprint_mib": 476.9
+      },
+      "pdf": {
+        "files": 25,
+        "encode_ms": 203490.3,
+        "max_footprint_mib": 421.0
+      },
+      "video": {
+        "files": 24,
+        "encode_ms": 99845.2,
+        "max_footprint_mib": 369.1
+      },
+      "total": {
+        "files": 74,
+        "encode_ms": 424941.4
+      }
+    },
+    "ane": {
+      "image": {
+        "files": 25,
+        "encode_ms": 82428.6,
+        "max_footprint_mib": 362.0
+      },
+      "pdf": {
+        "files": 25,
+        "encode_ms": 140114.3,
+        "max_footprint_mib": 309.1
+      },
+      "video": {
+        "files": 24,
+        "encode_ms": 71589.4,
+        "max_footprint_mib": 321.3
+      },
+      "total": {
+        "files": 74,
+        "encode_ms": 294132.3
+      }
+    },
+    "speedup_percent": {
+      "image": 32.2,
+      "pdf": 31.1,
+      "video": 28.3,
+      "total": 30.8
+    },
+    "row_hashes_identical_files": 0,
+    "row_hashes_compared_files": 74
+  },
+  "alternating_sample_ms": {
+    "runs": {
+      "gpu1": {
+        "pdf": 9231,
+        "image": 5397,
+        "video": 4204
+      },
+      "ane1": {
+        "pdf": 5994,
+        "image": 3648,
+        "video": 3034
+      },
+      "gpu2": {
+        "pdf": 8035,
+        "image": 5408,
+        "video": 4160
+      },
+      "ane2": {
+        "pdf": 5608,
+        "image": 3641,
+        "video": 3030
+      }
+    },
+    "mean": {
+      "gpu": {
+        "pdf": 8633,
+        "image": 5402,
+        "video": 4182
+      },
+      "ane": {
+        "pdf": 5801,
+        "image": 3644,
+        "video": 3032
+      }
+    },
+    "speedup_percent": {
+      "pdf": 32.8,
+      "image": 32.5,
+      "video": 27.5
+    }
+  },
+  "final_answers": {
+    "vision-media-gpu-image": {
+      "content": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy and rocky riverbed, with their reddish fins",
+      "chars": 156
+    },
+    "vision-media-ane-image": {
+      "content": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy or gravelly bottom, with their reddish fins",
+      "chars": 156
+    },
+    "vision-media-gpu-pdf": {
+      "content": "This document shows an example of how a smartphone's battery charge decreases over time, presented as both a data table and a line chart.",
+      "chars": 137
+    },
+    "vision-media-ane-pdf": {
+      "content": "This document shows an example of how a smartphone's battery charge decreases over time, presented as both a data table and a line chart.",
+      "chars": 137
+    },
+    "vision-media-gpu-video": {
+      "content": "A long, white and brown boat with a green canopy moves along a river, passing by buildings and trees on the shore.",
+      "chars": 114
+    },
+    "vision-media-ane-video": {
+      "content": "A long, white and brown boat with a green canopy moves along a river, passing by a stone embankment with buildings and trees in the background.",
+      "chars": 143
+    }
+  },
+  "row_hashes_identical": {
+    "pdf": false,
+    "image": false,
+    "video": false
+  },
+  "parity": {
+    "metal_vs_ane_real_image_tokens": 2040,
+    "max_abs": 0.0085009,
+    "mean_abs": 0.0003111,
+    "gpu_cpu_bound": 0.0001
+  },
+  "artifacts": {
+    "models": 27,
+    "bytes_per_model_mib": 18.7,
+    "total_mib": 511,
+    "model_path": "~/Downloads/TTDD/models/vision-ane-mlp",
+    "first_load_ms_per_model_range": [
+      118.8,
+      147.6
+    ]
+  },
+  "notes": [
+    "74/75 corpus files encoded; bec11a5c.mp4 failed to decode in both arms before the vision tower",
+    "full-corpus runs were sequential (GPU then ANE); alternating 3-file sample confirms the speedup"
+  ],
+  "default_selection_validation": {
+    "default_warm_ane": {
+      "pdf": 5679,
+      "image": 3661,
+      "video": 3038
+    },
+    "metal_override": {
+      "pdf": 8107,
+      "image": 5449,
+      "video": 4172
+    },
+    "default_backend": "metal+ane-mlp",
+    "metal_backend": "metal"
+  },
+  "serve_default_and_backup": {
+    "vision-media-default-image": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy or gravelly bottom, with their reddish fins",
+    "vision-media-metalbackup-image": "This image shows several fish, likely redhorse or similar species, swimming in shallow, clear water over a sandy and rocky riverbed, with their reddish fins"
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "backend" : "metal",
+  "corpus" : "\/Users\/node1\/Downloads\/TTDD\/media-profile",
+  "encodeAvailable" : true,
+  "failures" : 0,
+  "files" : [
+    {
+      "bytes" : 4047,
+      "encodeMilliseconds" : 5608.479792,
+      "encodedTokenCount" : 736,
+      "footprintBytes" : 320078760,
+      "hiddenSize" : 2560,
+      "kind" : "pdf",
+      "ok" : true,
+      "pages" : 1,
+      "path" : "\/Users\/node1\/Downloads\/TTDD\/media-profile\/pdf\/0c7622b2.pdf",
+      "preprocessMilliseconds" : 50.2015,
+      "rowsSHA256" : "f57227a02b0e82d2062f664068ac4d796c4b87c52f7b2a72b04f71199acfd999",
+      "tokenCount" : 736
+    },
+    {
+      "bytes" : 68788,
+      "encodeMilliseconds" : 3640.854583,
+      "encodedTokenCount" : 510,
+      "footprintBytes" : 324649944,
+      "height" : 544,
+      "hiddenSize" : 2560,
+      "kind" : "image",
+      "ok" : true,
+      "path" : "\/Users\/node1\/Downloads\/TTDD\/media-profile\/photos\/06027a61.jpg",
+      "preprocessMilliseconds" : 15.365125,
+      "rowsSHA256" : "d886ba08c326281b28678ae79948a68d302c447daea7cf91d287962713746d91",
+      "tokenCount" : 510,
+      "width" : 960
+    },
+    {
+      "bytes" : 2552139,
+      "encodeMilliseconds" : 3029.829083,
+      "encodedTokenCount" : 330,
+      "footprintBytes" : 377013328,
+      "frames" : 10,
+      "groups" : 5,
+      "height" : 192,
+      "hiddenSize" : 2560,
+      "kind" : "video",
+      "ok" : true,
+      "path" : "\/Users\/node1\/Downloads\/TTDD\/media-profile\/videos\/274b70ca.mp4",
+      "preprocessMilliseconds" : 291.187291,
+      "rowsSHA256" : "905304ac86d6daac3d0fa79eb41042ed790220f1c77e9b4219e6e90f3d6f7fdf",
+      "tokenCount" : 330,
+      "width" : 352
+    }
+  ],
+  "packagesRoot" : "\/Users\/node1\/Downloads\/TTDD\/models\/qwen38-flash-next-hybrid",
+  "requestedEncode" : true,
+  "schemaVersion" : 1,
+  "sidecar" : "\/Users\/node1\/Downloads\/TTDD\/models\/qwen38-flash-next-hybrid\/vision\/vision_weights.safetensors",
+  "sidecarAvailable" : true
+}

@@ -1,6 +1,8 @@
 #include "TB4NetMessageChannel.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +19,7 @@
 #include <pthread/qos.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -531,8 +534,11 @@ static int wt_send_datagram(wt_tb4_message_channel_t *channel, const uint8_t *pa
     }
     if (written >= 0) {
       /* BPF reports the padded frame length, which can exceed the bytes we
-       * supplied, so any nonnegative write is success on the L2 path. */
-      if (channel->transport == WT_TRANSPORT_L2) return WT_OK;
+       * supplied.  A short write, however, is still a failure. */
+      if (channel->transport == WT_TRANSPORT_L2) {
+        size_t expected = (size_t)WTB4_L2_HEADER_SIZE + length;
+        return (size_t)written >= expected ? WT_OK : wt_io_failure(EIO);
+      }
       if ((size_t)written != length && getenv("TTDD_TB4_TRACE_IO") != NULL) {
         fprintf(stderr, "TB4IO short write transport=%s ifname=%s requested=%zu written=%zd\n",
                 channel->transport == WT_TRANSPORT_L2 ? "l2" : "unix", channel->ifname, length,
@@ -633,7 +639,7 @@ static int wt_send_control_ex(wt_tb4_message_channel_t *channel, uint32_t transf
     do {
       written = write(channel->fd, frame, frame_len);
     } while (written < 0 && errno == EINTR && !channel->closed);
-    if (written >= 0) return WT_OK;
+    if (written >= 0) return (size_t)written >= frame_len ? WT_OK : wt_io_failure(EIO);
   }
   uint8_t packet[WTB4_MAX_PKT];
   wtb4_hdr_t header;
@@ -1588,11 +1594,30 @@ static void *wt_receiver_main(void *argument) {
       }
       ssize_t offset = 0;
       while (offset + (ssize_t)sizeof(struct bpf_hdr) <= length) {
+        if (channel->closed) break;
         const struct bpf_hdr *bpf = (const struct bpf_hdr *)(l2_buffer + offset);
+        size_t header_length = bpf->bh_hdrlen;
         size_t captured = bpf->bh_caplen;
-        if (captured >= WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE &&
-            offset + (ssize_t)bpf->bh_hdrlen + (ssize_t)captured <= length) {
-          const uint8_t *frame = l2_buffer + offset + bpf->bh_hdrlen;
+        size_t remaining = (size_t)(length - offset);
+        if (channel->trace_io) {
+          fprintf(stderr,
+                  "TB4IO BPF-record ifname=%s offset=%zd length=%zd hdrlen=%zu caplen=%zu\n",
+                  channel->ifname, offset, length, header_length, captured);
+        }
+        size_t minimum_header =
+            offsetof(struct bpf_hdr, bh_hdrlen) + sizeof(bpf->bh_hdrlen);
+        if (header_length < minimum_header || header_length > remaining ||
+            captured > remaining - header_length) {
+          receiver_error = EPROTO;
+          goto finished;
+        }
+        size_t record_length = BPF_WORDALIGN(header_length + captured);
+        if (record_length == 0) {
+          receiver_error = EPROTO;
+          goto finished;
+        }
+        if (captured >= WTB4_L2_HEADER_SIZE + WTB4_HDR_SIZE) {
+          const uint8_t *frame = l2_buffer + offset + header_length;
           uint16_t ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
           if (ethertype == WTB4_L2_ETHERTYPE && memcmp(frame, channel->local_mac, 6U) == 0 &&
               wt_source_is_peer(channel, frame + 6)) {
@@ -1619,7 +1644,7 @@ static void *wt_receiver_main(void *argument) {
                     frame[10], frame[11]);
           }
         }
-        offset += BPF_WORDALIGN(bpf->bh_hdrlen + bpf->bh_caplen);
+        offset += (ssize_t)record_length;
       }
       if (saw_inbound_data) {
         spin_until_us = channel->bpf_spin_us ? wt_now_us() + channel->bpf_spin_us : 0ULL;
@@ -1676,22 +1701,68 @@ static int wt_open_io_failure(wt_tb4_message_channel_t *channel, int error) {
   return wt_io_failure(error);
 }
 
-/// Returns 1 on a verified match, 0 on a verified mismatch, and -1 when the OS
-/// withholds the link-layer address from a non-root process. In the -1 case the
-/// permanent hardcoded NIC table remains authoritative; the fail-closed
-/// Thunderbolt discovery has already validated the address/peer binding.
+/// Returns 1 only when SystemConfiguration's trusted hardware-address source
+/// matches the permanent table. macOS 27 redacts AF_LINK from getifaddrs for
+/// unprivileged processes, so that source cannot establish identity.
 static int wt_interface_mac_matches(const char *ifname, const uint8_t expected[6]) {
-  struct ifaddrs *entries = NULL;
-  if (getifaddrs(&entries) != 0) return -1;
-  int result = -1;
-  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
-    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK) continue;
-    if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
-    const struct sockaddr_dl *link = (const struct sockaddr_dl *)entry->ifa_addr;
-    if (link->sdl_alen != 6) continue;
-    const uint8_t *mac_bytes = (const uint8_t *)link->sdl_data + link->sdl_nlen;
-    result = memcmp(mac_bytes, expected, 6U) == 0 ? 1 : 0;
+  CFArrayRef interfaces = SCNetworkInterfaceCopyAll();
+  if (interfaces == NULL) return 0;
+  int result = 0;
+  CFIndex count = CFArrayGetCount(interfaces);
+  for (CFIndex interfaceIndex = 0; interfaceIndex < count; interfaceIndex++) {
+    SCNetworkInterfaceRef interface =
+        (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(interfaces, interfaceIndex);
+    CFStringRef bsd_name = SCNetworkInterfaceGetBSDName(interface);
+    if (bsd_name == NULL) continue;
+    char name[IFNAMSIZ];
+    if (!CFStringGetCString(
+            bsd_name, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8)) {
+      continue;
+    }
+    if (strcmp(name, ifname) != 0) continue;
+    CFStringRef hardware = SCNetworkInterfaceGetHardwareAddressString(interface);
+    if (hardware == NULL) break;
+    char text[32];
+    if (!CFStringGetCString(
+            hardware, text, (CFIndex)sizeof(text), kCFStringEncodingUTF8)) {
+      break;
+    }
+    unsigned int octets[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+    if (sscanf(text, "%x:%x:%x:%x:%x:%x", &octets[0], &octets[1], &octets[2],
+               &octets[3], &octets[4], &octets[5]) != 6) {
+      break;
+    }
+    int matches = 1;
+    for (size_t i = 0U; i < 6U; i++) {
+      if (octets[i] > 0xFFU || (uint8_t)octets[i] != expected[i]) {
+        matches = 0;
+        break;
+      }
+    }
+    result = matches;
     break;
+  }
+  CFRelease(interfaces);
+  return result;
+}
+
+/* Verify that the endpoint address in the permanent table is actually assigned
+ * to the interface named by that table entry.  A renamed NIC or an address
+ * moved to another interface must not silently open a production ring link. */
+static int wt_interface_ipv4_matches(const char *ifname, const char *expected_ip) {
+  struct in_addr expected;
+  if (inet_pton(AF_INET, expected_ip, &expected) != 1) return 0;
+  struct ifaddrs *entries = NULL;
+  if (getifaddrs(&entries) != 0) return 0;
+  int result = 0;
+  for (struct ifaddrs *entry = entries; entry != NULL; entry = entry->ifa_next) {
+    if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_INET) continue;
+    if (strncmp(entry->ifa_name, ifname, IFNAMSIZ) != 0) continue;
+    const struct sockaddr_in *address = (const struct sockaddr_in *)entry->ifa_addr;
+    if (address->sin_addr.s_addr == expected.s_addr) {
+      result = 1;
+      break;
+    }
   }
   freeifaddrs(entries);
   return result;
@@ -1913,9 +1984,19 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
       return wt_open_io_failure(channel, EINVAL);
     }
     int mac_check = wt_interface_mac_matches(local_endpoint->ifname, local_endpoint->mac);
-    if (mac_check == 0 && getenv("TTDD_TB4_TRACE_IO") != NULL) {
-      fprintf(stderr, "TB4IO NIC identity mismatch ifname=%s ip=%s\n", local_endpoint->ifname,
-              local_host);
+    if (mac_check != 1) {
+      if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+        fprintf(stderr, "TB4IO NIC identity unavailable or mismatched ifname=%s ip=%s\n",
+                local_endpoint->ifname, local_host);
+      }
+      return wt_open_io_failure(channel, EINVAL);
+    }
+    if (wt_interface_ipv4_matches(local_endpoint->ifname, local_endpoint->ip) != 1) {
+      if (getenv("TTDD_TB4_TRACE_IO") != NULL) {
+        fprintf(stderr, "TB4IO endpoint address not on interface ifname=%s ip=%s\n",
+                local_endpoint->ifname, local_host);
+      }
+      return wt_open_io_failure(channel, EINVAL);
     }
     channel->transport = WT_TRANSPORT_L2;
     snprintf(channel->ifname, sizeof(channel->ifname), "%s", local_endpoint->ifname);

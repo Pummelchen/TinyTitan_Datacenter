@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pummelchen.tinytitan-serve-agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/ssh</string>
+        <string>-F</string>
+        <string>/dev/null</string>
+        <string>-T</string>
+        <string>-o</string>
+        <string>BatchMode=yes</string>
+        <string>-o</string>
+        <string>StrictHostKeyChecking=yes</string>
+        <string>-o</string>
+        <string>UserKnownHostsFile=/Users/node3/.ssh/known_hosts</string>
+        <string>-o</string>
+        <string>IdentitiesOnly=yes</string>
+        <string>-o</string>
+        <string>ControlMaster=no</string>
+        <string>-o</string>
+        <string>ConnectTimeout=5</string>
+        <string>-o</string>
+        <string>LogLevel=ERROR</string>
+        <string>-i</string>
+        <string>/Users/node3/.ssh/id_ed25519</string>
+        <string>node3@127.0.0.1</string>
+        <string>exec /Users/node3/Downloads/TTDD/ttdd-serve-supervisor.sh --rank 2 &gt;&gt; /Users/node3/Downloads/TTDD/logs/ttdd-serve-supervisor-rank2.log 2&gt;&amp;1</string>
+    </array>
+    <key>UserName</key>
+    <string>node3</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/node3</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

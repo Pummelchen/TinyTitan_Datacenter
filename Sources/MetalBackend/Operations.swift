@@ -1293,6 +1293,8 @@ public enum MetalOps {
                 throw MetalBackendError.encoderCreationFailed
             }
             var hqU = UInt32(Hq), hkvU = UInt32(Hkv), hdU = UInt32(headDim)
+            var flagsU: UInt32 =
+                MetalContext.useQSA8WayDecode && headDim == 256 ? 2 : 0
             enc.setComputePipelineState(context.qsaSparseAttentionDecodePSO)
             enc.setBytes(&hqU, length: 4, index: 9)
             enc.setBytes(&hkvU, length: 4, index: 10)
@@ -1309,6 +1311,7 @@ public enum MetalOps {
                 enc.setBuffer(keep, offset: b * keepStride, index: 7)
                 enc.setBuffer(out, offset: b * outBytes, index: 8)
                 enc.setBytes(&visibleU, length: 4, index: 12)
+                enc.setBytes(&flagsU, length: 4, index: 13)
                 enc.dispatchThreadgroups(
                     MTLSize(width: Hq, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
@@ -1709,6 +1712,7 @@ public enum MetalOps {
         xOffset: Int = 0,
         state: MTLBuffer,
         weightBF16: MTLBuffer,
+        weightOffset: Int = 0,
         out: MTLBuffer,
         outOffset: Int = 0,
         channels: Int,
@@ -1719,7 +1723,7 @@ public enum MetalOps {
         enc.setComputePipelineState(context.gdnConvDecodePSO)
         enc.setBuffer(x, offset: xOffset, index: 0)
         enc.setBuffer(state, offset: 0, index: 1)
-        enc.setBuffer(weightBF16, offset: 0, index: 2)
+        enc.setBuffer(weightBF16, offset: weightOffset, index: 2)
         enc.setBuffer(out, offset: outOffset, index: 3)
         enc.setBytes(&cU, length: 4, index: 4)
         enc.setBytes(&roundFlag, length: 4, index: 5)
@@ -2294,13 +2298,15 @@ public enum MetalOps {
         context: MetalContext,
         encoder enc: MTLComputeCommandEncoder,
         dst: MTLBuffer,
+        dstOffset: Int = 0,
         src: MTLBuffer,
+        srcOffset: Int = 0,
         count: Int
     ) {
         var nU = UInt32(count)
         enc.setComputePipelineState(context.addInplaceF32PSO)
-        enc.setBuffer(dst, offset: 0, index: 0)
-        enc.setBuffer(src, offset: 0, index: 1)
+        enc.setBuffer(dst, offset: dstOffset, index: 0)
+        enc.setBuffer(src, offset: srcOffset, index: 1)
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),

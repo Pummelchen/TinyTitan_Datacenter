@@ -104,7 +104,7 @@ Per §3: **No later state may be worse on any metric without a justified numbere
   - `GHSA-cq87-8r7h-962v` (CVSS 7.5)
   - `GHSA-r3rc-9hpw-54v9` (CVSS 5.3)
   - `GHSA-rj37-6j9x-74q6` (CVSS 5.3)
-  - *(Note: Root `Package.swift` removed `swift-nio` completely during the Plan V3 redesign; `legacy/pre-redesign/` is frozen per `AGENTS.md` and tracked as a `BLOCKED(owner)` ledger item.)*
+  - *(2026-12-14: owner-authorized remediation task 0009 bumps this historical archive pin to `swift-nio 2.100.0`, where all three advisories are fixed. Root `Package.swift` still does not depend on swift-nio. No osv-scanner rerun was performed.)*
 
 ### 4f. Full-History Secret Scan (`gitleaks detect --source . --no-banner --redact`)
 - **Commits Scanned:** `2,218` commits (`45.66 MB`)
@@ -120,3 +120,17 @@ Per §5, `TODO`/`FIXME`/`HACK`/`XXX`/`WIP`/`STUB` markers are not grepped as a t
 - `Tests/`: `0`
 - `tools/tt-node-reference/build.sh`: `1`
 - `benchmark/results/2026-12-03/ring-trace/OUTCOME.md`: `1`
+
+---
+
+## Static-only baseline — 2026-12-14
+
+- **Reviewed tree:** `4e8bd3015f03e5cb6f031b8bcb68e5764a760852` on local branch `audit/2026-12-14`, plus the static-review edits recorded in `AUDIT/ledger.json` and the owner-action fixes in tracked `start-ttdd.sh`.
+- **Declared Swift configuration (text inspection):** `swift-tools-version: 6.4`, `.macOS(.v26)`, Swift 6 language mode and `-strict-concurrency=complete -warnings-as-errors` applied to every Swift target in `Package.swift`; no compiler was invoked, so effective enforcement is **NOT RUN / unverified**.
+- **Declared C configuration (text inspection):** strict C99 (`-std=c99 -pedantic-errors -Werror -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wwrite-strings -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes`) on both C targets; `TB4NetC` additionally has `-O2`. Standalone C tool flag expectations were inferred from scripts/audit history; no compiler was invoked.
+- **Python configuration (text inspection):** `ruff.toml` selects `E,F,W,B,E722,S101,PT,PLW1510,DTZ`, targets `py312`, ignores `E501`, and exempts `tools/tests/*.py` from `S101`. No lint or Python execution occurred.
+- **Dependency inventory:** root `Package.resolved` contains eight pinned entries (EventSource 1.6.1, swift-asn1 1.7.5, swift-collections 1.7.6, swift-crypto 4.5.2, swift-huggingface 0.13.0, swift-jinja 2.5.2, swift-transformers revision `2fa33e1f5e7131a7fc64c28e6d161dcec0d24820`, yyjson 0.12.0). No root `swift-nio`. The legacy snapshot is now pinned to `swift-nio 2.100.0` (task 0009 resolved); it remains outside the active build.
+- **CI/workflows:** no workflow definitions are tracked; `.github/` contains only `traffic.json`.
+- **Vendor integrity:** all 17 files listed in `Vendor/TB4Net/PROVENANCE.json` matched their recorded SHA-256 digests. The vendored code itself was not line-by-line reviewed.
+- **Credential-pattern sweep:** no high-confidence token/private-key pattern matches in active tracked files or available history; limited manual pattern sweep only, not a full secret-scanner run.
+- **Runtime metrics:** build results, compiler warnings, test pass/fail/skip counts, code coverage, sanitizer results, linter results, dependency-scan results, performance numbers and full-model parity are **NOT RUN** in this static cycle. The numeric baseline tables earlier in this file are historical records from the prior cycle, at their recorded revisions, and are not re-qualified.

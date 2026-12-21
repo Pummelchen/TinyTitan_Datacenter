@@ -7,6 +7,7 @@ public enum DecodeMeasurementError: Error, Equatable {
     case invalidCounter(String)
     case rankDisagreement
     case oversizedReport
+    case measurementEncodingFailed
 }
 
 /// Measures one contiguous sequence of completed target decode steps. The first token produced by prefill is excluded.
@@ -101,13 +102,39 @@ public struct ClusterDecodeMeasurement: Codable, Equatable, Sendable {
 extension DistributedCoordinatedTransport {
     public func gatherRunMeasurements(_ local: RankDecodeMeasurement) throws -> [RankDecodeMeasurement] {
         let width = 1024
-        var encoded = try CanonicalJSON.encode(local)
-        guard encoded.count <= width else { throw DecodeMeasurementError.oversizedReport }
-        // Fixed-width UTF-8 JSON with legal trailing whitespace permits one rank-ordered ring gather.
-        encoded.append(Data(repeating: 0x20, count: width - encoded.count))
-        let all = try gatherBytes(encoded)
+        // A fixed-width frame with a status byte keeps every rank inside the
+        // same collective: a local encoding failure or oversized report becomes
+        // data in the gather, never an early throw while peers are blocked in it.
+        // Status 0 is a complete report, 1 is oversized, 2 is an encode failure.
+        var frame = Data(repeating: 0x20, count: width)
+        var status: UInt8 = 0
+        do {
+            let encoded = try CanonicalJSON.encode(local)
+            if encoded.count <= width - 1 {
+                frame[0] = 0
+                frame.replaceSubrange(1..<(1 + encoded.count), with: encoded)
+            } else {
+                status = 1
+            }
+        } catch {
+            status = 2
+        }
+        frame[0] = status
+        let all = try gatherBytes(frame)
+        var oversized = false
+        var encodingFailed = false
+        for rank in 0..<4 {
+            let rankStatus = all[rank * width]
+            if rankStatus == 1 { oversized = true }
+            if rankStatus != 0 && rankStatus != 1 { encodingFailed = true }
+        }
+        if encodingFailed { throw DecodeMeasurementError.measurementEncodingFailed }
+        if oversized { throw DecodeMeasurementError.oversizedReport }
         return try (0..<4).map { rank in
-            try JSONDecoder().decode(RankDecodeMeasurement.self, from: all.subdata(in: rank * width..<(rank + 1) * width))
+            let start = rank * width + 1
+            let end = (rank + 1) * width
+            return try JSONDecoder().decode(
+                RankDecodeMeasurement.self, from: all.subdata(in: start..<end))
         }
     }
 }

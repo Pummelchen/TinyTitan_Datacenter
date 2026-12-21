@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 
@@ -128,11 +129,22 @@ def main() -> int:
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--revision", default=REVISION)
     parser.add_argument("--endpoint", default=ENDPOINT)
+    parser.add_argument(
+        "--expected-sha256",
+        help="expected SHA-256 of vision_weights.safetensors; a mismatch leaves the existing sidecar untouched",
+    )
     args = parser.parse_args()
 
     repo = args.repo
     revision = args.revision
     endpoint = args.endpoint.rstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", revision) or ".." in revision:
+        raise SystemExit(f"invalid revision {revision!r}")
+    expected_sha256 = args.expected_sha256
+    if expected_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+            raise SystemExit("--expected-sha256 must be 64 hexadecimal characters")
+        expected_sha256 = expected_sha256.lower()
 
     config_url = f"{endpoint}/{repo}/raw/{revision}/config.json"
     checkpoint_config = metadata(config_url, timeout=60).get("vision_config")
@@ -208,21 +220,31 @@ def main() -> int:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     size = temporary.stat().st_size
+    actual_sha256 = digest.hexdigest()
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        temporary.unlink(missing_ok=True)
+        raise SystemExit(
+            f"vision sidecar SHA-256 {actual_sha256} does not match the expected {expected_sha256}; "
+            "the existing sidecar was left untouched"
+        )
     temporary.replace(target)
     manifest = {
         "version": 1,
         "source": {"repo": repo, "revision": revision},
         "dtype": "BF16",
         "file": target.name,
-        "sha256": digest.hexdigest(),
+        "sha256": actual_sha256,
         "bytes": size,
         "tensors": {
             name: {"shape": list(array.shape), "shard": sources[name]} for name, array in sorted(tensors.items())
         },
     }
-    (output / "vision_manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    manifest_path = output / "vision_manifest.json"
+    manifest_temporary = output / "vision_manifest.json.partial"
+    manifest_temporary.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    manifest_temporary.replace(manifest_path)
     total = sum(array.nbytes for array in tensors.values())
-    print(f"wrote {target} ({len(tensors)} tensors, {total / 1e9:.3f} GB, {size} bytes, sha256 {digest.hexdigest()})")
+    print(f"wrote {target} ({len(tensors)} tensors, {total / 1e9:.3f} GB, {size} bytes, sha256 {actual_sha256})")
     return 0
 
 

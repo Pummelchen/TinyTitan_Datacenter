@@ -256,6 +256,32 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         }
     }
 
+    /// Cancels any unclaimed, not-yet-started speculative `pread` whose target layer is `<= maxLayer`
+    /// (plus wraparound layers from the previous token when `maxLayer == firstMoELayer`), freeing NVMe worker
+    /// lanes immediately before issuing demand reads!
+    public func cancelUnclaimedQueuedUpTo(layer maxLayer: UInt8, wrapFromLayer: UInt8? = nil) {
+        guard Self.cancelStaleEnabled else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for i in 0..<maxSlots {
+            guard let key = slotKeys[i],
+                !slotClaimed[i],
+                claimedHandles[i] == nil,
+                !slotCopying[i],
+                let h = slotHandles[i]
+            else { continue }
+            let isStale = (key.layer <= maxLayer) || (wrapFromLayer != nil && key.layer >= (wrapFromLayer ?? 255))
+            guard isStale else { continue }
+            if h.tryCancelBeforeStart() {
+                keyToSlot.removeValue(forKey: key)
+                slotKeys[i] = nil
+                slotBytes[i] = 0
+                slotHandles[i] = nil
+                cancelledCount += 1
+            }
+        }
+    }
+
     public func clearAll() {
         lock.lock()
         let handles = slotHandles + claimedHandles
@@ -344,7 +370,11 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         guard !requests.isEmpty else { return }
         var toLaunch:
             [(
-                poolSlot: Int, evicted: (key: ExpertKey, byteCount: Int)?, reader: NVMeSliceReader, req: SliceReadRequest,
+                poolSlot: Int,
+                evicted: (key: ExpertKey, byteCount: Int)?,
+                evictedPool: (key: ExpertKey, byteCount: Int)?,
+                reader: NVMeSliceReader,
+                req: SliceReadRequest,
                 handle: NVMeAsyncReadHandle
             )] = []
         toLaunch.reserveCapacity(requests.count)
@@ -385,13 +415,18 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                 }
             }
             // 2) Otherwise evict the oldest completed & unclaimed slot within the matching stride sub-ring
+            var evictedPoolSlice: (key: ExpertKey, byteCount: Int)? = nil
             if chosen == nil {
                 for probe in 0..<ringCount {
                     let idx = ringStart + ((cursor + probe) % ringCount)
                     if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], slotHandles[idx]?.isCompleted ?? true {
                         if let oldKey = slotKeys[idx] {
                             let oldBytes = slotBytes[idx]
+                            let oldHadError = slotHandles[idx]?.hasError ?? false
                             keyToSlot.removeValue(forKey: oldKey)
+                            if !oldHadError && oldBytes > 0 && victimCache != nil {
+                                evictedPoolSlice = (key: oldKey, byteCount: oldBytes)
+                            }
                             let cp = CausalProfiler.shared
                             if cp.enabled {
                                 let wideFlag: UInt8 = oldBytes > 560_000 ? CausalEventFlags.nvmeWideSlice : 0
@@ -433,6 +468,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                 (
                     poolSlot: slot,
                     evicted: pendingEvicted,
+                    evictedPool: evictedPoolSlice,
                     reader: item.reader,
                     req: SliceReadRequest(
                         fileOffset: item.fileOffset,
@@ -442,18 +478,17 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                         lzmeshRawOutputBytes: item.lzmeshRawOutputBytes,
                         causalLayer: item.key.layer,
                         causalExpertID: item.key.expert,
-                        causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag
+                        causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag,
+                        preOverwriteVictimCache: pendingEvicted != nil ? victimCache : nil,
+                        preOverwriteVictimKey: pendingEvicted?.key ?? ExpertKey(layer: 0, expert: 0),
+                        preOverwriteVictimBytes: pendingEvicted?.byteCount ?? 0
                     ),
                     handle: handle
                 ))
         }
-        let l2 = victimCache
         lock.unlock()
 
         for item in toLaunch {
-            if let l2, let ev = item.evicted {
-                l2.insert(key: ev.key, source: UnsafeRawPointer(item.req.destination), byteCount: ev.byteCount)
-            }
             item.reader.beginPrefetchSlicePreEnteredAsync(item.req, into: item.handle)
         }
     }
@@ -494,12 +529,18 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                 break
             }
         }
+        var evictedPoolSlice: (key: ExpertKey, bytes: Int)? = nil
         if chosen == nil {
             for probe in 0..<ringCount {
                 let idx = ringStart + ((cursor + probe) % ringCount)
                 if !slotClaimed[idx], claimedHandles[idx] == nil, !slotCopying[idx], slotHandles[idx]?.isCompleted ?? true {
                     if let oldKey = slotKeys[idx] {
+                        let oldBytes = slotBytes[idx]
+                        let oldHadError = slotHandles[idx]?.hasError ?? false
                         keyToSlot.removeValue(forKey: oldKey)
+                        if !oldHadError && oldBytes > 0 {
+                            evictedPoolSlice = (key: oldKey, bytes: oldBytes)
+                        }
                     }
                     slotKeys[idx] = nil
                     slotHandles[idx] = nil
@@ -523,7 +564,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         let dest = slotPointer(slot)
         lock.unlock()
 
-        if let ev = pendingEvicted {
+        if let evPool = evictedPoolSlice {
+            l2.insert(key: evPool.key, source: UnsafeRawPointer(dest), byteCount: evPool.bytes)
+        } else if let ev = pendingEvicted {
             l2.insert(key: ev.key, source: UnsafeRawPointer(dest), byteCount: ev.byteCount)
         }
         let copied = l2.tryTakeAndCopy(key: key, destination: dest, expectedBytes: expectedBytes)

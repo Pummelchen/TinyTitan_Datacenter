@@ -1,0 +1,19 @@
+== preflight ==
+   node1 console=root route=en1 swap=[total = 1024.00M  used = 105.94M  free = 918.06M  (encrypted)] ttdd=0 bpf=ok
+   node2 console=root route=en1 swap=[total = 1024.00M  used = 104.94M  free = 919.06M  (encrypted)] ttdd=0 bpf=ok
+   node3 console=root route=en1 swap=[total = 1024.00M  used = 88.81M  free = 935.19M  (encrypted)] ttdd=0 bpf=ok
+   node4 console=root route=en1 swap=[total = 1024.00M  used = 123.06M  free = 900.94M  (encrypted)] ttdd=0 bpf=ok
+== launch (p2-gpu-ceil-c2, max_tokens=512) ==
+== wait for readiness ==
+== request ==
+content_sha256=64ce904632a003bf6046b72e943798a9 chars=0 reasoning_chars=2254
+== wait for fast-audit line ==
+== stop ranks (run complete) ==
+== metrics ==
+[TP4-TTFT rank=0] prompt_tok=64 prefill_ms=5384.60 ane_pf=0
+[TP4-FAST rank=0] wall=93.86 ms/tok (10.65 tok/s) hits=203124/245280 l2=16079/16094(ins=42154) pf=29442/60276(-1388) dl=0/0/0 ane=0 sync=sharedEvent:85952(to=0) missSched=epf:10250,w1:0/0 | gdn=18.08 qsa=7.75 attnAR=6.29 router=13.51 cachePf=0.37 moeHit=8.48 moeMiss=24.25(L=20.7) moeAR=11.72 specH=0.00 layerMiss=0:1695,1:1403,2:1354,3:733,4:911,5:1008,6:1206,7:1166,8:796,9:713,10:994,11:822,12:1094,13:1006,14:890,15:414,16:592,17:823,18:1192,19:840,20:869,21:1130,22:1371,23:725,24:808,25:749,26:910,27:826,28:1006,29:919,30:777,31:386,32:554,33:822,34:1090,35:733,36:676,37:906,38:1233,39:468,40:440,41:655,42:819,43:536,44:761,45:704,46:790,47:841
+== swap after run ==
+   node1 total = 1024.00M  used = 105.94M  free = 918.06M  (encrypted)
+   node2 total = 1024.00M  used = 104.94M  free = 919.06M  (encrypted)
+   node3 total = 1024.00M  used = 88.81M  free = 935.19M  (encrypted)
+   node4 total = 1024.00M  used = 123.06M  free = 900.94M  (encrypted)

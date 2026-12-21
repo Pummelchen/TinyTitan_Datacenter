@@ -193,6 +193,8 @@ public protocol DistributedModelRunnerBackend: AnyObject {
     func checkpointBarrier(position: Int) throws
     func abort() throws
     var anePrefillActive: Bool { get set }
+    var aneShareColdStartEnabled: Bool { get }
+    var aneSharePrefillWarm: Bool { get set }
 }
 
 extension DistributedModelRunnerBackend {
@@ -207,6 +209,7 @@ extension DistributedModelRunnerBackend {
         return nil
     }
     public func checkpointBarrier(position: Int) throws {}
+    public var aneShareColdStartEnabled: Bool { false }
 }
 
 public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend> {
@@ -275,20 +278,26 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
     public func prefill(
         tokens: [Int],
         mediaEmbeddings: [Int: [Float16]] = [:],
-        onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil
+        onPromptHidden: ((_ tokenIndex: Int, _ residual: [Float16]) throws -> Void)? = nil,
+        onProgress: (() -> Void)? = nil,
+        onPrefillProgress: ((Int) -> Void)? = nil,
+        finalizesLastToken: Bool = true
     ) throws -> [DistributedModelStepResult] {
         speculativeCommitResidual = nil
         try validateAvailable()
         guard !tokens.isEmpty else { throw DistributedModelRunnerError.emptyPrefill }
         try validateCapacity(tokenCount: tokens.count)
         for token in tokens { try validateToken(token) }
-        backend.anePrefillActive = true
+        let coldGPUFirst = !backend.aneSharePrefillWarm && backend.aneShareColdStartEnabled
+        backend.anePrefillActive = !coldGPUFirst
         defer { backend.anePrefillActive = false }
         let saved = configuration.perTokenRollbackCheckpoint ? try checkpoint() : nil
         do {
             var results: [DistributedModelStepResult] = []
             results.reserveCapacity(tokens.count)
             for start in stride(from: 0, to: tokens.count, by: configuration.prefillChunkSize) {
+                onProgress?()
+                onPrefillProgress?(start)
                 let end = min(start + configuration.prefillChunkSize, tokens.count)
                 let batch = batchExecutorOverride ?? batchExecutor
                 if BidirectionalRingTransport.traceEnabled {
@@ -375,7 +384,9 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                             if !isLast {
                                 try onPromptHidden?(cursor + i, residuals[i])
                             }
-                            let shouldStop = isLast && configuration.stoppingTokenIDs.contains(outputToken)
+                            let shouldStop =
+                                finalizesLastToken && isLast
+                                && configuration.stoppingTokenIDs.contains(outputToken)
                             if shouldStop { phase = .finished }
                             results.append(
                                 DistributedModelStepResult(
@@ -388,7 +399,8 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                     for index in start..<end {
                         let result = try performForward(
                             token: tokens[index], isDecode: false,
-                            isFinalPrefillToken: index == tokens.count - 1,
+                            isFinalPrefillToken:
+                                finalizesLastToken && index == tokens.count - 1,
                             overrideEmbedding: mediaEmbeddings[index]
                         )
                         if index < tokens.count - 1 {
@@ -397,6 +409,11 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
                         results.append(result)
                     }
                 }
+            }
+            try batchExecutor?.flushPrefillRouteRecord()
+            try batchExecutor?.flushPrefillPredictionDump()
+            if coldGPUFirst {
+                backend.aneSharePrefillWarm = true
             }
             return results
         } catch {
@@ -439,6 +456,10 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
         for tok in clampedDraft { try validateToken(tok) }
 
         let inputTokens = [currentToken] + clampedDraft
+        // Capture the complete runner state, not just the transient speculative
+        // positions: a verification failure may have touched caches, QSA KV
+        // state, PLE history and layer-executor state before it was detected.
+        let fullSnapshot = try captureLocalCheckpoint()
         let lightSnapshot = batch.backend.captureSpeculativeSnapshot()
         do {
             let startPos = nextPosition
@@ -545,8 +566,21 @@ public final class DistributedModelRunner<Backend: DistributedModelRunnerBackend
             if hitStop { phase = .finished }
             return acceptedResults
         } catch {
-            batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
-            try failOperation(error, rollbackTo: nil)
+            let originalError = error
+            do {
+                try abort()
+            } catch {
+                throw DistributedModelRunnerError.abortFailed(
+                    "original=\(originalError); abort=\(error)")
+            }
+            do {
+                try applyRestore(fullSnapshot)
+            } catch {
+                batch.backend.restoreSpeculativeSnapshot(lightSnapshot)
+                throw DistributedModelRunnerError.rollbackFailed(
+                    "original=\(originalError); rollback=\(error)")
+            }
+            throw originalError
         }
     }
 

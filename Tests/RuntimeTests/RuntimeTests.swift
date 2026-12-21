@@ -245,8 +245,11 @@ final class RuntimeTests: XCTestCase {
         for i in 0..<count {
             let expected = UInt8(0x20 + i)
             let ptr = bufs[i].contents().assumingMemoryBound(to: UInt8.self)
-            XCTAssertEqual(ptr[0], expected)
-            XCTAssertEqual(ptr[recSize - 1], expected)
+            XCTAssertEqual(
+                Data(bytes: UnsafeRawPointer(ptr), count: recSize),
+                Data(repeating: expected, count: recSize),
+                "NVMe record \(i) was not read completely"
+            )
         }
     }
 

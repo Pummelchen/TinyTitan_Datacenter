@@ -1,5 +1,5 @@
 {
-  "originHash" : "e22d09e6ed4ec248e08e5d72b0dddb53c70ca522d8c8b180b5da6982e85dc4d3",
+  "originHash" : "ba36de7ea4a28e8eeb6fe5ab21a7b73ce5ef1dd008efcdaa20ac30b6ca8659ed",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -61,6 +61,15 @@
       "location" : "https://github.com/huggingface/swift-transformers.git",
       "state" : {
         "revision" : "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
+      }
+    },
+    {
+      "identity" : "swift-xgrammar",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mattt/swift-xgrammar.git",
+      "state" : {
+        "revision" : "8b2a4c69a695079bc3850f4d914fbf25b00cdfe5",
+        "version" : "0.1.1"
       }
     },
     {

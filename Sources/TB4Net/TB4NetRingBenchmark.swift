@@ -154,22 +154,38 @@ public enum TB4NetRingBenchmark {
         defer { connection.transport.close() }
         let nextBefore = connection.next.statistics
         let previousBefore = connection.previous.statistics
+        let pairMode =
+            ProcessInfo.processInfo.environment["TTDD_RING_PAIR"] == "1"
         var allReduceSamples: [Double] = []
         var allGatherSamples: [Double] = []
         let totalRounds = configuration.warmupRounds + configuration.rounds
 
         for round in 0..<totalRounds {
             var reduced = reduceInput(rank: Int(configuration.rank.rawValue), round: round, payloadSize: configuration.payloadSizeBytes)
+            var reducedB = reduceInput(rank: Int(configuration.rank.rawValue), round: round, payloadSize: configuration.payloadSizeBytes)
             let reduceStart = DispatchTime.now().uptimeNanoseconds
-            try reduced.withUnsafeMutableBufferPointer { buffer in
-                guard let bufferBase = buffer.baseAddress else {
-                    throw TransportError.invalidElementCount(0)
+            if pairMode {
+                try reduced.withUnsafeMutableBufferPointer { a in
+                    try reducedB.withUnsafeMutableBufferPointer { b in
+                        guard let aBase = a.baseAddress, let bBase = b.baseAddress else {
+                            throw TransportError.invalidElementCount(0)
+                        }
+                        try connection.transport.allReduceFP32Pair(
+                            inPlaceA: aBase, inPlaceB: bBase,
+                            count: a.count, layer: UInt8(truncatingIfNeeded: round))
+                    }
                 }
-                try connection.transport.allReduceFP32(
-                    inPlace: bufferBase,
-                    count: buffer.count,
-                    layer: UInt8(truncatingIfNeeded: round)
-                )
+            } else {
+                try reduced.withUnsafeMutableBufferPointer { buffer in
+                    guard let bufferBase = buffer.baseAddress else {
+                        throw TransportError.invalidElementCount(0)
+                    }
+                    try connection.transport.allReduceFP32(
+                        inPlace: bufferBase,
+                        count: buffer.count,
+                        layer: UInt8(truncatingIfNeeded: round)
+                    )
+                }
             }
             let reduceMicroseconds = Double(DispatchTime.now().uptimeNanoseconds - reduceStart) / 1_000
             try verifyAllReduce(
@@ -177,6 +193,13 @@ public enum TB4NetRingBenchmark {
                 expected: expectedReduce(round: round, payloadSize: configuration.payloadSizeBytes),
                 round: round
             )
+            if pairMode {
+                try verifyAllReduce(
+                    reducedB,
+                    expected: expectedReduce(round: round, payloadSize: configuration.payloadSizeBytes),
+                    round: round
+                )
+            }
 
             let gathered = gatherInput(rank: Int(configuration.rank.rawValue), round: round, payloadSize: configuration.payloadSizeBytes)
             var gatherOutput = [UInt8](repeating: 0, count: 4 * configuration.payloadSizeBytes)
@@ -225,6 +248,7 @@ public enum TB4NetRingBenchmark {
             payloadSizeBytes: configuration.payloadSizeBytes,
             samplesMicroseconds: allGatherMeasuredSamples
         )
+        connection.transport.dumpPhaseTiming()
         return TB4NetRingBenchmarkReport(
             rank: configuration.rank,
             rounds: configuration.rounds,

@@ -5,8 +5,9 @@
 // Copy it to `~/.config/opencode/opencode.jsonc` (or `$XDG_CONFIG_HOME/opencode/`)
 // and restart the service only if it was already running: `opencode service restart`.
 //
-// `baseURL` is the node1 address this cluster was tested against. `node1.local`
-// resolves to the same host over mDNS; use whichever is stable on your LAN.
+// `baseURL` is the loopback endpoint started by default. For a remote client,
+// forward node1:8080 over SSH (`ssh -N -L 8080:127.0.0.1:8080 node1`) rather
+// than exposing the unauthenticated API on a LAN interface.
 // `apiKey` is arbitrary — the server does not authenticate requests.
 {
   "$schema": "https://opencode.ai/config.json",
@@ -15,7 +16,7 @@
       "name": "TinyTitan Datacenter",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://10.43.1.103:8080/v1",
+        "baseURL": "http://127.0.0.1:8080/v1",
         "apiKey": "ttdd",
         // A generation on this cluster is slow and its prefill can outlast any
         // sane header timeout (a 6.5K-token agent prompt is ~8.6 minutes at
@@ -71,6 +72,79 @@
             { "id": "off", "body": { "enable_thinking": false } },
             { "id": "low", "body": { "reasoning_effort": "low" } },
             { "id": "medium", "body": { "reasoning_effort": "medium" } },
+            { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
+          ]
+        },
+        // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]` and accepts
+        // reasoning_effort low, high, or max (default high). There is no off
+        // mode; asking for `none` falls back to low. This entry requires a
+        // Mistral-capable TTDD OpenAI-compatible endpoint at the same base URL.
+        "mistral5nano": {
+          "modelID": "mistral5nano",
+          "name": "Mistral 5 Nano 95B-A7B (4-Node TTDD)",
+          "body": {
+            "reasoning_effort": "high",
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image", "pdf"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 262144
+          },
+          "variants": [
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
+          ]
+        },
+        // Qwen Cloud is an optional upstream, not part of the local 4-node
+        // cluster. Start `ttdd serve` with TTDD_QWENCLOUD_API_KEY (or
+        // DASHSCOPE_API_KEY) to make this model and the hosted tools
+        // (web_search, web_extractor, code_interpreter, image search, ...)
+        // available. Requests for this model are forwarded to Qwen Cloud and
+        // incur Qwen Cloud charges; ordinary qwen3.8 requests stay local.
+        "qwen4-35b-a3b": {
+          "modelID": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (Qwen Cloud; hosted tools)",
+          "body": {
+            "reasoning_effort": "high",
+            "enable_thinking": true,
+            "preserve_thinking": true
+          },
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image", "pdf", "video"],
+            "output": ["text"],
+            "temperature": true,
+            "reasoning": { "supported": true }
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_completion_tokens"
+          },
+          "limit": {
+            "context": 991000,
+            "output": 131072
+          },
+          "variants": [
+            { "id": "off", "body": { "enable_thinking": false } },
+            { "id": "low", "body": { "reasoning_effort": "low" } },
+            { "id": "high", "body": { "reasoning_effort": "high" } },
             { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
           ]
         }
