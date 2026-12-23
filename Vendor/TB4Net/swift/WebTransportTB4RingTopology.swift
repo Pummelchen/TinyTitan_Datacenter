@@ -33,7 +33,7 @@ public struct WebTransportTB4RingNode: Sendable, Equatable {
         WebTransportTB4RingNode(
             nodeID: 4, name: "node4",
             ccwInterface: "en3", ccwMAC: "36:c7:10:c0:16:04", ccwPeerID: 3,
-            cwInterface: "en2", ccwMAC: "36:c7:10:c0:16:00", cwPeerID: 1
+            cwInterface: "en2", cwMAC: "36:c7:10:c0:16:00", cwPeerID: 1
         ),
     ]
 
