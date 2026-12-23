@@ -448,20 +448,20 @@ enum MonitorRenderer {
         // Input is all prompt tokens; Cached input is the discounted cache-read
         // subset. Internal cache-write tokens are newly processed input and are
         // billed at the normal Input rate, not as a separate Mistral category.
-        let labels = ["Total", "Cache Hit", "Input", "Cached input", "Output", "Cache write"]
+        let labels = ["Total", "Input", "Cache Hit", "Cached Input", "Cached Write", "Output"]
         let tokenValues = [
             compactInteger(displayedTokens.totalTokens),
-            "\(cacheHitPercent)%",
             compactInteger(displayedTokens.totalInputTokens),
+            "\(cacheHitPercent)%",
             compactInteger(displayedTokens.cacheReadTokens),
-            compactInteger(displayedTokens.outputTokens),
             compactInteger(displayedTokens.cacheWriteTokens),
+            compactInteger(displayedTokens.outputTokens),
         ]
         let tokenGroups = zip(labels, tokenValues).map { label, value in
             "\(label) \(value)"
         }
         let costCents: [Int?] = [
-            cost.total, nil, cost.input + cost.cacheWrite, cost.cacheRead, cost.output, nil,
+            cost.total, cost.input + cost.cacheWrite, nil, cost.cacheRead, nil, cost.output,
         ]
         let costValues: [String?] = costCents.map { cents in
             guard let cents else { return nil }
