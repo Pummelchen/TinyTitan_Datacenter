@@ -294,4 +294,123 @@ final class URLAPIToolCallRecoveryTests: XCTestCase {
         XCTAssertTrue(stream.contains("\"name\":\"shell\""), stream)
         XCTAssertFalse(stream.contains("shell{"), stream)
     }
+
+    func testBracketlessToolCallWrapperRecoveredAcrossAllThreeURLAPIs() throws {
+        let pieces = [
+            "<think>I will avoid `<tool_call>` leaks.</think>",
+            "I'll avoid repeating any credentials found in the wiki.tool_",
+            "call{\"name\": \"shell\", \"arguments\": {\"command\": \"echo hi\"}}",
+        ]
+        let fullText = pieces.joined()
+        let liveRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateTextWithEvents: { _, _, _, emit in
+                for piece in pieces { try emit(OpenAIGeneratedDelta(text: piece)) }
+                return OpenAIGenerationResult(
+                    text: fullText, promptTokens: 12, completionTokens: 18,
+                    finishReason: .stop)
+            })
+
+        // 1. OpenAI /v1/chat/completions (non-streaming + streaming + buffered tool_choice)
+        let chatNonStream = liveRouter.handle(
+            method: "POST", path: "/v1/chat/completions", body: chatBody)
+        XCTAssertEqual(chatNonStream.statusCode, 200)
+        let chatObj = try object(chatNonStream)
+        let choice = try XCTUnwrap((chatObj["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
+        let msg = try XCTUnwrap(choice["message"] as? [String: Any])
+        XCTAssertEqual(
+            msg["content"] as? String,
+            "I'll avoid repeating any credentials found in the wiki.")
+        let calls = try XCTUnwrap(msg["tool_calls"] as? [[String: Any]])
+        XCTAssertEqual((calls.first?["function"] as? [String: Any])?["name"] as? String, "shell")
+
+        var chatStreamText = ""
+        var chatPrefillOpened = false
+        let chatStream = liveRouter.handle(
+            method: "POST", path: "/v1/chat/completions",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","stream":true,
+                 "messages":[{"role":"user","content":"run"}],
+                 "tools":[{"type":"function","function":{"name":"shell",
+                   "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}}]}
+                """.utf8),
+            streamEventWriter: { chatStreamText += String(decoding: $0, as: UTF8.self) },
+            streamPrefillOpenHandler: { chatPrefillOpened = true })
+        XCTAssertEqual(chatStream.statusCode, 200)
+        XCTAssertTrue(chatPrefillOpened)
+        XCTAssertTrue(chatStreamText.contains("\"finish_reason\":\"tool_calls\""), chatStreamText)
+        XCTAssertFalse(chatStreamText.contains("wiki.tool_call{"), chatStreamText)
+
+        // Buffered streaming (`tool_choice: "required"`) must ALSO open SSE prefill keepalive upfront!
+        var bufferedPrefillOpened = false
+        var bufferedStreamText = ""
+        let bufferedRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateTextWithEvents: { _, _, _, emit in
+                let out = "tool_call{\"name\":\"shell\",\"arguments\":{\"command\":\"echo hi\"}}"
+                try emit(OpenAIGeneratedDelta(text: out))
+                return OpenAIGenerationResult(
+                    text: out, promptTokens: 5, completionTokens: 9, finishReason: .stop)
+            })
+        bufferedRouter.toolCallPrefill = { _ in nil }
+        let bufferedStream = bufferedRouter.handle(
+            method: "POST", path: "/v1/chat/completions",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","stream":true,"tool_choice":"required",
+                 "messages":[{"role":"user","content":"run"}],
+                 "tools":[{"type":"function","function":{"name":"shell",
+                   "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}}]}
+                """.utf8),
+            streamEventWriter: { bufferedStreamText += String(decoding: $0, as: UTF8.self) },
+            streamPrefillOpenHandler: { bufferedPrefillOpened = true })
+        XCTAssertEqual(bufferedStream.statusCode, 200)
+        XCTAssertTrue(bufferedPrefillOpened)
+        XCTAssertTrue(bufferedStreamText.contains("\"finish_reason\":\"tool_calls\""), bufferedStreamText)
+
+        // 2. OpenAI /v1/responses (streaming)
+        var respPrefillOpened = false
+        var respStreamData = Data()
+        let respStream = liveRouter.handle(
+            method: "POST", path: "/v1/responses",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","input":"run","stream":true,
+                 "tools":[{"type":"function","name":"shell",
+                   "parameters":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}]}
+                """.utf8),
+            streamEventWriter: { respStreamData.append($0) },
+            streamPrefillOpenHandler: { respPrefillOpened = true })
+        XCTAssertEqual(respStream.statusCode, 200)
+        XCTAssertTrue(respPrefillOpened)
+        let respSSE = String(decoding: respStreamData, as: UTF8.self)
+        XCTAssertTrue(respSSE.contains("response.function_call_arguments.done"), respSSE)
+        XCTAssertFalse(respSSE.contains("wiki.tool_call{"), respSSE)
+
+        // 3. Anthropic /v1/messages (streaming)
+        var msgPrefillOpened = false
+        var msgStreamData = Data()
+        let msgStream = liveRouter.handle(
+            method: "POST", path: "/v1/messages",
+            body: Data(
+                """
+                {"model":"qwen3.8-flash-next","max_tokens":32,"stream":true,
+                 "messages":[{"role":"user","content":"run"}],
+                 "tools":[{"name":"shell","description":"run",
+                   "input_schema":{"type":"object","properties":{"command":{"type":"string"}},
+                     "required":["command"]}}]}
+                """.utf8),
+            streamEventWriter: { msgStreamData.append($0) },
+            streamPrefillOpenHandler: { msgPrefillOpened = true })
+        XCTAssertEqual(msgStream.statusCode, 200)
+        XCTAssertTrue(msgPrefillOpened)
+        let msgSSE = String(decoding: msgStreamData, as: UTF8.self)
+        XCTAssertTrue(msgSSE.contains("\"stop_reason\":\"tool_use\""), msgSSE)
+        XCTAssertFalse(msgSSE.contains("wiki.tool_call{"), msgSSE)
+    }
 }

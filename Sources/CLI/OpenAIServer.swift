@@ -1281,7 +1281,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 streamEventWriter: streamEventWriter,
                 streamPrefillOpenHandler: streamPrefillOpenHandler)
         case ("POST", "/v1/responses"):
-            return handleResponses(body: body, streamEventWriter: streamEventWriter)
+            return handleResponses(
+                body: body,
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
         case ("POST", "/v1/responses/compact"):
             return handleResponsesCompact(body: body)
         case ("POST", "/v1/responses/input_tokens"):
@@ -1301,7 +1304,10 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             return handleResponsesCancel(path: path)
         case ("POST", "/v1/messages"):
             return handleAnthropicMessages(
-                body: body, streamEventWriter: streamEventWriter, headers: headers)
+                body: body,
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler,
+                headers: headers)
         case ("POST", "/v1/messages/count_tokens"):
             return handleAnthropicCountTokens(body: body)
         case ("GET", "/v1/usage"):
@@ -1644,6 +1650,14 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         }
 
         let lockHeld = serializeGeneration
+        if stream, let streamPrefillOpenHandler {
+            do {
+                try streamPrefillOpenHandler()
+                streamStarted = true
+            } catch {
+                return streamFailure(error, body: streamBody, send: send)
+            }
+        }
         if lockHeld { sessionLock.lock() }
         defer { if lockHeld { sessionLock.unlock() } }
         applyConstraint(constraint)
@@ -1846,6 +1860,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 if requiresToolCall {
                     if toolCalls.isEmpty {
+                        let err = OpenAIServerError.invalidRequest(
+                            "tool_choice required a tool call, but none was produced")
+                        if stream, streamStarted {
+                            return streamFailure(err, body: streamBody, send: send)
+                        }
                         return errorResponse(
                             500, "Internal Server Error",
                             "tool_choice required a tool call, but none was produced",
@@ -1856,6 +1875,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                     if !known.isEmpty,
                         !toolCalls.allSatisfy({ known.contains($0.name) })
                     {
+                        let err = OpenAIServerError.invalidRequest(
+                            "tool_choice produced an unknown tool call")
+                        if stream, streamStarted {
+                            return streamFailure(err, body: streamBody, send: send)
+                        }
                         return errorResponse(
                             500, "Internal Server Error",
                             "tool_choice produced an unknown tool call",
@@ -1865,6 +1889,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 if let invalid = firstCustomGrammarViolation(
                     in: toolCalls, grammars: customGrammars)
                 {
+                    let err = OpenAIServerError.invalidRequest(
+                        "custom tool '\(invalid.name)' input does not match its grammar")
+                    if stream, streamStarted {
+                        return streamFailure(err, body: streamBody, send: send)
+                    }
                     return errorResponse(
                         500, "Internal Server Error",
                         "custom tool '\(invalid.name)' input does not match its grammar",
@@ -1873,6 +1902,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 if let invalid = firstStrictToolSchemaViolation(
                     in: toolCalls, tools: toolDefinitions)
                 {
+                    let err = OpenAIServerError.invalidRequest(
+                        "tool '\(invalid.name)' input does not match its strict schema")
+                    if stream, streamStarted {
+                        return streamFailure(err, body: streamBody, send: send)
+                    }
                     return errorResponse(
                         500, "Internal Server Error",
                         "tool '\(invalid.name)' input does not match its strict schema",
@@ -1880,6 +1914,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 if let structuredOutput, toolCalls.isEmpty {
                     guard let normalized = structuredOutput.normalizedJSON(from: content) else {
+                        let err = OpenAIServerError.invalidRequest(
+                            "structured output validation failed")
+                        if stream, streamStarted {
+                            return streamFailure(err, body: streamBody, send: send)
+                        }
                         return errorResponse(
                             500, "Internal Server Error",
                             "structured output validation failed",
@@ -2699,6 +2738,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         defer { _ = Darwin.close(client) }
         var yes: Int32 = 1
         _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(client, SOL_SOCKET, SO_KEEPALIVE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tcpKeepIdle: Int32 = 15
+        _ = setsockopt(client, IPPROTO_TCP, TCP_KEEPALIVE, &tcpKeepIdle, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         let request: OpenAIHTTPRequest
         do {
@@ -2729,10 +2772,12 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             watcher.stop()
             OpenAIGenerationCancellation.setCurrent(nil)
         }
+        let isAnthropicMessages = request.path.routePath == "/v1/messages"
         let keepalive = OpenAISSEKeepaliveWriter(
             client: client,
             cancellation: cancellation,
-            intervalSeconds: sseKeepaliveIntervalSeconds
+            intervalSeconds: sseKeepaliveIntervalSeconds,
+            useAnthropicPingEvent: isAnthropicMessages
         )
         defer { keepalive.stop() }
         do {
@@ -2768,13 +2813,14 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     }
 
     static func readRequest(_ client: Int32, readTimeoutSeconds: Double) throws -> OpenAIHTTPRequest {
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(readTimeoutSeconds * 1_000_000_000)
+        let timeoutNs = UInt64(readTimeoutSeconds * 1_000_000_000)
+        var idleDeadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
         var raw = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
+        var buffer = [UInt8](repeating: 0, count: 65_536)
         var expectedCount: Int?
         while true {
             if let expectedCount, raw.count >= expectedCount { break }
-            try waitReadable(client, deadline: deadline)
+            try waitReadable(client, deadline: idleDeadline)
             let count = Darwin.read(client, &buffer, buffer.count)
             if count < 0 {
                 if errno == EINTR { continue }
@@ -2782,6 +2828,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 throw OpenAIServerError.socketFailed("read", errno)
             }
             if count == 0 { throw OpenAIHTTPRequestError.incompleteBody }
+            // Refresh the idle read deadline whenever forward byte progress occurs
+            // so multi-megabyte 76k-1M context histories or base64 media payloads
+            // never hit a fixed 30s wall-clock upload cap while actively streaming.
+            idleDeadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
             raw.append(buffer, count: count)
             if raw.count > OpenAIClusterRouter.maxRequestBytes + Self.maxHeaderBytes {
                 throw OpenAIHTTPRequestError.payloadTooLarge
@@ -2890,27 +2940,33 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
 /// HTTP/SSE idle timeouts without altering any parsed SSE event stream.
 private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
     private static let keepaliveComment = Data(": ttdd-keepalive\n\n".utf8)
+    private static let anthropicPingFrame = Data(
+        "event: ping\ndata: {\"type\":\"ping\"}\n\n".utf8)
 
     private let client: Int32
     private let cancellation: OpenAIGenerationCancellation
     private let intervalSeconds: Double
     private let quietThresholdNs: UInt64
+    private let useAnthropicPingEvent: Bool
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "ttdd.openai.sse-keepalive", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var streamStarted = false
+    private var firstEventSent = false
     private var stopped = false
     private var lastWriteNs: UInt64 = 0
 
     init(
         client: Int32,
         cancellation: OpenAIGenerationCancellation,
-        intervalSeconds: Double = 5.0
+        intervalSeconds: Double = 5.0,
+        useAnthropicPingEvent: Bool = false
     ) {
         self.client = client
         self.cancellation = cancellation
         self.intervalSeconds = intervalSeconds
         self.quietThresholdNs = UInt64(max(0.05, intervalSeconds * 0.8) * 1_000_000_000)
+        self.useAnthropicPingEvent = useAnthropicPingEvent
     }
 
     var hasStartedStreaming: Bool {
@@ -2947,6 +3003,7 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
             startTimerLocked()
         }
         try OpenAIHTTPServer.writeAll(to: client, data: event)
+        firstEventSent = true
         lastWriteNs = DispatchTime.now().uptimeNanoseconds
     }
 
@@ -2990,8 +3047,15 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
             lock.unlock()
             return
         }
+        // Before `message_start` is sent on `/v1/messages`, keep the stream alive with
+        // an SSE comment so `message_start` remains the very first typed Anthropic event;
+        // once `message_start` has been emitted, send Anthropic's spec-native `ping` event!
+        let heartbeat =
+            (useAnthropicPingEvent && firstEventSent)
+            ? Self.anthropicPingFrame
+            : Self.keepaliveComment
         do {
-            try OpenAIHTTPServer.writeAll(to: client, data: Self.keepaliveComment)
+            try OpenAIHTTPServer.writeAll(to: client, data: heartbeat)
             lastWriteNs = now
             lock.unlock()
         } catch {

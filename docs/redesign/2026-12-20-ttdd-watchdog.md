@@ -9,9 +9,11 @@ Every 15 seconds:
 - all four rank processes are alive;
 - the rank-0 HTTP `/v1/models` endpoint returns 200 (health failures are
   retried once by default);
-- the local `ttdd-rank0.metrics.json` is fresh while a request is active; and
-- an active prefill/decode request is still making token progress (180 s
-  default stall threshold).
+- the local `ttdd-rank0.metrics.json` is fresh while a request is active (45 s
+  default stale threshold); and
+- an active prefill/decode request is still making token progress (600 s
+  default stall threshold so uncached 76k–1M long-context prefill/vision passes
+  are not interrupted).
 
 ## Recovery
 

@@ -252,10 +252,62 @@ final class ToolCallParserTests: XCTestCase {
             "my-shell{\"command\":\"echo hi\"}",
             "shell{\"command\": }",
             "shell{\"command\": \"oops",
+            "tool_call{\"name\":\"undeclared\",\"arguments\":{\"a\":1}}",
+            "Use `tool_call{\"name\":\"shell\",\"arguments\":{\"command\":\"echo hi\"}}` as an example.",
         ] {
             let parsed = QwenToolCallParser.parse(text, tools: [shellTool])
             XCTAssertTrue(parsed.calls.isEmpty, text)
             XCTAssertEqual(parsed.content, text)
         }
+    }
+
+    func testRecoversBracketlessToolCallWrapperFromOpenCodeFXAISession() throws {
+        let executeTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"execute","parameters":{
+                  "type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}
+                """))
+        let prose =
+            "The Gitea project board has six columns: Backlog, To Do, In Progress, Blocked, Done, and Reference. "
+            + "I’m reading the current-state and governance pages plus the active board issues, "
+            + "and I’ll avoid repeating any credentials found in the wiki."
+        let code =
+            "const owner = \"fxai\";\nconst repo = \"FXAI\";\nreturn results;\n"
+        let escapedCode = try String(
+            decoding: JSONEncoder().encode(code), as: UTF8.self)
+        let text =
+            prose
+            + "tool_call{\"name\": \"execute\", \"arguments\": {\"code\": \(escapedCode)}}"
+        let parsed = QwenToolCallParser.parse(text, tools: [executeTool])
+        XCTAssertEqual(parsed.content, prose)
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "execute")
+        let args = try XCTUnwrap(SendableJSON.parse(parsed.calls.first?.arguments ?? ""))
+        guard case .object(let obj) = args else {
+            return XCTFail("arguments must be an object")
+        }
+        XCTAssertEqual(obj["code"], .string(code))
+    }
+
+    func testRecoversToolCallsWrapperArrayAndUnclosedToolCallAtEOS() throws {
+        let shellTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"shell","parameters":{
+                  "type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}
+                """))
+        let arrayText =
+            "Running two checks.tool_calls[{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}},"
+            + "{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}]"
+        let arrayParsed = QwenToolCallParser.parse(arrayText, tools: [shellTool])
+        XCTAssertEqual(arrayParsed.content, "Running two checks.")
+        XCTAssertEqual(arrayParsed.calls.map(\.name), ["shell", "shell"])
+
+        let unclosed = "Checking.<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"whoami\"}}"
+        let unclosedParsed = QwenToolCallParser.parse(unclosed, tools: [shellTool])
+        XCTAssertEqual(unclosedParsed.content, "Checking.")
+        XCTAssertEqual(unclosedParsed.calls.count, 1)
+        XCTAssertEqual(unclosedParsed.calls.first?.name, "shell")
     }
 }

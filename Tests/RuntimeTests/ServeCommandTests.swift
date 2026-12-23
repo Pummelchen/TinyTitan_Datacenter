@@ -397,6 +397,9 @@ final class ServeCommandTests: XCTestCase {
             ["rank": 4, "token_str": "[/INST]"],
             ["rank": 17, "token_str": "[SYSTEM_PROMPT]"],
             ["rank": 18, "token_str": "[/SYSTEM_PROMPT]"],
+            ["rank": 9, "token_str": "[TOOL_CALLS]"],
+            ["rank": 32, "token_str": "[ARGS]"],
+            ["rank": 33, "token_str": "[CALL_ID]"],
             ["rank": 34, "token_str": "[THINK]"],
             ["rank": 35, "token_str": "[/THINK]"],
             ["rank": 36, "token_str": "[MODEL_SETTINGS]"],
@@ -425,5 +428,43 @@ final class ServeCommandTests: XCTestCase {
         let split = QwenReasoningSplitter.split(decoded)
         XCTAssertEqual(split.reasoning, "plan")
         XCTAssertEqual(split.content, "ok")
+
+        // Native Mistral Tekken tool-call tokens:
+        // `[THINK]plan[/THINK]Running.[TOOL_CALLS]execute[CALL_ID]abc123[ARGS]{"code":"return 1;"}`
+        let nativeToolIDs =
+            [34] + tokenizer.encode("plan") + [35]
+            + tokenizer.encode("Running.")
+            + [9] + tokenizer.encode("execute")
+            + [33] + tokenizer.encode("abc123")
+            + [32] + tokenizer.encode("{\"code\":\"return 1;\"}")
+        let nativeDecoded = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+            ids: nativeToolIDs, tokenizer: tokenizer, final: true)
+        let nativeSplit = QwenReasoningSplitter.split(nativeDecoded)
+        XCTAssertEqual(nativeSplit.reasoning, "plan")
+        let executeTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"execute","parameters":{
+                  "type":"object","properties":{"code":{"type":"string"}}}}}
+                """))
+        let nativeParsed = QwenToolCallParser.parse(nativeSplit.content, tools: [executeTool])
+        XCTAssertEqual(nativeParsed.content, "Running.")
+        XCTAssertEqual(nativeParsed.calls.count, 1)
+        XCTAssertEqual(nativeParsed.calls.first?.name, "execute")
+        XCTAssertEqual(nativeParsed.calls.first?.arguments, "{\"code\":\"return 1;\"}")
+
+        // Incremental prefix monotonicity across token-by-token streaming:
+        var previous = ""
+        for count in 1...nativeToolIDs.count {
+            let prefixIDs = Array(nativeToolIDs.prefix(count))
+            let partial = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+                ids: prefixIDs, tokenizer: tokenizer,
+                final: count == nativeToolIDs.count)
+            XCTAssertTrue(
+                partial.hasPrefix(previous),
+                "non-monotonic stream decode at token \(count): \(previous) -> \(partial)")
+            previous = partial
+        }
+        XCTAssertEqual(previous, nativeDecoded)
     }
 }

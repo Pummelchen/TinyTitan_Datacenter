@@ -74,10 +74,13 @@ private final class MistralServeConstraintBox: @unchecked Sendable {
 private final class MistralServeStreamEmitter {
     private let tokenizer: Mistral5NanoTokenizer
     private var emitted = ""
+    private var lastTokens: [Int] = []
 
     init(tokenizer: Mistral5NanoTokenizer) {
         self.tokenizer = tokenizer
     }
+
+    var hasHeldBackTail: Bool { !lastTokens.isEmpty }
 
     func accept(
         tokens: [Int],
@@ -86,8 +89,9 @@ private final class MistralServeStreamEmitter {
         emit: @escaping (OpenAIGeneratedDelta) throws -> Void,
         record: ((OpenAITokenLogprob) -> Void)? = nil
     ) throws {
+        lastTokens = tokens
         let full = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
-            ids: tokens, tokenizer: tokenizer)
+            ids: tokens, tokenizer: tokenizer, final: false)
         let prefix = String(full.prefix(emitted.count))
         guard prefix == emitted else {
             emitted = full
@@ -100,7 +104,7 @@ private final class MistralServeStreamEmitter {
             let top = topLogprobs.map { entry in
                 OpenAITopLogprob(
                     token: (try? Mistral5NanoServeCommand.decodeGeneratedForRouter(
-                        ids: [entry.token], tokenizer: tokenizer)) ?? "",
+                        ids: [entry.token], tokenizer: tokenizer, final: true)) ?? "",
                     logprob: entry.logprob)
             }
             let entry = OpenAITokenLogprob(token: delta, logprob: logprob, top: top)
@@ -109,6 +113,24 @@ private final class MistralServeStreamEmitter {
         }
         try emit(OpenAIGeneratedDelta(text: delta, logprob: tokenLogprob))
         emitted = full
+    }
+
+    func finish(
+        emit: @escaping (OpenAIGeneratedDelta) throws -> Void
+    ) throws {
+        guard !lastTokens.isEmpty else { return }
+        let full = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+            ids: lastTokens, tokenizer: tokenizer, final: true)
+        let prefix = String(full.prefix(emitted.count))
+        guard prefix == emitted else {
+            emitted = full
+            return
+        }
+        let delta = String(full.dropFirst(emitted.count))
+        if !delta.isEmpty {
+            try emit(OpenAIGeneratedDelta(text: delta))
+            emitted = full
+        }
     }
 }
 
@@ -620,6 +642,9 @@ public enum Mistral5NanoServeCommand {
                     } catch is NanoGenerationControlError {
                         throw OpenAIServerError.cancelled
                     }
+                    if streamEmitter.hasHeldBackTail {
+                        try streamEmitter.finish(emit: emit)
+                    }
                     streamedSingle = true
                 }
                 if ProcessInfo.processInfo.environment[
@@ -637,7 +662,7 @@ public enum Mistral5NanoServeCommand {
                         .map { $0 }
                     _ = prefixIDs
                     let full = try decodeGeneratedForRouter(
-                        ids: output.tokens, tokenizer: tokenizer)
+                        ids: output.tokens, tokenizer: tokenizer, final: true)
                     let prefix = String(full.prefix(emitted.count))
                     if prefix == emitted {
                         let delta = String(full.dropFirst(emitted.count))
@@ -651,7 +676,7 @@ public enum Mistral5NanoServeCommand {
                     _ = token
                 }
                 let finalText = try decodeGeneratedForRouter(
-                    ids: output.tokens, tokenizer: tokenizer)
+                    ids: output.tokens, tokenizer: tokenizer, final: true)
                 return OpenAIGenerationResult(
                     text: finalText,
                     promptTokens: promptIDs.count,
@@ -690,38 +715,175 @@ public enum Mistral5NanoServeCommand {
         try server.acceptConnections()
     }
 
-    /// Decodes generated token IDs for `OpenAIClusterRouter`, translating Mistral's `[THINK]` / `[/THINK]`
-    /// special tokens into `<think>` / `</think>` so `QwenReasoningSplitter` routes chain-of-thought into
-    /// `reasoning_content` / `thinking_delta` / `reasoning_summary` instead of leaking it into user content.
+    /// Decodes generated token IDs for `OpenAIClusterRouter`, translating:
+    /// 1) Mistral's `[THINK]` / `[/THINK]` special tokens into `<think>` / `</think>` so
+    ///    `QwenReasoningSplitter` routes chain-of-thought into `reasoning_content` /
+    ///    `thinking_delta` / `reasoning_summary`, and
+    /// 2) Mistral's native Tekken tool tokens (`[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]`) into
+    ///    canonical `<tool_call>...</tool_call>` blocks (or `<tool_call>` JSON wrappers) so
+    ///    `QwenToolCallParser` and `QwenStreamingToolCallParser` never lose tool calls when
+    ///    the model emits native Tekken special tokens instead of literal `<tool_call>` text.
     internal static func decodeGeneratedForRouter(
-        ids: [Int], tokenizer: Mistral5NanoTokenizer
+        ids: [Int], tokenizer: Mistral5NanoTokenizer, final: Bool = true
     ) throws -> String {
         let thinkID = tokenizer.specialTokenID("[THINK]")
         let endThinkID = tokenizer.specialTokenID("[/THINK]")
-        guard thinkID != nil || endThinkID != nil else {
+        let toolCallsID = tokenizer.specialTokenID("[TOOL_CALLS]")
+        let argsID = tokenizer.specialTokenID("[ARGS]")
+        let callIDToken = tokenizer.specialTokenID("[CALL_ID]")
+        guard thinkID != nil || endThinkID != nil || toolCallsID != nil
+            || argsID != nil || callIDToken != nil
+        else {
             return try tokenizer.decode(ids: ids, keepSpecialTokens: false)
         }
+
         var output = ""
+        var index = 0
         var segmentStart = 0
-        for index in ids.indices {
+
+        func flushPlain(upTo end: Int) throws {
+            if end > segmentStart {
+                output += try tokenizer.decode(
+                    ids: Array(ids[segmentStart..<end]),
+                    keepSpecialTokens: false
+                )
+            }
+            segmentStart = end
+        }
+
+        while index < ids.count {
             let tok = ids[index]
             if tok == thinkID || tok == endThinkID {
-                if index > segmentStart {
-                    output += try tokenizer.decode(
-                        ids: Array(ids[segmentStart..<index]),
+                try flushPlain(upTo: index)
+                output += (tok == thinkID) ? "<think>" : "</think>"
+                index += 1
+                segmentStart = index
+                continue
+            }
+            if tok == toolCallsID {
+                try flushPlain(upTo: index)
+                let afterMarker = index + 1
+                var scan = afterMarker
+                var nextArgsIndex: Int?
+                var nextCallIDIndex: Int?
+                while scan < ids.count {
+                    let candidate = ids[scan]
+                    if candidate == thinkID || candidate == endThinkID || candidate == toolCallsID {
+                        break
+                    }
+                    if candidate == callIDToken, nextCallIDIndex == nil {
+                        nextCallIDIndex = scan
+                    }
+                    if candidate == argsID {
+                        nextArgsIndex = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if let argsPos = nextArgsIndex {
+                    let nameEnd = nextCallIDIndex ?? argsPos
+                    let rawName = try tokenizer.decode(
+                        ids: Array(ids[afterMarker..<nameEnd]),
+                        keepSpecialTokens: false
+                    ).trimmingCharacters(in: .whitespacesAndNewlines)
+                    var argEnd = argsPos + 1
+                    while argEnd < ids.count {
+                        let candidate = ids[argEnd]
+                        if candidate == toolCallsID || candidate == thinkID || candidate == endThinkID {
+                            break
+                        }
+                        argEnd += 1
+                    }
+                    let rawArgs = try tokenizer.decode(
+                        ids: Array(ids[(argsPos + 1)..<argEnd]),
                         keepSpecialTokens: false
                     )
+                    let trimmedLead = rawArgs.drop(while: \.isWhitespace)
+                    if !rawName.isEmpty,
+                        let openBrace = trimmedLead.firstIndex(of: "{"),
+                        openBrace == trimmedLead.startIndex
+                    {
+                        let argsSlice = String(trimmedLead)
+                        if let closeBrace = QwenToolCallParser.matchingBrace(
+                            in: argsSlice, from: argsSlice.startIndex)
+                        {
+                            let jsonArgs = String(argsSlice[argsSlice.startIndex...closeBrace])
+                            let trailing = String(argsSlice[argsSlice.index(after: closeBrace)...])
+                            let escapedName = (try? JSONEncoder().encode(rawName))
+                                .flatMap { String(data: $0, encoding: .utf8) }
+                                ?? "\"\(rawName)\""
+                            output += "<tool_call>{\"name\":\(escapedName),\"arguments\":\(jsonArgs)}</tool_call>"
+                            output += trailing
+                        } else {
+                            // Streaming in-progress native `[TOOL_CALLS]name[ARGS]{...`:
+                            // emit `name{...` monotonically until the closing `}` arrives,
+                            // or keep `<tool_call>`-compatible prefix!
+                            // Wait: to keep `MistralServeStreamEmitter` prefix-monotonic across
+                            // token-by-token calls, emit `<tool_call>{"name":"NAME","arguments":`
+                            // right away as soon as `[ARGS]` arrives!
+                            let escapedName = (try? JSONEncoder().encode(rawName))
+                                .flatMap { String(data: $0, encoding: .utf8) }
+                                ?? "\"\(rawName)\""
+                            output += "<tool_call>{\"name\":\(escapedName),\"arguments\":\(argsSlice)"
+                        }
+                    } else if !rawName.isEmpty, trimmedLead.isEmpty {
+                        let escapedName = (try? JSONEncoder().encode(rawName))
+                            .flatMap { String(data: $0, encoding: .utf8) }
+                            ?? "\"\(rawName)\""
+                        output += "<tool_call>{\"name\":\(escapedName),\"arguments\":"
+                    } else {
+                        output += rawName + rawArgs
+                    }
+                    index = argEnd
+                    segmentStart = index
+                    continue
+                } else {
+                    // Either `[TOOL_CALLS][{"name":...}]` / `[TOOL_CALLS]{"name":...}` or
+                    // `[TOOL_CALLS]name` still mid-stream before `[ARGS]` arrives.
+                    let restText = try tokenizer.decode(
+                        ids: Array(ids[afterMarker..<scan]),
+                        keepSpecialTokens: false
+                    )
+                    let trimmed = restText.drop(while: \.isWhitespace)
+                    if let first = trimmed.first, first == "[" || first == "{" {
+                        let jsonCandidate = String(trimmed)
+                        if let close = QwenToolCallParser.matchingJSONContainer(
+                            in: jsonCandidate, from: jsonCandidate.startIndex)
+                        {
+                            let payload = String(jsonCandidate[jsonCandidate.startIndex...close])
+                            let trailing = String(jsonCandidate[jsonCandidate.index(after: close)...])
+                            output += "<tool_call>\(payload)</tool_call>" + trailing
+                        } else {
+                            output += "<tool_call>\(jsonCandidate)"
+                        }
+                        index = scan
+                        segmentStart = index
+                        continue
+                    } else {
+                        // Hold `[TOOL_CALLS]name` (and optional `[CALL_ID]...`) back during
+                        // streaming (`final == false`) until `[ARGS]` or `{`/`[` arrives so the
+                        // emitted prefix never rewrites once `[ARGS]` turns it into `<tool_call>{...}`!
+                        // When `final == true` (or another special token terminated the segment),
+                        // flush `restText` so no non-tool text or bare `NAME{...}` is ever lost.
+                        if final || scan < ids.count {
+                            output += restText
+                        }
+                        index = scan
+                        segmentStart = index
+                        continue
+                    }
                 }
-                output += (tok == thinkID) ? "<think>" : "</think>"
-                segmentStart = index + 1
             }
+            if tok == callIDToken || tok == argsID {
+                // Stray `[CALL_ID]` / `[ARGS]` without a preceding `[TOOL_CALLS]`: strip cleanly.
+                try flushPlain(upTo: index)
+                index += 1
+                segmentStart = index
+                continue
+            }
+            index += 1
         }
-        if segmentStart < ids.count {
-            output += try tokenizer.decode(
-                ids: Array(ids[segmentStart..<ids.count]),
-                keepSpecialTokens: false
-            )
-        }
+        try flushPlain(upTo: ids.count)
         return output
     }
 

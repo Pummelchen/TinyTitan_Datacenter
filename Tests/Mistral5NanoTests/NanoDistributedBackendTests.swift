@@ -387,9 +387,13 @@ final class NanoDistributedBackendTests: XCTestCase {
 
         // Chunked prefill + decode step (must emit `onProgress(0)` BEFORE chunk 0 even when `restored == 0`!):
         var observedProgress: [Int] = []
-        _ = try backend.prefill(tokens: prompt, allowPrefixCache: false) { completed in
-            observedProgress.append(completed)
-        }
+        _ = try backend.prefill(
+            tokens: prompt,
+            allowPrefixCache: false,
+            onProgress: { completed in
+                observedProgress.append(completed)
+            }
+        )
         XCTAssertEqual(observedProgress.first, 0, "prefill must emit onProgress(0) before chunk 0 when restored == 0")
         XCTAssertEqual(observedProgress.last, prompt.count)
         let logitsAfterChunkPtr = try backend.computeLocalLogitsPointer()

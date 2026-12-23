@@ -52,12 +52,14 @@ public struct QwenReasoningSplitter: Sendable {
         case open
         case close
         case tool
+        case bareWrapper
     }
 
     static let openTag = "<think>"
     static let closeTag = "</think>"
     static let toolTag = "<tool_call>"
-    private static let markers = [openTag, closeTag, toolTag]
+    private static let markers =
+        [openTag, closeTag, toolTag] + QwenToolCallParser.bareWrapperKeywords
     private static let longestMarker = markers.map(\.count).max() ?? 0
 
     private var state: State = .preamble
@@ -166,9 +168,9 @@ public struct QwenReasoningSplitter: Sendable {
                 state = .answering
                 answerNeedsTrim = true
                 pending = String(pending[end...])
-            case .tool:
-                // `(?=<tool_call>)` closes the scratchpad but the tag itself is
-                // part of the answer.
+            case .tool, .bareWrapper:
+                // `(?=<tool_call>)` (or a bare `tool_call{...}` wrapper) closes the
+                // scratchpad while keeping the call opener itself in the answer channel.
                 state = .answering
                 answerNeedsTrim = false
                 pending = String(pending[start...])
@@ -196,8 +198,10 @@ public struct QwenReasoningSplitter: Sendable {
         switch state {
         case .preamble:
             candidates = [(.open, Self.openTag), (.close, Self.closeTag), (.tool, Self.toolTag)]
+                + QwenToolCallParser.bareWrapperKeywords.map { (.bareWrapper, $0) }
         case .thinking:
             candidates = [(.close, Self.closeTag), (.tool, Self.toolTag)]
+                + QwenToolCallParser.bareWrapperKeywords.map { (.bareWrapper, $0) }
         case .answering: return nil
         }
         var searchStart = pending.startIndex
@@ -207,7 +211,14 @@ public struct QwenReasoningSplitter: Sendable {
                 guard let range = pending.range(
                     of: marker, options: [], range: searchStart..<pending.endIndex)
                 else { continue }
-                if let current = best, current.range.lowerBound <= range.lowerBound { continue }
+                if let current = best {
+                    if range.lowerBound > current.range.lowerBound { continue }
+                    if range.lowerBound == current.range.lowerBound,
+                        range.upperBound <= current.range.upperBound
+                    {
+                        continue
+                    }
+                }
                 best = (tag, range)
             }
             guard let best else { return nil }
@@ -219,6 +230,29 @@ public struct QwenReasoningSplitter: Sendable {
                 if decision == true {
                     return .marker(
                         tag: .tool, start: best.range.lowerBound, end: best.range.upperBound)
+                }
+                if decision == nil {
+                    return .hold(best.range.lowerBound)
+                }
+                searchStart = best.range.upperBound
+                continue
+            }
+            if best.tag == .bareWrapper {
+                if best.range.upperBound < pending.endIndex {
+                    let nextChar = pending[best.range.upperBound]
+                    if nextChar.isLetter || nextChar.isNumber || nextChar == "_" || nextChar == "-" {
+                        searchStart = best.range.upperBound
+                        continue
+                    }
+                }
+                let decision = QwenToolCallParser.isBareWrapperOpener(
+                    in: pending, keywordStart: best.range.lowerBound,
+                    keywordEnd: best.range.upperBound,
+                    previousCharacter: characterBefore(best.range.lowerBound), final: final)
+                if decision == true {
+                    return .marker(
+                        tag: .bareWrapper, start: best.range.lowerBound,
+                        end: best.range.upperBound)
                 }
                 if decision == nil {
                     return .hold(best.range.lowerBound)

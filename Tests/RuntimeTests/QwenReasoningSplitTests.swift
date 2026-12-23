@@ -57,6 +57,30 @@ final class QwenReasoningSplitTests: XCTestCase {
         XCTAssertEqual(parsed.calls.first?.name, "f")
     }
 
+    func testBacktickQuotedToolCallExampleSplitAcrossChunksStaysInReasoning() {
+        let chunks = [
+            "<think>The interface expects `",
+            "<tool_call>` JSON, e.g. `<tool_call>{\"name\":\"f\"}</tool_call>` before ",
+            "continuing.</think>\n\nReal answer.",
+        ]
+        var splitter = QwenReasoningSplitter()
+        for chunk in chunks {
+            _ = splitter.consume(chunk)
+        }
+        _ = splitter.finish()
+        XCTAssertEqual(
+            splitter.reasoning,
+            "The interface expects `<tool_call>` JSON, e.g. `<tool_call>{\"name\":\"f\"}</tool_call>` before continuing.")
+        XCTAssertEqual(splitter.content, "Real answer.")
+    }
+
+    func testBareToolCallWrapperTerminatesScratchpadWhenUnclosed() {
+        let text = "<think>Need to run tool now.tool_call{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}"
+        let split = QwenReasoningSplitter.split(text)
+        XCTAssertEqual(split.reasoning, "Need to run tool now.")
+        XCTAssertEqual(split.content, "tool_call{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}")
+    }
+
     func testToolCallWithoutScratchpadAlternationIsContent() {
         let split = QwenReasoningSplitter.split("<tool_call><function=get>")
         XCTAssertEqual(split.reasoning, "")

@@ -1843,7 +1843,9 @@ extension OpenAIClusterRouter {
     }
 
     func handleResponses(
-        body: Data, streamEventWriter: ((Data) throws -> Void)?,
+        body: Data,
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil,
         responseIDOverride: String? = nil,
         prependedCompactionItem: [String: Any]? = nil,
         prependedOutputItems: [[String: Any]] = []
@@ -1887,7 +1889,8 @@ extension OpenAIClusterRouter {
                 responseIDOverride: responseIDOverride,
                 prependedCompactionItem: prependedCompactionItem,
                 prependedOutputItems: prependedOutputItems,
-                streamEventWriter: streamEventWriter)
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
         {
             return compacted
         }
@@ -2090,6 +2093,9 @@ extension OpenAIClusterRouter {
                 messageID: messageID, reasoningID: reasoningID,
                 inProgressResponse: inProgressResponse, writer: streamEventWriter)
             : nil
+        if request.stream == true {
+            try? streamPrefillOpenHandler?()
+        }
         if let item = prependedCompactionItem, let sseStream {
             do {
                 try sseStream.emitCompactionItem(item)
@@ -2292,14 +2298,28 @@ extension OpenAIClusterRouter {
             let known = Set(
                 (templateTools ?? []).compactMap { ToolChoicePlan.name(of: $0) })
             if limitedCalls.isEmpty {
+                let message = "tool_choice required a tool call, but none was produced"
+                if let sseStream, sseStream.started {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return openAIError(
-                    "tool_choice required a tool call, but none was produced",
+                    message,
                     status: 500, statusText: "Internal Server Error", type: "server_error",
                     code: "tool_call_unavailable")
             }
             if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
+                let message = "tool_choice produced an unknown tool call"
+                if let sseStream, sseStream.started {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return openAIError(
-                    "tool_choice produced an unknown tool call",
+                    message,
                     status: 500, statusText: "Internal Server Error", type: "server_error",
                     code: "tool_not_available")
             }
@@ -2333,8 +2353,15 @@ extension OpenAIClusterRouter {
         var answerText = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerText) else {
+                let message = "structured output validation failed"
+                if let sseStream, sseStream.started {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return openAIError(
-                    "structured output validation failed", status: 500,
+                    message, status: 500,
                     statusText: "Internal Server Error", type: "server_error",
                     code: "invalid_structured_output")
             }
@@ -2892,7 +2919,8 @@ extension OpenAIClusterRouter {
         responseIDOverride: String?,
         prependedCompactionItem: [String: Any]?,
         prependedOutputItems: [[String: Any]],
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse? {
         let hasChain =
             request.previousResponseID != nil || request.conversation != nil
@@ -2916,6 +2944,9 @@ extension OpenAIClusterRouter {
             lastItem = ["role": "user", "content": text]
         } else {
             return nil
+        }
+        if request.stream == true {
+            try? streamPrefillOpenHandler?()
         }
         let instruction =
             "Compact the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest request; output only the compacted summary."
@@ -2977,6 +3008,7 @@ extension OpenAIClusterRouter {
         else { return nil }
         return handleResponses(
             body: finalBody, streamEventWriter: streamEventWriter,
+            streamPrefillOpenHandler: streamPrefillOpenHandler,
             responseIDOverride: responseIDOverride,
             prependedCompactionItem: prependedCompactionItem,
             prependedOutputItems: prependedOutputItems + [compactionItem])
@@ -3927,7 +3959,9 @@ extension OpenAIClusterRouter {
     }
 
     func handleAnthropicMessages(
-        body: Data, streamEventWriter: ((Data) throws -> Void)?,
+        body: Data,
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil,
         headers: [String: String] = [:], allowToolSearch: Bool = true,
         prependedBlocks: [[String: Any]] = []
     ) -> OpenAIHTTPResponse {
@@ -4076,6 +4110,7 @@ extension OpenAIClusterRouter {
             return handleAnthropicCompaction(
                 body: effectiveBody, request: request, headers: headers,
                 streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler,
                 instructions: request.compaction?.instructions)
         }
         if let thresholdSpec = anthropicThresholdCompactionSpec(request.contextManagement) {
@@ -4095,14 +4130,17 @@ extension OpenAIClusterRouter {
             }
             if let response = handleAnthropicThresholdCompaction(
                 body: effectiveBody, request: request, spec: thresholdSpec,
-                headers: headers, streamEventWriter: streamEventWriter)
+                headers: headers, streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
             {
                 return response
             }
         }
         if allowToolSearch, request.thread == nil,
             let searched = handleAnthropicToolSearchLoop(
-                body: effectiveBody, headers: headers)
+                body: effectiveBody, headers: headers,
+                streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler)
         {
             return searched
         }
@@ -4227,6 +4265,9 @@ extension OpenAIClusterRouter {
                 messageID: messageID, modelID: modelID,
                 eagerToolNames: eagerToolNames, writer: streamEventWriter)
             : nil
+        if request.stream == true {
+            try? streamPrefillOpenHandler?()
+        }
         if let sseStream, !prependedBlocks.isEmpty {
             do {
                 for block in prependedBlocks {
@@ -4431,14 +4472,28 @@ extension OpenAIClusterRouter {
             let known = Set(
                 (toolSpecs ?? []).compactMap { ToolChoicePlan.name(of: $0) })
             if limitedCalls.isEmpty {
+                let message = "tool_choice required a tool call, but none was produced"
+                if let sseStream, sseStream.startedStreaming {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return anthropicError(
-                    "tool_choice required a tool call, but none was produced",
+                    message,
                     type: "api_error", status: 500, statusText: "Internal Server Error",
                     code: "tool_call_unavailable")
             }
             if !known.isEmpty, !limitedCalls.allSatisfy({ known.contains($0.name) }) {
+                let message = "tool_choice produced an unknown tool call"
+                if let sseStream, sseStream.startedStreaming {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return anthropicError(
-                    "tool_choice produced an unknown tool call",
+                    message,
                     type: "api_error", status: 500, statusText: "Internal Server Error",
                     code: "tool_not_available")
             }
@@ -4460,8 +4515,15 @@ extension OpenAIClusterRouter {
         var answerContent = parsed.content
         if let structuredOutput, limitedCalls.isEmpty {
             guard let normalized = structuredOutput.normalizedJSON(from: answerContent) else {
+                let message = "structured output validation failed"
+                if let sseStream, sseStream.startedStreaming {
+                    try? sseStream.fail(message: message)
+                    return OpenAIHTTPResponse(
+                        statusCode: 200, statusText: "OK", contentType: "text/event-stream",
+                        body: sseStream.body)
+                }
                 return anthropicError(
-                    "structured output validation failed", type: "api_error", status: 500,
+                    message, type: "api_error", status: 500,
                     statusText: "Internal Server Error",
                     code: "invalid_structured_output")
             }
@@ -4562,7 +4624,8 @@ extension OpenAIClusterRouter {
     private func handleAnthropicThresholdCompaction(
         body: Data, request: AnthropicRequest,
         spec: AnthropicThresholdCompactionSpec, headers: [String: String],
-        streamEventWriter: ((Data) throws -> Void)?
+        streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse? {
         guard request.compaction == nil else { return nil }
         let countResponse = handleAnthropicCountTokens(body: body)
@@ -4576,12 +4639,16 @@ extension OpenAIClusterRouter {
             return handleAnthropicCompaction(
                 body: body, request: request, headers: headers,
                 streamEventWriter: streamEventWriter,
+                streamPrefillOpenHandler: streamPrefillOpenHandler,
                 instructions: spec.instructions)
         }
         guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
             var messages = raw["messages"] as? [[String: Any]],
             messages.count > 1
         else { return nil }
+        if request.stream == true {
+            try? streamPrefillOpenHandler?()
+        }
         let lastMessage = messages.removeLast()
         var summaryRaw = raw
         summaryRaw["messages"] = messages
@@ -4617,18 +4684,24 @@ extension OpenAIClusterRouter {
                 withJSONObject: finalRaw, options: [.sortedKeys])
         else { return nil }
         return handleAnthropicMessages(
-            body: finalBody, streamEventWriter: streamEventWriter, headers: headers,
+            body: finalBody, streamEventWriter: streamEventWriter,
+            streamPrefillOpenHandler: streamPrefillOpenHandler,
+            headers: headers,
             allowToolSearch: false, prependedBlocks: [compactionBlock])
     }
 
     private func handleAnthropicCompaction(
         body: Data, request: AnthropicRequest, headers: [String: String],
         streamEventWriter: ((Data) throws -> Void)?,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil,
         instructions: String? = nil
     ) -> OpenAIHTTPResponse {
         guard var raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else {
             return anthropicError("invalid Anthropic compaction request JSON")
+        }
+        if request.stream == true {
+            try? streamPrefillOpenHandler?()
         }
         let defaultInstruction =
             "Summarize the conversation so far so it can replace the summarized messages. Preserve the user's goals, decisions, constraints, important code and file paths, tool results, and open tasks. Do not answer the latest user request; output only the summary."
@@ -4738,13 +4811,18 @@ extension OpenAIClusterRouter {
     }
 
     private func handleAnthropicToolSearchLoop(
-        body: Data, headers: [String: String]
+        body: Data, headers: [String: String],
+        streamEventWriter: ((Data) throws -> Void)? = nil,
+        streamPrefillOpenHandler: (() throws -> Void)? = nil
     ) -> OpenAIHTTPResponse? {
         guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
             let tools = raw["tools"] as? [[String: Any]],
             let primarySearch = tools.first(where: Self.isAnthropicSearchRawTool)
         else { return nil }
         let streaming = raw["stream"] as? Bool ?? false
+        if streaming {
+            try? streamPrefillOpenHandler?()
+        }
         let searchable = tools.filter { !Self.isAnthropicSearchRawTool($0) }
         let primaryType = primarySearch["type"] as? String ?? ""
         let variant = primaryType.contains("bm25") ? "bm25" : "regex"
@@ -4794,7 +4872,7 @@ extension OpenAIClusterRouter {
                 return Self.anthropicSearchResponse(
                     object, content: accumulatedContent,
                     inputTokens: inputTokens, outputTokens: outputTokens,
-                    stream: streaming)
+                    stream: streaming, writer: streamEventWriter)
             }
             var nextResults: [[String: Any]] = []
             var discovered: [[String: Any]] = []
@@ -4848,7 +4926,7 @@ extension OpenAIClusterRouter {
                 return Self.anthropicSearchResponse(
                     object, content: accumulatedContent,
                     inputTokens: inputTokens, outputTokens: outputTokens,
-                    stream: streaming)
+                    stream: streaming, writer: streamEventWriter)
             }
             messages.append(["role": "assistant", "content": content])
             messages.append(["role": "user", "content": nextResults])
@@ -4864,7 +4942,7 @@ extension OpenAIClusterRouter {
         return Self.anthropicSearchResponse(
             finalResponse, content: accumulatedContent,
             inputTokens: inputTokens, outputTokens: outputTokens,
-            stream: streaming)
+            stream: streaming, writer: streamEventWriter)
     }
 
     private static func anthropicSearchFunction(
@@ -4945,7 +5023,8 @@ extension OpenAIClusterRouter {
 
     private static func anthropicSearchResponse(
         _ object: [String: Any], content: [[String: Any]],
-        inputTokens: Int, outputTokens: Int, stream: Bool
+        inputTokens: Int, outputTokens: Int, stream: Bool,
+        writer: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         var final = object
         final["content"] = content
@@ -4955,7 +5034,7 @@ extension OpenAIClusterRouter {
             final["usage"] = usage
         }
         if stream {
-            return anthropicSearchSSE(final)
+            return anthropicSearchSSE(final, writer: writer)
         }
         let data =
             (try? JSONSerialization.data(withJSONObject: final, options: [.sortedKeys]))
@@ -4964,13 +5043,16 @@ extension OpenAIClusterRouter {
     }
 
     private static func anthropicSearchSSE(
-        _ message: [String: Any]
+        _ message: [String: Any],
+        writer: ((Data) throws -> Void)? = nil
     ) -> OpenAIHTTPResponse {
         var body = Data()
         func send(_ event: String, _ fields: [String: Any]) {
             var object = fields
             object["type"] = event
-            body.append(protocolSSEFrame(event: event, object: object))
+            let frame = protocolSSEFrame(event: event, object: object)
+            body.append(frame)
+            try? writer?(frame)
         }
         let messageID = message["id"] as? String ?? ""
         let model = message["model"] as? String ?? ""

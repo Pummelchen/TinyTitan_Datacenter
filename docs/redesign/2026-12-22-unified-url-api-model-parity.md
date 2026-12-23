@@ -139,3 +139,52 @@ Selected suites passed on node1 against the final tree (256 tests):
 `OpenAIServiceTransportTests` (27), `URLAPIToolCallRecoveryTests` (12),
 `URLAPIErrorBruteForceTests` (7), `APIFeaturesTests` (53),
 `VisionWeightStoreTests` (4).
+
+## OpenCode URL API Hardening (2026-12-23)
+
+Audit of a 76k-context OpenCode `FXAI 1` session identified and hardened six
+tool-call and timeout failure modes across OpenAI (`/v1/chat/completions`,
+`/v1/responses`) and Anthropic (`/v1/messages`):
+
+1. **Bracketless tool-call wrappers (`tool_call{...}`, `function_call{...}`,
+   `tool_calls[...]`).** When Mistral 5 Nano emits prose immediately followed by
+   a bracketless JSON wrapper (e.g.
+   `...found in the wiki.tool_call{"name":"execute","arguments":{...}}`), both
+   `QwenToolCallParser` and `QwenStreamingToolCallParser` now recover the call
+   (requiring `name` to match a declared tool in `tools`) instead of streaming
+   raw JSON as plain text with `finish_reason: "stop"` / `stop_reason: "end_turn"`.
+   `QwenReasoningSplitter` also terminates an unclosed `<think>` scratchpad on
+   bare wrapper openers.
+2. **Inline backtick-span protection across streaming chunk boundaries.**
+   `QwenToolCallParser.isToolCallOpener` and `isBareWrapperOpener` inspect the
+   current line's backtick parity so code-quoted mentions such as
+   `` `<tool_call>{"name":"f"}</tool_call>` `` inside `<think>` never split
+   reasoning into `content` even when `<tool_call>` arrives at the start of a
+   new token delta.
+3. **Unclosed `<tool_call>{...}` at EOS.** When the model emits a complete,
+   balanced JSON tool-call payload after `<tool_call>` and hits `</s>` without a
+   closing `</tool_call>`, both batch and streaming parsers recover the
+   `ParsedToolCall` instead of dumping `<tool_call>{...}` into text.
+4. **Mistral Tekken special tool tokens (`[TOOL_CALLS]` = 9, `[ARGS]` = 32,
+   `[CALL_ID]` = 33).** `Mistral5NanoServeCommand.decodeGeneratedForRouter`
+   translates native Tekken `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` and
+   `[TOOL_CALLS][{...}]` sequences into canonical `<tool_call>...</tool_call>`
+   blocks while holding partial `[TOOL_CALLS]name` prefixes back during
+   incremental streaming so `MistralServeStreamEmitter` stays strictly
+   prefix-monotonic.
+5. **Immediate SSE header flush + protocol-native heartbeats + sliding read
+   deadline.** Streaming requests on `/v1/chat/completions` (including buffered
+   `tool_choice` / structured-output / custom-grammar streams), `/v1/responses`,
+   and `/v1/messages` (including compaction and server-side tool-search loops)
+   flush `200 OK` `text/event-stream` headers and arm `OpenAISSEKeepaliveWriter`
+   *before* waiting on `sessionLock`, 76k-1M prompt tokenization, or generation.
+   Once `message_start` is sent on `/v1/messages`, quiet intervals emit
+   Anthropic's spec-native `event: ping\ndata: {"type":"ping"}\n\n` frame.
+   `OpenAIHTTPServer.readRequest` refreshes its 30 s deadline on every socket
+   read progress (64 KiB buffer + `SO_KEEPALIVE` + `TCP_NODELAY`), and post-stream
+   validation errors emit structured SSE error frames instead of silently
+   dropping raw JSON responses.
+6. **Long-context watchdog tolerance.** `ttdd-watchdog.sh` raises
+   `STALL_SECONDS` default from `180` to `600` (and `METRICS_STALE_SECONDS` to
+   `45`) so uncached >76k-token prefill passes are never killed mid-flight.
+

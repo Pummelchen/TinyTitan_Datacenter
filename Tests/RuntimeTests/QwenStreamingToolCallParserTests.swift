@@ -200,4 +200,46 @@ final class QwenStreamingToolCallParserTests: XCTestCase {
         XCTAssertEqual(contentText(events), text)
         XCTAssertTrue(toolCalls(events).isEmpty)
     }
+
+    func testBracketlessToolCallWrapperStreamsAcrossTokenBoundaries() throws {
+        let executeTool = try XCTUnwrap(
+            SendableJSON.parse(
+                """
+                {"type":"function","function":{"name":"execute","parameters":{"type":"object","properties":{
+                  "code":{"type":"string"}},"required":["code"]}}}
+                """))
+        var parser = QwenStreamingToolCallParser(tools: [executeTool])
+        var events: [QwenStreamingEvent] = []
+        for chunk in [
+            "I'll avoid repeating any credentials found in the wiki.",
+            "tool_",
+            "call{\"name\": \"execute\", ",
+            "\"arguments\": {\"code\": \"const owner = \\\"fxai\\\";\\nreturn 1;\"}}",
+        ] {
+            events.append(contentsOf: parser.consume(chunk))
+        }
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(
+            contentText(events),
+            "I'll avoid repeating any credentials found in the wiki.")
+        let calls = toolCalls(events)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.name, "execute")
+        let args = try XCTUnwrap(SendableJSON.parse(calls.first?.arguments ?? ""))
+        guard case .object(let obj) = args else {
+            return XCTFail("expected JSON object")
+        }
+        XCTAssertEqual(obj["code"], .string("const owner = \"fxai\";\nreturn 1;"))
+    }
+
+    func testUnclosedJSONToolCallAtStreamFinishRecoversCall() throws {
+        var parser = QwenStreamingToolCallParser(tools: [try shellTool()])
+        var events = parser.consume("Prefix <tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}")
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), "Prefix ")
+        let calls = toolCalls(events)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.name, "shell")
+        XCTAssertEqual(calls.first?.arguments, "{\"command\":\"ls\"}")
+    }
 }
