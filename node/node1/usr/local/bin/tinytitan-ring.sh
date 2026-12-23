@@ -2,6 +2,11 @@
 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LOG=/var/log/tinytitan-ring.log
 exec >>"$LOG" 2>&1
+LOCK=/var/run/tinytitan-ring.lock
+if ! mkdir "$LOCK" 2>/dev/null; then
+  exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 NODE=node1
 RANK=0
 NEXT_IP=10.44.12.1
