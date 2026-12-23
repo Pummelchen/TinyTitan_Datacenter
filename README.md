@@ -1,4 +1,6 @@
-<img width="314" height="314" alt="TinyTitanDatacenter" src="TinyTitanDatacenter.png" />
+<p align="center">
+  <img width="314" height="314" alt="TinyTitanDatacenter" src="TinyTitanDatacenter.png" />
+</p>
 
 
 <img width="3018" height="1734" alt="image" src="https://github.com/user-attachments/assets/70a1ed69-6b60-4138-a769-0ef7a6bda7a1" />
