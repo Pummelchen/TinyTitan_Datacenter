@@ -444,11 +444,13 @@ enum MonitorRenderer {
             totalInput > 0
             ? Int((Double(displayedTokens.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
+        // OpenAI-dashboard notation: Input is all prompt tokens (uncached input
+        // plus cache read/write); cache columns are its cached breakdown.
         let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
         let tokenValues = [
             compactInteger(displayedTokens.totalTokens),
             "\(cacheHitPercent)%",
-            compactInteger(displayedTokens.inputTokens),
+            compactInteger(displayedTokens.totalInputTokens),
             compactInteger(displayedTokens.outputTokens),
             compactInteger(displayedTokens.cacheReadTokens),
             compactInteger(displayedTokens.cacheWriteTokens),
