@@ -3,7 +3,7 @@
 </p>
 
 
-<img width="3018" height="1734" alt="image" src="https://github.com/user-attachments/assets/70a1ed69-6b60-4138-a769-0ef7a6bda7a1" />
+<img width="2000" height="1149" alt="TTDD Cluster Monitor v73" src="TTDDMonitor.jpg" />
 
 
 
