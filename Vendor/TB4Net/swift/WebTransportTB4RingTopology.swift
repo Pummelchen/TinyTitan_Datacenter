@@ -17,8 +17,8 @@ public struct WebTransportTB4RingNode: Sendable, Equatable {
     public static let ring: [WebTransportTB4RingNode] = [
         WebTransportTB4RingNode(
             nodeID: 1, name: "node1",
-            ccwInterface: "en2", ccwMAC: "36:8f:a6:58:89:40", ccwPeerID: 4,
-            cwInterface: "en3", cwMAC: "36:8f:a6:58:89:44", cwPeerID: 2
+            ccwInterface: "en3", ccwMAC: "36:8f:a6:58:89:44", ccwPeerID: 4,
+            cwInterface: "en2", cwMAC: "36:8f:a6:58:89:40", cwPeerID: 2
         ),
         WebTransportTB4RingNode(
             nodeID: 2, name: "node2",
@@ -32,8 +32,8 @@ public struct WebTransportTB4RingNode: Sendable, Equatable {
         ),
         WebTransportTB4RingNode(
             nodeID: 4, name: "node4",
-            ccwInterface: "en2", ccwMAC: "36:c7:10:c0:16:00", ccwPeerID: 3,
-            cwInterface: "en3", cwMAC: "36:c7:10:c0:16:04", cwPeerID: 1
+            ccwInterface: "en3", ccwMAC: "36:c7:10:c0:16:04", ccwPeerID: 3,
+            cwInterface: "en2", ccwMAC: "36:c7:10:c0:16:00", cwPeerID: 1
         ),
     ]
 
