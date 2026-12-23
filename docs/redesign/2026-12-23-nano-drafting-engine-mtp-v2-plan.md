@@ -143,4 +143,4 @@ Let us check the exact physics on current `NanoDistributedBackend` (`K = 0` base
     3. **Long-context `11,497`-token & `20,480`-token decode** (`>2K` and `>16K` DCP verification).
     4. **High-entropy creative prompt** (verifying adaptive `K` gate never regresses below `K = 0` even under worst-case low acceptance!).
 - **Task D3.2 — Default-On `TTDD_NANO_MTP=1` Promotion & `ttdd-monitor` Scale Check:**
-  - Enable `TTDD_NANO_MTP=1` (`adaptive K ≤ 3`) by default in `ttdd serve --engine mistral` (`TTDD_NANO_MTP=0` fallback preserved), promote the verified binary to `ttdd-test` across `node1`–`node4`, and hand off the battle-tested `batch2..4` BF16 GEMM + `uniqueExperts` MXFP4 kernels directly to **Phase 2 (`4-Session Continuous Batching`)**!
+  - Enable `TTDD_NANO_MTP=1` (`adaptive K ≤ 3`) by default in `ttdd serve --engine mistral` (`TTDD_NANO_MTP=0` fallback preserved), deploy the verified binary as `ttdd` across `node1`–`node4` (never auto-promote to `ttdd-test`; explicit user instruction only), and hand off the battle-tested `batch2..4` BF16 GEMM + `uniqueExperts` MXFP4 kernels directly to **Phase 2 (`4-Session Continuous Batching`)**!

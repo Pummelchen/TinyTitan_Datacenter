@@ -188,3 +188,12 @@ tool-call and timeout failure modes across OpenAI (`/v1/chat/completions`,
    `STALL_SECONDS` default from `180` to `600` (and `METRICS_STALE_SECONDS` to
    `45`) so uncached >76k-token prefill passes are never killed mid-flight.
 
+
+### Release verification (2026-12-23)
+
+Release `dcc6afae` (native M2 arm64, `-O`, `-target-cpu apple-m2`, `TB4NetC -O2`, SHA-256 `1a7af4b45648c58c5843...`) was deployed atomically to `bin/ttdd` and `mistral-run/ttdd` on `node1`–`node4`, and `com.pummelchen.tinytitan-watchdog` restarted all four ranks. `/v1/models` returned HTTP 200. Live smoke verification passed:
+
+- OpenAI `POST /v1/chat/completions` with a forced `ping` tool returned `finish_reason: "tool_calls"`, `tool_calls[0].function.name = "ping"`, arguments `{"value":"hello"}` (12.6 s cold).
+- Anthropic `POST /v1/messages` with tool choice `ping` returned HTTP 200 with `stop_reason: "tool_use"` and `tool_use` input `{"value":"hello"}` (8.2 s cold).
+- OpenAI streaming returned `text/event-stream` with an immediate `: ttdd-keepalive` frame (3 ms) and terminated with `data: [DONE]`.
+- Preserved emergency fallback `ttdd-test` remains untouched (SHA-256 `8f350c8b...`, commit `83eece9e`); `start-ttdd-test.sh` was added to the `node1` TTDD root for explicit user-initiated emergency launch. Automatic promotion to `ttdd-test` is forbidden (see `AGENTS.md`).

@@ -117,9 +117,9 @@
 
 ---
 
-### Milestone S5 — Phase 1 Production Qualification, Deployment & `ttdd-test` Promotion
+### Milestone S5 — Phase 1 Production Qualification & Deployment
 - **Task S5.1:** Run full `Mistral5NanoTests`, `RuntimeTests`, `TransportTests`, and `CoreTests` + `swiftlint lint --strict` on `node1` (`0` failures, `0` warnings).
 - **Task S5.2:** Build deterministic M2 release `ttdd` (`-O -target-cpu apple-m2`, `TB4NetC` `-O2`) + `ttdd.build-receipt.json` on `node1`, deploy atomically across `node1`–`node4`, and verify:
   1. Canonical prompt (`"difference swift vs c++ in detail in 10 chapters"`) over HTTP `ttdd serve` achieves **`> 15.0 tok/s` decode**, improved cold & warm TTFT/prefill, `0` `Swapouts`, `0` `Swapins`.
   2. Long-context `11,497`-token fixture and coding-agent SSE streaming + mid-request disconnect pass cleanly.
-- **Task S5.3:** Promote the verified Phase 1A (`>15.0 tok/s` `K = 0`) release binary to `bin/ttdd-test` and `mistral-run/ttdd-test` on all 4 nodes, commit/push `main`, update the GitHub Wiki & `Project-Tracker.md`, and immediately proceed to **Phase 1B: Clean-Sheet TTDD Drafting Engine (MTP v2, Milestones `D0`–`D3`)** in [`2026-12-23-nano-drafting-engine-mtp-v2-plan.md`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md) (`target: 20–26+ tok/s` single-session decode) before starting Phase 2 (`4-Session Continuous Batching`).
+- **Task S5.3:** Deploy the verified Phase 1A (`>15.0 tok/s` `K = 0`) release binary as `ttdd` on all 4 nodes, commit/push `main`, and update the GitHub Wiki & `Project-Tracker.md`. **Do not promote to `ttdd-test` automatically**; only replace the preserved emergency fallback `ttdd-test` when the user explicitly instructs it. Then proceed to **Phase 1B: Clean-Sheet TTDD Drafting Engine (MTP v2, Milestones `D0`–`D3`)** in [`2026-12-23-nano-drafting-engine-mtp-v2-plan.md`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md) (`target: 20–26+ tok/s` single-session decode) before starting Phase 2 (`4-Session Continuous Batching`).

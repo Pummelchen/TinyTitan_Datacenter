@@ -49,3 +49,18 @@ Installed as `com.pummelchen.tinytitan-watchdog`. Verified:
 The restart path is installed but was not fault-injected during an active user
 prompt; a live fault test would abort that prompt. Process/health/stall
 detection was exercised in dry-run mode.
+
+## Emergency fallback `ttdd-test` (explicit promotion only)
+
+`bin/ttdd-test` and `mistral-run/ttdd-test` on all four nodes are the preserved
+known-good emergency fallback. **Never promote, overwrite, or replace them
+automatically** during builds, releases, deployments, verification, or agent
+workflows; promotion/replacement requires an explicit user instruction. Normal
+deployments update only `ttdd` and its receipt.
+
+`start-ttdd-test.sh` in the `node1` TTDD root (`/Users/node1/Downloads/TTDD`)
+pauses `com.pummelchen.tinytitan-watchdog`, stops the current ranks on
+`node1`–`node4`, starts `mistral-run/ttdd-test` on ranks 0–3 (port 8089), and
+probes `/v1/models`. Run `~/Downloads/TTDD/start-ttdd-test.sh --dry-run` to
+inspect the plan without changing anything. Production can be restored later
+by re-bootstrapping the watchdog after the fallback session is over.

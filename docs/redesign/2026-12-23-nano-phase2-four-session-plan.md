@@ -135,5 +135,5 @@ To guarantee **`0` `Swapouts` AND `0` `Swapins`** across all four 8 GB Mac mini 
 
 - **Task M5.2 — Retire Legacy `Mistral5NanoBatch64Model` / `parallel-eight` Serving Flag:**
   - Alias `--mistral-serving parallel-four` / default serving to the unified 4-slot `NanoDistributedBackend` continuous batcher once `D = 1` matches Phase 1 (`>15.0 tok/s`) and `D = 4` passes zero-swap qualification.
-- **Task M5.3 — Release Build, Atomic 4-Node Deployment, `ttdd-test` Promotion & Wiki Sync:**
-  - Build native M2 release `ttdd` on `node1` (`TB4NetC` `-O2`), deploy across `node1`–`node4`, promote to `ttdd-test` after live 4-stream verification, and update `AGENTS.md`, `Project-Tracker.md`, and the GitHub Wiki.
+- **Task M5.3 — Release Build, Atomic 4-Node Deployment, Verification & Wiki Sync:**
+  - Build native M2 release `ttdd` on `node1` (`TB4NetC` `-O2`), deploy across `node1`–`node4`, verify live 4-stream behavior, and update `AGENTS.md`, `Project-Tracker.md`, and the GitHub Wiki. **Do not promote to `ttdd-test` automatically**; `ttdd-test` is the preserved emergency fallback and may only be promoted/replaced on explicit user instruction.

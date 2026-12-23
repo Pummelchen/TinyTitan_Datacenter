@@ -23,6 +23,12 @@ TinyTitan Datacenter (**TTDD**) implements the clean-sheet Plan V3 proposal in `
 - Run historical code only when a task explicitly requires a reference experiment. Run it from `legacy/pre-redesign/` and follow `legacy/pre-redesign/AGENTS.md`; model-dependent checks still require already installed models.
 - New design work belongs in `docs/redesign/`. Proposed behavior must not be presented as implemented; implemented contracts must not be presented as architecture approval or model correctness evidence.
 
+## Emergency fallback ttdd-test (explicit promotion only)
+
+`bin/ttdd-test` and `mistral-run/ttdd-test` on `node1`–`node4` are the preserved known-good emergency fallback binaries. **Never promote, overwrite, or replace `ttdd-test` automatically** as part of a build, release, deployment, verification, or agent workflow. Only promote or replace `ttdd-test` when the user explicitly instructs it; otherwise the fallback could become a copy of the very broken build it exists to rescue.
+
+Normal `ttdd` deployments must update only `ttdd` (and its build receipt) and leave `bin/ttdd-test`, `mistral-run/ttdd-test`, and their receipts untouched. To launch the emergency fallback manually on `node1`, run `~/Downloads/TTDD/start-ttdd-test.sh` (source: `start-ttdd-test.sh` in this repository); it pauses the production watchdog, stops the current ranks on all four nodes, starts `mistral-run/ttdd-test` on ranks 0–3, and checks `/v1/models`. Restore production only when the user asks.
+
 ## Node shutdown (explicit user request only)
 
 To gracefully shut down all four nodes, use
