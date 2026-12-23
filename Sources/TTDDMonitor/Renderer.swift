@@ -174,7 +174,7 @@ private struct HistorySpec {
 
 enum MonitorRenderer {
     private static let tokenLabelWidth = 15
-    private static let tokenRateBarMaximum = 20.0
+    private static let tokenRateBarMaximum = 25.0
 
     static func render(
         nodes: [NodeDisplay],
