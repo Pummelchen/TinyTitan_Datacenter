@@ -123,7 +123,8 @@ public struct QwenReasoningSplitter: Sendable {
                 }
                 return events
             }
-            guard let hit = nextMarker() else {
+            let marker = nextMarker(final: final)
+            guard let hit = marker else {
                 let hold = final ? 0 : Self.heldBackSuffixLength(pending)
                 let end = pending.index(pending.endIndex, offsetBy: -hold)
                 let slice = pending[..<end]
@@ -141,45 +142,93 @@ public struct QwenReasoningSplitter: Sendable {
                 }
                 return events
             }
-            if pending.startIndex < hit.start {
-                let prefix = String(pending[..<hit.start])
+            if case .hold(let holdStart) = hit {
+                let slice = pending[..<holdStart]
+                if !slice.isEmpty {
+                    emit(&events, String(slice))
+                }
+                pending = String(pending[holdStart...])
+                return events
+            }
+            guard case .marker(let tag, let start, let end) = hit else { return events }
+            if pending.startIndex < start {
+                let prefix = String(pending[..<start])
                 // Whitespace before the opening tag belongs to neither channel.
                 if !(state == .preamble && content.isEmpty && prefix.allSatisfy(\.isWhitespace)) {
                     emit(&events, prefix)
                 }
             }
-            switch hit.tag {
+            switch tag {
             case .open:
                 state = .thinking
-                pending = String(pending[hit.end...])
+                pending = String(pending[end...])
             case .close:
                 state = .answering
                 answerNeedsTrim = true
-                pending = String(pending[hit.end...])
+                pending = String(pending[end...])
             case .tool:
                 // `(?=<tool_call>)` closes the scratchpad but the tag itself is
                 // part of the answer.
                 state = .answering
                 answerNeedsTrim = false
-                pending = String(pending[hit.start...])
+                pending = String(pending[start...])
             }
         }
     }
 
-    private func nextMarker() -> (tag: Tag, start: String.Index, end: String.Index)? {
-        var best: (tag: Tag, start: String.Index, end: String.Index)?
+    private enum MarkerDecision {
+        case marker(tag: Tag, start: String.Index, end: String.Index)
+        case hold(String.Index)
+    }
+
+    private func characterBefore(_ index: String.Index) -> Character? {
+        if index > pending.startIndex {
+            return pending[pending.index(before: index)]
+        }
+        switch state {
+        case .thinking: return reasoning.last
+        case .preamble, .answering: return content.last
+        }
+    }
+
+    private func nextMarker(final: Bool) -> MarkerDecision? {
         var candidates: [(Tag, String)]
         switch state {
-        case .preamble: candidates = [(.open, Self.openTag), (.close, Self.closeTag), (.tool, Self.toolTag)]
-        case .thinking: candidates = [(.close, Self.closeTag), (.tool, Self.toolTag)]
+        case .preamble:
+            candidates = [(.open, Self.openTag), (.close, Self.closeTag), (.tool, Self.toolTag)]
+        case .thinking:
+            candidates = [(.close, Self.closeTag), (.tool, Self.toolTag)]
         case .answering: return nil
         }
-        for (tag, marker) in candidates {
-            guard let range = pending.range(of: marker) else { continue }
-            if let current = best, current.start <= range.lowerBound { continue }
-            best = (tag, range.lowerBound, range.upperBound)
+        var searchStart = pending.startIndex
+        while searchStart < pending.endIndex {
+            var best: (tag: Tag, range: Range<String.Index>)?
+            for (tag, marker) in candidates {
+                guard let range = pending.range(
+                    of: marker, options: [], range: searchStart..<pending.endIndex)
+                else { continue }
+                if let current = best, current.range.lowerBound <= range.lowerBound { continue }
+                best = (tag, range)
+            }
+            guard let best else { return nil }
+            if best.tag == .tool {
+                let decision = QwenToolCallParser.isToolCallOpener(
+                    in: pending, tagStart: best.range.lowerBound,
+                    tagEnd: best.range.upperBound,
+                    previousCharacter: characterBefore(best.range.lowerBound), final: final)
+                if decision == true {
+                    return .marker(
+                        tag: .tool, start: best.range.lowerBound, end: best.range.upperBound)
+                }
+                if decision == nil {
+                    return .hold(best.range.lowerBound)
+                }
+                searchStart = best.range.upperBound
+                continue
+            }
+            return .marker(tag: best.tag, start: best.range.lowerBound, end: best.range.upperBound)
         }
-        return best
+        return nil
     }
 
     private mutating func emit(_ events: inout [Event], _ text: String) {

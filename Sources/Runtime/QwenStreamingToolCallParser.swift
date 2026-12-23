@@ -24,6 +24,7 @@ public struct QwenStreamingToolCallParser: Sendable {
     private let bareNames: [String]
     private var buffer = ""
     private var inToolCall = false
+    private var lastContentCharacter: Character?
 
     public init(tools: [SendableJSON]? = nil) {
         self.tools = tools
@@ -34,6 +35,11 @@ public struct QwenStreamingToolCallParser: Sendable {
         guard !delta.isEmpty else { return [] }
         buffer += delta
         var events: [QwenStreamingEvent] = []
+        func emitContent(_ text: String) {
+            guard !text.isEmpty else { return }
+            events.append(.content(text))
+            lastContentCharacter = text.last
+        }
         while true {
             if inToolCall {
                 guard let end = buffer.range(of: "</tool_call>") else { break }
@@ -43,21 +49,50 @@ public struct QwenStreamingToolCallParser: Sendable {
                 let wrapped = "<tool_call>" + block + "</tool_call>"
                 let parsed = QwenToolCallParser.parse(wrapped, tools: tools)
                 if parsed.calls.isEmpty {
-                    events.append(.content(wrapped))
+                    emitContent(wrapped)
                 } else {
                     events.append(contentsOf: parsed.calls.map { .toolCall($0) })
+                    lastContentCharacter = ">"
                 }
                 continue
             }
-            let blockStart = buffer.range(of: "<tool_call>")
+            let markerRange = buffer.range(of: "<tool_call>")
             let bareCall = QwenToolCallParser.nextBareCall(
                 in: buffer, from: buffer.startIndex, names: bareNames)
-            let startsBeforeBlock = bareCall.map { call in
-                blockStart.map { call.range.lowerBound < $0.lowerBound } ?? true
-            } ?? false
-            if startsBeforeBlock, let bareCall {
+            var validBlockStart: Range<String.Index>?
+            var holdStart: String.Index?
+            var invalidMarkerEnd: String.Index?
+            if let markerRange {
+                let previous: Character?
+                if markerRange.lowerBound > buffer.startIndex {
+                    previous = buffer[buffer.index(before: markerRange.lowerBound)]
+                } else {
+                    previous = lastContentCharacter
+                }
+                let decision = QwenToolCallParser.isToolCallOpener(
+                    in: buffer, tagStart: markerRange.lowerBound,
+                    tagEnd: markerRange.upperBound, previousCharacter: previous, final: false)
+                if decision == true {
+                    validBlockStart = markerRange
+                } else if decision == nil {
+                    holdStart = markerRange.lowerBound
+                } else {
+                    invalidMarkerEnd = markerRange.upperBound
+                }
+            }
+            let bareBeforeValid: Bool = {
+                guard let bareCall else { return false }
+                if let validBlockStart {
+                    return bareCall.range.lowerBound < validBlockStart.lowerBound
+                }
+                if let holdStart {
+                    return bareCall.range.lowerBound < holdStart
+                }
+                return true
+            }()
+            if let bareCall, bareBeforeValid {
                 let prefix = String(buffer[..<bareCall.range.lowerBound])
-                if !prefix.isEmpty { events.append(.content(prefix)) }
+                emitContent(prefix)
                 buffer = String(buffer[bareCall.range.lowerBound...])
                 let brace = buffer.index(buffer.startIndex, offsetBy: bareCall.name.count)
                 if let close = QwenToolCallParser.matchingBrace(in: buffer, from: brace) {
@@ -68,30 +103,38 @@ public struct QwenStreamingToolCallParser: Sendable {
                         name: bareCall.name, argumentsText: argumentsText, tools: tools)
                     {
                         events.append(.toolCall(call))
+                        lastContentCharacter = ">"
                     } else {
-                        events.append(.content(String(buffer[..<afterClose])))
+                        emitContent(String(buffer[..<afterClose]))
                     }
                     buffer = remainder
                     continue
                 }
-                // Incomplete JSON object: wait for the remaining chunks.
                 break
             }
-            if let start = blockStart {
-                let prefix = String(buffer[..<start.lowerBound])
-                if !prefix.isEmpty { events.append(.content(prefix)) }
-                buffer = String(buffer[start.upperBound...])
+            if let validBlockStart {
+                emitContent(String(buffer[..<validBlockStart.lowerBound]))
+                buffer = String(buffer[validBlockStart.upperBound...])
                 inToolCall = true
+                continue
+            }
+            if let holdStart {
+                emitContent(String(buffer[..<holdStart]))
+                buffer = String(buffer[holdStart...])
+                break
+            }
+            if let invalidMarkerEnd {
+                emitContent(String(buffer[..<invalidMarkerEnd]))
+                buffer = String(buffer[invalidMarkerEnd...])
                 continue
             }
             let hold = Self.heldBackSuffixLength(buffer, names: bareNames)
             if hold > 0 {
                 let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
-                let prefix = String(buffer[..<cut])
-                if !prefix.isEmpty { events.append(.content(prefix)) }
+                emitContent(String(buffer[..<cut]))
                 buffer = String(buffer[cut...])
             } else if !buffer.isEmpty {
-                events.append(.content(buffer))
+                emitContent(buffer)
                 buffer = ""
             }
             break

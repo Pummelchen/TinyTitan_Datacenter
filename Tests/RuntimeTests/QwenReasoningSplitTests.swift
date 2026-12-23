@@ -39,6 +39,24 @@ final class QwenReasoningSplitTests: XCTestCase {
         XCTAssertTrue(split.content.hasPrefix("<tool_call>"))
     }
 
+    func testLiteralToolCallMentionInsideReasoningDoesNotSplit() {
+        let text = "<think>I should emit `<tool_call>` JSON, for example `<tool_call>{\"name\":\"f\"}</tool_call>`, before answering.</think>\n\nActual answer."
+        let split = QwenReasoningSplitter.split(text)
+        XCTAssertTrue(split.reasoning.contains("`<tool_call>` JSON"))
+        XCTAssertTrue(split.reasoning.contains("`<tool_call>{\"name\":\"f\"}</tool_call>`"))
+        XCTAssertEqual(split.content, "Actual answer.")
+    }
+
+    func testRealToolCallAfterReasoningWithLiteralMention() {
+        let text = "<think>I will emit `<tool_call>` JSON now.</think>\n<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}}</tool_call>"
+        let split = QwenReasoningSplitter.split(text)
+        XCTAssertEqual(split.reasoning, "I will emit `<tool_call>` JSON now.")
+        XCTAssertEqual(split.content, "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}}</tool_call>")
+        let parsed = QwenToolCallParser.parse(split.content)
+        XCTAssertEqual(parsed.calls.count, 1)
+        XCTAssertEqual(parsed.calls.first?.name, "f")
+    }
+
     func testToolCallWithoutScratchpadAlternationIsContent() {
         let split = QwenReasoningSplitter.split("<tool_call><function=get>")
         XCTAssertEqual(split.reasoning, "")

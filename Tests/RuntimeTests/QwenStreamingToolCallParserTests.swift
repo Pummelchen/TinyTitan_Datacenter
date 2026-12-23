@@ -66,6 +66,30 @@ final class QwenStreamingToolCallParserTests: XCTestCase {
         XCTAssertEqual(call.arguments, "{\"command\":\"echo hi\"}")
     }
 
+    func testLiteralToolCallMentionStaysTextAndLaterRealCallIsParsed() {
+        var parser = QwenStreamingToolCallParser()
+        var events: [QwenStreamingEvent] = []
+        events.append(contentsOf: parser.consume("Use `<tool_call>` JSON for calls. "))
+        events.append(contentsOf: parser.consume("<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}}</tool_call>"))
+        events.append(contentsOf: parser.finish())
+        let calls = toolCalls(events)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.name, "f")
+        XCTAssertEqual(calls.first?.arguments, "{\"a\":1}")
+        XCTAssertEqual(contentText(events), "Use `<tool_call>` JSON for calls. ")
+    }
+
+    func testSplitLiteralToolCallOpenerHoldsUntilDecided() {
+        var parser = QwenStreamingToolCallParser()
+        var events: [QwenStreamingEvent] = []
+        events.append(contentsOf: parser.consume("prefix <tool_call>"))
+        XCTAssertEqual(contentText(events), "prefix ")
+        events.append(contentsOf: parser.consume(" not a call"))
+        events.append(contentsOf: parser.finish())
+        XCTAssertEqual(contentText(events), "prefix <tool_call> not a call")
+        XCTAssertTrue(toolCalls(events).isEmpty)
+    }
+
     private func shellTool() throws -> SendableJSON {
         try XCTUnwrap(
             SendableJSON.parse(

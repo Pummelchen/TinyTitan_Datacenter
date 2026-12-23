@@ -52,6 +52,28 @@ public struct ParsedToolCall: Equatable, Sendable {
 /// Everything outside the markers is ordinary answer text, so a model that
 /// answers without calling a tool is unaffected.
 public enum QwenToolCallParser {
+    /// Decides whether a `<tool_call>` tag is a real call opener or merely prose
+    /// (for example a model explaining the tag inside backticks). Returns nil
+    /// while more characters are needed to decide.
+    static func isToolCallOpener(
+        in text: String, tagStart: String.Index, tagEnd: String.Index,
+        previousCharacter: Character?, final: Bool
+    ) -> Bool? {
+        if previousCharacter == "`" { return false }
+        var index = tagEnd
+        while index < text.endIndex, text[index].isWhitespace {
+            index = text.index(after: index)
+        }
+        if index >= text.endIndex { return final ? false : nil }
+        let first = text[index]
+        if first == "{" || first == "[" { return true }
+        let prefixes = ["<function=", "<parameter="]
+        let rest = String(text[index...])
+        if prefixes.contains(where: { rest.hasPrefix($0) }) { return true }
+        if !final, prefixes.contains(where: { $0.hasPrefix(rest) }) { return nil }
+        return false
+    }
+
     public static func parse(
         _ text: String,
         tools: [SendableJSON]? = nil
@@ -60,7 +82,24 @@ public enum QwenToolCallParser {
         var content = ""
         var calls: [ParsedToolCall] = []
         var scanner = Substring(text)
-        while let start = scanner.range(of: "<tool_call>") {
+        while true {
+            var searchStart = scanner.startIndex
+            var validStart: Range<String.Index>?
+            while let candidate = scanner.range(
+                of: "<tool_call>", range: searchStart..<scanner.endIndex)
+            {
+                let previous: Character? = candidate.lowerBound > text.startIndex
+                    ? text[text.index(before: candidate.lowerBound)] : nil
+                let decision = isToolCallOpener(
+                    in: text, tagStart: candidate.lowerBound, tagEnd: candidate.upperBound,
+                    previousCharacter: previous, final: true)
+                if decision == true {
+                    validStart = candidate
+                    break
+                }
+                searchStart = candidate.upperBound
+            }
+            guard let start = validStart else { break }
             let plain = String(scanner[..<start.lowerBound])
             if !plain.isEmpty {
                 let recovered = recoverBareCalls(plain, schemas: schemas)
