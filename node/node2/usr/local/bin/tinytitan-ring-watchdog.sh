@@ -12,10 +12,10 @@ OK=1
 if ! /sbin/ifconfig lo0 2>/dev/null | /usr/bin/grep -q '10.44.0.2'; then
   OK=0
 fi
-if ! /sbin/ifconfig en2 2>/dev/null | /usr/bin/grep -q '10.44.12.2'; then
+if ! /sbin/ifconfig en2 2>/dev/null | /usr/bin/grep -q 'inet 10.44.'; then
   OK=0
 fi
-if ! /sbin/ifconfig en3 2>/dev/null | /usr/bin/grep -q '10.44.23.1'; then
+if ! /sbin/ifconfig en3 2>/dev/null | /usr/bin/grep -q 'inet 10.44.'; then
   OK=0
 fi
 

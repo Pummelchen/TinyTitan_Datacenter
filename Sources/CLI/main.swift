@@ -40,6 +40,43 @@ struct CLI {
                 fputs("tb4-check failed: \(error)\n", stderr)
                 exit(1)
             }
+        case "tb4-detect":
+            do {
+                let arguments = Array(args.dropFirst())
+                var rank: Rank?
+                var timeoutMs = TB4CableDiscovery.defaultTimeoutMilliseconds
+                var index = 0
+                while index < arguments.count {
+                    guard index + 1 < arguments.count else {
+                        throw V3PackerError.ioFailed("missing tb4-detect option value")
+                    }
+                    let value = arguments[index + 1]
+                    switch arguments[index] {
+                    case "--rank":
+                        guard let raw = UInt8(value), let parsed = Rank(rawValue: raw) else {
+                            throw TransportError.invalidRank(UInt8(value) ?? 255)
+                        }
+                        rank = parsed
+                    case "--timeout-ms":
+                        guard let parsed = UInt32(value), parsed > 0 else {
+                            throw V3PackerError.ioFailed("invalid tb4-detect timeout")
+                        }
+                        timeoutMs = parsed
+                    default:
+                        throw V3PackerError.ioFailed("unknown tb4-detect option \(arguments[index])")
+                    }
+                    index += 2
+                }
+                guard let rank else { throw TransportError.invalidRank(255) }
+                let links = try TB4CableDiscovery.discover(
+                    rank: rank, timeoutMilliseconds: timeoutMs)
+                for link in links.sorted(by: { $0.interfaceName < $1.interfaceName }) {
+                    print("\(link.interfaceName) \(link.peerRank)")
+                }
+            } catch {
+                fputs("tb4-detect failed: \(error)\n", stderr)
+                exit(1)
+            }
         case "run":
             do {
                 let options = try RunModelOptions.parse(Array(args.dropFirst()))

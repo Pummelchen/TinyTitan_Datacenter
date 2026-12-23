@@ -16,6 +16,16 @@ public enum ThunderboltDiscoveryError: Error, Equatable, Sendable {
     case topologyMismatch
 }
 
+public struct ThunderboltHardwareInterface: Equatable, Sendable {
+    public let name: String
+    public let macAddress: [UInt8]
+
+    public init(name: String, macAddress: [UInt8]) {
+        self.name = name
+        self.macAddress = macAddress
+    }
+}
+
 public struct ThunderboltLink: Equatable, Sendable {
     public let interface: String
     public let localAddress: String
@@ -160,6 +170,67 @@ public enum ThunderboltLinkDiscoverer {
                 ))
         }
         return links
+    }
+
+    /// Enumerates the two Thunderbolt networking ports with their permanent
+    /// hardware MAC addresses, without depending on IPv4 assignment or
+    /// interface naming order. Used by TB4Net cable auto-detection at start.
+    public static func discoverHardwareInterfaces() throws -> [ThunderboltHardwareInterface] {
+        let rawInterfaces = SCNetworkInterfaceCopyAll()
+        var names: [String] = []
+        var macs: [String: [UInt8]] = [:]
+        for case let interface as SCNetworkInterface in rawInterfaces as NSArray {
+            guard let rawName = SCNetworkInterfaceGetBSDName(interface),
+                let rawDisplay = SCNetworkInterfaceGetLocalizedDisplayName(interface)
+            else { continue }
+            let display = rawDisplay as String
+            guard display.lowercased().contains("thunderbolt") else { continue }
+            let name = rawName as String
+            guard let hardware = SCNetworkInterfaceGetHardwareAddressString(interface) else {
+                continue
+            }
+            var text = [CChar](repeating: 0, count: 32)
+            guard CFStringGetCString(
+                hardware, &text, CFIndex(text.count), CFStringEncoding(0x08000100))
+            else { continue }
+            let textLength = text.firstIndex(of: 0) ?? text.endIndex
+            let hardwareText = String(
+                decoding: text[..<textLength].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let octets = hardwareText.split(separator: ":")
+            guard octets.count == 6 else { continue }
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(6)
+            var valid = true
+            for octet in octets {
+                guard let value = UInt8(octet, radix: 16) else {
+                    valid = false
+                    break
+                }
+                bytes.append(value)
+            }
+            guard valid else { continue }
+            if macs[name] == nil { names.append(name) }
+            macs[name] = bytes
+        }
+        var flagsByName: [String: Int32] = [:]
+        var entries: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&entries) == 0, let first = entries {
+            defer { freeifaddrs(entries) }
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let entry = cursor {
+                defer { cursor = entry.pointee.ifa_next }
+                let name = String(cString: entry.pointee.ifa_name)
+                if flagsByName[name] == nil {
+                    flagsByName[name] = Int32(entry.pointee.ifa_flags)
+                }
+            }
+        }
+        return names.sorted().compactMap { name in
+            guard let mac = macs[name] else { return nil }
+            let flags = flagsByName[name] ?? 0
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0 else { return nil }
+            return ThunderboltHardwareInterface(name: name, macAddress: mac)
+        }
     }
 
     public static func validateDirectRoute(_ link: ThunderboltLink) throws {

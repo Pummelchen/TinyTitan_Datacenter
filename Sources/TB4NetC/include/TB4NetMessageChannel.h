@@ -54,6 +54,16 @@ int32_t wt_tb4_message_channel_open(const char *local_host, uint16_t local_port,
                                     uint32_t max_queued_messages,
                                     wt_tb4_message_channel_t **out_channel);
 
+int32_t wt_tb4_message_channel_open_l2(const char *local_ifname, const uint8_t local_mac[6],
+                                       const uint8_t peer_mac[6], uint16_t local_port,
+                                       uint16_t peer_port, uint32_t chunk_size, uint32_t fec_k,
+                                       uint32_t timeout_ms, uint32_t max_message_bytes,
+                                       uint32_t max_queued_messages,
+                                       wt_tb4_message_channel_t **out_channel);
+
+int32_t wt_tb4_discover_peers(const char *const *ifnames, uint32_t if_count, uint8_t local_rank,
+                              uint8_t *peer_ranks, uint8_t *peer_macs, uint32_t timeout_ms);
+
 int32_t wt_tb4_message_channel_send(wt_tb4_message_channel_t *channel, uint32_t transfer_id,
                                     const uint8_t *data, size_t length);
 

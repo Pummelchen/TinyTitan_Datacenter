@@ -17,6 +17,21 @@ private func wtOpen(
     _ outChannel: UnsafeMutablePointer<OpaquePointer?>
 ) -> Int32
 
+@_silgen_name("wt_tb4_message_channel_open_l2")
+private func wtOpenL2(
+    _ localIfname: UnsafePointer<CChar>,
+    _ localMAC: UnsafePointer<UInt8>,
+    _ peerMAC: UnsafePointer<UInt8>,
+    _ localPort: UInt16,
+    _ peerPort: UInt16,
+    _ chunkSize: UInt32,
+    _ fecK: UInt32,
+    _ timeoutMilliseconds: UInt32,
+    _ maxMessageBytes: UInt32,
+    _ maxQueuedMessages: UInt32,
+    _ outChannel: UnsafeMutablePointer<OpaquePointer?>
+) -> Int32
+
 @_silgen_name("wt_tb4_message_channel_send")
 private func wtSend(
     _ channel: OpaquePointer,
@@ -192,6 +207,47 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
                     chunkSize, fecK, timeoutMilliseconds,
                     maxMessageBytes, maxQueuedMessages, &handle
                 )
+            }
+        }
+        guard status == 0, let handle else {
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
+        }
+        channel = handle
+        self.maxMessageBytes = maxMessageBytes
+        let cap = max(64, Int(maxMessageBytes))
+        self.sendScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+    }
+
+    /// Opens a raw-L2 TB4 channel using auto-detected local and peer port
+    /// identities instead of the hardcoded IP-to-port table.
+    public init(
+        localInterface: String,
+        localMAC: [UInt8],
+        peerMAC: [UInt8],
+        localPort: UInt16,
+        peerPort: UInt16,
+        chunkSize: UInt32 = 8_832,
+        fecK: UInt32 = 16,
+        timeoutMilliseconds: UInt32 = 10_000,
+        maxMessageBytes: UInt32 = WireFrameHeader.maxPayloadBytes + UInt32(WireFrameHeader.byteCount),
+        maxQueuedMessages: UInt32 = TB4NetFrameChannel.defaultMaxQueuedMessages
+    ) throws {
+        guard localMAC.count == 6, peerMAC.count == 6 else {
+            throw TB4NetFrameChannelError.invalidArgument
+        }
+        var handle: OpaquePointer?
+        var status: Int32 = -1
+        localInterface.withCString { ifname in
+            localMAC.withUnsafeBufferPointer { localBuffer in
+                peerMAC.withUnsafeBufferPointer { peerBuffer in
+                    guard let localBase = localBuffer.baseAddress,
+                        let peerBase = peerBuffer.baseAddress
+                    else { return }
+                    status = wtOpenL2(
+                        ifname, localBase, peerBase, localPort, peerPort,
+                        chunkSize, fecK, timeoutMilliseconds,
+                        maxMessageBytes, maxQueuedMessages, &handle)
+                }
             }
         }
         guard status == 0, let handle else {
