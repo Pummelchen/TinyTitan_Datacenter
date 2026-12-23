@@ -16,7 +16,7 @@ The monitor has two switchable views:
   and Cluster Decode (omitted in the monochrome theme); taller terminals keep the
   same 14-row card cap and place the surplus as padding above the footer. P-CPU and E-CPU are
   adjacent. No TTDD state/age row is rendered. Cluster Prefill and Cluster Decode
-  use 20-cell bars with a temporary 20 tok/s maximum and the real numeric tok/s
+  use 20-cell bars with a 25 tok/s maximum (`v73`) and the real numeric tok/s
   rate at the right (or `0` when idle). Each gauge has 20
   cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
   integer percentage; CPU/GPU/ANE power readouts are not displayed. Below the
