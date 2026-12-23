@@ -444,21 +444,25 @@ enum MonitorRenderer {
             totalInput > 0
             ? Int((Double(displayedTokens.cacheReadTokens) / Double(totalInput) * 100.0).rounded())
             : 0
-        // OpenAI-dashboard notation: Input is all prompt tokens (uncached input
-        // plus cache read/write); cache columns are its cached breakdown.
-        let labels = ["Total", "Cache Hit", "Input", "Output", "Cache Read", "Cache Write"]
+        // OpenAI-dashboard prompt view with Mistral website billing buckets:
+        // Input is all prompt tokens; Cached input is the discounted cache-read
+        // subset. Internal cache-write tokens are newly processed input and are
+        // billed at the normal Input rate, not as a separate Mistral category.
+        let labels = ["Total", "Cache Hit", "Input", "Cached input", "Output", "Cache write"]
         let tokenValues = [
             compactInteger(displayedTokens.totalTokens),
             "\(cacheHitPercent)%",
             compactInteger(displayedTokens.totalInputTokens),
-            compactInteger(displayedTokens.outputTokens),
             compactInteger(displayedTokens.cacheReadTokens),
+            compactInteger(displayedTokens.outputTokens),
             compactInteger(displayedTokens.cacheWriteTokens),
         ]
         let tokenGroups = zip(labels, tokenValues).map { label, value in
             "\(label) \(value)"
         }
-        let costCents = [cost.total, nil, cost.input, cost.output, cost.cacheRead, cost.cacheWrite]
+        let costCents: [Int?] = [
+            cost.total, nil, cost.input + cost.cacheWrite, cost.cacheRead, cost.output, nil,
+        ]
         let costValues: [String?] = costCents.map { cents in
             guard let cents else { return nil }
             return String(format: "$%.2f", Double(cents) / 100.0)
