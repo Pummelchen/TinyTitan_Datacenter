@@ -1,13 +1,14 @@
 # Mistral 5 Nano — Phase 2 Implementation Plan: 4-Session Continuous Batching (`D ∈ 1..4` on `NanoDistributedBackend`, `0` Swap)
 
-> **Status:** Approved planning blueprint (Phase 2 of 2). Starts **only after** Phase 1 ([`2026-12-23-nano-phase1-single-session-plan.md`](2026-12-23-nano-phase1-single-session-plan.md)) passes all `S0`–`S5` gates and is promoted to `ttdd-test`.
+> **Status:** Approved planning blueprint (Phase 2, following **Phase 1A [`K=0` Single-Session `>15 tok/s`](2026-12-23-nano-phase1-single-session-plan.md)** and **Phase 1B [Clean-Sheet TTDD Drafting Engine (MTP v2 `20–26+ tok/s`)](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)**).
 >
-> **How Phase 2 Directly Depends on Phase 1:**
-> - **Preserves `>15 tok/s` when `D = 1`:** With 1 active client, the `D ∈ 1..4` scheduler dispatches the exact Phase 1 `D = 1` fast path with zero regression.
-> - **Reuses Phase 1's Async Rank-0 SSE Emitter (`S1.1`):** 4 independent HTTP streams emit tokens asynchronously off `affinityTag: 1` without delaying 4-rank collectives.
-> - **Reuses Phase 1's CPU AMX Lookahead (`S2.1`):** Evaluates `D` active lanes' `[D × 3072]` lookahead router projections on CPU AMX in parallel with GPU compute.
-> - **Reuses Phase 1's Non-Polluting Prefill L1 Admission (`S3.1`):** Allows a newly arrived session in slot `s` to prefill in `B = 64` chunks without flushing the hot L1 experts of the other `1..3` actively decoding sessions.
-> - **Reuses Phase 1's Overlapped `>2K` / `>16K` Hot/Cold DCP Sparse Engine (`S4.1`–`S4.2`):** Generalizes to `D` independent arbitrary-length (`≤ 1M`) coding-agent contexts (eliminating legacy `parallel-eight`'s `position <= 2048` crash and `1.1 GB` swap).
+> **How Phase 2 Directly Reuses Phase 1A & Phase 1B (MTP v2):**
+> - **Adaptive Speculative-to-Batch Scheduling (`MTP v2` ↔ `Multi-Session Batch`):**
+>   - **`D = 1` active session:** Dispatches **Phase 1B's MTP v2 (`V ≤ 4` causal verify)** at **`20–26+ tok/s`** single-user speed (`>15.0 tok/s` if `TTDD_NANO_MTP=0`).
+>   - **`D = 2` active sessions:** Supports either **`2 × (V = 2)` (`4` total batch lanes, dual-session MTP v2!)** or `D = 2` `K = 0`, chosen by paired A/B measurement.
+>   - **`D = 3..4` active sessions:** Automatically switches `K_draft = 0` so all `4` hardware batch lanes serve the `3–4` active user streams directly without multiplying expert union bloat!
+> - **Reuses Phase 1B's `nano_gemv_bf16_batchV` (`V ∈ 2..4`), `uniqueExperts` Grouped MXFP4, and Fused Multi-Slot `fastRingMinPSample`:** 85% of the batched trunk/MoE/sampling GPU & ring machinery is already built and battle-tested in Phase 1B (`D0`–`D3`)!
+> - **Reuses Phase 1A's Async Rank-0 SSE Emitter (`S1.1`), CPU AMX Lookahead (`S2.1`), Non-Polluting Prefill L1 Admission (`S3.1`), and Overlapped `>2K`/`>16K` Hot/Cold DCP (`S4.1`–`S4.2`).**
 
 ---
 
@@ -37,7 +38,7 @@ To guarantee **`0` `Swapouts` AND `0` `Swapins`** across all four 8 GB Mac mini 
 
 | Active Sessions (`D`) | Target Aggregate Decode `tok/s` | Target Per-Session `tok/s` | Memory & Correctness Gate |
 | :---: | --- | --- | --- |
-| **`D = 1`** | **`> 15.0 tok/s`** (zero regression vs Phase 1) | **`> 15.0 tok/s`** | `0` `Swapouts`, `0` `Swapins`, bit-exact vs Phase 1 |
+| **`D = 1` (`MTP v2` active / `K = 0` fallback)** | **`20–26+ tok/s`** (`>15.0 tok/s` at `K = 0`) | **`20–26+ tok/s`** (`>15.0 tok/s` at `K = 0`) | `0` `Swapouts`, `0` `Swapins`, bit-exact vs Phase 1A/1B |
 | **`D = 2`** | **`≥ 21–25 tok/s`** (`~1.5–1.7×` over `D = 1`) | **`≥ 10.5–12.5 tok/s`** | `0` `Swapouts`, `0` `Swapins`, greedy parity per slot |
 | **`D = 4`** | **`≥ 28–36+ tok/s`** (`~2.0–2.5×` over `D = 1`, approaching loaded SSD roof) | **`≥ 7.0–9.0+ tok/s`** | `0` `Swapouts`, `0` `Swapins`, greedy parity per slot across `≤2K` and `>16K` contexts |
 

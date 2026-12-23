@@ -1,10 +1,11 @@
 # Mistral 5 Nano — Phase 1 Implementation Plan: Single-Session (`>15 tok/s` Decode, Max Prefill & Lower TTFT, `0` Swap)
 
-> **Status:** Approved planning blueprint (Phase 1 of 2). Must be completed, verified, and promoted to `ttdd-test` before Phase 2 ([`2026-12-23-nano-phase2-four-session-plan.md`](2026-12-23-nano-phase2-four-session-plan.md)) begins.
+> **Status:** Approved planning blueprint (Phase 1A of the 3-stage roadmap: **Phase 1A `K=0` Single-Session `>15 tok/s`** → **Phase 1B Clean-Sheet Drafting Engine [MTP v2 `20–26+ tok/s`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)** → **Phase 2 [4-Session Continuous Batching](2026-12-23-nano-phase2-four-session-plan.md)**).
 >
-> **Why Phase 1 precedes and feeds Phase 2:**
-> 1. Every per-token host, ring, command-buffer, and NVMe stall removed in single-session mode (`D = 1`) remains the exact `D = 1` fast path of the 4-session continuous batcher when 1 user is active.
-> 2. Phase 1's **Async Rank-0 SSE Producer/Consumer**, **CPU AMX Lookahead Router**, **Non-Polluting Prefill L1 Admission**, and **Overlapped `>2K` / `>16K` Hot/Cold DCP Sparse Decode** are foundational prerequisites for 4-session continuous batching (preventing Rank-0 HTTP skew across 4 streams, keeping prefill bursts from evicting active decode experts, and enabling `>2K`..`1M` multi-session coding agents).
+> **Why Phase 1A (`S0`–`S5`) + Phase 1B (`D0`–`D3`, MTP v2) precede and feed Phase 2 (`M1`–`M5`):**
+> 1. Every per-token host, ring, command-buffer, and NVMe stall removed in `K = 0` single-session mode (`Phase 1A`, `>15.0 tok/s`) shrinks both `T_draft` and `T_verify` in **Phase 1B (Clean-Sheet MTP v2 Drafting Engine)** AND remains the `K = 0` baseline of Phase 2.
+> 2. **Phase 1B ([`2026-12-23-nano-drafting-engine-mtp-v2-plan.md`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md))** builds the register-tiled `batch2..4` BF16 trunk GEMMs, `uniqueExperts` grouped MXFP4 kernels, and single-hop multi-position `fastRingMinPSample` collective for `V = 2..4` zero-replay causal target verification — achieving **`20–26+ tok/s` single-session decode** while delivering **85% of the exact Metal & ring kernels needed by Phase 2 (`4-Session Continuous Batching`)**!
+> 3. Phase 1A's **Async Rank-0 SSE Producer/Consumer**, **CPU AMX Lookahead Router**, **Non-Polluting Prefill L1 Admission**, and **Overlapped `>2K` / `>16K` Hot/Cold DCP Sparse Decode** are foundational prerequisites for both MTP v2 and 4-session continuous batching.
 
 ---
 
@@ -12,7 +13,8 @@
 
 | Metric / Gate | Current Baseline (`main` `a4899810`) | Phase 1 Target | Verification Workload |
 | --- | --- | --- | --- |
-| **Warm Single-Stream Decode (`ttdd serve`)** | `14.00–14.19 tok/s` (`70.47–71.45 ms/tok`) | **`> 15.00 tok/s` (`≤ 66.60 ms/tok`)** | Canonical user prompt: `"difference swift vs c++ in detail in 10 chapters"` (`512` gen tokens) |
+| **Warm Single-Stream Decode (`K = 0`, Phase 1A)** | `14.00–14.19 tok/s` (`70.47–71.45 ms/tok`) | **`> 15.00 tok/s` (`≤ 66.60 ms/tok`)** | Canonical user prompt: `"difference swift vs c++ in detail in 10 chapters"` (`512` gen tokens) |
+| **Warm Single-Stream Decode (`MTP v2`, Phase 1B)** | *Legacy MTP failed (`3.17–4.65 tok/s`)* | **`20.0–26.0+ tok/s` (`≤ 38–50 ms/tok` effective)** | Canonical user prompt + Swift/C++ coding & `<tool_call>` JSON ([MTP v2 Plan](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)) |
 | **Cold First-Request Prefill & TTFT** | `2.42–2.46 s` prefill | **Measurably faster cold prefill & lower TTFT** | Canonical user prompt + ~700-token coding-agent cold prompt |
 | **Prefix-Cached Warm Prefill & TTFT** | `81.1–83.5 ms` (`311–320 tok/s`) | **`≤ 75 ms` (`≥ 345 tok/s`)** | Canonical user prompt (warm prefix hit) |
 | **Long-Context (`11.5K` & `>16K`) Decode** | `5.00 tok/s` (Dec 20 `11,497`-tok baseline) | **`≥ 8.5–10.0 tok/s` at `11.5K`, no cliff at `>16K`** | Exact `11,497`-token owner fixture (`5c362c4f…f7b3`) + `20K` synthetic coding session |
@@ -21,7 +23,7 @@
 
 **Standing constraints (`AGENTS.md`):**
 - Never execute builds, tests, or benchmarks on the MacBook; compile on `node1` (`TB4NetC` always `-O2`) and run all benchmarks across `node1`–`node4` after preflighting the full raw-L2 TB4 ring.
-- MTP remains **dropped**; do not reopen MTP.
+- Legacy Qwen MTP and legacy `Mistral5NanoBatch2Model` MTP remain retired, whereas **Mistral 5 Nano Clean-Sheet Drafting Engine (MTP v2 on `NanoDistributedBackend`)** is an active Phase 1B milestone ([`2026-12-23-nano-drafting-engine-mtp-v2-plan.md`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)).
 - Every experimental optimization switch must carry explicit activation counters, unit/regression tests, and paired 4-node A/B evidence.
 
 ---
@@ -120,4 +122,4 @@
 - **Task S5.2:** Build deterministic M2 release `ttdd` (`-O -target-cpu apple-m2`, `TB4NetC` `-O2`) + `ttdd.build-receipt.json` on `node1`, deploy atomically across `node1`–`node4`, and verify:
   1. Canonical prompt (`"difference swift vs c++ in detail in 10 chapters"`) over HTTP `ttdd serve` achieves **`> 15.0 tok/s` decode**, improved cold & warm TTFT/prefill, `0` `Swapouts`, `0` `Swapins`.
   2. Long-context `11,497`-token fixture and coding-agent SSE streaming + mid-request disconnect pass cleanly.
-- **Task S5.3:** Promote the verified Phase 1 release binary to `bin/ttdd-test` and `mistral-run/ttdd-test` on all 4 nodes (establishing the rock-solid single-session fallback before Phase 2 4-session work touches `NanoDistributedBackend`), commit/push `main`, and update the GitHub Wiki & `Project-Tracker.md`.
+- **Task S5.3:** Promote the verified Phase 1A (`>15.0 tok/s` `K = 0`) release binary to `bin/ttdd-test` and `mistral-run/ttdd-test` on all 4 nodes, commit/push `main`, update the GitHub Wiki & `Project-Tracker.md`, and immediately proceed to **Phase 1B: Clean-Sheet TTDD Drafting Engine (MTP v2, Milestones `D0`–`D3`)** in [`2026-12-23-nano-drafting-engine-mtp-v2-plan.md`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md) (`target: 20–26+ tok/s` single-session decode) before starting Phase 2 (`4-Session Continuous Batching`).
