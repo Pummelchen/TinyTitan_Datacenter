@@ -16,6 +16,11 @@ public struct ExpertKey: Hashable, Codable, Sendable {
 public struct CacheLookupResult: Equatable, Sendable {
     public let slotIndex: Int
     public let isHit: Bool
+
+    public init(slotIndex: Int, isHit: Bool) {
+        self.slotIndex = slotIndex
+        self.isHit = isHit
+    }
 }
 
 private enum CacheUndoOp: Sendable {
@@ -544,6 +549,130 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             oldMisses: oldMisses)
     }
 
+    /// Zero-allocation fast decode reservation for small `topK` (`<= 16`, e.g., Nano top-10 or Qwen top-8)
+    /// on a unified (`partitionedRank == nil`) cache: eliminates `RoutePlan` (`Set<UInt16>` + `[RouteSlot]`),
+    /// `Set<Int32>`, `[CacheUndoOp]`, and `[CacheLookupResult]` heap allocations across 28–48 layers per token!
+    public func reserveTopKFast(
+        layer: UInt8,
+        expertIDs: UnsafeBufferPointer<Int>,
+        into outLookups: UnsafeMutableBufferPointer<CacheLookupResult>
+    ) -> Bool {
+        let count = expertIDs.count
+        guard !isDualPoolPartitioned,
+            !unifiedDualLRU,
+            count > 0,
+            count <= 16,
+            count <= capacity,
+            outLookups.count >= count
+        else {
+            return false
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        // Inline stack pin table (`<= 16` slots -> zero `Set<Int32>` heap allocation!).
+        var pinned: (
+            Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32,
+            Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32
+        ) = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+        var pinnedCount = 0
+
+        @inline(__always)
+        func isPinned(_ slot: Int32, _ ptr: UnsafePointer<Int32>, _ n: Int) -> Bool {
+            for i in 0..<n where ptr[i] == slot { return true }
+            return false
+        }
+
+        return withUnsafeMutablePointer(to: &pinned) { tupPtr in
+            let pinBase = UnsafeMutableRawPointer(tupPtr).assumingMemoryBound(to: Int32.self)
+            for idx in 0..<count {
+                let eid = expertIDs[idx]
+                guard eid >= 0, eid <= Int(UInt16.max) else { return false }
+                let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+                if existing >= 0 && !isPinned(existing, pinBase, pinnedCount) {
+                    pinBase[pinnedCount] = existing
+                    pinnedCount += 1
+                }
+            }
+
+            for idx in 0..<count {
+                let key = ExpertKey(layer: layer, expert: UInt16(expertIDs[idx]))
+                let existing = lookupSlot(key)
+                if existing >= 0 {
+                    hits &+= 1
+                    if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                        slotHitCount[Int(existing)] &+= 1
+                    }
+                    if existing != getTail(0) {
+                        unlink(existing, pool: 0)
+                        appendTail(existing, pool: 0)
+                    }
+                    outLookups[idx] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
+                    if !isPinned(existing, pinBase, pinnedCount) && pinnedCount < 16 {
+                        pinBase[pinnedCount] = existing
+                        pinnedCount += 1
+                    }
+                    continue
+                }
+
+                misses &+= 1
+                let slot: Int32
+                if let free = popFreeSlot(0) {
+                    slot = free
+                    occupiedCount += 1
+                } else {
+                    var victim: Int32 = -1
+                    let head = getHead(0)
+                    if !Self.lfuShieldEnabled {
+                        var cur = head
+                        while cur >= 0 {
+                            if !isPinned(cur, pinBase, pinnedCount) {
+                                victim = cur
+                                break
+                            }
+                            cur = lruNext[Int(cur)]
+                        }
+                    } else {
+                        var cur = head
+                        var firstMatch: Int32 = -1
+                        var scanned = 0
+                        while cur >= 0 {
+                            if !isPinned(cur, pinBase, pinnedCount) {
+                                if firstMatch < 0 { firstMatch = cur }
+                                if slotHitCount[Int(cur)] == 0 || scanned >= 16 {
+                                    victim = scanned >= 16 ? firstMatch : cur
+                                    break
+                                }
+                                slotHitCount[Int(cur)] &-= 1
+                                scanned += 1
+                            }
+                            cur = lruNext[Int(cur)]
+                        }
+                        if victim < 0 { victim = firstMatch }
+                    }
+                    guard victim >= 0 else { return false }
+                    slot = victim
+                    unlink(slot, pool: 0)
+                    if let evicted = slotToKey[Int(slot)] {
+                        setLookup(evicted, slot: -1)
+                    } else {
+                        occupiedCount += 1
+                    }
+                }
+                slotHitCount[Int(slot)] = 0
+                slotToKey[Int(slot)] = key
+                setLookup(key, slot: slot)
+                appendTail(slot, pool: 0)
+                if !isPinned(slot, pinBase, pinnedCount) && pinnedCount < 16 {
+                    pinBase[pinnedCount] = slot
+                    pinnedCount += 1
+                }
+                outLookups[idx] = CacheLookupResult(slotIndex: Int(slot), isHit: false)
+            }
+            return true
+        }
+    }
+
     /// Non-LRU-polluting prefill reservation (PDScope arXiv:2610.39216):
     /// - Hits return their existing slot WITHOUT promoting cold prefill tail experts ahead of hot decode experts.
     /// - Misses fill free slots first; once the cache is warm (`freeSlots` empty), misses evict the oldest
@@ -680,13 +809,50 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 continue
             }
             var evictCursor = physPool == 0 ? evictCursors.0 : evictCursors.1
-            // Find oldest unpinned slot in this pool's LRU
-            while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
+            // Find oldest unpinned slot in this pool's LRU, preferring unshielded (`slotHitCount == 0`)
+            // slots first so large prefill chunks cycle within a non-polluting staging tail without
+            // evicting Clock-LFU-shielded (`slotHitCount > 0`) hot decode experts!
+            var chosenVictim: Int32 = -1
+            if Self.lfuShieldEnabled {
+                var probe = evictCursor
+                var fallbackUnpinned: Int32 = -1
+                var probed = 0
+                let maxShieldProbe = 256
+                while probe >= 0 && probed < maxShieldProbe {
+                    if !layerPinnedSlots.contains(probe) {
+                        if fallbackUnpinned < 0 { fallbackUnpinned = probe }
+                        if slotHitCount[Int(probe)] == 0 {
+                            chosenVictim = probe
+                            evictCursor = lruNext[Int(probe)]
+                            break
+                        }
+                    }
+                    probe = lruNext[Int(probe)]
+                    probed += 1
+                }
+                if chosenVictim < 0 && fallbackUnpinned >= 0 {
+                    chosenVictim = fallbackUnpinned
+                    evictCursor = lruNext[Int(fallbackUnpinned)]
+                }
+            }
+            if chosenVictim < 0 {
+                while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
+                    evictCursor = lruNext[Int(evictCursor)]
+                }
+                // If `evictCursor` walked off the tail (`< 0`, e.g. because an earlier shield probe jumped ahead),
+                // wrap back to `getHead(lruPool)` so we ALWAYS find an unpinned victim whenever `capacity >= plan.slots.count`!
+                if evictCursor < 0 {
+                    var scan = getHead(lruPool)
+                    while scan >= 0 && layerPinnedSlots.contains(scan) {
+                        scan = lruNext[Int(scan)]
+                    }
+                    evictCursor = scan
+                }
+                guard evictCursor >= 0 else { return rollBackAndFail() }
+                chosenVictim = evictCursor
                 evictCursor = lruNext[Int(evictCursor)]
             }
-            guard evictCursor >= 0 else { return rollBackAndFail() }
-            let victim = evictCursor
-            evictCursor = lruNext[Int(evictCursor)]
+            let victim = chosenVictim
             if physPool == 0 { evictCursors.0 = evictCursor } else { evictCursors.1 = evictCursor }
             unlink(victim, pool: lruPool)
             if let evicted = slotToKey[Int(victim)] {
@@ -696,6 +862,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 occupiedCount += 1
                 log?.append(.missFromFree(slot: victim, key: key))
             }
+            slotHitCount[Int(victim)] = 0
             slotToKey[Int(victim)] = key
             setLookup(key, slot: victim)
             // Insert at this pool's LRU head (oldest) so subsequent layers reuse these ~100 victim slots
@@ -706,6 +873,396 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         }
         return CacheReservation(
             lookups: lookups, failure: nil, undoOps: log ?? [], oldHits: oldH, oldMisses: oldM)
+    }
+
+    /// Verification-Gated Speculative Cache Reservation (`MTP v2`):
+    /// - `guaranteedIDs` (`tokens[0]`, the already-accepted bonus token) are promoted to MRU tail + Clock-LFU shielded.
+    /// - `speculativeOnlyIDs` (`tokens[1..<V] \ tokens[0]`) are admitted non-pollutingly at LRU head (`slotHitCount = 0`)
+    ///   while pinning ALL `guaranteedIDs + speculativeOnlyIDs` simultaneously so zero intra-layer eviction can occur!
+    /// - Once verification finishes, `promoteIfResident` promotes ONLY the accepted drafts' experts to MRU tail!
+    public func reserveSpeculativeVerifyIDs(
+        layer: UInt8,
+        guaranteedIDs: [Int],
+        speculativeOnlyIDs: [Int]
+    ) -> [Int: CacheLookupResult]? {
+        let totalUnique = guaranteedIDs.count + speculativeOnlyIDs.count
+        guard !isDualPoolPartitioned,
+            !unifiedDualLRU,
+            totalUnique > 0,
+            totalUnique <= capacity
+        else {
+            return nil
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        var layerPinnedSlots = Set<Int32>()
+        layerPinnedSlots.reserveCapacity(totalUnique)
+        for eid in guaranteedIDs {
+            guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+            if existing >= 0 { layerPinnedSlots.insert(existing) }
+        }
+        for eid in speculativeOnlyIDs {
+            guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+            if existing >= 0 { layerPinnedSlots.insert(existing) }
+        }
+
+        var result: [Int: CacheLookupResult] = [:]
+        result.reserveCapacity(totalUnique)
+
+        // 1. Guaranteed accepted token (`bonus`): normal decode MRU + Clock-LFU promotion:
+        for eid in guaranteedIDs {
+            let key = ExpertKey(layer: layer, expert: UInt16(eid))
+            let existing = lookupSlot(key)
+            if existing >= 0 {
+                hits &+= 1
+                if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                    slotHitCount[Int(existing)] &+= 1
+                }
+                if existing != getTail(0) {
+                    unlink(existing, pool: 0)
+                    appendTail(existing, pool: 0)
+                }
+                layerPinnedSlots.insert(existing)
+                result[eid] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
+                continue
+            }
+            misses &+= 1
+            let slot: Int32
+            if let free = popFreeSlot(0) {
+                slot = free
+                occupiedCount += 1
+            } else {
+                var victim: Int32 = -1
+                var cur = getHead(0)
+                var firstMatch: Int32 = -1
+                var scanned = 0
+                while cur >= 0 {
+                    if !layerPinnedSlots.contains(cur) {
+                        if !Self.lfuShieldEnabled {
+                            victim = cur
+                            break
+                        }
+                        if firstMatch < 0 { firstMatch = cur }
+                        if slotHitCount[Int(cur)] == 0 || scanned >= 24 {
+                            victim = scanned >= 24 ? firstMatch : cur
+                            break
+                        }
+                        slotHitCount[Int(cur)] &-= 1
+                        scanned += 1
+                    }
+                    cur = lruNext[Int(cur)]
+                }
+                if victim < 0 { victim = firstMatch }
+                guard victim >= 0 else { return nil }
+                slot = victim
+                unlink(slot, pool: 0)
+                if let evicted = slotToKey[Int(slot)] {
+                    setLookup(evicted, slot: -1)
+                } else {
+                    occupiedCount += 1
+                }
+            }
+            slotHitCount[Int(slot)] = 0
+            slotToKey[Int(slot)] = key
+            setLookup(key, slot: slot)
+            appendTail(slot, pool: 0)
+            layerPinnedSlots.insert(slot)
+            result[eid] = CacheLookupResult(slotIndex: Int(slot), isHit: false)
+        }
+
+        // 2. Speculative-only draft experts (`d_1..d_K`):
+        //    - Hits stay in place (`0` LRU pollution if rejected; promoted in `promoteIfResident` if accepted!).
+        //    - Cold misses find an already-unshielded (`slotHitCount == 0`) victim WITHOUT decrementing `slotHitCount`
+        //      on confirmed hot decode experts, and insert at `lruHead` (`getHead(0)`) so rejected speculative drafts
+        //      are recycled first without ever eroding the Clock-LFU hot working set (while accepted drafts are promoted
+        //      to `appendTail` + `slotHitCount += 1` inside `commitVerifiedPrefix` -> `promoteIfResident`!).
+        var specEvictCursor = getHead(0)
+        for eid in speculativeOnlyIDs where result[eid] == nil {
+            let key = ExpertKey(layer: layer, expert: UInt16(eid))
+            let existing = lookupSlot(key)
+            if existing >= 0 {
+                hits &+= 1
+                layerPinnedSlots.insert(existing)
+                result[eid] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
+                continue
+            }
+            misses &+= 1
+            let slot: Int32
+            if let free = popFreeSlot(0) {
+                slot = free
+                occupiedCount += 1
+            } else {
+                var victim: Int32 = -1
+                var cur = specEvictCursor >= 0 ? specEvictCursor : getHead(0)
+                var firstUnpinned: Int32 = -1
+                var probed = 0
+                while cur >= 0 && probed < 256 {
+                    if !layerPinnedSlots.contains(cur) {
+                        if firstUnpinned < 0 { firstUnpinned = cur }
+                        if !Self.lfuShieldEnabled || slotHitCount[Int(cur)] == 0 {
+                            victim = cur
+                            specEvictCursor = lruNext[Int(cur)]
+                            break
+                        }
+                    }
+                    cur = lruNext[Int(cur)]
+                    probed += 1
+                }
+                if victim < 0 {
+                    if firstUnpinned < 0 {
+                        var scan = getHead(0)
+                        while scan >= 0 && layerPinnedSlots.contains(scan) {
+                            scan = lruNext[Int(scan)]
+                        }
+                        firstUnpinned = scan
+                    }
+                    victim = firstUnpinned
+                    if victim >= 0 { specEvictCursor = lruNext[Int(victim)] }
+                }
+                guard victim >= 0 else { return nil }
+                slot = victim
+                unlink(slot, pool: 0)
+                if let evicted = slotToKey[Int(slot)] {
+                    setLookup(evicted, slot: -1)
+                } else {
+                    occupiedCount += 1
+                }
+            }
+            slotHitCount[Int(slot)] = 0
+            slotToKey[Int(slot)] = key
+            setLookup(key, slot: slot)
+            insertAt(slot, prev: -1, next: getHead(0), pool: 0)
+            layerPinnedSlots.insert(slot)
+            result[eid] = CacheLookupResult(slotIndex: Int(slot), isHit: false)
+        }
+        return result
+    }
+
+    /// Promotes any currently resident `expertIDs` of `layer` to MRU tail + increments Clock-LFU `slotHitCount`
+    /// (`< 1 us`, zero I/O; called in `commitVerifiedPrefix` ONLY for accepted draft tokens!).
+    public func promoteIfResident(layer: UInt8, expertIDs: [Int]) {
+        guard !isDualPoolPartitioned, !unifiedDualLRU, !expertIDs.isEmpty else { return }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        for eid in expertIDs where eid >= 0 && eid <= Int(UInt16.max) {
+            let slot = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+            guard slot >= 0 else { continue }
+            if Self.lfuShieldEnabled && slotHitCount[Int(slot)] < 3 {
+                slotHitCount[Int(slot)] &+= 1
+            }
+            if slot != getTail(0) {
+                unlink(slot, pool: 0)
+                appendTail(slot, pool: 0)
+            }
+        }
+    }
+
+    /// Normal decode LRU + Clock-LFU reservation for a deduplicated union of `1..64` unique experts
+    /// (`verifyCausalTokens`, `NanoMTPDraftEngine`, and Phase 2 `stepMultiSessionDecode`), promoting hits
+    /// (`slotHitCount` up to 3 + move to MRU tail) and appending misses to MRU tail so active decode
+    /// experts stay resident across speculative verification and multi-session steps!
+    public func reserveDecodeUnionIDs(
+        layer: UInt8,
+        uniqueExpertIDs: [Int]
+    ) -> [CacheLookupResult]? {
+        guard !isDualPoolPartitioned,
+            !unifiedDualLRU,
+            !uniqueExpertIDs.isEmpty,
+            uniqueExpertIDs.count <= capacity
+        else {
+            return nil
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        var layerPinnedSlots = Set<Int32>()
+        layerPinnedSlots.reserveCapacity(uniqueExpertIDs.count)
+        for eid in uniqueExpertIDs {
+            guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+            if existing >= 0 {
+                layerPinnedSlots.insert(existing)
+            }
+        }
+
+        var lookups: [CacheLookupResult] = []
+        lookups.reserveCapacity(uniqueExpertIDs.count)
+        for eid in uniqueExpertIDs {
+            let key = ExpertKey(layer: layer, expert: UInt16(eid))
+            let existing = lookupSlot(key)
+            if existing >= 0 {
+                hits &+= 1
+                if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                    slotHitCount[Int(existing)] &+= 1
+                }
+                if existing != getTail(0) {
+                    unlink(existing, pool: 0)
+                    appendTail(existing, pool: 0)
+                }
+                layerPinnedSlots.insert(existing)
+                lookups.append(CacheLookupResult(slotIndex: Int(existing), isHit: true))
+                continue
+            }
+
+            misses &+= 1
+            let slot: Int32
+            if let free = popFreeSlot(0) {
+                slot = free
+                occupiedCount += 1
+            } else {
+                var victim: Int32 = -1
+                let head = getHead(0)
+                if !Self.lfuShieldEnabled {
+                    var cur = head
+                    while cur >= 0 {
+                        if !layerPinnedSlots.contains(cur) {
+                            victim = cur
+                            break
+                        }
+                        cur = lruNext[Int(cur)]
+                    }
+                } else {
+                    var cur = head
+                    var firstMatch: Int32 = -1
+                    var scanned = 0
+                    while cur >= 0 {
+                        if !layerPinnedSlots.contains(cur) {
+                            if firstMatch < 0 { firstMatch = cur }
+                            if slotHitCount[Int(cur)] == 0 || scanned >= 24 {
+                                victim = scanned >= 24 ? firstMatch : cur
+                                break
+                            }
+                            slotHitCount[Int(cur)] &-= 1
+                            scanned += 1
+                        }
+                        cur = lruNext[Int(cur)]
+                    }
+                    if victim < 0 { victim = firstMatch }
+                }
+                guard victim >= 0 else { return nil }
+                slot = victim
+                unlink(slot, pool: 0)
+                if let evicted = slotToKey[Int(slot)] {
+                    setLookup(evicted, slot: -1)
+                } else {
+                    occupiedCount += 1
+                }
+            }
+            slotHitCount[Int(slot)] = 0
+            slotToKey[Int(slot)] = key
+            setLookup(key, slot: slot)
+            appendTail(slot, pool: 0)
+            layerPinnedSlots.insert(slot)
+            lookups.append(CacheLookupResult(slotIndex: Int(slot), isHit: false))
+        }
+        return lookups
+    }
+
+    /// Non-LRU-polluting prefill reservation for arbitrary `layer` (`0..255`, including MTP virtual layer `255`)
+    /// directly from a sorted/unique `[Int]` expert ID list without constructing a `RoutePlan`.
+    public func reservePrefillTailIDs(
+        layer: UInt8,
+        uniqueExpertIDs: [Int]
+    ) -> [CacheLookupResult]? {
+        guard !isDualPoolPartitioned,
+            !unifiedDualLRU,
+            !uniqueExpertIDs.isEmpty,
+            uniqueExpertIDs.count <= capacity
+        else {
+            return nil
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        var layerPinnedSlots = Set<Int32>()
+        layerPinnedSlots.reserveCapacity(uniqueExpertIDs.count)
+        for eid in uniqueExpertIDs {
+            guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+            if existing >= 0 {
+                layerPinnedSlots.insert(existing)
+            }
+        }
+
+        var lookups: [CacheLookupResult] = []
+        lookups.reserveCapacity(uniqueExpertIDs.count)
+        var evictCursor = lruHeads.0
+
+        for eid in uniqueExpertIDs {
+            let key = ExpertKey(layer: layer, expert: UInt16(eid))
+            let existing = lookupSlot(key)
+            if existing >= 0 {
+                hits &+= 1
+                lookups.append(CacheLookupResult(slotIndex: Int(existing), isHit: true))
+                continue
+            }
+            misses &+= 1
+            if let free = popFreeSlot(0) {
+                occupiedCount += 1
+                slotToKey[Int(free)] = key
+                setLookup(key, slot: free)
+                appendTail(free, pool: 0)
+                layerPinnedSlots.insert(free)
+                lookups.append(CacheLookupResult(slotIndex: Int(free), isHit: false))
+                continue
+            }
+
+            var chosenVictim: Int32 = -1
+            if Self.lfuShieldEnabled {
+                var probe = evictCursor
+                var fallbackUnpinned: Int32 = -1
+                var probed = 0
+                let maxShieldProbe = 256
+                while probe >= 0 && probed < maxShieldProbe {
+                    if !layerPinnedSlots.contains(probe) {
+                        if fallbackUnpinned < 0 { fallbackUnpinned = probe }
+                        if slotHitCount[Int(probe)] == 0 {
+                            chosenVictim = probe
+                            evictCursor = lruNext[Int(probe)]
+                            break
+                        }
+                    }
+                    probe = lruNext[Int(probe)]
+                    probed += 1
+                }
+                if chosenVictim < 0 && fallbackUnpinned >= 0 {
+                    chosenVictim = fallbackUnpinned
+                    evictCursor = lruNext[Int(fallbackUnpinned)]
+                }
+            }
+            if chosenVictim < 0 {
+                while evictCursor >= 0 && layerPinnedSlots.contains(evictCursor) {
+                    evictCursor = lruNext[Int(evictCursor)]
+                }
+                if evictCursor < 0 {
+                    var scan = getHead(0)
+                    while scan >= 0 && layerPinnedSlots.contains(scan) {
+                        scan = lruNext[Int(scan)]
+                    }
+                    evictCursor = scan
+                }
+                guard evictCursor >= 0 else { return nil }
+                chosenVictim = evictCursor
+                evictCursor = lruNext[Int(evictCursor)]
+            }
+            let victim = chosenVictim
+            unlink(victim, pool: 0)
+            if let evicted = slotToKey[Int(victim)] {
+                setLookup(evicted, slot: -1)
+            } else {
+                occupiedCount += 1
+            }
+            slotHitCount[Int(victim)] = 0
+            slotToKey[Int(victim)] = key
+            setLookup(key, slot: victim)
+            insertAt(victim, prev: -1, next: getHead(0), pool: 0)
+            layerPinnedSlots.insert(victim)
+            lookups.append(CacheLookupResult(slotIndex: Int(victim), isHit: false))
+        }
+        return lookups
     }
 
     public func commit(_ reservation: CacheReservation) {

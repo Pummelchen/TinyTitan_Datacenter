@@ -479,9 +479,9 @@ public final class PrefetchStagingPool: @unchecked Sendable {
                         causalLayer: item.key.layer,
                         causalExpertID: item.key.expert,
                         causalFlags: CausalEventFlags.nvmeSpeculative | specWideFlag,
-                        preOverwriteVictimCache: pendingEvicted != nil ? victimCache : nil,
-                        preOverwriteVictimKey: pendingEvicted?.key ?? ExpertKey(layer: 0, expert: 0),
-                        preOverwriteVictimBytes: pendingEvicted?.byteCount ?? 0
+                        preOverwriteVictimCache: (evictedPoolSlice != nil || pendingEvicted != nil) ? victimCache : nil,
+                        preOverwriteVictimKey: evictedPoolSlice?.key ?? pendingEvicted?.key ?? ExpertKey(layer: 0, expert: 0),
+                        preOverwriteVictimBytes: evictedPoolSlice?.byteCount ?? pendingEvicted?.byteCount ?? 0
                     ),
                     handle: handle
                 ))

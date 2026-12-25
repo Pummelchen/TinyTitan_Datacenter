@@ -1,6 +1,6 @@
 # Mistral 5 Nano — Phase 2 Implementation Plan: 4-Session Continuous Batching (`D ∈ 1..4` on `NanoDistributedBackend`, `0` Swap)
 
-> **Status:** Approved planning blueprint (Phase 2, following **Phase 1A [`K=0` Single-Session `>15 tok/s`](2026-12-23-nano-phase1-single-session-plan.md)** and **Phase 1B [Clean-Sheet TTDD Drafting Engine (MTP v2 `20–26+ tok/s`)](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)**).
+> **Status:** Completed, physically qualified on `node1`–`node4`, and promoted to default `--engine mistral` serving (`continuous-four`, `0` text swapouts, `100%` `D = 1, 2, 4` greedy & disconnect survivor parity; see **[Consolidated Qualification Report](2026-12-25-nano-phase1-mtp-v2-phase2-four-session-results.md)**).
 >
 > **How Phase 2 Directly Reuses Phase 1A & Phase 1B (MTP v2):**
 > - **Adaptive Speculative-to-Batch Scheduling (`MTP v2` ↔ `Multi-Session Batch`):**

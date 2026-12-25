@@ -1328,7 +1328,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             throw PipelineRequestError.badRequest(
                 "reasoning_effort must be one of \(accepted.joined(separator: ", "))")
         }
-        let messages = req.messages.map {
+        let injectedMessages = TTDDSystemPrompt.inject(into: req.messages)
+        let messages = injectedMessages.map {
             QwenChatMessage(
                 role: $0.role, content: $0.content,
                 reasoningContent: $0.reasoningContent,

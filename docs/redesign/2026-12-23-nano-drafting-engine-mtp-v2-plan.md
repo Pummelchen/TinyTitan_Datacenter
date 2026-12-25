@@ -1,6 +1,6 @@
 # Mistral 5 Nano — Clean-Sheet TTDD Drafting Engine Plan (MTP v2: Zero-Replay Speculative Verification on `NanoDistributedBackend`)
 
-> **Status:** Approved clean-sheet architecture & execution plan. Supersedes the failed legacy `Mistral5NanoBatch2Model` / `--mtp-speculate` MTP attempt (`3.17–4.65 tok/s` vs `9.16 tok/s` baseline) for Mistral 5 Nano.
+> **Status:** Implemented & physically qualified on `node1`–`node4` (`100%` greedy & stochastic `min_p` token parity, `21.7–24.6 tok/s` peak on L1 hits, `12.69 tok/s` sustained, `0` swap; opt-in via `TTDD_NANO_MTP=1`; see **[Consolidated Qualification Report](2026-12-25-nano-phase1-mtp-v2-phase2-four-session-results.md)**). Supersedes the failed legacy `Mistral5NanoBatch2Model` / `--mtp-speculate` MTP attempt (`3.17–4.65 tok/s` vs `9.16 tok/s` baseline) for Mistral 5 Nano.
 >
 > **Strategic Role in TTDD Roadmap:**
 > - **Phase 1A (`S0`–`S5`):** Push `K = 0` single-token `NanoDistributedBackend` past **`> 15.0 tok/s`** (`≤ 66.6 ms/tok`) with async SSE, CPU AMX lookahead, CB coalescing, non-polluting prefill L1, and overlapped `>16K` DCP.

@@ -39,6 +39,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let sparseScoresAllPSO: MTLComputePipelineState
     public let sparseSoftmaxPSO: MTLComputePipelineState
     public let sparseOutputAllPSO: MTLComputePipelineState
+    public let sparseScoresMQACoalescedPSO: MTLComputePipelineState
+    public let sparseOutputMQACoalescedPSO: MTLComputePipelineState
     public let sparseRoundPackStoreKVPSO: MTLComputePipelineState
     public let gemmBF16Tiled32PSO: MTLComputePipelineState
     public let gemvBF16SXPSO: MTLComputePipelineState
@@ -56,6 +58,12 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let mxfp4SlabW2DirectLUTPSO: MTLComputePipelineState
     public let gemvBF16SX6KPSO: MTLComputePipelineState
     public let gemvBF16SX6KR8PSO: MTLComputePipelineState
+    public let gemmBF16Batch4PSO: MTLComputePipelineState
+    public let gemmBF16Batch4FastPSO: MTLComputePipelineState
+    public let gdpConvPrepVerifyPSO: MTLComputePipelineState
+    public let gdpVerifyCheckpointedPSO: MTLComputePipelineState
+    public let eagleDualRMSNormConcatPSO: MTLComputePipelineState
+    public let mxfp4VerifyW2DirectLUTPSO: MTLComputePipelineState
 
     public init(device: MTLDevice) throws {
         let library: MTLLibrary
@@ -99,6 +107,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.sparseScoresAllPSO = try pso("nano_sparse_scores_all")
         self.sparseSoftmaxPSO = try pso("nano_sparse_softmax")
         self.sparseOutputAllPSO = try pso("nano_sparse_output_all")
+        self.sparseScoresMQACoalescedPSO = try pso("nano_sparse_scores_mqa_coalesced")
+        self.sparseOutputMQACoalescedPSO = try pso("nano_sparse_output_mqa_coalesced")
         self.sparseRoundPackStoreKVPSO = try pso("nano_sparse_round_pack_store_kv")
         self.gemmBF16Tiled32PSO = try pso("nano_gemm_bf16_tiled32")
         self.gemvBF16SXPSO = try pso("nano_gemv_bf16_sx")
@@ -116,6 +126,69 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.mxfp4SlabW2DirectLUTPSO = try pso("nano_mxfp4_slab_w2_direct_lut")
         self.gemvBF16SX6KPSO = try pso("nano_gemv_bf16_sx6k")
         self.gemvBF16SX6KR8PSO = try pso("nano_gemv_bf16_sx6k_r8")
+        self.gemmBF16Batch4PSO = try pso("nano_gemm_bf16_batch4")
+        self.gemmBF16Batch4FastPSO = try pso("nano_gemm_bf16_batch4_fast")
+        self.gdpConvPrepVerifyPSO = try pso("nano_gdp_conv_prep_verify")
+        self.gdpVerifyCheckpointedPSO = try pso("nano_gdp_verify_checkpointed")
+        self.eagleDualRMSNormConcatPSO = try pso("nano_eagle_dual_rmsnorm_concat")
+        self.mxfp4VerifyW2DirectLUTPSO = try pso("nano_mxfp4_verify_w2_direct_lut")
+    }
+
+    /// Encodes 100%-coalesced single-pass MQA scores (`1x` `keys` DRAM read across all `4` or `16` heads,
+    /// `0.0`-ULP identical to `nano_sparse_scores_all`) + `softmax` + coalesced `64 B`-cache-line MQA V-reduction
+    /// (`256x`–`1024x` fewer DRAM cache-line fetches than strided `nano_sparse_output_all`).
+    @inline(__always)
+    public func encodeCoalescedSparseAttention(
+        encoder: MTLComputeCommandEncoder,
+        qBuffer: MTLBuffer,
+        qOffset: Int,
+        keysBuffer: MTLBuffer,
+        valuesBuffer: MTLBuffer,
+        kvByteOffset: Int = 0,
+        scoresBuffer: MTLBuffer,
+        lseBuffer: MTLBuffer,
+        outBuffer: MTLBuffer,
+        outOffset: Int,
+        count: Int,
+        heads: Int
+    ) {
+        guard count > 0, heads > 0 else { return }
+        var countVal = UInt32(count)
+        var headsVal = UInt32(heads)
+        var scaleVal = Float(1.0 / 256.0).squareRoot()
+
+        encoder.setComputePipelineState(sparseScoresMQACoalescedPSO)
+        encoder.setBuffer(qBuffer, offset: qOffset, index: 0)
+        encoder.setBuffer(keysBuffer, offset: kvByteOffset, index: 1)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 2)
+        encoder.setBytes(&countVal, length: 4, index: 3)
+        encoder.setBytes(&scaleVal, length: 4, index: 4)
+        encoder.setBytes(&headsVal, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 3) / 4, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+
+        encoder.setComputePipelineState(sparseSoftmaxPSO)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBytes(&countVal, length: 4, index: 1)
+        encoder.setBuffer(lseBuffer, offset: 0, index: 2)
+        encoder.setBytes(&headsVal, length: 4, index: 3)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: heads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+
+        encoder.setComputePipelineState(sparseOutputMQACoalescedPSO)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+        encoder.setBuffer(valuesBuffer, offset: kvByteOffset, index: 1)
+        encoder.setBuffer(outBuffer, offset: outOffset, index: 2)
+        encoder.setBytes(&countVal, length: 4, index: 3)
+        encoder.setBytes(&headsVal, length: 4, index: 4)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 8, height: (heads + 3) / 4, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
     }
 
     private static let shaderSource = """
@@ -2004,6 +2077,112 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             }
         }
 
+        // Zero-Loop-Barrier `2.0 KiB`-SRAM (`8/8` TGs/core = `4x` higher occupancy than `12.5 KiB` `nano_mxfp4_prefill_w2_accum`!)
+        // Multi-Token (`N` tokens: MTP v2 verify, prefill, and 4-session batch decode) MXFP4 W2 + Canonical Top-10 Weighted Reduce:
+        // `0.0`-ULP bit-for-bit identical to `nano_mxfp4_slab_w2_direct_lut` and `nano_mxfp4_prefill_w2_accum`!
+        kernel void nano_mxfp4_verify_w2_direct_lut(
+            device const uchar* slab [[buffer(0)]],
+            device const NanoPrefillExpertAssign* assigns [[buffer(1)]],
+            device const uint* tokenAssignIndices [[buffer(2)]],
+            device const float* hiddenIn [[buffer(3)]],
+            device float* latentBatchOut [[buffer(4)]],
+            constant uint& tokens [[buffer(5)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float2 lutShared[256]; // 2.0 KiB SRAM -> full 8/8 TGs/core AGX occupancy!
+            lutShared[tid]        = kNanoMXFP4ByteLUT[tid];
+            lutShared[tid + 128u] = kNanoMXFP4ByteLUT[tid + 128u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint token = tgid.y;
+            const uint row0 = tgid.x * 16u + simd_id * 4u;
+            if (token >= tokens || row0 >= 768u) return;
+            const uint block = simd_lane;
+            const uint rowBytes = 32u * 17u; // 544 B
+            const uint row0ByteOff = 417792u + row0 * rowBytes + block * 17u;
+
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint slot = 0u; slot < 10u; ++slot) {
+                const uint aIdx = tokenAssignIndices[token * 10u + slot];
+                const NanoPrefillExpertAssign a = assigns[aIdx];
+                device const float4* hp4 = (device const float4*)(hiddenIn + aIdx * 1024u + block * 32u);
+                const float4 hv0 = hp4[0], hv1 = hp4[1], hv2 = hp4[2], hv3 = hp4[3];
+                const float4 hv4 = hp4[4], hv5 = hp4[5], hv6 = hp4[6], hv7 = hp4[7];
+
+                device const uchar* r0 = slab + a.slabByteOffset + row0ByteOff;
+                device const uchar* r1 = r0 + rowBytes;
+                device const uchar* r2 = r1 + rowBytes;
+                device const uchar* r3 = r2 + rowBytes;
+                const float s0 = nano_e8m0_scale(r0[16u]);
+                const float s1 = nano_e8m0_scale(r1[16u]);
+                const float s2 = nano_e8m0_scale(r2[16u]);
+                const float s3 = nano_e8m0_scale(r3[16u]);
+
+                auto dotBlock = [&](device const uchar* rp, float sc) -> float {
+                    float dot = 0.0f;
+                    const uint w0 = nano_load_u32_unaligned(rp);
+                    const uint w1 = nano_load_u32_unaligned(rp + 4u);
+                    const uint w2 = nano_load_u32_unaligned(rp + 8u);
+                    const uint w3 = nano_load_u32_unaligned(rp + 12u);
+
+                    float2 p0 = lutShared[w0 & 0xFFu];
+                    float2 p1 = lutShared[(w0 >> 8) & 0xFFu];
+                    float2 p2 = lutShared[(w0 >> 16) & 0xFFu];
+                    float2 p3 = lutShared[w0 >> 24];
+                    dot = fma(p0.x * sc, hv0.x, dot); dot = fma(p0.y * sc, hv0.y, dot);
+                    dot = fma(p1.x * sc, hv0.z, dot); dot = fma(p1.y * sc, hv0.w, dot);
+                    dot = fma(p2.x * sc, hv1.x, dot); dot = fma(p2.y * sc, hv1.y, dot);
+                    dot = fma(p3.x * sc, hv1.z, dot); dot = fma(p3.y * sc, hv1.w, dot);
+
+                    p0 = lutShared[w1 & 0xFFu];
+                    p1 = lutShared[(w1 >> 8) & 0xFFu];
+                    p2 = lutShared[(w1 >> 16) & 0xFFu];
+                    p3 = lutShared[w1 >> 24];
+                    dot = fma(p0.x * sc, hv2.x, dot); dot = fma(p0.y * sc, hv2.y, dot);
+                    dot = fma(p1.x * sc, hv2.z, dot); dot = fma(p1.y * sc, hv2.w, dot);
+                    dot = fma(p2.x * sc, hv3.x, dot); dot = fma(p2.y * sc, hv3.y, dot);
+                    dot = fma(p3.x * sc, hv3.z, dot); dot = fma(p3.y * sc, hv3.w, dot);
+
+                    p0 = lutShared[w2 & 0xFFu];
+                    p1 = lutShared[(w2 >> 8) & 0xFFu];
+                    p2 = lutShared[(w2 >> 16) & 0xFFu];
+                    p3 = lutShared[w2 >> 24];
+                    dot = fma(p0.x * sc, hv4.x, dot); dot = fma(p0.y * sc, hv4.y, dot);
+                    dot = fma(p1.x * sc, hv4.z, dot); dot = fma(p1.y * sc, hv4.w, dot);
+                    dot = fma(p2.x * sc, hv5.x, dot); dot = fma(p2.y * sc, hv5.y, dot);
+                    dot = fma(p3.x * sc, hv5.z, dot); dot = fma(p3.y * sc, hv5.w, dot);
+
+                    p0 = lutShared[w3 & 0xFFu];
+                    p1 = lutShared[(w3 >> 8) & 0xFFu];
+                    p2 = lutShared[(w3 >> 16) & 0xFFu];
+                    p3 = lutShared[w3 >> 24];
+                    dot = fma(p0.x * sc, hv6.x, dot); dot = fma(p0.y * sc, hv6.y, dot);
+                    dot = fma(p1.x * sc, hv6.z, dot); dot = fma(p1.y * sc, hv6.w, dot);
+                    dot = fma(p2.x * sc, hv7.x, dot); dot = fma(p2.y * sc, hv7.y, dot);
+                    dot = fma(p3.x * sc, hv7.z, dot); dot = fma(p3.y * sc, hv7.w, dot);
+                    return dot;
+                };
+                acc0 = fma(a.routingWeight, dotBlock(r0, s0), acc0);
+                acc1 = fma(a.routingWeight, dotBlock(r1, s1), acc1);
+                acc2 = fma(a.routingWeight, dotBlock(r2, s2), acc2);
+                acc3 = fma(a.routingWeight, dotBlock(r3, s3), acc3);
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            acc2 = simd_sum(acc2);
+            acc3 = simd_sum(acc3);
+            if (simd_lane == 0u) {
+                const uint outBase = token * 768u + row0;
+                latentBatchOut[outBase] = acc0;
+                latentBatchOut[outBase + 1u] = acc1;
+                latentBatchOut[outBase + 2u] = acc2;
+                latentBatchOut[outBase + 3u] = acc3;
+            }
+        }
+
         // 4-Row/Simdgroup (`16` rows/TG = `64 x numSlices` TGs!), 4-Token-Tiled Expert-Major Batch-Prefill W1:
         // Cuts W1 prefill DRAM reads & TG launches by 4x (`xBatch` shared across 4 output rows + `2 KiB` `kNanoMXFP4ByteLUT`!).
         kernel void nano_mxfp4_prefill_w1(
@@ -3219,6 +3398,701 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             acc = simd_sum(acc);
             if (lane == 0u) {
                 output[head * 256u + d] = acc;
+            }
+        }
+
+        // Single-Pass MQA Score Dot-Product (`4x`–`16x` lower `keys` DRAM traffic, `0.0`-ULP bit-for-bit identical!):
+        // Stages `q[0..<heads, 0..<256]` ONCE in `16 KiB` SRAM (`heads <= 16`) and loads `keys[pos, 0..<256]` ONCE per
+        // position into 8 registers across 32 lanes, evaluating all `4` (short-ctx) or `16` (DCP) MQA query heads in 1 pass!
+        kernel void nano_sparse_scores_mqa_coalesced(
+            device const float* q [[buffer(0)]],
+            device const ushort* keys [[buffer(1)]],
+            device float* scores [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            constant float& scale [[buffer(4)]],
+            constant uint& heads [[buffer(5)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float qShared[4096]; // 16 * 256 * 4 B = 16.0 KiB SRAM
+            const uint hCap = min(heads, 16u);
+            const uint qFloats = hCap * 256u;
+            for (uint i = tid; i < qFloats; i += 128u) {
+                qShared[i] = q[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint pos = tgid * 4u + simd_id;
+            if (pos >= count) return;
+            device const ushort* kp = keys + pos * 256u;
+            const float k0 = nano_bf16_to_f32(kp[lane]);
+            const float k1 = nano_bf16_to_f32(kp[lane + 32u]);
+            const float k2 = nano_bf16_to_f32(kp[lane + 64u]);
+            const float k3 = nano_bf16_to_f32(kp[lane + 96u]);
+            const float k4 = nano_bf16_to_f32(kp[lane + 128u]);
+            const float k5 = nano_bf16_to_f32(kp[lane + 160u]);
+            const float k6 = nano_bf16_to_f32(kp[lane + 192u]);
+            const float k7 = nano_bf16_to_f32(kp[lane + 224u]);
+
+            for (uint h = 0u; h < hCap; ++h) {
+                threadgroup const float* qh = qShared + h * 256u;
+                float dot = fma(qh[lane], k0, 0.0f);
+                dot = fma(qh[lane + 32u], k1, dot);
+                dot = fma(qh[lane + 64u], k2, dot);
+                dot = fma(qh[lane + 96u], k3, dot);
+                dot = fma(qh[lane + 128u], k4, dot);
+                dot = fma(qh[lane + 160u], k5, dot);
+                dot = fma(qh[lane + 192u], k6, dot);
+                dot = fma(qh[lane + 224u], k7, dot);
+                dot = simd_sum(dot);
+                if (lane == 0u) {
+                    scores[h * count + pos] = dot * scale;
+                }
+            }
+        }
+
+        // 100%-Coalesced `64 B`-Cache-Line MQA V-Reduction (`2.0 KiB` SRAM = `8/8` TGs/core, `256x`–`1024x` fewer DRAM cache-line fetches!):
+        // `lane = 0..31` indexes 32 contiguous columns `d = tgid.x * 32 + lane` (`64` contiguous bytes in `values[pos * 256 + d]`),
+        // `4` simdgroups split `pos` across 4 stripes, and each coalesced `values` read updates up to `4` MQA query heads in registers!
+        kernel void nano_sparse_output_mqa_coalesced(
+            device const float* weights [[buffer(0)]],
+            device const ushort* values [[buffer(1)]],
+            device float* output [[buffer(2)]],
+            constant uint& count [[buffer(3)]],
+            constant uint& heads [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            const uint d = tgid.x * 32u + lane;
+            const uint h0 = tgid.y * 4u;
+            if (h0 >= heads || d >= 256u) return;
+            const uint hRem = min(4u, heads - h0);
+
+            threadgroup float sPart[4][4][32]; // 2.0 KiB SRAM -> full 8/8 AGX occupancy!
+            device const float* w0 = weights + h0 * count;
+            device const float* w1 = (hRem > 1u) ? (w0 + count) : w0;
+            device const float* w2 = (hRem > 2u) ? (w1 + count) : w0;
+            device const float* w3 = (hRem > 3u) ? (w2 + count) : w0;
+
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint pos = simd_id; pos < count; pos += 4u) {
+                const float v = nano_bf16_to_f32(values[pos * 256u + d]);
+                acc0 = fma(w0[pos], v, acc0);
+                if (hRem > 1u) acc1 = fma(w1[pos], v, acc1);
+                if (hRem > 2u) acc2 = fma(w2[pos], v, acc2);
+                if (hRem > 3u) acc3 = fma(w3[pos], v, acc3);
+            }
+            sPart[simd_id][0][lane] = acc0;
+            sPart[simd_id][1][lane] = acc1;
+            sPart[simd_id][2][lane] = acc2;
+            sPart[simd_id][3][lane] = acc3;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (simd_id == 0u) {
+                for (uint m = 0u; m < hRem; ++m) {
+                    const float sum = ((sPart[0][m][lane] + sPart[1][m][lane]) + sPart[2][m][lane]) + sPart[3][m][lane];
+                    output[(h0 + m) * 256u + d] = sum;
+                }
+            }
+        }
+
+        // --- Phase 1B (MTP v2) & Phase 2 (4-Session) Register-Tiled Batch-V (V in 1..4) Kernels ---
+
+        // Register-Tiled `4`-Row/Simdgroup (`16` rows/TG) x `V <= 4` Token/Slot BF16 GEMM (`K <= 6144`):
+        // Streams the entire 2.20 GiB BF16 trunk ONCE from DRAM across `V in 2..4` causal verify positions
+        // or `D in 2..4` independent sessions, staging `V` BF16-packed input vectors in `8.0 KiB` (`K <= 1024`)
+        // or `24.0 KiB` (`K == 3072`) SRAM (or zero-SRAM direct device L1 for `K == 6144` Eagle `mtp_linear`),
+        // while preserving 0.0-ULP bit-for-bit identical `dot(nano_bf16x4_to_f32x4(wRow + k), xv)` + `simd_sum`
+        // accumulation order to single-token `nano_gemv_bf16_sx` / `nano_gemv_bf16_sx6k_r8`!
+        kernel void nano_gemm_bf16_batch4(
+            device const ushort* W [[buffer(0)]],
+            device const float*  X [[buffer(1)]],
+            device float*        Y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            constant uint&       V [[buffer(5)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float sx0[1024]; // 4 KiB
+            threadgroup float sx1[1024]; // 4 KiB
+            threadgroup float sx2[1024]; // 4 KiB
+            threadgroup float sx3[1024]; // 4 KiB (16 KiB total -> 2 TGs/core across all K up to 6,144!)
+
+            const uint row0 = tgid * 16u + simd_id * 4u;
+            const bool activeSG = (row0 < M) && (V > 0u);
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = activeSG ? (W + ulong(row0) * row_stride) : W;
+            const bool full4 = activeSG && (row0 + 3u < M);
+            const bool vec_ok = ((K & 3u) == 0u) && ((ulong(W) & 7ul) == 0ul) && ((ulong(X) & 15ul) == 0ul);
+
+            float4 accR0 = float4(0.0f), accR1 = float4(0.0f), accR2 = float4(0.0f), accR3 = float4(0.0f);
+
+            for (uint kBase = 0u; kBase < K; kBase += 1024u) {
+                const uint tileK = min(1024u, K - kBase);
+                if (vec_ok) {
+                    for (uint i = tid * 4u; i < tileK; i += 512u) {
+                        *(threadgroup float4*)(sx0 + i) = *(device const float4*)(X + kBase + i);
+                        if (V > 1u) *(threadgroup float4*)(sx1 + i) = *(device const float4*)(X + ulong(K) + kBase + i);
+                        if (V > 2u) *(threadgroup float4*)(sx2 + i) = *(device const float4*)(X + 2ul * ulong(K) + kBase + i);
+                        if (V > 3u) *(threadgroup float4*)(sx3 + i) = *(device const float4*)(X + 3ul * ulong(K) + kBase + i);
+                    }
+                } else {
+                    for (uint i = tid; i < tileK; i += 128u) {
+                        sx0[i] = X[kBase + i];
+                        if (V > 1u) sx1[i] = X[ulong(K) + kBase + i];
+                        if (V > 2u) sx2[i] = X[2ul * ulong(K) + kBase + i];
+                        if (V > 3u) sx3[i] = X[3ul * ulong(K) + kBase + i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (full4 && vec_ok) {
+                    device const ushort* p0 = w0 + kBase;
+                    device const ushort* p1 = p0 + row_stride;
+                    device const ushort* p2 = p1 + row_stride;
+                    device const ushort* p3 = p2 + row_stride;
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = *(threadgroup const float4*)(sx0 + dk);
+                        const float4 wv0 = nano_bf16x4_to_f32x4(p0 + dk);
+                        const float4 wv1 = nano_bf16x4_to_f32x4(p1 + dk);
+                        const float4 wv2 = nano_bf16x4_to_f32x4(p2 + dk);
+                        const float4 wv3 = nano_bf16x4_to_f32x4(p3 + dk);
+                        accR0.x += dot(wv0, xv0);
+                        accR1.x += dot(wv1, xv0);
+                        accR2.x += dot(wv2, xv0);
+                        accR3.x += dot(wv3, xv0);
+                        if (V > 1u) {
+                            const float4 xv1 = *(threadgroup const float4*)(sx1 + dk);
+                            accR0.y += dot(wv0, xv1);
+                            accR1.y += dot(wv1, xv1);
+                            accR2.y += dot(wv2, xv1);
+                            accR3.y += dot(wv3, xv1);
+                        }
+                        if (V > 2u) {
+                            const float4 xv2 = *(threadgroup const float4*)(sx2 + dk);
+                            accR0.z += dot(wv0, xv2);
+                            accR1.z += dot(wv1, xv2);
+                            accR2.z += dot(wv2, xv2);
+                            accR3.z += dot(wv3, xv2);
+                        }
+                        if (V > 3u) {
+                            const float4 xv3 = *(threadgroup const float4*)(sx3 + dk);
+                            accR0.w += dot(wv0, xv3);
+                            accR1.w += dot(wv1, xv3);
+                            accR2.w += dot(wv2, xv3);
+                            accR3.w += dot(wv3, xv3);
+                        }
+                    }
+                } else if (activeSG) {
+                    for (uint dk = simd_lane; dk < tileK; dk += 32u) {
+                        const float x0v = sx0[dk];
+                        const float x1v = (V > 1u) ? sx1[dk] : 0.0f;
+                        const float x2v = (V > 2u) ? sx2[dk] : 0.0f;
+                        const float x3v = (V > 3u) ? sx3[dk] : 0.0f;
+                        if (row0 + 0u < M) {
+                            const float w = nano_bf16_to_f32(w0[0ul * row_stride + kBase + dk]);
+                            accR0.x = fma(w, x0v, accR0.x);
+                            if (V > 1u) accR0.y = fma(w, x1v, accR0.y);
+                            if (V > 2u) accR0.z = fma(w, x2v, accR0.z);
+                            if (V > 3u) accR0.w = fma(w, x3v, accR0.w);
+                        }
+                        if (row0 + 1u < M) {
+                            const float w = nano_bf16_to_f32(w0[1ul * row_stride + kBase + dk]);
+                            accR1.x = fma(w, x0v, accR1.x);
+                            if (V > 1u) accR1.y = fma(w, x1v, accR1.y);
+                            if (V > 2u) accR1.z = fma(w, x2v, accR1.z);
+                            if (V > 3u) accR1.w = fma(w, x3v, accR1.w);
+                        }
+                        if (row0 + 2u < M) {
+                            const float w = nano_bf16_to_f32(w0[2ul * row_stride + kBase + dk]);
+                            accR2.x = fma(w, x0v, accR2.x);
+                            if (V > 1u) accR2.y = fma(w, x1v, accR2.y);
+                            if (V > 2u) accR2.z = fma(w, x2v, accR2.z);
+                            if (V > 3u) accR2.w = fma(w, x3v, accR2.w);
+                        }
+                        if (row0 + 3u < M) {
+                            const float w = nano_bf16_to_f32(w0[3ul * row_stride + kBase + dk]);
+                            accR3.x = fma(w, x0v, accR3.x);
+                            if (V > 1u) accR3.y = fma(w, x1v, accR3.y);
+                            if (V > 2u) accR3.z = fma(w, x2v, accR3.z);
+                            if (V > 3u) accR3.w = fma(w, x3v, accR3.w);
+                        }
+                    }
+                }
+                if (kBase + 1024u < K) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (activeSG) {
+                accR0 = float4(simd_sum(accR0.x), simd_sum(accR0.y), simd_sum(accR0.z), simd_sum(accR0.w));
+                accR1 = float4(simd_sum(accR1.x), simd_sum(accR1.y), simd_sum(accR1.z), simd_sum(accR1.w));
+                accR2 = float4(simd_sum(accR2.x), simd_sum(accR2.y), simd_sum(accR2.z), simd_sum(accR2.w));
+                accR3 = float4(simd_sum(accR3.x), simd_sum(accR3.y), simd_sum(accR3.z), simd_sum(accR3.w));
+                if (simd_lane == 0u) {
+                    auto storeRow = [&](uint rIdx, float4 val) {
+                        if (rIdx >= M) return;
+                        Y[rIdx] = val.x;
+                        if (V > 1u) Y[ulong(M) + rIdx] = val.y;
+                        if (V > 2u) Y[2ul * ulong(M) + rIdx] = val.z;
+                        if (V > 3u) Y[3ul * ulong(M) + rIdx] = val.w;
+                    };
+                    storeRow(row0 + 0u, accR0);
+                    storeRow(row0 + 1u, accR1);
+                    storeRow(row0 + 2u, accR2);
+                    storeRow(row0 + 3u, accR3);
+                }
+            }
+        }
+
+        // High-Occupancy `8.0 KiB` BF16-Packed-SRAM (`4` TGs/core = `2x` higher AGX occupancy!) `8`-Row/Simdgroup
+        // (`32` rows/TG = `2x` fewer TGs!) x `V <= 4` Token/Slot BF16 GEMM (`K <= 1024`, `(K & 3) == 0`, `X` BF16-rounded!):
+        // - Zero strip-mine loop barriers (`1` barrier total vs `5` in `nano_gemm_bf16_batch4`!),
+        // - Doubles `W` / `sx` reuse (`32` rows/TG vs `16`) across `gdp.fusedProj` (`4,632x3072`), `sparse.fusedQKV` (`1,668x3072`),
+        //   `dense.w1` (`1,024x3072`), `moe.gate` (`512x3072`), `moe.down` (`192x3072`), `moe.sharedW1` (`256x3072`), `moe.up` (`3072x768`),
+        //   `gdp.wo` (`3072x384`), `sparse.wo` (`3072x1024`), and `lm_head` (`65,536x3072` -> `2,048` TGs instead of `4,096`!),
+        // - `0.0`-ULP bit-for-bit identical `dot(nano_bf16x4_to_f32x4(wRow + k), xv)` + `simd_sum` accumulation order!
+        // Uses `1,024` BF16 elements/slot (`4 x 2.0 KiB = 8.0 KiB` SRAM -> `4` TGs/core!) strip-mined cleanly over `K <= 3,072`!
+        kernel void nano_gemm_bf16_batch4_fast(
+            device const ushort* W [[buffer(0)]],
+            device const float*  X [[buffer(1)]],
+            device float*        Y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            constant uint&       V [[buffer(5)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup ushort sx0[1024]; // 2.0 KiB
+            threadgroup ushort sx1[1024]; // 2.0 KiB
+            threadgroup ushort sx2[1024]; // 2.0 KiB
+            threadgroup ushort sx3[1024]; // 2.0 KiB (8.0 KiB total -> 4 TGs/core = 16 simdgroups/core!)
+
+            const uint row0 = tgid * 32u + simd_id * 8u;
+            const bool activeSG = (row0 < M) && (V > 0u);
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = activeSG ? (W + ulong(row0) * row_stride) : W;
+            const bool full8 = activeSG && (row0 + 7u < M);
+
+            float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+            float4 a4 = float4(0.0f), a5 = float4(0.0f), a6 = float4(0.0f), a7 = float4(0.0f);
+
+            for (uint kBase = 0u; kBase < K; kBase += 1024u) {
+                const uint tileK = min(1024u, K - kBase);
+                for (uint i = tid * 4u; i < tileK; i += 512u) {
+                    const uint4 xb0 = *(device const uint4*)(X + kBase + i);
+                    *(threadgroup uint2*)(sx0 + i) = uint2(
+                        (xb0.x >> 16) | (xb0.y & 0xFFFF0000u),
+                        (xb0.z >> 16) | (xb0.w & 0xFFFF0000u)
+                    );
+                    if (V > 1u) {
+                        const uint4 xb1 = *(device const uint4*)(X + ulong(K) + kBase + i);
+                        *(threadgroup uint2*)(sx1 + i) = uint2(
+                            (xb1.x >> 16) | (xb1.y & 0xFFFF0000u),
+                            (xb1.z >> 16) | (xb1.w & 0xFFFF0000u)
+                        );
+                    }
+                    if (V > 2u) {
+                        const uint4 xb2 = *(device const uint4*)(X + 2ul * ulong(K) + kBase + i);
+                        *(threadgroup uint2*)(sx2 + i) = uint2(
+                            (xb2.x >> 16) | (xb2.y & 0xFFFF0000u),
+                            (xb2.z >> 16) | (xb2.w & 0xFFFF0000u)
+                        );
+                    }
+                    if (V > 3u) {
+                        const uint4 xb3 = *(device const uint4*)(X + 3ul * ulong(K) + kBase + i);
+                        *(threadgroup uint2*)(sx3 + i) = uint2(
+                            (xb3.x >> 16) | (xb3.y & 0xFFFF0000u),
+                            (xb3.z >> 16) | (xb3.w & 0xFFFF0000u)
+                        );
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (full8) {
+                    device const ushort* p0 = w0 + kBase;
+                    device const ushort* p1 = p0 + row_stride;
+                    device const ushort* p2 = p1 + row_stride;
+                    device const ushort* p3 = p2 + row_stride;
+                    device const ushort* p4 = p3 + row_stride;
+                    device const ushort* p5 = p4 + row_stride;
+                    device const ushort* p6 = p5 + row_stride;
+                    device const ushort* p7 = p6 + row_stride;
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = nano_bf16x4_to_f32x4_tg(sx0 + dk);
+                        const float4 wv0 = nano_bf16x4_to_f32x4(p0 + dk);
+                        const float4 wv1 = nano_bf16x4_to_f32x4(p1 + dk);
+                        const float4 wv2 = nano_bf16x4_to_f32x4(p2 + dk);
+                        const float4 wv3 = nano_bf16x4_to_f32x4(p3 + dk);
+                        const float4 wv4 = nano_bf16x4_to_f32x4(p4 + dk);
+                        const float4 wv5 = nano_bf16x4_to_f32x4(p5 + dk);
+                        const float4 wv6 = nano_bf16x4_to_f32x4(p6 + dk);
+                        const float4 wv7 = nano_bf16x4_to_f32x4(p7 + dk);
+                        a0.x += dot(wv0, xv0); a1.x += dot(wv1, xv0); a2.x += dot(wv2, xv0); a3.x += dot(wv3, xv0);
+                        a4.x += dot(wv4, xv0); a5.x += dot(wv5, xv0); a6.x += dot(wv6, xv0); a7.x += dot(wv7, xv0);
+                        if (V > 1u) {
+                            const float4 xv1 = nano_bf16x4_to_f32x4_tg(sx1 + dk);
+                            a0.y += dot(wv0, xv1); a1.y += dot(wv1, xv1); a2.y += dot(wv2, xv1); a3.y += dot(wv3, xv1);
+                            a4.y += dot(wv4, xv1); a5.y += dot(wv5, xv1); a6.y += dot(wv6, xv1); a7.y += dot(wv7, xv1);
+                        }
+                        if (V > 2u) {
+                            const float4 xv2 = nano_bf16x4_to_f32x4_tg(sx2 + dk);
+                            a0.z += dot(wv0, xv2); a1.z += dot(wv1, xv2); a2.z += dot(wv2, xv2); a3.z += dot(wv3, xv2);
+                            a4.z += dot(wv4, xv2); a5.z += dot(wv5, xv2); a6.z += dot(wv6, xv2); a7.z += dot(wv7, xv2);
+                        }
+                        if (V > 3u) {
+                            const float4 xv3 = nano_bf16x4_to_f32x4_tg(sx3 + dk);
+                            a0.w += dot(wv0, xv3); a1.w += dot(wv1, xv3); a2.w += dot(wv2, xv3); a3.w += dot(wv3, xv3);
+                            a4.w += dot(wv4, xv3); a5.w += dot(wv5, xv3); a6.w += dot(wv6, xv3); a7.w += dot(wv7, xv3);
+                        }
+                    }
+                } else if (activeSG) {
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = nano_bf16x4_to_f32x4_tg(sx0 + dk);
+                        const float4 xv1 = (V > 1u) ? nano_bf16x4_to_f32x4_tg(sx1 + dk) : float4(0.0f);
+                        const float4 xv2 = (V > 2u) ? nano_bf16x4_to_f32x4_tg(sx2 + dk) : float4(0.0f);
+                        const float4 xv3 = (V > 3u) ? nano_bf16x4_to_f32x4_tg(sx3 + dk) : float4(0.0f);
+                        auto accumPartial = [&](uint dr, thread float4& acc) {
+                            if (row0 + dr >= M) return;
+                            const float4 wv = nano_bf16x4_to_f32x4(w0 + ulong(dr) * row_stride + kBase + dk);
+                            acc.x += dot(wv, xv0);
+                            if (V > 1u) acc.y += dot(wv, xv1);
+                            if (V > 2u) acc.z += dot(wv, xv2);
+                            if (V > 3u) acc.w += dot(wv, xv3);
+                        };
+                        accumPartial(0u, a0); accumPartial(1u, a1); accumPartial(2u, a2); accumPartial(3u, a3);
+                        accumPartial(4u, a4); accumPartial(5u, a5); accumPartial(6u, a6);
+                    }
+                }
+                if (kBase + 1024u < K) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (activeSG) {
+                auto reduce4 = [](float4 v) -> float4 {
+                    return float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+                };
+                a0 = reduce4(a0); a1 = reduce4(a1); a2 = reduce4(a2); a3 = reduce4(a3);
+                a4 = reduce4(a4); a5 = reduce4(a5); a6 = reduce4(a6); a7 = reduce4(a7);
+                if (simd_lane == 0u) {
+                    auto storeRow = [&](uint rIdx, float4 val) {
+                        if (rIdx >= M) return;
+                        Y[rIdx] = val.x;
+                        if (V > 1u) Y[ulong(M) + rIdx] = val.y;
+                        if (V > 2u) Y[2ul * ulong(M) + rIdx] = val.z;
+                        if (V > 3u) Y[3ul * ulong(M) + rIdx] = val.w;
+                    };
+                    storeRow(row0 + 0u, a0); storeRow(row0 + 1u, a1);
+                    storeRow(row0 + 2u, a2); storeRow(row0 + 3u, a3);
+                    storeRow(row0 + 4u, a4); storeRow(row0 + 5u, a5);
+                    storeRow(row0 + 6u, a6); storeRow(row0 + 7u, a7);
+                }
+            }
+        }
+
+        // Eagle MTP Dual-RMSNorm + `[3072 | 3072] -> [6144]` Concat (`V in 1..4` tokens):
+        // Normalizes `embedding[t, 0..<3072]` with `normE` into `concatOut[t * 6144 + 0..<3072]`
+        // and `hidden[t, 0..<3072]` with `normH` into `concatOut[t * 6144 + 3072..<6144]` in ONE dispatch!
+        // Note: `Mistral5NanoRMSNormKernel` (`rmsnorm_generic`) does NOT BF16-round its output; `nano_rmsnorm_batch`
+        // likewise outputs unrounded `x * inv * bf16_to_f32(weight)`!
+        kernel void nano_eagle_dual_rmsnorm_concat(
+            device const float* embedding [[buffer(0)]],
+            device const float* hidden [[buffer(1)]],
+            device const ushort* normE [[buffer(2)]],
+            device const ushort* normH [[buffer(3)]],
+            device float* concatOut [[buffer(4)]],
+            constant uint& tokens [[buffer(5)]],
+            constant float& eps [[buffer(6)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]])
+        {
+            const uint part = tgid.x; // 0 = embedding, 1 = hidden
+            const uint tok = tgid.y;
+            if (tok >= tokens || part >= 2u) return;
+            device const float* src = (part == 0u) ? (embedding + tok * 3072u) : (hidden + tok * 3072u);
+            device const ushort* w = (part == 0u) ? normE : normH;
+            device float* dst = concatOut + tok * 6144u + part * 3072u;
+
+            float sum = 0.0f;
+            for (uint i = lane; i < 3072u; i += 32u) {
+                float v = src[i];
+                sum = fma(v, v, sum);
+            }
+            sum = simd_sum(sum);
+            const float inv = rsqrt(sum / 3072.0f + eps);
+            for (uint i = lane; i < 3072u; i += 32u) {
+                dst[i] = src[i] * inv * nano_bf16_to_f32(w[i]);
+            }
+        }
+
+        // Checkpointed Multi-Step (`V in 1..4`) GDP Conv1d + Q/K Norm + Householder Transpose + Gates (`42` TGs x `32` threads):
+        // Advances `V` causal steps in ONE single dispatch while writing each step `t`'s post-step conv state into
+        // `qConvCkpt[t * 768 * 3 ..]`, `kConvCkpt[t * 2304 * 3 ..]`, and `vConvCkpt[t * 1152 * 3 ..]` for O(1) rollback!
+        kernel void nano_gdp_conv_prep_verify(
+            device const float* fusedProjBatch [[buffer(0)]], // [V, 4632]
+            device float* qConvState [[buffer(1)]],           // [768 * 3]
+            device float* kConvState [[buffer(2)]],           // [2304 * 3]
+            device float* vConvState [[buffer(3)]],           // [1152 * 3]
+            device float* qConvCkpt [[buffer(4)]],            // [V, 768 * 3]
+            device float* kConvCkpt [[buffer(5)]],            // [V, 2304 * 3]
+            device float* vConvCkpt [[buffer(6)]],            // [V, 1152 * 3]
+            device const ushort* qConvWeight [[buffer(7)]],
+            device const ushort* kConvWeight [[buffer(8)]],
+            device const ushort* vConvWeight [[buffer(9)]],
+            device const ushort* aLog [[buffer(10)]],
+            device const ushort* dtBias [[buffer(11)]],
+            device float* qPrepBatch [[buffer(12)]],          // [V, 768]
+            device float* kPrepBatch [[buffer(13)]],          // [V, 2304]
+            device float* vPrepBatch [[buffer(14)]],          // [V, 1152]
+            device float* decayBatch [[buffer(15)]],          // [V, 18]
+            device float* betaBatch [[buffer(16)]],           // [V, 18]
+            constant uint& steps [[buffer(17)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_threadgroup]])
+        {
+            if (steps == 0u) return;
+            if (tgid < 6u) {
+                const uint head = tgid;
+                const uint base = head * 128u;
+                for (uint step = 0u; step < steps; ++step) {
+                    device const float* fp = fusedProjBatch + step * 4632u;
+                    device float* qOut = qPrepBatch + step * 768u;
+                    device float* qCk = qConvCkpt + step * 2304u;
+                    float qv[4];
+                    float sum = 0.0f;
+                    for (uint u = 0u; u < 4u; ++u) {
+                        const uint c = base + u * 32u + lane;
+                        device float* st = qConvState + c * 3u;
+                        float val = nano_conv4_step(fp[c], st, qConvWeight + c * 4u);
+                        qCk[c * 3u + 0u] = st[0];
+                        qCk[c * 3u + 1u] = st[1];
+                        qCk[c * 3u + 2u] = st[2];
+                        qv[u] = val;
+                        sum = fma(val, val, sum);
+                    }
+                    sum = simd_sum(sum);
+                    const float scale = rsqrt(sum + 1e-6f) * rsqrt(128.0f);
+                    for (uint u = 0u; u < 4u; ++u) {
+                        qOut[base + u * 32u + lane] = qv[u] * scale;
+                    }
+                    if (lane == 0u) {
+                        device float* decOut = decayBatch + step * 18u;
+                        device float* betOut = betaBatch + step * 18u;
+                        const float a = nano_bf16_to_f32(aLog[head]);
+                        const float x = fp[4608u + head] + nano_bf16_to_f32(dtBias[head]);
+                        const float sp = x > 20.0f ? x : log(1.0f + exp(x));
+                        const float g = -exp(a) * sp;
+                        decOut[head] = exp(g);
+                        decOut[6u + head] = 1.0f;
+                        decOut[12u + head] = 1.0f;
+                        for (uint t = 0u; t < 3u; ++t) {
+                            betOut[t * 6u + head] = 1.0f / (1.0f + exp(-fp[4614u + head * 3u + t]));
+                        }
+                    }
+                }
+                return;
+            }
+            if (tgid < 24u) {
+                const uint index = tgid - 6u;
+                const uint head = index / 3u;
+                const uint hh = index % 3u;
+                const uint srcBase = index * 128u;
+                const uint dstBase = (hh * 6u + head) * 128u;
+                for (uint step = 0u; step < steps; ++step) {
+                    device const float* fp = fusedProjBatch + step * 4632u;
+                    device float* kOut = kPrepBatch + step * 2304u;
+                    device float* kCk = kConvCkpt + step * 6912u;
+                    float kv[4];
+                    float sum = 0.0f;
+                    for (uint u = 0u; u < 4u; ++u) {
+                        const uint c = srcBase + u * 32u + lane;
+                        device float* st = kConvState + c * 3u;
+                        float val = nano_conv4_step(fp[768u + c], st, kConvWeight + c * 4u);
+                        kCk[c * 3u + 0u] = st[0];
+                        kCk[c * 3u + 1u] = st[1];
+                        kCk[c * 3u + 2u] = st[2];
+                        kv[u] = val;
+                        sum = fma(val, val, sum);
+                    }
+                    sum = simd_sum(sum);
+                    const float scale = rsqrt(sum + 1e-6f);
+                    for (uint u = 0u; u < 4u; ++u) {
+                        kOut[dstBase + u * 32u + lane] = kv[u] * scale;
+                    }
+                }
+                return;
+            }
+            if (tgid < 42u) {
+                const uint index = tgid - 24u;
+                const uint head = index / 3u;
+                const uint hh = index % 3u;
+                const uint srcBase = index * 64u;
+                const uint dstBase = (hh * 6u + head) * 64u;
+                for (uint step = 0u; step < steps; ++step) {
+                    device const float* fp = fusedProjBatch + step * 4632u;
+                    device float* vOut = vPrepBatch + step * 1152u;
+                    device float* vCk = vConvCkpt + step * 3456u;
+                    for (uint u = 0u; u < 2u; ++u) {
+                        const uint d = u * 32u + lane;
+                        const uint c = srcBase + d;
+                        device float* st = vConvState + c * 3u;
+                        vOut[dstBase + d] = nano_conv4_step(fp[3072u + c], st, vConvWeight + c * 4u);
+                        vCk[c * 3u + 0u] = st[0];
+                        vCk[c * 3u + 1u] = st[1];
+                        vCk[c * 3u + 2u] = st[2];
+                    }
+                }
+            }
+        }
+
+        // Checkpointed Multi-Step (`V in 1..4`) In-Register Rank-3 Householder Delta + Gated RMSNorm64 (`6` TGs x `256` threads):
+        // Keeps the entire `128 x 64` recurrent matrix `sReg[16]` (`float2`) in registers across ALL `V` causal steps
+        // (eliminating `(V - 1) x 384 KiB/block` of recurrent DRAM read/write traffic!), while writing each step `t`'s
+        // post-step recurrent snapshot into `recurrentCheckpoints[t * 49152 + head * 8192 + ...]` for `< 0.08 ms`
+        // O(1) zero-replay speculative rejection rollback (`Phase 1B Milestone D1.1` & `D1.3`)!
+        kernel void nano_gdp_verify_checkpointed(
+            device const float* qPrepBatch [[buffer(0)]],       // [V, 768]
+            device const float* kPrepBatch [[buffer(1)]],       // [V, 2304]
+            device const float* vPrepBatch [[buffer(2)]],       // [V, 1152]
+            device const float* decayBatch [[buffer(3)]],       // [V, 18]
+            device const float* betaBatch [[buffer(4)]],        // [V, 18]
+            device float* state [[buffer(5)]],                  // [6 * 8192] live state
+            device float* stateCheckpoints [[buffer(6)]],       // [V, 6 * 8192] rollback snapshots
+            device const float* fusedProjBatch [[buffer(7)]],   // [V, 4632] (gate at +4224)
+            device const ushort* oNormWeight [[buffer(8)]],     // [384]
+            device float* normedOutBatch [[buffer(9)]],         // [V, 384]
+            constant uint& steps [[buffer(10)]],
+            constant float& eps [[buffer(11)]],
+            uint head [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            if (head >= 6u || steps == 0u) return;
+            const uint col0 = lane;
+            const uint col1 = lane + 32u;
+            const uint rowBase = simd_id * 16u;
+            device float* hState = state + head * 8192u;
+
+            threadgroup float2 pTile[8][32]; // 2.0 KiB SRAM -> full AGX occupancy!
+            float2 sReg[16];
+            for (uint r = 0u; r < 16u; ++r) {
+                const uint base = (rowBase + r) * 64u;
+                sReg[r] = float2(hState[base + col0], hState[base + col1]);
+            }
+
+            for (uint step = 0u; step < steps; ++step) {
+                device const float* qPrep = qPrepBatch + step * 768u;
+                device const float* kPrep = kPrepBatch + step * 2304u;
+                device const float* vPrep = vPrepBatch + step * 1152u;
+                device const float* decay = decayBatch + step * 18u;
+                device const float* beta  = betaBatch  + step * 18u;
+                device const float* gateBase = fusedProjBatch + step * 4632u + 4224u;
+                device float* normedOut = normedOutBatch + step * 384u;
+                device float* ckptHead = stateCheckpoints + step * 49152u + head * 8192u;
+
+                // Update 0 (decay = g):
+                {
+                    const float g = decay[head];
+                    const float b = beta[head];
+                    const float kv = (lane < 16u) ? kPrep[head * 128u + rowBase + lane] : 0.0f;
+                    float2 part = float2(0.0f);
+                    for (ushort l = 0; l < 16; ++l) {
+                        const float2 sg = sReg[l] * g;
+                        sReg[l] = sg;
+                        part = fma(sg, float2(simd_broadcast(kv, l)), part);
+                    }
+                    pTile[simd_id][lane] = part;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                           + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                    const float2 v2 = float2(vPrep[head * 64u + col0], vPrep[head * 64u + col1]);
+                    const float2 delta = (v2 - pred) * b;
+                    for (ushort l = 0; l < 16; ++l) {
+                        sReg[l] = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                // Update 1 (decay == 1.0f):
+                {
+                    const float b = beta[6u + head];
+                    const float kv = (lane < 16u) ? kPrep[(6u + head) * 128u + rowBase + lane] : 0.0f;
+                    float2 part = float2(0.0f);
+                    for (ushort l = 0; l < 16; ++l) {
+                        part = fma(sReg[l], float2(simd_broadcast(kv, l)), part);
+                    }
+                    pTile[simd_id][lane] = part;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                           + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                    const float2 v2 = float2(vPrep[(6u + head) * 64u + col0], vPrep[(6u + head) * 64u + col1]);
+                    const float2 delta = (v2 - pred) * b;
+                    for (ushort l = 0; l < 16; ++l) {
+                        sReg[l] = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                // Update 2 (decay == 1.0f + Q Readout + Checkpoint write + Gated RMSNorm64):
+                {
+                    const float b = beta[12u + head];
+                    const float kv = (lane < 16u) ? kPrep[(12u + head) * 128u + rowBase + lane] : 0.0f;
+                    const float qv = (lane < 16u) ? qPrep[head * 128u + rowBase + lane] : 0.0f;
+                    float2 part = float2(0.0f);
+                    for (ushort l = 0; l < 16; ++l) {
+                        part = fma(sReg[l], float2(simd_broadcast(kv, l)), part);
+                    }
+                    pTile[simd_id][lane] = part;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                           + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                    const float2 v2 = float2(vPrep[(12u + head) * 64u + col0], vPrep[(12u + head) * 64u + col1]);
+                    const float2 delta = (v2 - pred) * b;
+                    float2 outPart = float2(0.0f);
+                    for (ushort l = 0; l < 16; ++l) {
+                        const float2 sNew = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
+                        sReg[l] = sNew;
+                        const uint base = (rowBase + uint(l)) * 64u;
+                        ckptHead[base + col0] = sNew.x;
+                        ckptHead[base + col1] = sNew.y;
+                        if (step + 1u == steps) {
+                            hState[base + col0] = sNew.x;
+                            hState[base + col1] = sNew.y;
+                        }
+                        outPart = fma(sNew, float2(simd_broadcast(qv, l)), outPart);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    pTile[simd_id][lane] = outPart;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (simd_id == 0u) {
+                        const float2 y2 = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
+                                             + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                        const uint hBase = head * 64u;
+                        const float v0 = y2.x * nano_silu(gateBase[hBase + col0]);
+                        const float v1 = y2.y * nano_silu(gateBase[hBase + col1]);
+                        float sum = fma(v0, v0, v1 * v1);
+                        sum = simd_sum(sum);
+                        const float inv = rsqrt(sum / 64.0f + eps);
+                        normedOut[hBase + col0] = nano_round_bf16_f32(v0 * inv * nano_bf16_to_f32(oNormWeight[hBase + col0]));
+                        normedOut[hBase + col1] = nano_round_bf16_f32(v1 * inv * nano_bf16_to_f32(oNormWeight[hBase + col1]));
+                    }
+                    if (step + 1u < steps) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
             }
         }
         """

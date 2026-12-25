@@ -109,17 +109,41 @@ public struct NanoTopLevelHandles: Equatable, Sendable {
     public let lmHeadLocalRows: Int
     public let finalNorm: NanoSlabSlice
     public let finalReadLogit: NanoSlabSlice
+
+    public var finalReadLogitAndNorm: NanoWideReadHandles {
+        NanoWideReadHandles(readLogit: finalReadLogit, normWeight: finalNorm)
+    }
+}
+
+/// Optional MTP v2 (`Phase 1B Milestone D0.1`) trunk handles inside `NanoTrunkSlab`:
+/// - Row-shards `mtp_linear.weight` (`[3072, 6144]` -> `[768, 6144]` = `9.00 MiB/rank` instead of `36.0 MiB`!)
+/// - Row-shards `mtp_layers.0.routed_expert_down_proj.weight` (`[768, 3072]` -> `[192, 3072]` = `1.125 MiB/rank`)
+/// - Row-shards `mtp_layers.0.routed_expert_up_proj.weight` (`[3072, 768]` -> `[768, 768]` = `1.125 MiB/rank`)
+/// reducing total resident MTP trunk weight footprint to **`~41.8 MiB/node`** inside `NanoTrunkSlab.buffer`!
+public struct NanoMTPHandles: Equatable, Sendable {
+    public let normE: NanoSlabSlice
+    public let normH: NanoSlabSlice
+    public let norm: NanoSlabSlice
+    /// `[localLinearRows, 6144]` BF16 (`768` rows/rank when TP4-sharded, `3072` when unsharded).
+    public let inputLinear: NanoSlabSlice
+    public let localLinearRows: Int
+    public let attentionNorm: NanoSlabSlice
+    public let ffnNorm: NanoSlabSlice
+    public let shortcutPreNorm: NanoSlabSlice
+    public let attention: NanoSparseHandles
+    public let moe: NanoMoEFFNHandles
 }
 
 /// Single contiguous `.storageModeShared` `MTLBuffer` holding all resident text-trunk weights
-/// for Mistral 5 Nano (~2,331 MiB/node), loaded once via `F_NOCACHE` `pread` so `trunk.bin`
-/// never pollutes the macOS UBC page cache and zero duplicate `MTLBuffer` copies exist.
-/// Excludes `tok_embeddings.weight` (streamed via `NanoEmbeddingStreamer`), `vision_*`, and `mtp_*`.
+/// for Mistral 5 Nano (~2,331 MiB/node; +41.8 MiB when MTP v2 is enabled), loaded once via `F_NOCACHE` `pread`
+/// so `trunk.bin` never pollutes the macOS UBC page cache and zero duplicate `MTLBuffer` copies exist.
+/// Excludes `tok_embeddings.weight` (streamed via `NanoEmbeddingStreamer`) and `vision_*`.
 public final class NanoTrunkSlab: @unchecked Sendable {
     public let buffer: MTLBuffer
     public let totalBytes: Int
     public let blocks: [NanoBlockHandles]
     public let topLevel: NanoTopLevelHandles
+    public let mtp: NanoMTPHandles?
 
     public init(
         reader: Mistral5NanoPackageReader,
@@ -127,7 +151,8 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         device: MTLDevice,
         context: MetalContext? = nil,
         shardRoutedDownProj: Bool = false,
-        shardRoutedUpProj: Bool = false
+        shardRoutedUpProj: Bool = false,
+        loadMTP: Bool = false
     ) throws {
         var planOffset = 0
         func align16(_ value: Int) -> Int {
@@ -415,6 +440,153 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             finalReadLogit: try scheduleTensor(Mistral5NanoGlobalTensorNames.finalReadLogit)
         )
 
+        var mtpHandles: NanoMTPHandles?
+        let hasMTPTensors = !(reader.cluster.skipped?.mtp ?? false)
+            && !reader.node.mtpExpertBlocks.isEmpty
+            && (try? reader.tensorLocation(named: "mtp_linear.weight")) != nil
+        if loadMTP && hasMTPTensors {
+            let hidden = Mistral5NanoModelGeometry.hiddenSize
+            let latent = Mistral5NanoModelGeometry.expertLatentSize
+            let ranks = Mistral5NanoModelGeometry.ranks
+            let prefix = "mtp_layers.0"
+            let attnPrefix = "\(prefix).attention"
+            let idxPrefix = "\(attnPrefix).indexer"
+
+            let normE = try scheduleTensor("mtp_norm_e.weight")
+            let normH = try scheduleTensor("mtp_norm_h.weight")
+            let normOut = try scheduleTensor("mtp_norm.weight")
+
+            let linLoc = try reader.tensorLocation(named: "mtp_linear.weight")
+            let linSlice: NanoSlabSlice
+            let localLinRows: Int
+            let fullLinBytes = hidden * (2 * hidden) * 2
+            if shardRoutedDownProj && hidden % ranks == 0 && linLoc.length == fullLinBytes {
+                let rowsPerRank = hidden / ranks // 768
+                let shardBytes = rowsPerRank * (2 * hidden) * 2 // 9,437,184 B (9.00 MiB)
+                linSlice = reserve(shardBytes)
+                copyOps.append(
+                    CopyOp(
+                        fileURL: linLoc.url,
+                        fileOffset: linLoc.offset + UInt64(reader.rank * shardBytes),
+                        dstOffset: linSlice.offset,
+                        length: shardBytes
+                    ))
+                localLinRows = rowsPerRank
+            } else {
+                linSlice = try scheduleTensor("mtp_linear.weight")
+                localLinRows = hidden
+            }
+
+            let attnNorm = try scheduleTensor("\(prefix).attention_norm.weight")
+            let ffnNorm = try scheduleTensor("\(prefix).ffn_norm.weight")
+            let shortPreNorm = try scheduleTensor("\(prefix).shortcut_moe_pre_norm.weight")
+
+            let fusedAttn = try scheduleConcat([
+                "\(attnPrefix).wq.weight",
+                "\(attnPrefix).wk.weight",
+                "\(attnPrefix).wv.weight",
+                "\(idxPrefix).wk.weight",
+                "\(idxPrefix).weights_proj.weight",
+            ])
+            let mtpSparse = NanoSparseHandles(
+                fusedQKVIndexerKW: fusedAttn.total,
+                wqOffset: fusedAttn.parts[0].offset,
+                wkOffset: fusedAttn.parts[1].offset,
+                wvOffset: fusedAttn.parts[2].offset,
+                indexerWKOffset: fusedAttn.parts[3].offset,
+                indexerWeightsProjOffset: fusedAttn.parts[4].offset,
+                wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                qInputNormWeight: try scheduleTensor("\(idxPrefix).q_input_norm.weight"),
+                qInputNormBias: try scheduleTensor("\(idxPrefix).q_input_norm.bias"),
+                indexerWQB: try scheduleTensor("\(idxPrefix).wq_b.weight"),
+                kNormWeight: try scheduleTensor("\(idxPrefix).k_norm.weight"),
+                kNormBias: try scheduleTensor("\(idxPrefix).k_norm.bias")
+            )
+
+            let fusedSlice: NanoSlabSlice
+            let downOff: Int
+            let gateOff: Int
+            let localDownRows: Int
+            if shardRoutedDownProj && latent % ranks == 0 {
+                let downLoc = try reader.tensorLocation(named: "\(prefix).routed_expert_down_proj.weight")
+                let gateLoc = try reader.tensorLocation(named: "\(prefix).gate.weight")
+                let shardRows = latent / ranks // 192
+                let shardBytes = shardRows * hidden * 2
+                planOffset = align16(planOffset)
+                downOff = planOffset
+                copyOps.append(
+                    CopyOp(
+                        fileURL: downLoc.url,
+                        fileOffset: downLoc.offset + UInt64(reader.rank * shardBytes),
+                        dstOffset: downOff,
+                        length: shardBytes
+                    ))
+                gateOff = downOff + shardBytes
+                copyOps.append(
+                    CopyOp(
+                        fileURL: gateLoc.url,
+                        fileOffset: gateLoc.offset,
+                        dstOffset: gateOff,
+                        length: gateLoc.length
+                    ))
+                planOffset = gateOff + gateLoc.length
+                fusedSlice = NanoSlabSlice(offset: downOff, byteCount: shardBytes + gateLoc.length)
+                localDownRows = shardRows
+            } else {
+                let fusedDG = try scheduleConcat([
+                    "\(prefix).routed_expert_down_proj.weight",
+                    "\(prefix).gate.weight",
+                ])
+                fusedSlice = fusedDG.total
+                downOff = fusedDG.parts[0].offset
+                gateOff = fusedDG.parts[1].offset
+                localDownRows = 0
+            }
+
+            let biasBytes = try reader.readTensorBytes(named: "\(prefix).router_biases")
+            let biasFloats = try Self.decodeFloat32Array(
+                biasBytes, expectedCount: Mistral5NanoModelGeometry.routedExperts)
+            let biasSlice = reserve(biasFloats.count * MemoryLayout<Float>.stride)
+            biasFixups.append(BiasFixup(dstOffset: biasSlice.offset, values: biasFloats))
+
+            // Always keep the single `4.50 MiB` `mtp_layers.0.routed_expert_up_proj.weight` replicated so
+            // `NanoMTPDraftEngine` never pays an extra `allGatherRaw` ring hop on draft steps!
+            let upSlice = try scheduleTensor("\(prefix).routed_expert_up_proj.weight")
+            let localUpRows = 0
+
+            let mtpExpBlock = reader.node.mtpExpertBlocks[0]
+            let mtpMoE = NanoMoEFFNHandles(
+                fusedDownGate: fusedSlice,
+                downOffset: downOff,
+                gateOffset: gateOff,
+                shardedDownRows: localDownRows,
+                routerBiasesF32: biasSlice,
+                routerBiasesCPU: biasFloats,
+                latentNorm: try scheduleTensor("\(prefix).routed_expert_norm.weight"),
+                up: upSlice,
+                shardedUpRows: localUpRows,
+                sharedW1: try scheduleTensor("\(prefix).shared_experts.w1.weight"),
+                sharedW2: try scheduleTensor("\(prefix).shared_experts.w2.weight"),
+                sharedIntermediateSize: Mistral5NanoModelGeometry.expertHiddenSize
+                    / Mistral5NanoModelGeometry.ranks,
+                expertBlockIndex: 255,
+                expertFileOffsetBase: mtpExpBlock.offset
+            )
+
+            mtpHandles = NanoMTPHandles(
+                normE: normE,
+                normH: normH,
+                norm: normOut,
+                inputLinear: linSlice,
+                localLinearRows: localLinRows,
+                attentionNorm: attnNorm,
+                ffnNorm: ffnNorm,
+                shortcutPreNorm: shortPreNorm,
+                attention: mtpSparse,
+                moe: mtpMoE
+            )
+        }
+
         let alignedTotal = (max(16, planOffset) + 16_383) & ~16_383
         let slab: MTLBuffer
         if let context {
@@ -473,6 +645,7 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         self.totalBytes = alignedTotal
         self.blocks = blockHandles
         self.topLevel = topHandles
+        self.mtp = mtpHandles
     }
 
     private static func decodeFloat32Array(_ data: Data, expectedCount: Int) throws -> [Float] {

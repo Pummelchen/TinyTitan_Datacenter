@@ -4,6 +4,7 @@ import MetalBackend
 import Mistral5Nano
 import Package
 import Runtime
+import Synchronization
 import TB4Net
 import Transport
 
@@ -71,16 +72,54 @@ private final class MistralServeConstraintBox: @unchecked Sendable {
     }
 }
 
-private final class MistralServeStreamEmitter {
+internal final class MistralServeStreamEmitter {
     private let tokenizer: Mistral5NanoTokenizer
+    private let thinkID: Int?
+    private let endThinkID: Int?
+    private let toolCallsID: Int?
+    private let argsID: Int?
+    private let callIDToken: Int?
+
+    /// All received token IDs (`O(1)` amortized append when consecutive prefixes arrive).
+    private var allTokens: [Int] = []
+    /// Index into `allTokens` up to which output has already been permanently committed into `committedText`.
+    private var anchorTokenIndex = 0
+    private var committedText = ""
     private var emitted = ""
-    private var lastTokens: [Int] = []
 
     init(tokenizer: Mistral5NanoTokenizer) {
         self.tokenizer = tokenizer
+        self.thinkID = tokenizer.specialTokenID("[THINK]")
+        self.endThinkID = tokenizer.specialTokenID("[/THINK]")
+        self.toolCallsID = tokenizer.specialTokenID("[TOOL_CALLS]")
+        self.argsID = tokenizer.specialTokenID("[ARGS]")
+        self.callIDToken = tokenizer.specialTokenID("[CALL_ID]")
     }
 
-    var hasHeldBackTail: Bool { !lastTokens.isEmpty }
+    var hasHeldBackTail: Bool { !allTokens.isEmpty }
+
+    private func updateTokens(_ tokens: [Int]) {
+        if tokens.count == allTokens.count + 1,
+            tokens.dropLast().elementsEqual(allTokens)
+        {
+            allTokens.append(tokens[tokens.count - 1])
+        } else {
+            allTokens = tokens
+            anchorTokenIndex = 0
+            committedText = ""
+        }
+    }
+
+    func appendToken(
+        _ token: Int,
+        logprob: Double?,
+        topLogprobs: [(token: Int, logprob: Double)],
+        emit: @escaping (OpenAIGeneratedDelta) throws -> Void,
+        record: ((OpenAITokenLogprob) -> Void)? = nil
+    ) throws {
+        allTokens.append(token)
+        try emitAvailable(logprob: logprob, topLogprobs: topLogprobs, emit: emit, record: record)
+    }
 
     func accept(
         tokens: [Int],
@@ -89,16 +128,61 @@ private final class MistralServeStreamEmitter {
         emit: @escaping (OpenAIGeneratedDelta) throws -> Void,
         record: ((OpenAITokenLogprob) -> Void)? = nil
     ) throws {
-        lastTokens = tokens
-        let full = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
-            ids: tokens, tokenizer: tokenizer, final: false)
+        updateTokens(tokens)
+        try emitAvailable(logprob: logprob, topLogprobs: topLogprobs, emit: emit, record: record)
+    }
+
+    private func decodeActiveTail(final: Bool) throws -> String {
+        let tailSlice = Array(allTokens[anchorTokenIndex..<allTokens.count])
+        var tailDecoded = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+            ids: tailSlice, tokenizer: tokenizer, final: final)
+        // Hold back up to 3 trailing incomplete UTF-8 replacement chars (`U+FFFD`) while streaming (`final == false`)
+        // so split multi-byte UTF-8 emojis / CJK / em-dashes across Tekken BPE token boundaries never emit `U+FFFD`
+        // and never reset `emitted` monotonicity!
+        if !final {
+            var strippedCount = 0
+            while strippedCount < 3, tailDecoded.last == "\u{FFFD}" {
+                tailDecoded.removeLast()
+                strippedCount += 1
+            }
+        }
+
+        // Advance `anchorTokenIndex` opportunistically whenever the active tail contains NO open `[TOOL_CALLS]`
+        // token and ends on a clean UTF-8 boundary, keeping per-token decoding `O(1)` (`<= 16` trailing tokens)
+        // even on 32,768-token generations!
+        if !final, tailSlice.count > 16 {
+            let hasToolSpecial = tailSlice.contains { tok in
+                tok == toolCallsID || tok == argsID || tok == callIDToken
+            }
+            if !hasToolSpecial {
+                // Keep a 4-token lookback cushion for any multi-token UTF-8 sequence, committing the prefix!
+                let safeAdvance = tailSlice.count - 4
+                let commitSlice = Array(tailSlice.prefix(safeAdvance))
+                let commitText = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+                    ids: commitSlice, tokenizer: tokenizer, final: false)
+                if !commitText.contains("\u{FFFD}"), tailDecoded.hasPrefix(commitText) {
+                    committedText += commitText
+                    anchorTokenIndex += safeAdvance
+                    return committedText + String(tailDecoded.dropFirst(commitText.count))
+                }
+            }
+        }
+        return committedText + tailDecoded
+    }
+
+    private func emitAvailable(
+        logprob: Double?,
+        topLogprobs: [(token: Int, logprob: Double)],
+        emit: @escaping (OpenAIGeneratedDelta) throws -> Void,
+        record: ((OpenAITokenLogprob) -> Void)? = nil
+    ) throws {
+        let full = try decodeActiveTail(final: false)
         let prefix = String(full.prefix(emitted.count))
         guard prefix == emitted else {
             emitted = full
             return
         }
         let delta = String(full.dropFirst(emitted.count))
-        guard !delta.isEmpty else { return }
         var tokenLogprob: OpenAITokenLogprob?
         if let logprob {
             let top = topLogprobs.map { entry in
@@ -111,16 +195,20 @@ private final class MistralServeStreamEmitter {
             tokenLogprob = entry
             record?(entry)
         }
-        try emit(OpenAIGeneratedDelta(text: delta, logprob: tokenLogprob))
-        emitted = full
+        guard !delta.isEmpty || tokenLogprob != nil else { return }
+        if !delta.isEmpty {
+            try emit(OpenAIGeneratedDelta(text: delta, logprob: tokenLogprob))
+            emitted = full
+        } else if let tokenLogprob {
+            try emit(OpenAIGeneratedDelta(text: "", logprob: tokenLogprob))
+        }
     }
 
     func finish(
         emit: @escaping (OpenAIGeneratedDelta) throws -> Void
     ) throws {
-        guard !lastTokens.isEmpty else { return }
-        let full = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
-            ids: lastTokens, tokenizer: tokenizer, final: true)
+        guard !allTokens.isEmpty else { return }
+        let full = try decodeActiveTail(final: true)
         let prefix = String(full.prefix(emitted.count))
         guard prefix == emitted else {
             emitted = full
@@ -131,6 +219,118 @@ private final class MistralServeStreamEmitter {
             try emit(OpenAIGeneratedDelta(text: delta))
             emitted = full
         }
+    }
+}
+
+/// Asynchronous Rank-0 SSE token emitter (`Phase 1A Milestone S1.1`).
+///
+/// Decouples Tekken detokenization, `QwenReasoningSplitter`, `QwenStreamingToolCallParser`, JSON formatting,
+/// and `Darwin.write` socket syscalls from `PinnedSerialWorker(affinityTag: 1)` so Rank 0 pushes each sampled
+/// token ID in `< 200 ns` and immediately enters `advanceSingleToken` in lockstep with Ranks 1–3!
+private final class MistralAsyncSSEEmitter: @unchecked Sendable {
+    private struct Item {
+        let token: Int
+        let logprob: Double?
+        let topLogprobs: [(token: Int, logprob: Double)]
+    }
+
+    private let streamEmitter: MistralServeStreamEmitter
+    private let emit: (OpenAIGeneratedDelta) throws -> Void
+    private let queue = DispatchQueue(label: "ttdd.nano.r0.sse-emitter", qos: .userInitiated)
+    private let lock = NSLock()
+    private var pending: [Item] = []
+    private var head = 0
+    private var drainScheduled = false
+    private var collectedLogprobs: [OpenAITokenLogprob] = []
+    private let writeFailedFlag = Atomic<Bool>(false)
+
+    init(
+        tokenizer: Mistral5NanoTokenizer,
+        emit: @escaping (OpenAIGeneratedDelta) throws -> Void
+    ) {
+        self.streamEmitter = MistralServeStreamEmitter(tokenizer: tokenizer)
+        self.emit = emit
+        self.pending.reserveCapacity(64)
+    }
+
+    var hasWriteFailure: Bool {
+        writeFailedFlag.load(ordering: .relaxed)
+    }
+
+    func enqueue(
+        token: Int,
+        logprob: Double?,
+        topLogprobs: [(token: Int, logprob: Double)]
+    ) {
+        if writeFailedFlag.load(ordering: .relaxed) { return }
+        lock.lock()
+        pending.append(Item(token: token, logprob: logprob, topLogprobs: topLogprobs))
+        let shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+        if shouldSchedule {
+            queue.async { [self] in
+                self.drainLoop()
+            }
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            lock.lock()
+            guard head < pending.count else {
+                pending.removeAll(keepingCapacity: true)
+                head = 0
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            let item = pending[head]
+            head += 1
+            if head >= 32 && head * 2 >= pending.count {
+                pending.removeFirst(head)
+                head = 0
+            }
+            lock.unlock()
+
+            if writeFailedFlag.load(ordering: .relaxed) {
+                continue
+            }
+            do {
+                try streamEmitter.appendToken(
+                    item.token,
+                    logprob: item.logprob,
+                    topLogprobs: item.topLogprobs,
+                    emit: emit,
+                    record: { [self] lp in
+                        self.lock.lock()
+                        self.collectedLogprobs.append(lp)
+                        self.lock.unlock()
+                    }
+                )
+            } catch {
+                writeFailedFlag.store(true, ordering: .relaxed)
+            }
+        }
+    }
+
+    /// Flushes all queued tokens + any held-back Tekken tail synchronously after `runOnInferenceThread` returns.
+    func flushAndFinish() -> [OpenAITokenLogprob] {
+        queue.sync {
+            if !writeFailedFlag.load(ordering: .relaxed), streamEmitter.hasHeldBackTail {
+                do {
+                    try streamEmitter.finish(emit: emit)
+                } catch {
+                    writeFailedFlag.store(true, ordering: .relaxed)
+                }
+            }
+        }
+        lock.lock()
+        let logs = collectedLogprobs
+        lock.unlock()
+        return logs
     }
 }
 
@@ -255,6 +455,565 @@ private final class MistralServeScheduler: @unchecked Sendable {
     }
 }
 
+private struct MistralContinuousJobResult: Sendable {
+    let tokens: [Int]
+    let stopped: Bool
+    let logprobs: [OpenAITokenLogprob]
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+}
+
+private final class MistralContinuousJob: @unchecked Sendable {
+    let prompt: [Int]
+    let mediaRows: [Float]?
+    let maxTokens: Int
+    let sampling: Mistral5NanoServeSampling
+    let eosID: Int
+    let allowPrefixCache: Bool
+    let preparedConstraint: PreparedTokenConstraint?
+    let asyncEmitter: MistralAsyncSSEEmitter
+    let shouldCancel: () -> Bool
+    let semaphore = DispatchSemaphore(value: 0)
+    var result: Result<MistralContinuousJobResult, Error>?
+
+    init(
+        prompt: [Int],
+        mediaRows: [Float]?,
+        maxTokens: Int,
+        sampling: Mistral5NanoServeSampling,
+        eosID: Int,
+        allowPrefixCache: Bool,
+        preparedConstraint: PreparedTokenConstraint?,
+        asyncEmitter: MistralAsyncSSEEmitter,
+        shouldCancel: @escaping () -> Bool
+    ) {
+        self.prompt = prompt
+        self.mediaRows = mediaRows
+        self.maxTokens = maxTokens
+        self.sampling = sampling
+        self.eosID = eosID
+        self.allowPrefixCache = allowPrefixCache
+        self.preparedConstraint = preparedConstraint
+        self.asyncEmitter = asyncEmitter
+        self.shouldCancel = shouldCancel
+    }
+}
+
+/// Phase 2 (`Milestones M4–M5`) Decode-First 4-Session Continuous Batching Scheduler on `NanoDistributedBackend`:
+/// - Zero artificial batching delay (`0 ms` wait window when slot `0` arrives solo -> immediate `D = 1` execution!).
+/// - Up to `4` concurrent HTTP requests (`NanoSessionSlot[0..3]`) share `NanoTrunkSlab` + `expertSlab` + `L2`.
+/// - New arrivals acquire a free slot immediately and interleave `B = 64` non-LRU-polluting prefill chunks between
+///   `D`-way decode bursts (`interleaveDecodeSteps = 4`, or back-to-back chunks when `0` decode slots are active),
+///   joining the active `D`-way decode batch on the very next token step!
+/// - Independent per-slot async SSE streaming (`MistralAsyncSSEEmitter`) and independent per-slot client-disconnect
+///   cancellation (`cancelMask`), so disconnecting 1 of 4 sessions never disturbs the other 3 streams!
+private final class MistralContinuousFourScheduler: @unchecked Sendable {
+    private final class ActiveSlotState {
+        let slotID: Int
+        let job: MistralContinuousJob
+        var prefillCursor: Int = 0
+        var mediaCursor: Int = 0
+        var restoredTokens: Int = 0
+        var needsPrefixRestore: Bool
+        var needsInitialSample: Bool = false
+        var currentInputToken: Int = 0
+        var generated: [Int] = []
+        var stepIndex: Int = 0
+
+        init(slotID: Int, job: MistralContinuousJob) {
+            self.slotID = slotID
+            self.job = job
+            self.needsPrefixRestore = job.allowPrefixCache && job.prompt.count >= 16
+            self.generated.reserveCapacity(min(job.maxTokens, 4_096))
+        }
+    }
+
+    private let condition = NSCondition()
+    private var pendingQueue: [MistralContinuousJob] = []
+    private let maxQueuedWaiting: Int
+    private let backend: NanoDistributedBackend
+    private let control: Mistral5NanoServeControl
+    private let liveMetrics: TTDDLiveMetrics
+    private let interleaveDecodeSteps: Int
+    private var nextRequestID = 1
+
+    init(
+        backend: NanoDistributedBackend,
+        control: Mistral5NanoServeControl,
+        liveMetrics: TTDDLiveMetrics,
+        maxQueuedWaiting: Int = 16
+    ) {
+        self.backend = backend
+        self.control = control
+        self.liveMetrics = liveMetrics
+        self.maxQueuedWaiting = max(4, maxQueuedWaiting)
+        self.interleaveDecodeSteps = max(
+            1,
+            Int(ProcessInfo.processInfo.environment["TTDD_NANO_INTERLEAVE_DECODE_STEPS"] ?? "4") ?? 4
+        )
+    }
+
+    func start(on worker: PinnedSerialWorker?) {
+        if let worker {
+            worker.async { [self] in
+                self.loop()
+            }
+        } else {
+            Thread.detachNewThread { [self] in
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
+                self.loop()
+            }
+        }
+    }
+
+    func submit(job: MistralContinuousJob) throws -> MistralContinuousJobResult {
+        condition.lock()
+        if pendingQueue.count >= maxQueuedWaiting {
+            condition.unlock()
+            throw OpenAIServerError.notReady
+        }
+        pendingQueue.append(job)
+        condition.signal()
+        condition.unlock()
+
+        job.semaphore.wait()
+        guard let result = job.result else {
+            throw MistralServeError.unsupported("4-session scheduler produced no result")
+        }
+        return try result.get()
+    }
+
+    static func runWorkerLoop(
+        backend: NanoDistributedBackend,
+        control: Mistral5NanoServeControl,
+        liveMetrics: TTDDLiveMetrics
+    ) throws {
+        var cumulativePrefill = 0
+        var cumulativeDecode = 0
+        var activeSlotsCount = 0
+
+        while true {
+            let action = try control.broadcastContinuousStep(nil)
+            switch action {
+            case .shutdown:
+                return
+            case let .acquireSlot(slotID, requestID, eosID, allowPrefixCache, constraintActive, sampling):
+                if activeSlotsCount == 0 {
+                    cumulativePrefill = 0
+                    cumulativeDecode = 0
+                    backend.experts.resetTelemetry()
+                    liveMetrics.beginAttempt(promptTokens: 262_144, maxTokens: 262_144, attempt: 1, maxAttempts: 1)
+                }
+                activeSlotsCount += 1
+                try backend.acquireSessionSlot(
+                    slotID: slotID,
+                    requestID: requestID,
+                    eosID: eosID,
+                    allowPrefixCache: allowPrefixCache,
+                    constraintActive: constraintActive,
+                    maskSource: nil,
+                    sampling: sampling
+                )
+            case .releaseSlot(let slotID):
+                try backend.releaseSessionSlot(slotID: slotID)
+                activeSlotsCount = max(0, activeSlotsCount - 1)
+                if activeSlotsCount == 0 {
+                    liveMetrics.finish(error: nil)
+                }
+            case let .restorePrefix(slotID, fullPromptTokens):
+                _ = try backend.restoreSlotPrefixIfAvailable(slotID: slotID, fullPromptTokens: fullPromptTokens)
+            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU):
+                try backend.prefillSlotChunk(
+                    slotID: slotID,
+                    tokens: tokens,
+                    isFirstChunk: isFirstChunk,
+                    captureSnapshotBeforeLastToken: captureSnapshotBeforeLastToken,
+                    promoteToDecodeLRU: promoteToDecodeLRU
+                )
+                cumulativePrefill += tokens.count
+                if cumulativeDecode == 0 {
+                    liveMetrics.prefillProgress(completed: cumulativePrefill)
+                }
+            case let .sampleInitial(slotID, stepIndex, cancelSlot):
+                if cumulativeDecode == 0 && cumulativePrefill > 0 {
+                    liveMetrics.completePrefill(completed: cumulativePrefill)
+                }
+                let tok = try backend.sampleSlotInitialToken(
+                    slotID: slotID,
+                    stepIndex: stepIndex,
+                    cancelSlot: cancelSlot
+                )
+                if tok != nil {
+                    cumulativeDecode += 1
+                    liveMetrics.decodeProgress(generated: cumulativeDecode)
+                }
+            case let .decodeStep(activeSlots, inputTokens, stepIndices, cancelMask, _):
+                let sampled = try backend.stepMultiSessionDecode(
+                    activeSlots: activeSlots,
+                    inputTokens: inputTokens,
+                    stepIndices: stepIndices,
+                    cancelMask: cancelMask
+                )
+                let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+                if validEmitted > 0 {
+                    cumulativeDecode += validEmitted
+                    liveMetrics.decodeProgress(generated: cumulativeDecode)
+                }
+            }
+        }
+    }
+
+    private func loop() {
+        let traceTiming = ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_TIMING"] == "1"
+        var activeSlots: [Int: ActiveSlotState] = [:]
+        var decodeStepsSincePrefill = 0
+        var prefillRoundRobinCursor = 0
+        var epochStart = Date()
+        var epochPrefillTokens = 0
+        var epochDecodeTokens = 0
+        var vmEpochStart = MachVMStatsSnapshot.capture()
+
+        func finishSlot(_ slotID: Int, stopped: Bool, cancelled: Bool, failure: Error? = nil) {
+            guard let st = activeSlots.removeValue(forKey: slotID) else { return }
+            _ = try? control.broadcastContinuousStep(.releaseSlot(slotID: slotID))
+            try? backend.releaseSessionSlot(slotID: slotID)
+            let logs = st.job.asyncEmitter.flushAndFinish()
+            if let failure {
+                st.job.result = .failure(failure)
+            } else if cancelled {
+                st.job.result = .failure(OpenAIServerError.cancelled)
+            } else {
+                let cacheWrite = (st.job.allowPrefixCache && st.job.prompt.count > 16)
+                    ? max(0, st.job.prompt.count - 1 - st.restoredTokens)
+                    : 0
+                st.job.result = .success(
+                    MistralContinuousJobResult(
+                        tokens: st.generated,
+                        stopped: stopped,
+                        logprobs: logs,
+                        cacheReadTokens: st.restoredTokens,
+                        cacheWriteTokens: cacheWrite
+                    ))
+            }
+            st.job.semaphore.signal()
+
+            if activeSlots.isEmpty {
+                liveMetrics.finish(error: nil)
+                if traceTiming {
+                    let elapsed = max(1e-6, Date().timeIntervalSince(epochStart))
+                    let vmDelta = MachVMStatsSnapshot.capture().delta(since: vmEpochStart)
+                    let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / (1024.0 * 1024.0)
+                    let line = String(
+                        format:
+                            "NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=%d decodeGen=%d wall=%.3fs(agg=%.2ftok/s) L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu swapIn=%llu swapOut=%llu IOGPU=%.1fMiB\n",
+                        epochPrefillTokens, epochDecodeTokens, elapsed,
+                        Double(epochDecodeTokens) / elapsed,
+                        backend.experts.l1HitCount, backend.experts.l2HitCount,
+                        backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
+                        vmDelta.swapins, vmDelta.swapouts, iogpuMiB
+                    )
+                    FileHandle.standardError.write(Data(line.utf8))
+                }
+            }
+        }
+
+        while true {
+            // 1. Admit queued HTTP requests into any free `NanoSessionSlot[0..3]` (`0 ms` batching wait!):
+            condition.lock()
+            while activeSlots.isEmpty && pendingQueue.isEmpty {
+                condition.wait()
+            }
+            var newlyAdmitted: [(slotID: Int, job: MistralContinuousJob)] = []
+            while activeSlots.count + newlyAdmitted.count < NanoSessionSlot.maxSlots && !pendingQueue.isEmpty {
+                let job = pendingQueue.removeFirst()
+                if job.shouldCancel() {
+                    _ = job.asyncEmitter.flushAndFinish()
+                    job.result = .failure(OpenAIServerError.cancelled)
+                    job.semaphore.signal()
+                    continue
+                }
+                var freeSlotIDs: [Int] = []
+                for cand in 0..<NanoSessionSlot.maxSlots {
+                    let taken = (activeSlots[cand] != nil) || newlyAdmitted.contains(where: { $0.slotID == cand })
+                    if !taken {
+                        freeSlotIDs.append(cand)
+                    }
+                }
+                if !freeSlotIDs.isEmpty {
+                    let chosen = backend.selectBestFreeSlot(among: freeSlotIDs, forPrompt: job.prompt)
+                    newlyAdmitted.append((chosen, job))
+                }
+            }
+            condition.unlock()
+
+            for item in newlyAdmitted {
+                let reqID = nextRequestID
+                nextRequestID += 1
+                if activeSlots.isEmpty {
+                    epochStart = Date()
+                    epochPrefillTokens = 0
+                    epochDecodeTokens = 0
+                    vmEpochStart = MachVMStatsSnapshot.capture()
+                    backend.experts.resetTelemetry()
+                    liveMetrics.beginAttempt(promptTokens: 262_144, maxTokens: 262_144, attempt: 1, maxAttempts: 1)
+                }
+                do {
+                    let maskSource = try item.job.preparedConstraint?.makeSource()
+                    let constraintOn = (maskSource != nil)
+                    _ = try control.broadcastContinuousStep(
+                        .acquireSlot(
+                            slotID: item.slotID,
+                            requestID: reqID,
+                            eosID: item.job.eosID,
+                            allowPrefixCache: item.job.allowPrefixCache,
+                            constraintActive: constraintOn,
+                            sampling: item.job.sampling
+                        ))
+                    try backend.acquireSessionSlot(
+                        slotID: item.slotID,
+                        requestID: reqID,
+                        eosID: item.job.eosID,
+                        allowPrefixCache: item.job.allowPrefixCache,
+                        constraintActive: constraintOn,
+                        maskSource: maskSource,
+                        sampling: item.job.sampling
+                    )
+                    activeSlots[item.slotID] = ActiveSlotState(slotID: item.slotID, job: item.job)
+                } catch {
+                    _ = item.job.asyncEmitter.flushAndFinish()
+                    item.job.result = .failure(error)
+                    item.job.semaphore.signal()
+                }
+            }
+
+            if activeSlots.isEmpty { continue }
+
+            // 2. Partition active slots into prefilling/initial-sample vs decoding:
+            let sortedIDs = activeSlots.keys.sorted()
+            var prefillingIDs: [Int] = []
+            var initialSampleIDs: [Int] = []
+            var decodingIDs: [Int] = []
+            for sid in sortedIDs {
+                guard let st = activeSlots[sid] else { continue }
+                if st.needsInitialSample {
+                    initialSampleIDs.append(sid)
+                } else if st.prefillCursor < st.job.prompt.count {
+                    prefillingIDs.append(sid)
+                } else {
+                    decodingIDs.append(sid)
+                }
+            }
+
+            // 2a. Immediately complete any slot ready for its initial post-prefill token (`TTFT`!):
+            if let initSID = initialSampleIDs.first, let st = activeSlots[initSID] {
+                let cancelNow = st.job.shouldCancel() || st.job.asyncEmitter.hasWriteFailure
+                do {
+                    if epochDecodeTokens == 0 && epochPrefillTokens > 0 {
+                        liveMetrics.completePrefill(completed: epochPrefillTokens)
+                    }
+                    _ = try control.broadcastContinuousStep(
+                        .sampleInitial(slotID: initSID, stepIndex: 0, cancelSlot: cancelNow)
+                    )
+                    let tokOpt = try backend.sampleSlotInitialToken(
+                        slotID: initSID,
+                        stepIndex: 0,
+                        cancelSlot: cancelNow
+                    )
+                    st.needsInitialSample = false
+                    guard let tok = tokOpt else {
+                        finishSlot(initSID, stopped: false, cancelled: true)
+                        continue
+                    }
+                    epochDecodeTokens += 1
+                    liveMetrics.decodeProgress(generated: epochDecodeTokens)
+                    if tok == st.job.eosID {
+                        finishSlot(initSID, stopped: true, cancelled: false)
+                    } else {
+                        st.generated.append(tok)
+                        st.currentInputToken = tok
+                        st.stepIndex = 1
+                        let slotRef = try backend.sessionSlot(initSID)
+                        st.job.asyncEmitter.enqueue(
+                            token: tok,
+                            logprob: slotRef.lastTokenLogprob,
+                            topLogprobs: slotRef.lastTopLogprobs
+                        )
+                        if st.generated.count >= st.job.maxTokens {
+                            finishSlot(initSID, stopped: false, cancelled: false)
+                        }
+                    }
+                } catch {
+                    finishSlot(initSID, stopped: false, cancelled: false, failure: error)
+                }
+                continue
+            }
+
+            // 2b. Decode-first scheduling with interleaved `B = 64` non-polluting prefill chunks:
+            let shouldRunPrefill = !prefillingIDs.isEmpty
+                && (decodingIDs.isEmpty || decodeStepsSincePrefill >= interleaveDecodeSteps)
+
+            if shouldRunPrefill {
+                decodeStepsSincePrefill = 0
+                let pickIdx = prefillRoundRobinCursor % prefillingIDs.count
+                prefillRoundRobinCursor &+= 1
+                let pfSID = prefillingIDs[pickIdx]
+                guard let st = activeSlots[pfSID] else { continue }
+                if st.job.shouldCancel() || st.job.asyncEmitter.hasWriteFailure {
+                    finishSlot(pfSID, stopped: false, cancelled: true)
+                    continue
+                }
+                do {
+                    if st.needsPrefixRestore {
+                        st.needsPrefixRestore = false
+                        _ = try control.broadcastContinuousStep(
+                            .restorePrefix(slotID: pfSID, fullPromptTokens: st.job.prompt)
+                        )
+                        let restored = try backend.restoreSlotPrefixIfAvailable(
+                            slotID: pfSID,
+                            fullPromptTokens: st.job.prompt
+                        )
+                        st.restoredTokens = restored
+                        st.prefillCursor = restored
+                    }
+
+                    let total = st.job.prompt.count
+                    let cursor = st.prefillCursor
+                    let baseChunkCap = backend.state.maxChunkTokens
+                    let soloPrefill = decodingIDs.isEmpty
+                    let milestone = NanoDistributedBackend.pinnedSystemPrefixMilestone
+                    let snapshotBoundary = st.job.allowPrefixCache && total > 16 ? (total - 1) : -1
+                    let nextBoundary: Int
+                    if st.job.allowPrefixCache && cursor < milestone && total > milestone {
+                        let cap = soloPrefill
+                            ? (NanoSessionState.superPrefillTokens / baseChunkCap) * baseChunkCap
+                            : baseChunkCap
+                        nextBoundary = min(cursor + cap, milestone)
+                    } else if soloPrefill && (total - cursor) > baseChunkCap {
+                        let superCap = (NanoSessionState.superPrefillTokens / baseChunkCap) * baseChunkCap
+                        if snapshotBoundary > cursor && (snapshotBoundary - cursor) >= baseChunkCap * 2 {
+                            // Leave the final `<= baseChunkCap` tail to `prefillSlotChunk` so `captureSnapshotBeforeLastToken`
+                            // captures `total - 1` cleanly with zero extra pass!
+                            let tailAligned = snapshotBoundary - (snapshotBoundary % baseChunkCap)
+                            nextBoundary = min(cursor + superCap, max(cursor + baseChunkCap, tailAligned))
+                        } else if snapshotBoundary > cursor && snapshotBoundary < min(total, cursor + superCap) {
+                            nextBoundary = min(cursor + baseChunkCap, total)
+                        } else {
+                            nextBoundary = min(cursor + superCap, total)
+                        }
+                    } else {
+                        nextBoundary = min(cursor + baseChunkCap, total)
+                    }
+                    let chunk = Array(st.job.prompt[cursor..<nextBoundary])
+                    let isFirst = (cursor == 0)
+                    let captureLast = st.job.allowPrefixCache
+                        && total > 16
+                        && (nextBoundary == total)
+                        && (chunk.count <= baseChunkCap)
+                    _ = try control.broadcastContinuousStep(
+                        .prefillChunk(
+                            slotID: pfSID,
+                            tokens: chunk,
+                            isFirstChunk: isFirst,
+                            captureSnapshotBeforeLastToken: captureLast,
+                            promoteToDecodeLRU: soloPrefill
+                        )
+                    )
+                    try backend.prefillSlotChunk(
+                        slotID: pfSID,
+                        tokens: chunk,
+                        isFirstChunk: isFirst,
+                        captureSnapshotBeforeLastToken: captureLast,
+                        promoteToDecodeLRU: soloPrefill,
+                        mediaRows: st.job.mediaRows,
+                        mediaStartIndex: st.mediaCursor
+                    )
+                    if st.job.mediaRows != nil {
+                        st.mediaCursor += chunk.reduce(0) {
+                            $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                        }
+                    }
+                    st.prefillCursor = nextBoundary
+                    epochPrefillTokens += chunk.count
+                    if epochDecodeTokens == 0 {
+                        liveMetrics.prefillProgress(completed: epochPrefillTokens)
+                    }
+                    if st.prefillCursor >= total {
+                        st.needsInitialSample = true
+                    }
+                } catch {
+                    finishSlot(pfSID, stopped: false, cancelled: false, failure: error)
+                }
+                continue
+            }
+
+            // 2c. Batched `D`-slot (`D = decodingIDs.count in 1..4`) decode + sampling step!
+            guard !decodingIDs.isEmpty else { continue }
+            var inTokens: [Int] = []
+            var stepIdxs: [Int] = []
+            var cancelMask: UInt8 = 0
+            inTokens.reserveCapacity(decodingIDs.count)
+            stepIdxs.reserveCapacity(decodingIDs.count)
+            for sid in decodingIDs {
+                guard let st = activeSlots[sid] else { continue }
+                inTokens.append(st.currentInputToken)
+                stepIdxs.append(st.stepIndex)
+                if st.job.shouldCancel() || st.job.asyncEmitter.hasWriteFailure {
+                    cancelMask |= (1 << sid)
+                }
+            }
+
+            do {
+                _ = try control.broadcastContinuousStep(
+                    .decodeStep(
+                        activeSlots: decodingIDs,
+                        inputTokens: inTokens,
+                        stepIndices: stepIdxs,
+                        cancelMask: cancelMask,
+                        mtpMaxDrafts: 0
+                    )
+                )
+                let sampled = try backend.stepMultiSessionDecode(
+                    activeSlots: decodingIDs,
+                    inputTokens: inTokens,
+                    stepIndices: stepIdxs,
+                    cancelMask: cancelMask
+                )
+                decodeStepsSincePrefill += 1
+
+                for (lane, sid) in decodingIDs.enumerated() {
+                    guard let st = activeSlots[sid] else { continue }
+                    guard let tok = sampled[lane] else {
+                        finishSlot(sid, stopped: false, cancelled: true)
+                        continue
+                    }
+                    epochDecodeTokens += 1
+                    liveMetrics.decodeProgress(generated: epochDecodeTokens)
+                    if tok == st.job.eosID {
+                        finishSlot(sid, stopped: true, cancelled: false)
+                    } else {
+                        st.generated.append(tok)
+                        st.currentInputToken = tok
+                        st.stepIndex += 1
+                        let slotRef = try backend.sessionSlot(sid)
+                        st.job.asyncEmitter.enqueue(
+                            token: tok,
+                            logprob: slotRef.lastTokenLogprob,
+                            topLogprobs: slotRef.lastTopLogprobs
+                        )
+                        if st.generated.count >= st.job.maxTokens {
+                            finishSlot(sid, stopped: false, cancelled: false)
+                        }
+                    }
+                }
+            } catch {
+                for sid in decodingIDs {
+                    finishSlot(sid, stopped: false, cancelled: false, failure: error)
+                }
+            }
+        }
+    }
+}
+
 /// Mistral `ttdd serve` path. Rank 0 hosts the OpenAI HTTP server; ranks 1-3
 /// wait on request-control broadcasts and run the same batch generation.
 public enum Mistral5NanoServeCommand {
@@ -284,11 +1043,17 @@ public enum Mistral5NanoServeCommand {
 
         let servingPath = options.mistralServingPath
         let useLegacySingle = ProcessInfo.processInfo.environment["TTDD_NANO_LEGACY_ENGINE"] == "1"
-        let pathLabel = servingPath == .parallelEight
-            ? "eight-parallel sessions (new batch scheduler)"
-            : (useLegacySingle
+        let pathLabel: String
+        switch servingPath {
+        case .continuousFour:
+            pathLabel = "four-session continuous batching on Qwen-residency unified engine (D in 1..4; zero-swap)"
+        case .parallelEight:
+            pathLabel = "eight-parallel sessions (legacy batch scheduler)"
+        case .singleStream:
+            pathLabel = useLegacySingle
                 ? "single-stream legacy (deprecated)"
-                : "single-stream Qwen-residency unified engine (default; zero-swap)")
+                : "single-stream Qwen-residency unified engine (default; zero-swap)"
+        }
         FileHandle.standardError.write(Data(
             "TTDD Mistral 5 Nano serving path: \(pathLabel)\n".utf8))
         let packageRoot = options.packagesDirectory
@@ -320,12 +1085,13 @@ public enum Mistral5NanoServeCommand {
         let batchModel: Mistral5NanoBatch64Model?
         let cache: Mistral5NanoExpertRecordCache?
         let singleModel: Mistral5NanoModel?
-        if servingPath == .singleStream && !useLegacySingle {
+        if (servingPath == .singleStream || servingPath == .continuousFour) && !useLegacySingle {
             unifiedBackend = try NanoDistributedBackend(
                 reader: reader,
                 collectives: collectives,
                 context: context,
-                contextLimit: min(Mistral5NanoModelGeometry.contextLength, options.maxContextLength)
+                contextLimit: min(Mistral5NanoModelGeometry.contextLength, options.maxContextLength),
+                enableMultiSessionSlots: servingPath == .continuousFour
             )
             batchModel = nil
             cache = nil
@@ -380,6 +1146,14 @@ public enum Mistral5NanoServeCommand {
         liveMetrics.setModel("mistral-5-nano")
         if options.rank.rawValue != 0 {
             try runOnInferenceThread {
+                if servingPath == .continuousFour, let backend = unifiedBackend {
+                    try MistralContinuousFourScheduler.runWorkerLoop(
+                        backend: backend,
+                        control: control,
+                        liveMetrics: liveMetrics
+                    )
+                    return
+                }
                 while true {
                     guard let request = try control.broadcast(request: nil) else {
                         return
@@ -414,7 +1188,16 @@ public enum Mistral5NanoServeCommand {
         }
         let tokenizer = try Mistral5NanoTokenizer(reader: reader)
         var scheduler: MistralServeScheduler?
-        if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
+        var continuousScheduler: MistralContinuousFourScheduler?
+        if servingPath == .continuousFour, let backend = unifiedBackend {
+            let cont = MistralContinuousFourScheduler(
+                backend: backend,
+                control: control,
+                liveMetrics: liveMetrics
+            )
+            cont.start(on: inferenceWorker)
+            continuousScheduler = cont
+        } else if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
             let parallelScheduler = MistralServeScheduler(
                 model: bModel, collectives: collectives, cache: lCache,
                 control: control, liveMetrics: liveMetrics)
@@ -473,15 +1256,17 @@ public enum Mistral5NanoServeCommand {
                 // token boundary while keeping the ring, prefix cache, and L1/L2 expert caches intact.
                 if !attachments.isEmpty && unifiedBackend == nil {
                     throw OpenAIServerError.invalidRequest(
-                        "media inputs require single-stream unified Mistral serving")
+                        "media inputs require unified Mistral serving")
                 }
                 var mediaExpansions: [[Int]] = []
                 var mediaRows: [Float] = []
                 if !attachments.isEmpty {
                     do {
-                        let encoded = try encodeMediaAttachments(
-                            attachments, packagesRoot: options.packagesDirectory,
-                            tokenizer: tokenizer)
+                        let encoded: (expansions: [[Int]], rows: [Float]) = try autoreleasepool {
+                            try encodeMediaAttachments(
+                                attachments, packagesRoot: options.packagesDirectory,
+                                tokenizer: tokenizer)
+                        }
                         mediaExpansions = encoded.expansions
                         mediaRows = encoded.rows
                     } catch {
@@ -566,10 +1351,10 @@ public enum Mistral5NanoServeCommand {
                     seed: sampling.seed,
                     captureLogprobs: sampling.captureLogprobs,
                     topLogprobs: sampling.topLogprobs)
-                if sampling.temperature != 1.0 || sampling.topP != 1.0
+                if !diagnosticGreedy && (sampling.temperature != 1.0 || sampling.topP != 1.0
                     || sampling.minP != 0.005 || sampling.topK != 0
                     || sampling.presencePenalty != 0 || sampling.repetitionPenalty != 1
-                    || sampling.frequencyPenalty != 0 || !sampling.logitBias.isEmpty
+                    || sampling.frequencyPenalty != 0 || !sampling.logitBias.isEmpty)
                 {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_SAMPLING_FIXED requested temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP); enforced temp=1.0 topP=1.0 topK=nil minP=0.005\n".utf8))
@@ -580,7 +1365,33 @@ public enum Mistral5NanoServeCommand {
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 var collectedLogprobs: [OpenAITokenLogprob] = []
-                if let scheduler {
+                if let continuousScheduler {
+                    let captureRequest = Mistral5NanoServeRequest(
+                        requestID: 1, prompts: [promptIDs], maxTokens: [limit],
+                        samplings: [serviceSampling],
+                        eosID: tokenizer.eosID,
+                        allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
+                        constraintActive: preparedConstraint != nil)
+                    capturePromptIfRequested(promptIDs: promptIDs, request: captureRequest)
+                    let asyncEmitter = MistralAsyncSSEEmitter(tokenizer: tokenizer, emit: emit)
+                    let contRes = try continuousScheduler.submit(
+                        job: MistralContinuousJob(
+                            prompt: promptIDs,
+                            mediaRows: mediaRowsOrNil,
+                            maxTokens: limit,
+                            sampling: serviceSampling,
+                            eosID: tokenizer.eosID,
+                            allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
+                            preparedConstraint: preparedConstraint,
+                            asyncEmitter: asyncEmitter,
+                            shouldCancel: { cancellation?.isCancelled == true }
+                        ))
+                    output = (tokens: contRes.tokens, stopped: contRes.stopped)
+                    collectedLogprobs = contRes.logprobs
+                    cacheReadTokens = contRes.cacheReadTokens
+                    cacheWriteTokens = contRes.cacheWriteTokens
+                    streamedSingle = true
+                } else if let scheduler {
                     let captureRequest = Mistral5NanoServeRequest(
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
@@ -599,6 +1410,12 @@ public enum Mistral5NanoServeCommand {
                         constraintActive: preparedConstraint != nil)
                     capturePromptIfRequested(
                         promptIDs: promptIDs, request: request)
+                    let useAsyncSSE = ProcessInfo.processInfo.environment[
+                        "TTDD_NANO_ASYNC_SSE"] != "0"
+                    let asyncEmitter: MistralAsyncSSEEmitter? =
+                        (unifiedBackend != nil && useAsyncSSE)
+                        ? MistralAsyncSSEEmitter(tokenizer: tokenizer, emit: emit)
+                        : nil
                     let streamEmitter = MistralServeStreamEmitter(
                         tokenizer: tokenizer)
                     do {
@@ -611,14 +1428,25 @@ public enum Mistral5NanoServeCommand {
                                     liveMetrics: liveMetrics,
                                     preparedConstraint: preparedConstraint,
                                     mediaRows: mediaRowsOrNil,
-                                    shouldCancel: { cancellation?.isCancelled == true },
+                                    shouldCancel: {
+                                        (cancellation?.isCancelled == true)
+                                            || (asyncEmitter?.hasWriteFailure == true)
+                                    },
                                     onToken: { tokens, logprob, topLogprobs in
-                                        try streamEmitter.accept(
-                                            tokens: tokens,
-                                            logprob: logprob,
-                                            topLogprobs: topLogprobs,
-                                            emit: emit,
-                                            record: { collectedLogprobs.append($0) })
+                                        if let asyncEmitter, let latest = tokens.last {
+                                            asyncEmitter.enqueue(
+                                                token: latest,
+                                                logprob: logprob,
+                                                topLogprobs: topLogprobs
+                                            )
+                                        } else {
+                                            try streamEmitter.accept(
+                                                tokens: tokens,
+                                                logprob: logprob,
+                                                topLogprobs: topLogprobs,
+                                                emit: emit,
+                                                record: { collectedLogprobs.append($0) })
+                                        }
                                     }
                                 )
                                 cacheReadTokens = unifiedOut.cacheReadTokens
@@ -640,9 +1468,14 @@ public enum Mistral5NanoServeCommand {
                             }
                         }
                     } catch is NanoGenerationControlError {
+                        if let asyncEmitter {
+                            _ = asyncEmitter.flushAndFinish()
+                        }
                         throw OpenAIServerError.cancelled
                     }
-                    if streamEmitter.hasHeldBackTail {
+                    if let asyncEmitter {
+                        collectedLogprobs = asyncEmitter.flushAndFinish()
+                    } else if streamEmitter.hasHeldBackTail {
                         try streamEmitter.finish(emit: emit)
                     }
                     streamedSingle = true
@@ -704,7 +1537,7 @@ public enum Mistral5NanoServeCommand {
             applyConstraint: { constraintBox.set($0) },
             supportsTokenConstraints: grammarEngine != nil,
             applyPromptCache: { MistralServePromptCacheTLS.set($0) },
-            serializeGeneration: servingPath != .parallelEight,
+            serializeGeneration: servingPath == .singleStream,
             liveMetrics: liveMetrics)
         let server = try OpenAIURLService.makeServer(
             host: options.host, port: options.port,
@@ -1364,8 +2197,9 @@ public enum Mistral5NanoServeCommand {
         }
         defer { backend.beginTokenMasking(active: false) }
         let traceTiming = ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_TIMING"] == "1"
-            && backend.rank == 0
+        let traceAllRanks = ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_ALL_RANKS"] == "1"
         backend.experts.resetTelemetry()
+        let vmBeforePrefill = MachVMStatsSnapshot.capture()
         let prefillStart = Date()
         var startedMetrics = false
         var metricsError: String?
@@ -1419,57 +2253,196 @@ public enum Mistral5NanoServeCommand {
 
         let prefillDone = Date()
         let prefillSec = prefillDone.timeIntervalSince(prefillStart)
+        let vmAfterPrefill = MachVMStatsSnapshot.capture()
+        let prefillVMDelta = vmAfterPrefill.delta(since: vmBeforePrefill)
         let prefixCacheEnabled = allowPrefixCache && prompt.count > 16
         let cacheReadTokens = restored
         let cacheWriteTokens = prefixCacheEnabled ? max(0, prompt.count - 1 - restored) : 0
 
         backend.experts.resetTelemetry()
         backend.resetProfile()
+        let vmBeforeDecode = vmAfterPrefill
         let decodeStart = Date()
         var generated: [Int] = []
         generated.reserveCapacity(maximum)
+        var tokenLatencyMs: [Double] = []
+        if traceTiming {
+            tokenLatencyMs.reserveCapacity(min(maximum, 4_096))
+        }
+        var lastStepTickNs = DispatchTime.now().uptimeNanoseconds
         var stopped = false
         var streamWriteCancelled = false
         let baseSampling = request.samplings[0]
+        let mtpMaxDrafts = min(
+            3,
+            max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? "3") ?? 3)
+        )
+        let useSpeculativeMTP =
+            (backend.mtpDraftEngine != nil)
+            && !request.constraintActive
+            && !baseSampling.captureLogprobs
+            && (maximum >= 2)
         do {
-            for step in 0..<maximum {
-                let stepSampling = Mistral5NanoServeSampling(
+            if useSpeculativeMTP {
+                // Step 0: sample the initial post-prefill token (`bonus_0`) in lockstep across all 4 ranks.
+                let step0Sampling = Mistral5NanoServeSampling(
                     temperature: baseSampling.temperature,
                     topK: baseSampling.topK,
                     topP: baseSampling.topP,
                     minP: baseSampling.minP,
-                    seed: baseSampling.seed &+ UInt64(step),
-                    captureLogprobs: baseSampling.captureLogprobs,
-                    topLogprobs: baseSampling.topLogprobs
+                    seed: baseSampling.seed,
+                    captureLogprobs: false,
+                    topLogprobs: 0
                 )
-                let cancelNow = streamWriteCancelled || (shouldCancel?() == true)
-                let token = try backend.sampleNextToken(
-                    sampling: stepSampling,
-                    cancelRequested: cancelNow
+                let cancel0 = streamWriteCancelled || (shouldCancel?() == true)
+                var currentBonus = try backend.sampleNextToken(
+                    sampling: step0Sampling,
+                    cancelRequested: cancel0
                 )
-                if token == request.eosID {
-                    stopped = true
-                    break
+                if traceTiming {
+                    lastStepTickNs = DispatchTime.now().uptimeNanoseconds
                 }
-                generated.append(token)
-                liveMetrics.decodeProgress(generated: generated.count)
-                if let onToken, !streamWriteCancelled {
-                    do {
-                        try onToken(
-                            generated, backend.lastTokenLogprob,
-                            backend.lastTopLogprobs)
-                    } catch {
-                        // Never exit `for step` unilaterally on rank 0: mark cancelled so the very next
-                        // `sampleNextToken(..., cancelRequested: true)` stops all 4 ranks in lockstep!
-                        streamWriteCancelled = true
-                        if step + 1 >= maximum {
-                            metricsError = "cancelled"
-                            throw NanoGenerationControlError.cancelled
+                if currentBonus == request.eosID {
+                    stopped = true
+                } else {
+                    generated.append(currentBonus)
+                    liveMetrics.decodeProgress(generated: generated.count)
+                    if let onToken, !streamWriteCancelled {
+                        do {
+                            try onToken(generated, nil, [])
+                        } catch {
+                            streamWriteCancelled = true
                         }
                     }
+                    while generated.count < maximum && !stopped {
+                        let remainingSlots = maximum - generated.count
+                        // Draft at most `remainingSlots - 1` tokens when near `maximum` (`>= 1` draft when `remainingSlots >= 2`),
+                        // or fall back to one single `K = 0` step when only 1 token remains!
+                        let cancelNow = streamWriteCancelled || (shouldCancel?() == true)
+                        if remainingSlots == 1 {
+                            try backend.advanceSingleToken(token: currentBonus)
+                            let finalSampling = Mistral5NanoServeSampling(
+                                temperature: baseSampling.temperature,
+                                topK: baseSampling.topK,
+                                topP: baseSampling.topP,
+                                minP: baseSampling.minP,
+                                seed: baseSampling.seed &+ UInt64(generated.count),
+                                captureLogprobs: false,
+                                topLogprobs: 0
+                            )
+                            let lastTok = try backend.sampleNextToken(
+                                sampling: finalSampling,
+                                cancelRequested: cancelNow
+                            )
+                            if traceTiming {
+                                let nowTick = DispatchTime.now().uptimeNanoseconds
+                                tokenLatencyMs.append(Double(nowTick &- lastStepTickNs) / 1_000_000.0)
+                                lastStepTickNs = nowTick
+                            }
+                            if lastTok == request.eosID {
+                                stopped = true
+                            } else {
+                                generated.append(lastTok)
+                                liveMetrics.decodeProgress(generated: generated.count)
+                                if let onToken, !streamWriteCancelled {
+                                    try? onToken(generated, nil, [])
+                                }
+                            }
+                            break
+                        }
+
+                        let cycleDraftBudget = min(mtpMaxDrafts, remainingSlots - 1)
+                        let stepResult = try backend.stepSpeculativeMTP(
+                            currentBonusToken: currentBonus,
+                            maxDrafts: cycleDraftBudget,
+                            baseSampling: baseSampling,
+                            stepSeedBase: baseSampling.seed &+ UInt64(generated.count),
+                            eosID: request.eosID,
+                            cancelRequested: cancelNow
+                        )
+                        var newlyEmitted = stepResult.acceptedDrafts
+                        newlyEmitted.append(stepResult.nextBonusToken)
+                        if traceTiming && !newlyEmitted.isEmpty {
+                            let nowTick = DispatchTime.now().uptimeNanoseconds
+                            let perTokMs = Double(nowTick &- lastStepTickNs)
+                                / (1_000_000.0 * Double(newlyEmitted.count))
+                            for _ in 0..<newlyEmitted.count {
+                                tokenLatencyMs.append(perTokMs)
+                            }
+                            lastStepTickNs = nowTick
+                        }
+                        for tok in newlyEmitted {
+                            if tok == request.eosID {
+                                stopped = true
+                                break
+                            }
+                            generated.append(tok)
+                            liveMetrics.decodeProgress(generated: generated.count)
+                            if let onToken, !streamWriteCancelled {
+                                do {
+                                    try onToken(generated, nil, [])
+                                } catch {
+                                    streamWriteCancelled = true
+                                    if generated.count >= maximum {
+                                        metricsError = "cancelled"
+                                        throw NanoGenerationControlError.cancelled
+                                    }
+                                }
+                            }
+                            if generated.count >= maximum {
+                                break
+                            }
+                        }
+                        currentBonus = stepResult.nextBonusToken
+                    }
                 }
-                if step + 1 < maximum {
-                    try backend.advanceSingleToken(token: token)
+            } else {
+                for step in 0..<maximum {
+                    let stepSampling = Mistral5NanoServeSampling(
+                        temperature: baseSampling.temperature,
+                        topK: baseSampling.topK,
+                        topP: baseSampling.topP,
+                        minP: baseSampling.minP,
+                        seed: baseSampling.seed &+ UInt64(step),
+                        captureLogprobs: baseSampling.captureLogprobs,
+                        topLogprobs: baseSampling.topLogprobs
+                    )
+                    let cancelNow = streamWriteCancelled || (shouldCancel?() == true)
+                    let token = try backend.sampleNextToken(
+                        sampling: stepSampling,
+                        cancelRequested: cancelNow
+                    )
+                    if traceTiming && step > 0 {
+                        let nowTick = DispatchTime.now().uptimeNanoseconds
+                        tokenLatencyMs.append(Double(nowTick &- lastStepTickNs) / 1_000_000.0)
+                        lastStepTickNs = nowTick
+                    } else if traceTiming {
+                        lastStepTickNs = DispatchTime.now().uptimeNanoseconds
+                    }
+                    if token == request.eosID {
+                        stopped = true
+                        break
+                    }
+                    generated.append(token)
+                    liveMetrics.decodeProgress(generated: generated.count)
+                    if let onToken, !streamWriteCancelled {
+                        do {
+                            try onToken(
+                                generated, backend.lastTokenLogprob,
+                                backend.lastTopLogprobs)
+                        } catch {
+                            // Never exit `for step` unilaterally on rank 0: mark cancelled so the very next
+                            // `sampleNextToken(..., cancelRequested: true)` stops all 4 ranks in lockstep!
+                            streamWriteCancelled = true
+                            if step + 1 >= maximum {
+                                metricsError = "cancelled"
+                                throw NanoGenerationControlError.cancelled
+                            }
+                        }
+                    }
+                    if step + 1 < maximum {
+                        try backend.advanceSingleToken(token: token)
+                    }
                 }
             }
         } catch is NanoGenerationControlError {
@@ -1481,20 +2454,46 @@ public enum Mistral5NanoServeCommand {
         }
         let decodeDone = Date()
         let decodeSec = decodeDone.timeIntervalSince(decodeStart)
+        let vmAfterDecode = MachVMStatsSnapshot.capture()
+        let decodeVMDelta = vmAfterDecode.delta(since: vmBeforeDecode)
+        let totalVMDelta = vmAfterDecode.delta(since: vmBeforePrefill)
         backend.emitProfileIfEnabled(label: "serve")
-        if traceTiming {
+        if traceTiming && (backend.rank == 0 || traceAllRanks || !totalVMDelta.isZeroSwap) {
             let pfRate = prefillSec > 0 ? Double(prefillComputedTokens) / prefillSec : 0
             let decRate = decodeSec > 0 ? Double(generated.count) / decodeSec : 0
             let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / 1_048_576.0
+            var itlMin: Double = 0
+            var itlP50: Double = 0
+            var itlP95: Double = 0
+            var itlMax: Double = 0
+            if !tokenLatencyMs.isEmpty {
+                let sortedITL = tokenLatencyMs.sorted()
+                itlMin = sortedITL[0]
+                itlP50 = sortedITL[sortedITL.count / 2]
+                itlP95 = sortedITL[min(sortedITL.count - 1, (sortedITL.count * 95) / 100)]
+                itlMax = sortedITL[sortedITL.count - 1]
+            }
             FileHandle.standardError.write(
                 Data(
                     String(
                         format:
-                            "NANO_SERVE_TIMING prompt=%d restored=%d prefillNew=%d prefill=%.3fs(%.2ftok/s) gen=%d decode=%.3fs(%.2ftok/s) L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu IOGPU=%.1fMiB\n",
-                        prompt.count, restored, prefillComputedTokens, prefillSec, pfRate,
+                            "NANO_SERVE_TIMING rank=%d prompt=%d restored=%d prefillNew=%d prefill=%.3fs(%.2ftok/s) gen=%d decode=%.3fs(%.2ftok/s) itlMs[min=%.2f p50=%.2f p95=%.2f max=%.2f] mtp[steps=%llu acc=%llu/%llu sl=%llu fb=%llu] L1hit=%llu L2hit=%llu PFhit=%llu(ready=%llu inflight=%llu sched=%d canc=%d) NVMe=%llu swapIn=%llu(pf=%llu,dec=%llu) swapOut=%llu(pf=%llu,dec=%llu) pageIn=%llu decomp=%llu IOGPU=%.1fMiB\n",
+                        backend.rank, prompt.count, restored, prefillComputedTokens, prefillSec, pfRate,
                         generated.count, decodeSec, decRate,
+                        itlMin, itlP50, itlP95, itlMax,
+                        backend.mtpVerifySteps, backend.mtpAcceptedDraftCount, backend.mtpProposedDraftCount,
+                        backend.mtpDraftEngine?.shortlistDraftSteps ?? 0,
+                        backend.mtpDraftEngine?.fullHeadFallbackSteps ?? 0,
                         backend.experts.l1HitCount, backend.experts.l2HitCount,
-                        backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
+                        backend.experts.prefetchHitCount,
+                        backend.experts.prefetchReadyBeforeWaitCount,
+                        backend.experts.prefetchClaimedInFlightCount,
+                        backend.experts.prefetchPool.scheduledCount,
+                        backend.experts.prefetchPool.cancelledCount,
+                        backend.experts.nvmeDemandCount,
+                        totalVMDelta.swapins, prefillVMDelta.swapins, decodeVMDelta.swapins,
+                        totalVMDelta.swapouts, prefillVMDelta.swapouts, decodeVMDelta.swapouts,
+                        totalVMDelta.pageins, totalVMDelta.decompressions,
                         iogpuMiB
                     ).utf8))
         }

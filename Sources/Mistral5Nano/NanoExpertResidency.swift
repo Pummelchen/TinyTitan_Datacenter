@@ -67,6 +67,8 @@ public struct NanoPreparedMoEBatch: @unchecked Sendable {
 public final class NanoExpertResidency: @unchecked Sendable {
     public static let recordBytes = Int(Mistral5NanoLayout.expertRecordBytes) // 835,584 B (816 KiB)
     public static let prefetchExtraSlots = 32
+    /// Virtual layer index used for `mtp_experts.bin` (`512 x 816 KiB` = `408 MiB/node`) inside `l1Cache` + `l2VictimCache`!
+    public static let mtpBlockLayer: Int = 255
 
     public let l1Capacity: Int
     public let l2Capacity: Int
@@ -74,19 +76,36 @@ public final class NanoExpertResidency: @unchecked Sendable {
     public let l1Cache: SynchronizedGlobalExpertCache
     public let l2VictimCache: POSIXExpertVictimCache?
     public let reader: NVMeSliceReader
+    public let mtpReader: NVMeSliceReader?
     public let prefetchPool: PrefetchStagingPool
     public let prefetcher: PredictivePrefetcher
 
     private let blockFileOffsets: [Int: UInt64]
+    private let mtpFileOffsetBase: UInt64?
     private let orderedMoEBlocks: [Int]
     private let nextMoEBlockMap: [Int: Int]
     private let lookaheadQueue = DispatchQueue(label: "ttdd.nano.lookahead.stage", qos: .userInitiated)
     private var logicalToPhysicalSlot: [Int]
     private var expertSlotKeys: [ExpertKey?]
+    private var fastLookupScratch = [CacheLookupResult](
+        repeating: CacheLookupResult(slotIndex: -1, isHit: false), count: 16
+    )
+    private var descriptorsScratch: [NanoMXFP4SliceDescriptor] = []
+    private var readyW1Scratch: [NanoMXFP4SliceDescriptor] = []
+    private var pendingW1Scratch: [NanoMXFP4SliceDescriptor] = []
+    private var demandRequestsScratch: [SliceReadRequest] = []
+    private var claimedSlotsScratch: [Int] = []
+    private var l2CopyJobsScratch: [(oldKey: ExpertKey?, hitKey: ExpertKey, dstPtr: UnsafeMutableRawPointer)] = []
     public private(set) var l1HitCount: UInt64 = 0
     public private(set) var l2HitCount: UInt64 = 0
     public private(set) var prefetchHitCount: UInt64 = 0
     public private(set) var nvmeDemandCount: UInt64 = 0
+    public private(set) var prefetchReadyBeforeWaitCount: UInt64 = 0
+    public private(set) var prefetchClaimedInFlightCount: UInt64 = 0
+    /// Expert IDs in the most recent `beginDecodeUnionLoad` / `beginSpeculativeVerifyLoad` call that are
+    /// actively reading from NVMe in `handle` (used by `executeVerifyMoE` to run resident Wave-1 MXFP4 W1
+    /// on the GPU concurrently with SSD DMA for the pending subset!).
+    public private(set) var lastUnionPendingExpertIDs = Set<Int>()
 
     public init(
         packageReader: Mistral5NanoPackageReader,
@@ -154,6 +173,28 @@ public final class NanoExpertResidency: @unchecked Sendable {
             }
         }
 
+        let optionalMTPReader: NVMeSliceReader?
+        let optionalMTPOffset: UInt64?
+        if !(packageReader.cluster.skipped?.mtp ?? false),
+            let mtpBlock = packageReader.node.mtpExpertBlocks.first,
+            let mtpLoc = try? packageReader.expertRecordLocation(kind: .mtp, block: mtpBlock.block, expert: 0),
+            mtpLoc.length == Self.recordBytes
+        {
+            optionalMTPReader = try? NVMeSliceReader(
+                fileURL: mtpLoc.url,
+                workerCount: 2,
+                useNoCache: true,
+                metalDevice: nil,
+                enableLZMESHDecompression: false,
+                defaultPrefetchQoS: .userInitiated,
+                defaultDemandPriority: true
+            )
+            optionalMTPOffset = optionalMTPReader != nil ? mtpBlock.offset : nil
+        } else {
+            optionalMTPReader = nil
+            optionalMTPOffset = nil
+        }
+
         let l1 = SynchronizedGlobalExpertCache(capacity: clampedL1)
         let l2 =
             clampedL2 > 0
@@ -181,13 +222,21 @@ public final class NanoExpertResidency: @unchecked Sendable {
         self.l1Cache = l1
         self.l2VictimCache = l2
         self.reader = sliceReader
+        self.mtpReader = optionalMTPReader
         self.prefetchPool = pfPool
         self.prefetcher = PredictivePrefetcher(layerCount: geometry.blocks.count)
         self.blockFileOffsets = offsets
+        self.mtpFileOffsetBase = optionalMTPOffset
         self.orderedMoEBlocks = moeOrder
         self.nextMoEBlockMap = nextMap
         self.logicalToPhysicalSlot = Array(0..<clampedL1)
         self.expertSlotKeys = Array(repeating: nil, count: clampedL1)
+        self.descriptorsScratch.reserveCapacity(16)
+        self.readyW1Scratch.reserveCapacity(16)
+        self.pendingW1Scratch.reserveCapacity(16)
+        self.demandRequestsScratch.reserveCapacity(16)
+        self.claimedSlotsScratch.reserveCapacity(16)
+        self.l2CopyJobsScratch.reserveCapacity(16)
     }
 
     public func resetTelemetry() {
@@ -198,6 +247,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
         l2HitCount = 0
         prefetchHitCount = 0
         nvmeDemandCount = 0
+        prefetchReadyBeforeWaitCount = 0
+        prefetchClaimedInFlightCount = 0
     }
 
     @inline(__always)
@@ -206,7 +257,18 @@ public final class NanoExpertResidency: @unchecked Sendable {
     }
 
     @inline(__always)
+    private func sliceReader(forBlock block: Int) -> NVMeSliceReader {
+        if block == Self.mtpBlockLayer, let mtpReader {
+            return mtpReader
+        }
+        return reader
+    }
+
+    @inline(__always)
     private func fileOffset(block: Int, expert: Int) throws -> UInt64 {
+        if block == Self.mtpBlockLayer, let base = mtpFileOffsetBase {
+            return base + UInt64(expert) * UInt64(Self.recordBytes)
+        }
         guard let base = blockFileOffsets[block] else {
             throw Mistral5NanoMetalError.invalidBuffer("unknown MoE block \(block)")
         }
@@ -227,30 +289,46 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
 
         let wrapLayer: UInt8? = (block == orderedMoEBlocks.first) ? UInt8(clamping: (orderedMoEBlocks.last ?? 39) - 2) : nil
-        prefetchPool.cancelUnclaimedQueuedUpTo(layer: UInt8(clamping: block), wrapFromLayer: wrapLayer)
+        if block > 0 {
+            prefetchPool.cancelUnclaimedQueuedUpTo(layer: UInt8(clamping: block - 1), wrapFromLayer: wrapLayer)
+        } else if let wrapLayer {
+            prefetchPool.cancelUnclaimedQueuedUpTo(layer: 0, wrapFromLayer: wrapLayer)
+        }
 
-        let plan = try RoutePlan(
-            layer: UInt8(block),
-            expertIDs: routing.expertIDs.map(UInt16.init)
-        )
-        let reservation = l1Cache.reserve(plan: plan)
-        guard reservation.isAdmitted, reservation.lookups.count == topK else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "Nano L1 expert cache exhausted on block \(block)")
+        var usedFastReserve = false
+        if topK <= 16 {
+            usedFastReserve = routing.expertIDs.withUnsafeBufferPointer { idBuf in
+                fastLookupScratch.withUnsafeMutableBufferPointer { outBuf in
+                    l1Cache.reserveTopKFast(layer: UInt8(block), expertIDs: idBuf, into: outBuf)
+                }
+            }
+        }
+        var fallbackReservation: CacheReservation?
+        if !usedFastReserve {
+            let plan = try RoutePlan(
+                layer: UInt8(block),
+                expertIDs: routing.expertIDs.map(UInt16.init)
+            )
+            let res = l1Cache.reserve(plan: plan)
+            guard res.isAdmitted, res.lookups.count == topK else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "Nano L1 expert cache exhausted on block \(block)")
+            }
+            fallbackReservation = res
         }
 
         let slabBase = expertSlab.contents()
-        var descriptors: [NanoMXFP4SliceDescriptor] = []
-        descriptors.reserveCapacity(topK)
-        var readyW1Descriptors: [NanoMXFP4SliceDescriptor] = []
-        readyW1Descriptors.reserveCapacity(topK)
-        var pendingW1Descriptors: [NanoMXFP4SliceDescriptor] = []
-        var demandRequests: [SliceReadRequest] = []
-        var claimedSlots: [Int] = []
-        var l2CopyJobs: [(oldKey: ExpertKey?, hitKey: ExpertKey, dstPtr: UnsafeMutableRawPointer)] = []
+        descriptorsScratch.removeAll(keepingCapacity: true)
+        readyW1Scratch.removeAll(keepingCapacity: true)
+        pendingW1Scratch.removeAll(keepingCapacity: true)
+        demandRequestsScratch.removeAll(keepingCapacity: true)
+        claimedSlotsScratch.removeAll(keepingCapacity: true)
+        l2CopyJobsScratch.removeAll(keepingCapacity: true)
         var l1Hits = 0
         var l2Hits = 0
         var pfHits = 0
+        var pfReady = 0
+        var pfClaimed = 0
         var nvmeMisses = 0
 
         for idx in 0..<topK {
@@ -258,7 +336,9 @@ public final class NanoExpertResidency: @unchecked Sendable {
             let weight = routing.weights[idx]
             let hSlot = UInt32(idx)
             let key = ExpertKey(layer: UInt8(block), expert: UInt16(eid))
-            let lookup = reservation.lookups[idx]
+            let lookup = usedFastReserve
+                ? fastLookupScratch[idx]
+                : (fallbackReservation?.lookups[idx] ?? CacheLookupResult(slotIndex: 0, isHit: false))
             let logicalSlot = lookup.slotIndex
 
             if lookup.isHit {
@@ -269,8 +349,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
                     routingWeight: weight,
                     hiddenSlot: hSlot
                 )
-                descriptors.append(desc)
-                readyW1Descriptors.append(desc)
+                descriptorsScratch.append(desc)
+                readyW1Scratch.append(desc)
                 continue
             }
 
@@ -293,13 +373,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 logicalToPhysicalSlot[logicalSlot] = readyPhys
                 expertSlotKeys[logicalSlot] = key
                 pfHits += 1
+                pfReady += 1
                 let desc = NanoMXFP4SliceDescriptor(
                     slabByteOffset: UInt64(physicalOffset(readyPhys)),
                     routingWeight: weight,
                     hiddenSlot: hSlot
                 )
-                descriptors.append(desc)
-                readyW1Descriptors.append(desc)
+                descriptorsScratch.append(desc)
+                readyW1Scratch.append(desc)
                 continue
             }
 
@@ -312,42 +393,42 @@ public final class NanoExpertResidency: @unchecked Sendable {
             ) {
                 logicalToPhysicalSlot[logicalSlot] = claimed.targetPhysicalSlot
                 expertSlotKeys[logicalSlot] = key
-                claimedSlots.append(claimed.poolSlot)
+                claimedSlotsScratch.append(claimed.poolSlot)
                 pfHits += 1
+                pfClaimed += 1
                 let desc = NanoMXFP4SliceDescriptor(
                     slabByteOffset: UInt64(physicalOffset(claimed.targetPhysicalSlot)),
                     routingWeight: weight,
                     hiddenSlot: hSlot
                 )
-                descriptors.append(desc)
-                pendingW1Descriptors.append(desc)
+                descriptorsScratch.append(desc)
+                pendingW1Scratch.append(desc)
                 continue
             }
 
             let dstPtr = slabBase.advanced(by: physicalOffset(callerPhys))
 
             // 3. Exclusive L2 mmap victim cache hit (batched for multi-core parallel copy when >= 2 hits!).
+            let archiveOldKey: ExpertKey? = (oldKey != nil && oldKey != key) ? oldKey : nil
             if let l2 = l2VictimCache, l2.contains(key) {
                 expertSlotKeys[logicalSlot] = key
-                let archiveOld = (oldKey != nil && oldKey != key) ? oldKey : nil
-                l2CopyJobs.append((oldKey: archiveOld, hitKey: key, dstPtr: dstPtr))
+                l2CopyJobsScratch.append((oldKey: archiveOldKey, hitKey: key, dstPtr: dstPtr))
                 let desc = NanoMXFP4SliceDescriptor(
                     slabByteOffset: UInt64(physicalOffset(callerPhys)),
                     routingWeight: weight,
                     hiddenSlot: hSlot
                 )
-                descriptors.append(desc)
-                readyW1Descriptors.append(desc)
+                descriptorsScratch.append(desc)
+                readyW1Scratch.append(desc)
                 continue
             }
 
-            // 4. Asynchronous F_NOCACHE NVMe read directly into `expertSlab` (with evicted L1 -> L2 archive
-            //    offloaded onto the parallel NVMe worker thread right before `pread` overwrites `dstPtr`!).
+            // 4. Asynchronous F_NOCACHE NVMe read directly into `expertSlab` (archiving any evicted L1 victim
+            //    into L2 on the NVMe worker thread right before `pread` overwrites `dstPtr`, keeping main-thread `route` < 0.35 ms/tok!):
             let fOff = try fileOffset(block: block, expert: eid)
             expertSlotKeys[logicalSlot] = key
             nvmeMisses += 1
-            let archiveOld = (l2VictimCache != nil && oldKey != nil && oldKey != key) ? oldKey : nil
-            demandRequests.append(
+            demandRequestsScratch.append(
                 SliceReadRequest(
                     fileOffset: fOff,
                     byteCount: Self.recordBytes,
@@ -355,31 +436,35 @@ public final class NanoExpertResidency: @unchecked Sendable {
                     causalLayer: UInt8(block),
                     causalExpertID: UInt16(eid),
                     destinationCapacityBytes: Self.recordBytes,
-                    preOverwriteVictimCache: archiveOld != nil ? l2VictimCache : nil,
-                    preOverwriteVictimKey: archiveOld ?? ExpertKey(layer: 0, expert: 0),
-                    preOverwriteVictimBytes: archiveOld != nil ? Self.recordBytes : 0
+                    preOverwriteVictimCache: archiveOldKey != nil ? l2VictimCache : nil,
+                    preOverwriteVictimKey: archiveOldKey ?? key,
+                    preOverwriteVictimBytes: archiveOldKey != nil ? Self.recordBytes : 0
                 ))
             let desc = NanoMXFP4SliceDescriptor(
                 slabByteOffset: UInt64(physicalOffset(callerPhys)),
                 routingWeight: weight,
                 hiddenSlot: hSlot
             )
-            descriptors.append(desc)
-            pendingW1Descriptors.append(desc)
+            descriptorsScratch.append(desc)
+            pendingW1Scratch.append(desc)
         }
 
         // Launch NVMe demand DMA FIRST so SSD hardware starts streaming immediately while CPU resolves L2 RAM copies!
+        let activeReader = sliceReader(forBlock: block)
         var extraFallbackRequests: [SliceReadRequest] = []
         let handle: NVMeAsyncReadHandle?
-        if !demandRequests.isEmpty || !l2CopyJobs.isEmpty {
-            let h = !demandRequests.isEmpty ? NVMeAsyncReadHandle() : nil
+        if !demandRequestsScratch.isEmpty || !l2CopyJobsScratch.isEmpty {
+            let h = !demandRequestsScratch.isEmpty ? NVMeAsyncReadHandle() : nil
             if let h {
-                reader.beginReadBatchAsync(demandRequests, into: h)
+                if demandRequestsScratch.count > 1 {
+                    demandRequestsScratch.sort { $0.fileOffset < $1.fileOffset }
+                }
+                activeReader.beginReadBatchAsync(demandRequestsScratch, into: h)
             }
 
-            if let l2 = l2VictimCache, !l2CopyJobs.isEmpty {
-                if l2CopyJobs.count == 1 {
-                    let job = l2CopyJobs[0]
+            if let l2 = l2VictimCache, !l2CopyJobsScratch.isEmpty {
+                if l2CopyJobsScratch.count == 1 {
+                    let job = l2CopyJobsScratch[0]
                     if let old = job.oldKey {
                         l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
                     }
@@ -397,7 +482,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
                             ))
                     }
                 } else {
-                    nonisolated(unsafe) let jobs = l2CopyJobs
+                    nonisolated(unsafe) let jobs = l2CopyJobsScratch
                     nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: jobs.count)
                     defer { okFlags.deallocate() }
                     DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
@@ -430,10 +515,10 @@ public final class NanoExpertResidency: @unchecked Sendable {
 
             if !extraFallbackRequests.isEmpty {
                 nvmeMisses += extraFallbackRequests.count
-                let targetH = h ?? NVMeAsyncReadHandle()
-                reader.beginReadBatchAsync(extraFallbackRequests, into: targetH)
-                // Rare race fallback (`tryTakeAndCopy` missed after `contains`): wait synchronously so `readyW1Descriptors` stays valid.
-                try targetH.wait()
+                let fallbackH = NVMeAsyncReadHandle()
+                activeReader.beginReadBatchAsync(extraFallbackRequests, into: fallbackH)
+                // Rare race fallback (`tryTakeAndCopy` missed after `contains`): wait synchronously so `readyW1Scratch` stays valid.
+                try fallbackH.wait()
                 handle = h
             } else {
                 handle = h
@@ -445,6 +530,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
         l1HitCount &+= UInt64(l1Hits)
         l2HitCount &+= UInt64(l2Hits)
         prefetchHitCount &+= UInt64(pfHits)
+        prefetchReadyBeforeWaitCount &+= UInt64(pfReady)
+        prefetchClaimedInFlightCount &+= UInt64(pfClaimed)
         nvmeDemandCount &+= UInt64(nvmeMisses)
 
         // Temporal cross-block prefetch for the next MoE block while GPU runs attention.
@@ -454,17 +541,26 @@ public final class NanoExpertResidency: @unchecked Sendable {
             _ = prefetcher.recordAndPredictNext(layer: block, routedExperts: routing.expertIDs, maxPrefetch: 0)
         }
 
-        return NanoPreparedMoEBatch(
-            descriptors: descriptors,
-            readyW1Descriptors: readyW1Descriptors,
-            pendingW1Descriptors: pendingW1Descriptors,
-            demandHandle: handle,
-            claimedPoolSlots: claimedSlots,
-            l1Hits: l1Hits,
-            l2Hits: l2Hits,
-            prefetchHits: pfHits,
-            nvmeMisses: nvmeMisses
-        )
+        let resultBatch: NanoPreparedMoEBatch = {
+
+            return NanoPreparedMoEBatch(
+                descriptors: descriptorsScratch,
+                readyW1Descriptors: readyW1Scratch,
+                pendingW1Descriptors: pendingW1Scratch,
+                demandHandle: handle,
+                claimedPoolSlots: claimedSlotsScratch,
+                l1Hits: l1Hits,
+                l2Hits: l2Hits,
+                prefetchHits: pfHits,
+                nvmeMisses: nvmeMisses
+            )
+        }()
+        // Now that `block`'s actual top-10 routing has claimed every completed or in-flight prefetch it needed,
+        // cancel any remaining unclaimed overfetched speculative `pread`s for `block` before they waste NVMe lanes!
+        if block < Int(UInt8.max) {
+            prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(block))
+        }
+        return resultBatch
     }
 
     /// Non-blocking check returning `true` when all claimed prefetch reads and demand NVMe reads for `batch`
@@ -506,39 +602,50 @@ public final class NanoExpertResidency: @unchecked Sendable {
         return prepared.offsets
     }
 
-    /// Launches non-LRU-polluting `reservePrefillTail` + offset-sorted parallel `F_NOCACHE` `NVMeSliceReader`
-    /// reads for `uniqueSortedExperts` asynchronously BEFORE attention runs, so SSD DMA overlaps GDP/Sparse GEMMs!
-    public func beginPrefillUnionLoad(
-        block: Int,
-        uniqueSortedExperts: [Int]
-    ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
-        if uniqueSortedExperts.isEmpty { return ([:], nil) }
-        guard uniqueSortedExperts.count <= l1Capacity else {
-            throw Mistral5NanoMetalError.invalidBuffer(
-                "prefill union (\(uniqueSortedExperts.count)) exceeds L1 capacity (\(l1Capacity))")
-        }
+    /// Promotes accepted speculative draft experts (`d_1..d_{acceptedCount}`) to MRU tail + Clock-LFU shield
+    /// in `< 1 us` right after `verifyCausalTokens` confirms acceptance (`0` pollution from rejected drafts!).
+    public func promoteAcceptedDraftExperts(block: Int, expertIDs: [Int]) {
+        l1Cache.promoteIfResident(layer: UInt8(clamping: block), expertIDs: expertIDs)
+    }
 
-        let plan = try RoutePlan(
-            layer: UInt8(block),
-            expertIDs: uniqueSortedExperts.map(UInt16.init)
-        )
-        let reservation = l1Cache.reservePrefillTail(plan: plan)
-        guard reservation.isAdmitted, reservation.lookups.count == uniqueSortedExperts.count else {
+    /// Verification-Gated Speculative Union Loader (`MTP v2`):
+    /// - `guaranteedSortedExperts` (`tokens[0]`, the already-accepted bonus token) promote to decode MRU + Clock-LFU.
+    /// - `speculativeOnlySortedExperts` (`tokens[1..<V] \ tokens[0]`) load non-pollutingly at LRU head until
+    ///   `promoteAcceptedDraftExperts` promotes ONLY the accepted drafts!
+    public func beginSpeculativeVerifyLoad(
+        block: Int,
+        guaranteedSortedExperts: [Int],
+        speculativeOnlySortedExperts: [Int]
+    ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
+        let allUnique = Array(Set(guaranteedSortedExperts).union(speculativeOnlySortedExperts)).sorted()
+        if allUnique.isEmpty { return ([:], nil) }
+        guard allUnique.count <= l1Capacity else {
             throw Mistral5NanoMetalError.invalidBuffer(
-                "Nano L1 prefill reservation failed on block \(block)")
+                "verify union (\(allUnique.count)) exceeds L1 capacity (\(l1Capacity))")
+        }
+        guard let lookupMap = l1Cache.reserveSpeculativeVerifyIDs(
+            layer: UInt8(clamping: block),
+            guaranteedIDs: guaranteedSortedExperts,
+            speculativeOnlyIDs: speculativeOnlySortedExperts
+        ) else {
+            return try beginDecodeUnionLoad(block: block, uniqueSortedExperts: allUnique)
         }
 
         let slabBase = expertSlab.contents()
         var offsetByExpert: [Int: UInt64] = [:]
-        offsetByExpert.reserveCapacity(uniqueSortedExperts.count)
+        offsetByExpert.reserveCapacity(allUnique.count)
         var demandRequests: [SliceReadRequest] = []
+        demandRequests.reserveCapacity(allUnique.count)
+        lastUnionPendingExpertIDs.removeAll(keepingCapacity: true)
+        var claimedPrefetchSlots: [Int] = []
+        var l2Jobs: [(oldKey: ExpertKey?, hitKey: ExpertKey, logicalSlot: Int, dstPtr: UnsafeMutableRawPointer)] = []
         var l1Hits = 0
         var l2Hits = 0
         var nvmeMisses = 0
 
-        for (idx, eid) in uniqueSortedExperts.enumerated() {
-            let key = ExpertKey(layer: UInt8(block), expert: UInt16(eid))
-            let lookup = reservation.lookups[idx]
+        for eid in allUnique {
+            guard let lookup = lookupMap[eid] else { continue }
+            let key = ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))
             let logicalSlot = lookup.slotIndex
             let phys = logicalToPhysicalSlot[logicalSlot]
             let byteOffset = physicalOffset(phys)
@@ -549,26 +656,255 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 continue
             }
 
-            if let l2 = l2VictimCache, let old = expertSlotKeys[logicalSlot], old != key {
-                l2.insert(
-                    key: old,
-                    source: UnsafeRawPointer(slabBase.advanced(by: byteOffset)),
-                    byteCount: Self.recordBytes
-                )
+            let oldKey = expertSlotKeys[logicalSlot]
+            let evictedMeta: (key: ExpertKey, byteCount: Int)?
+            if l2VictimCache != nil, let existingOld = oldKey, existingOld != key {
+                evictedMeta = (existingOld, Self.recordBytes)
+            } else {
+                evictedMeta = nil
+            }
+            if let readyPhys = prefetchPool.trySwapIfCompleted(
+                key: key,
+                callerPhysicalSlot: phys,
+                expectedBytes: Self.recordBytes,
+                evictedL1: evictedMeta
+            ) {
+                logicalToPhysicalSlot[logicalSlot] = readyPhys
+                expertSlotKeys[logicalSlot] = key
+                offsetByExpert[eid] = UInt64(physicalOffset(readyPhys))
+                prefetchHitCount &+= 1
+                prefetchReadyBeforeWaitCount &+= 1
+                continue
+            }
+            if let claimed = prefetchPool.tryClaimScheduledForSwap(
+                key: key,
+                callerPhysicalSlot: phys,
+                expectedBytes: Self.recordBytes,
+                evictedL1: evictedMeta
+            ) {
+                logicalToPhysicalSlot[logicalSlot] = claimed.targetPhysicalSlot
+                expertSlotKeys[logicalSlot] = key
+                offsetByExpert[eid] = UInt64(physicalOffset(claimed.targetPhysicalSlot))
+                claimedPrefetchSlots.append(claimed.poolSlot)
+                prefetchHitCount &+= 1
+                prefetchClaimedInFlightCount &+= 1
+                continue
             }
 
             let dstPtr = slabBase.advanced(by: byteOffset)
-            if let l2 = l2VictimCache,
-                l2.tryTakeAndCopy(key: key, destination: dstPtr, expectedBytes: Self.recordBytes)
-            {
-                expertSlotKeys[logicalSlot] = key
-                l2Hits += 1
+            let archiveOldKey: ExpertKey? = (oldKey != nil && oldKey != key) ? oldKey : nil
+            if let l2 = l2VictimCache, l2.contains(key) {
+                l2Jobs.append((oldKey: archiveOldKey, hitKey: key, logicalSlot: logicalSlot, dstPtr: dstPtr))
                 continue
             }
 
             let fOff = try fileOffset(block: block, expert: eid)
             expertSlotKeys[logicalSlot] = key
             nvmeMisses += 1
+            lastUnionPendingExpertIDs.insert(eid)
+            demandRequests.append(
+                SliceReadRequest(
+                    fileOffset: fOff,
+                    byteCount: Self.recordBytes,
+                    destination: dstPtr,
+                    causalLayer: UInt8(clamping: block),
+                    causalExpertID: UInt16(eid),
+                    destinationCapacityBytes: Self.recordBytes,
+                    preOverwriteVictimCache: archiveOldKey != nil ? l2VictimCache : nil,
+                    preOverwriteVictimKey: archiveOldKey ?? key,
+                    preOverwriteVictimBytes: archiveOldKey != nil ? Self.recordBytes : 0
+                ))
+        }
+
+        if block < Int(UInt8.max) {
+            prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(block))
+        }
+
+        let activeReader = sliceReader(forBlock: block)
+        var fallbackRequests: [SliceReadRequest] = []
+        var handle: NVMeAsyncReadHandle?
+        if !demandRequests.isEmpty {
+            let h = NVMeAsyncReadHandle()
+            activeReader.beginReadBatchAsync(demandRequests, into: h)
+            handle = h
+        }
+        if let l2 = l2VictimCache, !l2Jobs.isEmpty {
+            for job in l2Jobs {
+                if let old = job.oldKey {
+                    l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
+                }
+                expertSlotKeys[job.logicalSlot] = job.hitKey
+                if l2.tryTakeAndCopy(key: job.hitKey, destination: job.dstPtr, expectedBytes: Self.recordBytes) {
+                    l2Hits += 1
+                } else {
+                    let fOff = try fileOffset(block: block, expert: Int(job.hitKey.expert))
+                    fallbackRequests.append(
+                        SliceReadRequest(
+                            fileOffset: fOff,
+                            byteCount: Self.recordBytes,
+                            destination: job.dstPtr,
+                            causalLayer: UInt8(clamping: block),
+                            causalExpertID: job.hitKey.expert,
+                            destinationCapacityBytes: Self.recordBytes
+                        ))
+                }
+            }
+        }
+        if !fallbackRequests.isEmpty {
+            nvmeMisses += fallbackRequests.count
+            if handle == nil {
+                for req in fallbackRequests {
+                    lastUnionPendingExpertIDs.insert(Int(req.causalExpertID))
+                }
+                let h = NVMeAsyncReadHandle()
+                activeReader.beginReadBatchAsync(fallbackRequests, into: h)
+                handle = h
+            } else {
+                let fallbackH = NVMeAsyncReadHandle()
+                activeReader.beginReadBatchAsync(fallbackRequests, into: fallbackH)
+                try fallbackH.wait()
+            }
+        }
+        for poolSlot in claimedPrefetchSlots {
+            if !prefetchPool.waitClaimed(slot: poolSlot) {
+                throw Mistral5NanoMetalError.commandFailed("claimed verify prefetch read failed on block \(block)")
+            }
+        }
+
+        l1HitCount &+= UInt64(l1Hits)
+        l2HitCount &+= UInt64(l2Hits)
+        nvmeDemandCount &+= UInt64(nvmeMisses)
+        return (offsetByExpert, handle)
+    }
+
+    /// Launches decode-LRU-promoting (`reserveDecodeUnionIDs`) + offset-sorted parallel `F_NOCACHE` `NVMeSliceReader`
+    /// reads for `uniqueSortedExperts` (`verifyCausalTokens`, `NanoMTPDraftEngine`, and multi-session decode).
+    public func beginDecodeUnionLoad(
+        block: Int,
+        uniqueSortedExperts: [Int]
+    ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
+        try beginPrefillUnionLoad(
+            block: block,
+            uniqueSortedExperts: uniqueSortedExperts,
+            promoteToDecodeLRU: true
+        )
+    }
+
+    /// Launches non-LRU-polluting `reservePrefillTail` (or decode-promoting `reserveDecodeUnionIDs` when
+    /// `promoteToDecodeLRU == true`) + offset-sorted parallel `F_NOCACHE` `NVMeSliceReader` reads for
+    /// `uniqueSortedExperts` asynchronously BEFORE attention runs, so SSD DMA overlaps GDP/Sparse GEMMs!
+    public func beginPrefillUnionLoad(
+        block: Int,
+        uniqueSortedExperts: [Int],
+        promoteToDecodeLRU: Bool = false
+    ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
+        if uniqueSortedExperts.isEmpty { return ([:], nil) }
+        guard uniqueSortedExperts.count <= l1Capacity else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "prefill union (\(uniqueSortedExperts.count)) exceeds L1 capacity (\(l1Capacity))")
+        }
+
+        let lookups: [CacheLookupResult]
+        if promoteToDecodeLRU,
+            let decodeLookups = l1Cache.reserveDecodeUnionIDs(
+                layer: UInt8(clamping: block),
+                uniqueExpertIDs: uniqueSortedExperts
+            )
+        {
+            lookups = decodeLookups
+        } else if !promoteToDecodeLRU,
+            let fastLookups = l1Cache.reservePrefillTailIDs(
+                layer: UInt8(clamping: block),
+                uniqueExpertIDs: uniqueSortedExperts
+            )
+        {
+            lookups = fastLookups
+        } else {
+            let plan = try RoutePlan(
+                layer: UInt8(clamping: block),
+                expertIDs: uniqueSortedExperts.map(UInt16.init)
+            )
+            let reservation = promoteToDecodeLRU
+                ? l1Cache.reserve(plan: plan)
+                : l1Cache.reservePrefillTail(plan: plan)
+            guard reservation.isAdmitted, reservation.lookups.count == uniqueSortedExperts.count else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "Nano L1 union reservation failed on block \(block)")
+            }
+            lookups = reservation.lookups
+        }
+
+        let slabBase = expertSlab.contents()
+        var offsetByExpert: [Int: UInt64] = [:]
+        offsetByExpert.reserveCapacity(uniqueSortedExperts.count)
+        var demandRequests: [SliceReadRequest] = []
+        demandRequests.reserveCapacity(uniqueSortedExperts.count)
+        lastUnionPendingExpertIDs.removeAll(keepingCapacity: true)
+        var claimedPrefetchSlots: [Int] = []
+        var l2Jobs: [(oldKey: ExpertKey?, hitKey: ExpertKey, logicalSlot: Int, dstPtr: UnsafeMutableRawPointer)] = []
+        var l1Hits = 0
+        var l2Hits = 0
+        var nvmeMisses = 0
+
+        for (idx, eid) in uniqueSortedExperts.enumerated() {
+            let key = ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))
+            let lookup = lookups[idx]
+            let logicalSlot = lookup.slotIndex
+            let phys = logicalToPhysicalSlot[logicalSlot]
+            let byteOffset = physicalOffset(phys)
+            offsetByExpert[eid] = UInt64(byteOffset)
+
+            if lookup.isHit {
+                l1Hits += 1
+                continue
+            }
+
+            let oldKey = expertSlotKeys[logicalSlot]
+            let evictedMeta: (key: ExpertKey, byteCount: Int)?
+            if l2VictimCache != nil, let existingOld = oldKey, existingOld != key {
+                evictedMeta = (existingOld, Self.recordBytes)
+            } else {
+                evictedMeta = nil
+            }
+            if let readyPhys = prefetchPool.trySwapIfCompleted(
+                key: key,
+                callerPhysicalSlot: phys,
+                expectedBytes: Self.recordBytes,
+                evictedL1: evictedMeta
+            ) {
+                logicalToPhysicalSlot[logicalSlot] = readyPhys
+                expertSlotKeys[logicalSlot] = key
+                offsetByExpert[eid] = UInt64(physicalOffset(readyPhys))
+                prefetchHitCount &+= 1
+                prefetchReadyBeforeWaitCount &+= 1
+                continue
+            }
+            if let claimed = prefetchPool.tryClaimScheduledForSwap(
+                key: key,
+                callerPhysicalSlot: phys,
+                expectedBytes: Self.recordBytes,
+                evictedL1: evictedMeta
+            ) {
+                logicalToPhysicalSlot[logicalSlot] = claimed.targetPhysicalSlot
+                expertSlotKeys[logicalSlot] = key
+                offsetByExpert[eid] = UInt64(physicalOffset(claimed.targetPhysicalSlot))
+                claimedPrefetchSlots.append(claimed.poolSlot)
+                prefetchHitCount &+= 1
+                prefetchClaimedInFlightCount &+= 1
+                continue
+            }
+
+            let dstPtr = slabBase.advanced(by: byteOffset)
+            let archiveOldKey: ExpertKey? = (oldKey != nil && oldKey != key) ? oldKey : nil
+            if let l2 = l2VictimCache, l2.contains(key) {
+                l2Jobs.append((oldKey: archiveOldKey, hitKey: key, logicalSlot: logicalSlot, dstPtr: dstPtr))
+                continue
+            }
+
+            let fOff = try fileOffset(block: block, expert: eid)
+            expertSlotKeys[logicalSlot] = key
+            nvmeMisses += 1
+            lastUnionPendingExpertIDs.insert(eid)
             demandRequests.append(
                 SliceReadRequest(
                     fileOffset: fOff,
@@ -576,17 +912,103 @@ public final class NanoExpertResidency: @unchecked Sendable {
                     destination: dstPtr,
                     causalLayer: UInt8(block),
                     causalExpertID: UInt16(eid),
-                    destinationCapacityBytes: Self.recordBytes
+                    destinationCapacityBytes: Self.recordBytes,
+                    preOverwriteVictimCache: archiveOldKey != nil ? l2VictimCache : nil,
+                    preOverwriteVictimKey: archiveOldKey ?? key,
+                    preOverwriteVictimBytes: archiveOldKey != nil ? Self.recordBytes : 0
                 ))
         }
 
-        let handle: NVMeAsyncReadHandle?
+        if block < Int(UInt8.max) {
+            prefetchPool.cancelUnclaimedQueued(forLayer: UInt8(block))
+        }
+
+        // Launch offset-sorted NVMe demand DMA FIRST, then resolve L2 RAM hits in parallel across P-cores while SSD DMA streams!
+        let activeReader = sliceReader(forBlock: block)
+        var fallbackRequests: [SliceReadRequest] = []
+        var handle: NVMeAsyncReadHandle?
         if !demandRequests.isEmpty {
             let h = NVMeAsyncReadHandle()
-            reader.beginReadBatchAsync(demandRequests, into: h)
+            activeReader.beginReadBatchAsync(demandRequests, into: h)
             handle = h
-        } else {
-            handle = nil
+        }
+        if let l2 = l2VictimCache, !l2Jobs.isEmpty {
+            if l2Jobs.count == 1 {
+                let job = l2Jobs[0]
+                if let old = job.oldKey {
+                    l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
+                }
+                if l2.tryTakeAndCopy(key: job.hitKey, destination: job.dstPtr, expectedBytes: Self.recordBytes) {
+                    expertSlotKeys[job.logicalSlot] = job.hitKey
+                    l2Hits += 1
+                } else {
+                    let fOff = try fileOffset(block: block, expert: Int(job.hitKey.expert))
+                    expertSlotKeys[job.logicalSlot] = job.hitKey
+                    fallbackRequests.append(
+                        SliceReadRequest(
+                            fileOffset: fOff,
+                            byteCount: Self.recordBytes,
+                            destination: job.dstPtr,
+                            causalLayer: UInt8(block),
+                            causalExpertID: job.hitKey.expert,
+                            destinationCapacityBytes: Self.recordBytes
+                        ))
+                }
+            } else {
+                nonisolated(unsafe) let jobs = l2Jobs
+                nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: jobs.count)
+                defer { okFlags.deallocate() }
+                DispatchQueue.concurrentPerform(iterations: jobs.count) { i in
+                    let job = jobs[i]
+                    if let old = job.oldKey {
+                        l2.insert(key: old, source: UnsafeRawPointer(job.dstPtr), byteCount: Self.recordBytes)
+                    }
+                    okFlags[i] =
+                        l2.tryTakeAndCopy(
+                            key: job.hitKey, destination: job.dstPtr, expectedBytes: Self.recordBytes)
+                        ? 1 : 0
+                }
+                for i in 0..<jobs.count {
+                    expertSlotKeys[jobs[i].logicalSlot] = jobs[i].hitKey
+                    if okFlags[i] != 0 {
+                        l2Hits += 1
+                    } else {
+                        let fOff = try fileOffset(block: block, expert: Int(jobs[i].hitKey.expert))
+                        fallbackRequests.append(
+                            SliceReadRequest(
+                                fileOffset: fOff,
+                                byteCount: Self.recordBytes,
+                                destination: jobs[i].dstPtr,
+                                causalLayer: UInt8(block),
+                                causalExpertID: jobs[i].hitKey.expert,
+                                destinationCapacityBytes: Self.recordBytes
+                            ))
+                    }
+                }
+            }
+        }
+        if !fallbackRequests.isEmpty {
+            nvmeMisses += fallbackRequests.count
+            if handle == nil {
+                for req in fallbackRequests {
+                    lastUnionPendingExpertIDs.insert(Int(req.causalExpertID))
+                }
+                let h = NVMeAsyncReadHandle()
+                activeReader.beginReadBatchAsync(fallbackRequests, into: h)
+                handle = h
+            } else {
+                let fallbackH = NVMeAsyncReadHandle()
+                activeReader.beginReadBatchAsync(fallbackRequests, into: fallbackH)
+                try fallbackH.wait()
+            }
+        }
+        if !claimedPrefetchSlots.isEmpty {
+            for poolSlot in claimedPrefetchSlots {
+                if !prefetchPool.waitClaimed(slot: poolSlot) {
+                    throw Mistral5NanoMetalError.commandFailed(
+                        "claimed prefill prefetch read failed on block \(block)")
+                }
+            }
         }
 
         l1HitCount &+= UInt64(l1Hits)
@@ -644,10 +1066,11 @@ public final class NanoExpertResidency: @unchecked Sendable {
     ) {
         guard !predictedIDs.isEmpty else { return }
         _ = maxL2StageCount
+        let activeReader = sliceReader(forBlock: targetBlock)
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         for eid in predictedIDs {
             if requests.count >= maxCount { break }
-            let key = ExpertKey(layer: UInt8(targetBlock), expert: UInt16(eid))
+            let key = ExpertKey(layer: UInt8(clamping: targetBlock), expert: UInt16(eid))
             if l1Cache.contains(key) || prefetchPool.contains(key) {
                 continue
             }
@@ -655,10 +1078,13 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 continue
             }
             if let fOff = try? fileOffset(block: targetBlock, expert: eid) {
-                requests.append((key: key, reader: reader, fileOffset: fOff, byteCount: Self.recordBytes))
+                requests.append((key: key, reader: activeReader, fileOffset: fOff, byteCount: Self.recordBytes))
             }
         }
         if !requests.isEmpty {
+            if requests.count > 1 {
+                requests.sort { $0.fileOffset < $1.fileOffset }
+            }
             prefetchPool.enqueue(requests: requests, maxInFlight: maxInFlightCap ?? max(maxCount, 6))
         }
     }

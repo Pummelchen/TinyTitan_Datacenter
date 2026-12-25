@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 struct TTDDLiveMetricsSnapshot: Codable, Sendable {
     let rank: Int
@@ -42,7 +43,7 @@ final class TTDDLiveMetrics: @unchecked Sendable {
 
     private let rank: Int
     private let path: URL
-    private let lock = NSLock()
+    private var lock = os_unfair_lock()
     private let queue = DispatchQueue(label: "ttdd.live-metrics", qos: .utility)
     private var state = State()
     private var timer: DispatchSourceTimer?
@@ -66,16 +67,16 @@ final class TTDDLiveMetrics: @unchecked Sendable {
     }
 
     func setModel(_ model: String) {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         state.model = model
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func beginAttempt(
         promptTokens: Int, maxTokens: Int, attempt: Int, maxAttempts: Int
     ) {
-        lock.lock()
         let now = DispatchTime.now().uptimeNanoseconds
+        os_unfair_lock_lock(&lock)
         state = State(
             state: "prefill",
             model: state.model,
@@ -85,51 +86,53 @@ final class TTDDLiveMetrics: @unchecked Sendable {
             maxAttempts: maxAttempts,
             prefillStartNs: now
         )
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func prefillProgress(completed: Int) {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         state.prefillTokens = min(max(0, completed), max(0, state.promptTokens))
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func completePrefill(completed: Int) {
-        lock.lock()
         let now = DispatchTime.now().uptimeNanoseconds
+        os_unfair_lock_lock(&lock)
         state.prefillTokens = min(max(0, completed), max(0, state.promptTokens))
         if state.prefillStartNs != nil && state.prefillEndNs == nil {
             state.prefillEndNs = now
         }
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func decodeProgress(generated: Int) {
-        lock.lock()
-        let now = DispatchTime.now().uptimeNanoseconds
-        if state.decodeStartNs == nil {
-            state.decodeStartNs = now
-        }
-        if state.prefillEndNs == nil {
-            state.prefillEndNs = now
+        os_unfair_lock_lock(&lock)
+        if state.decodeStartNs == nil || state.prefillEndNs == nil {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if state.decodeStartNs == nil {
+                state.decodeStartNs = now
+            }
+            if state.prefillEndNs == nil {
+                state.prefillEndNs = now
+            }
         }
         state.decodeTokens = max(0, generated)
         state.state = "decode"
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func stalled(attempt: Int, maxAttempts: Int) {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         state.state = "stalled"
         state.attempt = attempt
         state.maxAttempts = maxAttempts
         state.lastError = "generation stalled"
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     func finish(error: String?) {
-        lock.lock()
         let now = DispatchTime.now().uptimeNanoseconds
+        os_unfair_lock_lock(&lock)
         if state.prefillStartNs != nil && state.prefillEndNs == nil {
             state.prefillEndNs = now
         }
@@ -143,7 +146,7 @@ final class TTDDLiveMetrics: @unchecked Sendable {
             state.state = "idle"
             state.lastError = nil
         }
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
     }
 
     private func write() {
@@ -159,9 +162,9 @@ final class TTDDLiveMetrics: @unchecked Sendable {
     }
 
     private func snapshot(nowNs: UInt64) -> TTDDLiveMetricsSnapshot {
-        lock.lock()
+        os_unfair_lock_lock(&lock)
         let current = state
-        lock.unlock()
+        os_unfair_lock_unlock(&lock)
 
         let prefillEnd = current.prefillEndNs
             ?? (current.state == "prefill" || current.state == "stalled" ? nowNs : nil)

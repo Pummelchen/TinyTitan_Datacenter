@@ -91,11 +91,14 @@ enum OpenAIURLService {
         metricsDirectory: URL,
         enableCloudGateway: Bool = true
     ) -> OpenAIClusterRouter {
+        let baseFormatter = adapter.chatPromptFormatter
         let router = OpenAIClusterRouter(
             modelID: adapter.modelID,
             modelCapabilities: adapter.modelCapabilities,
             readinessCheck: adapter.readinessCheck,
-            chatPromptFormatter: adapter.chatPromptFormatter,
+            chatPromptFormatter: { messages, options in
+                try baseFormatter(TTDDSystemPrompt.inject(into: messages), options)
+            },
             applySampling: adapter.applySampling,
             generateTextWithEvents: adapter.generateTextWithEvents)
         if let applyConstraint = adapter.applyConstraint {

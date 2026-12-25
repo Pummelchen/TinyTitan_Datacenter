@@ -337,4 +337,68 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         qwenRouter.applyConstraint(nil)
         XCTAssertEqual(constraintValues.count, 1)
     }
+
+    func testUniversalTTDDSystemPromptAppliedAcrossAllModelsAndEndpoints() throws {
+        let mistralBox = PromptBox()
+        let mistralRouter = textRouter("ok", box: mistralBox)
+
+        // 1. Mistral `/v1/chat/completions` with a client system prompt preserves both with TTDD first:
+        let chatBody = Data(
+            """
+            {"model":"mistral-5-nano",
+             "messages":[{"role":"system","content":"Client workspace note."},
+                         {"role":"user","content":"hello"}],
+             "max_tokens":8}
+            """.utf8)
+        let chatResp = mistralRouter.handle(
+            method: "POST", path: "/v1/chat/completions", body: chatBody)
+        XCTAssertEqual(chatResp.statusCode, 200)
+        let mistralWire = try XCTUnwrap(mistralBox.value)
+        let suffix = String(mistralWire.dropFirst(Mistral5NanoServeCommand.chatPrefix.count))
+        let payload = try JSONDecoder().decode(
+            MistralServeChatPayload.self,
+            from: try XCTUnwrap(Data(base64Encoded: suffix))
+        )
+        let firstSys = try XCTUnwrap(payload.messages.first)
+        XCTAssertEqual(firstSys.role, "system")
+        XCTAssertTrue(firstSys.content.hasPrefix(TTDDSystemPrompt.defaultPrompt))
+        XCTAssertTrue(firstSys.content.hasSuffix("Client workspace note."))
+
+        // 2. Qwen `/v1/responses` and `/v1/messages` also receive the exact same TTDD system prompt,
+        //    and idempotently avoid duplicating it if already present:
+        let qwenCaptured = PromptBox()
+        let qwenAdapter = OpenAIURLModelAdapter(
+            modelID: OpenAIModelIdentity.current,
+            modelCapabilities: OpenAIModelCapabilities(tools: true, contextWindow: 262_144),
+            readinessCheck: { true },
+            chatPromptFormatter: { messages, _ in
+                messages.map { "\($0.role):\($0.content)" }.joined(separator: "\n---\n")
+            },
+            generateTextWithEvents: { prompt, _, _, _ in
+                qwenCaptured.set(prompt)
+                return OpenAIGenerationResult(
+                    text: "ok", promptTokens: 16, completionTokens: 1, finishReason: .stop)
+            }
+        )
+        let qwenRouter = OpenAIURLService.makeRouter(
+            adapter: qwenAdapter, metricsDirectory: tempDirectory())
+
+        let anthropicBody = Data(
+            """
+            {"model":"\(OpenAIModelIdentity.current)","max_tokens":8,
+             "messages":[{"role":"user","content":"ping"}]}
+            """.utf8)
+        let anthropicResp = qwenRouter.handle(
+            method: "POST", path: "/v1/messages", body: anthropicBody)
+        XCTAssertEqual(anthropicResp.statusCode, 200)
+        let qwenPrompt = try XCTUnwrap(qwenCaptured.value)
+        XCTAssertTrue(qwenPrompt.hasPrefix("system:\(TTDDSystemPrompt.defaultPrompt)"))
+
+        // Idempotency check when TTDDSystemPrompt is already present:
+        let preInjected = TTDDSystemPrompt.inject(
+            into: [OpenAIChatMessage(role: "user", content: "ping")]
+        )
+        let doubleInjected = TTDDSystemPrompt.inject(into: preInjected)
+        XCTAssertEqual(preInjected, doubleInjected)
+    }
 }

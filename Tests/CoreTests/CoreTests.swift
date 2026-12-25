@@ -189,6 +189,24 @@ final class CoreTests: XCTestCase {
             XCTAssertEqual(syncResult.1, iter + 1)
         }
     }
+
+    func testMachVMStatsCaptureAndDeltaZeroSwapClassification() {
+        let snap1 = MachVMStatsSnapshot.capture()
+        XCTAssertGreaterThan(snap1.pageins, 0)
+        let snap2 = MachVMStatsSnapshot.capture()
+        let liveDelta = snap2.delta(since: snap1)
+        XCTAssertEqual(liveDelta.isZeroSwap, liveDelta.swapins == 0 && liveDelta.swapouts == 0)
+
+        let base = MachVMStatsSnapshot(pageins: 100, pageouts: 10, swapins: 5, swapouts: 2, compressions: 50, decompressions: 20)
+        let same = MachVMStatsSnapshot(pageins: 120, pageouts: 10, swapins: 5, swapouts: 2, compressions: 60, decompressions: 25)
+        let d0 = same.delta(since: base)
+        XCTAssertTrue(d0.isZeroSwap)
+        XCTAssertEqual(d0.pageins, 20)
+        XCTAssertEqual(d0.decompressions, 5)
+
+        let swappedIn = MachVMStatsSnapshot(pageins: 130, pageouts: 10, swapins: 6, swapouts: 2, compressions: 60, decompressions: 25)
+        XCTAssertFalse(swappedIn.delta(since: base).isZeroSwap)
+    }
 }
 
 private let zeroHex = String(repeating: "0", count: 64)

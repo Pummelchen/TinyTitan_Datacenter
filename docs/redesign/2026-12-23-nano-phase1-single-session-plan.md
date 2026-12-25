@@ -1,6 +1,6 @@
 # Mistral 5 Nano — Phase 1 Implementation Plan: Single-Session (`>15 tok/s` Decode, Max Prefill & Lower TTFT, `0` Swap)
 
-> **Status:** Approved planning blueprint (Phase 1A of the 3-stage roadmap: **Phase 1A `K=0` Single-Session `>15 tok/s`** → **Phase 1B Clean-Sheet Drafting Engine [MTP v2 `20–26+ tok/s`](2026-12-23-nano-drafting-engine-mtp-v2-plan.md)** → **Phase 2 [4-Session Continuous Batching](2026-12-23-nano-phase2-four-session-plan.md)**).
+> **Status:** Completed & physically qualified on `node1`–`node4` (2026-12-25; see **[Consolidated Phase 1A / MTP v2 / Phase 2 Qualification Report](2026-12-25-nano-phase1-mtp-v2-phase2-four-session-results.md)**).
 >
 > **Why Phase 1A (`S0`–`S5`) + Phase 1B (`D0`–`D3`, MTP v2) precede and feed Phase 2 (`M1`–`M5`):**
 > 1. Every per-token host, ring, command-buffer, and NVMe stall removed in `K = 0` single-session mode (`Phase 1A`, `>15.0 tok/s`) shrinks both `T_draft` and `T_verify` in **Phase 1B (Clean-Sheet MTP v2 Drafting Engine)** AND remains the `K = 0` baseline of Phase 2.

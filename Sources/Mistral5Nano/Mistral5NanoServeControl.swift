@@ -2,7 +2,7 @@ import Foundation
 import Transport
 
 /// Per-sequence sampling parameters in a serve request.
-public struct Mistral5NanoServeSampling: Sendable {
+public struct Mistral5NanoServeSampling: Equatable, Sendable {
     public let temperature: Float
     public let topK: Int?
     public let topP: Float
@@ -265,5 +265,227 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             samplings: samplings, eosID: eosID,
             allowPrefixCache: Int(rootHeader[69].bitPattern) != 0,
             constraintActive: Int(rootHeader[70].bitPattern) != 0)
+    }
+
+    // MARK: - Phase 2 (`Milestone M4.1`) 4-Slot Continuous Batching Lockstep Control Frame
+
+    public static let maxContinuousSlots = 4
+
+    /// Deterministic per-epoch action broadcast by Rank 0 to Ranks 1–3 for `NanoSessionSlot[0..3]`.
+    public enum ContinuousStepAction: Equatable, Sendable {
+        /// Shutdown the worker loop cleanly.
+        case shutdown
+        /// Begin/initialize `slotID` (`0..<4`) with `sampling`, `eosID`, `allowPrefixCache`, and `constraintActive`.
+        case acquireSlot(
+            slotID: Int,
+            requestID: Int,
+            eosID: Int,
+            allowPrefixCache: Bool,
+            constraintActive: Bool,
+            sampling: Mistral5NanoServeSampling
+        )
+        /// Release/reset `slotID` (`0..<4`) when a request hits EOS, `max_tokens`, or client disconnect.
+        case releaseSlot(slotID: Int)
+        /// Run one chunked or super-chunked prefill step (`tokens.count <= 2048`) on `slotID`.
+        case prefillChunk(
+            slotID: Int,
+            tokens: [Int],
+            isFirstChunk: Bool,
+            captureSnapshotBeforeLastToken: Bool,
+            promoteToDecodeLRU: Bool
+        )
+        /// Attempt cross-slot prefix restore for `slotID` against `fullPromptTokens` (`returns restored token count` identically on all 4 ranks!).
+        case restorePrefix(slotID: Int, fullPromptTokens: [Int])
+        /// Sample the initial post-prefill token on `slotID` (`stepIndex == 0`).
+        case sampleInitial(slotID: Int, stepIndex: Int, cancelSlot: Bool)
+        /// Advance one `D`-slot (`activeSlots.count in 1..4`) lockstep batched decode + sampling step!
+        /// When `activeSlots.count == 1` and `mtpMaxDrafts > 0`, dispatches `stepSpeculativeMTP` on that slot!
+        case decodeStep(
+            activeSlots: [Int],
+            inputTokens: [Int],
+            stepIndices: [Int],
+            cancelMask: UInt8,
+            mtpMaxDrafts: Int
+        )
+    }
+
+    private static let continuousHeaderWords = 24 // 96 bytes -> 384 B raw-L2 allGather (< 35 us!)
+
+    /// Broadcasts one `ContinuousStepAction` from Rank 0 (`action != nil`) to Ranks 1–3 (`action == nil`).
+    public func broadcastContinuousStep(
+        _ action: ContinuousStepAction?
+    ) throws -> ContinuousStepAction {
+        var hdr = [UInt32](repeating: 0, count: Self.continuousHeaderWords)
+        var variableTokens: [Int32] = []
+
+        if rank == 0 {
+            guard let action else {
+                throw Mistral5NanoMetalError.invalidBuffer("rank 0 must supply a ContinuousStepAction")
+            }
+            switch action {
+            case .shutdown:
+                hdr[0] = 0
+            case let .acquireSlot(slotID, requestID, eosID, allowPrefixCache, constraintActive, sampling):
+                hdr[0] = 1
+                hdr[1] = UInt32(clamping: slotID)
+                hdr[2] = UInt32(truncatingIfNeeded: requestID)
+                hdr[3] = UInt32(bitPattern: Int32(truncatingIfNeeded: eosID))
+                hdr[4] = (allowPrefixCache ? 1 : 0) | (constraintActive ? 2 : 0)
+                    | (sampling.captureLogprobs ? 4 : 0)
+                hdr[5] = sampling.temperature.bitPattern
+                hdr[6] = UInt32(bitPattern: Int32(truncatingIfNeeded: sampling.topK ?? -1))
+                hdr[7] = sampling.topP.bitPattern
+                hdr[8] = sampling.minP.bitPattern
+                hdr[9] = UInt32(truncatingIfNeeded: sampling.seed >> 32)
+                hdr[10] = UInt32(truncatingIfNeeded: sampling.seed)
+                hdr[11] = UInt32(clamping: sampling.topLogprobs)
+            case .releaseSlot(let slotID):
+                hdr[0] = 2
+                hdr[1] = UInt32(clamping: slotID)
+            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshot, promoteToDecodeLRU):
+                hdr[0] = 3
+                hdr[1] = UInt32(clamping: slotID)
+                hdr[2] = UInt32(tokens.count)
+                hdr[3] = (isFirstChunk ? 1 : 0) | (captureSnapshot ? 2 : 0) | (promoteToDecodeLRU ? 4 : 0)
+                variableTokens = tokens.map { Int32(truncatingIfNeeded: $0) }
+            case let .restorePrefix(slotID, fullPromptTokens):
+                hdr[0] = 4
+                hdr[1] = UInt32(clamping: slotID)
+                hdr[2] = UInt32(fullPromptTokens.count)
+                variableTokens = fullPromptTokens.map { Int32(truncatingIfNeeded: $0) }
+            case let .sampleInitial(slotID, stepIndex, cancelSlot):
+                hdr[0] = 5
+                hdr[1] = UInt32(clamping: slotID)
+                hdr[2] = UInt32(truncatingIfNeeded: stepIndex)
+                hdr[3] = cancelSlot ? 1 : 0
+            case let .decodeStep(activeSlots, inputTokens, stepIndices, cancelMask, mtpMaxDrafts):
+                guard !activeSlots.isEmpty,
+                    activeSlots.count <= Self.maxContinuousSlots,
+                    inputTokens.count == activeSlots.count,
+                    stepIndices.count == activeSlots.count
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer("invalid continuous decodeStep arrays")
+                }
+                hdr[0] = 6
+                hdr[1] = UInt32(activeSlots.count)
+                hdr[2] = UInt32(cancelMask)
+                hdr[3] = UInt32(clamping: mtpMaxDrafts)
+                for idx in 0..<activeSlots.count {
+                    hdr[4 + idx] = UInt32(clamping: activeSlots[idx])
+                    hdr[8 + idx] = UInt32(bitPattern: Int32(truncatingIfNeeded: inputTokens[idx]))
+                    hdr[12 + idx] = UInt32(truncatingIfNeeded: stepIndices[idx])
+                }
+            }
+        }
+
+        let hdrBytes = Self.continuousHeaderWords * 4
+        var gatheredHdr = [UInt32](repeating: 0, count: worldSize * Self.continuousHeaderWords)
+        try hdr.withUnsafeBytes { sRaw in
+            try gatheredHdr.withUnsafeMutableBytes { rRaw in
+                guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
+                try transport.allGather(local: sBase, output: rBase, chunkBytes: hdrBytes, layer: 0xFE)
+            }
+        }
+
+        let op = gatheredHdr[0]
+        switch op {
+        case 0:
+            return .shutdown
+        case 1:
+            let slotID = Int(gatheredHdr[1])
+            let reqID = Int(Int32(bitPattern: gatheredHdr[2]))
+            let eosID = Int(Int32(bitPattern: gatheredHdr[3]))
+            let flags = gatheredHdr[4]
+            let temp = Float(bitPattern: gatheredHdr[5])
+            let topKRaw = Int32(bitPattern: gatheredHdr[6])
+            let topP = Float(bitPattern: gatheredHdr[7])
+            let minP = Float(bitPattern: gatheredHdr[8])
+            let seed = (UInt64(gatheredHdr[9]) << 32) | UInt64(gatheredHdr[10])
+            let topLP = Int(gatheredHdr[11])
+            let sampling = Mistral5NanoServeSampling(
+                temperature: temp,
+                topK: topKRaw < 0 ? nil : Int(topKRaw),
+                topP: topP,
+                minP: minP,
+                seed: seed,
+                captureLogprobs: (flags & 4) != 0,
+                topLogprobs: topLP
+            )
+            return .acquireSlot(
+                slotID: slotID,
+                requestID: reqID,
+                eosID: eosID,
+                allowPrefixCache: (flags & 1) != 0,
+                constraintActive: (flags & 2) != 0,
+                sampling: sampling
+            )
+        case 2:
+            return .releaseSlot(slotID: Int(gatheredHdr[1]))
+        case 3, 4:
+            let slotID = Int(gatheredHdr[1])
+            let count = Int(gatheredHdr[2])
+            let flags = gatheredHdr[3]
+            var decodedTokens: [Int] = []
+            decodedTokens.reserveCapacity(count)
+            let chunkCap = 4_096
+            var offset = 0
+            while offset < count {
+                let n = min(chunkCap, count - offset)
+                var sendSlice = [Int32](repeating: 0, count: n)
+                if rank == 0 {
+                    for i in 0..<n { sendSlice[i] = variableTokens[offset + i] }
+                }
+                var recvSlice = [Int32](repeating: 0, count: worldSize * n)
+                try sendSlice.withUnsafeBytes { sRaw in
+                    try recvSlice.withUnsafeMutableBytes { rRaw in
+                        guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
+                        try transport.allGather(local: sBase, output: rBase, chunkBytes: n * 4, layer: 0xFE)
+                    }
+                }
+                for i in 0..<n { decodedTokens.append(Int(recvSlice[i])) }
+                offset += n
+            }
+            if op == 3 {
+                return .prefillChunk(
+                    slotID: slotID,
+                    tokens: decodedTokens,
+                    isFirstChunk: (flags & 1) != 0,
+                    captureSnapshotBeforeLastToken: (flags & 2) != 0,
+                    promoteToDecodeLRU: (flags & 4) != 0
+                )
+            } else {
+                return .restorePrefix(slotID: slotID, fullPromptTokens: decodedTokens)
+            }
+        case 5:
+            return .sampleInitial(
+                slotID: Int(gatheredHdr[1]),
+                stepIndex: Int(gatheredHdr[2]),
+                cancelSlot: gatheredHdr[3] != 0
+            )
+        case 6:
+            let d = Int(gatheredHdr[1])
+            let cancelMask = UInt8(truncatingIfNeeded: gatheredHdr[2])
+            let mtpK = Int(gatheredHdr[3])
+            var slots: [Int] = []
+            var toks: [Int] = []
+            var steps: [Int] = []
+            slots.reserveCapacity(d)
+            toks.reserveCapacity(d)
+            steps.reserveCapacity(d)
+            for i in 0..<d {
+                slots.append(Int(gatheredHdr[4 + i]))
+                toks.append(Int(Int32(bitPattern: gatheredHdr[8 + i])))
+                steps.append(Int(gatheredHdr[12 + i]))
+            }
+            return .decodeStep(
+                activeSlots: slots,
+                inputTokens: toks,
+                stepIndices: steps,
+                cancelMask: cancelMask,
+                mtpMaxDrafts: mtpK
+            )
+        default:
+            throw Mistral5NanoMetalError.invalidBuffer("unknown continuous control op \(op)")
+        }
     }
 }

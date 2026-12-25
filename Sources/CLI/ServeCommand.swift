@@ -9,13 +9,17 @@ public enum ServeEngine: String, Equatable, Sendable {
     case mistral
 }
 
-/// Mistral serving paths. The previous single-stream path is the default; the
-/// eight-parallel scheduler is opt-in so the two behaviors cannot be confused.
+/// Mistral serving paths. Four-session continuous batching on `NanoDistributedBackend`
+/// (`continuous-four`, `D in 1..4`) is the default; `--mistral-serving single-stream`
+/// remains available as an explicit single-slot override.
 public enum MistralServingPath: String, Equatable, Sendable {
-    /// Previous single-stream serving path: one active request at a time,
+    /// Explicit single-stream serving path: one active request at a time,
     /// sequenceCount 1, single-token decode.
     case singleStream = "single-stream"
-    /// New batched server: coalesce up to 8 concurrent requests and decode all
+    /// Default zero-swap 4-session continuous batching on `NanoDistributedBackend`
+    /// (`D in 1..4` variable-width decode + interleaved `B = 64` non-polluting prefill).
+    case continuousFour = "continuous-four"
+    /// Legacy batched server: coalesce up to 8 concurrent requests and decode all
     /// active sequences together.
     case parallelEight = "parallel-eight"
 }
@@ -57,7 +61,7 @@ public struct ServeOptions: Equatable, Sendable {
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
         var engine: ServeEngine = .qwen
-        var mistralServingPath: MistralServingPath = .singleStream
+        var mistralServingPath: MistralServingPath = .continuousFour
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
@@ -92,11 +96,13 @@ public struct ServeOptions: Equatable, Sendable {
                 switch v {
                 case "single-stream", "single":
                     mistralServingPath = .singleStream
+                case "continuous-four", "parallel-four", "four":
+                    mistralServingPath = .continuousFour
                 case "parallel-eight", "parallel":
                     mistralServingPath = .parallelEight
                 default:
                     throw RunModelCLIError.invalidOptionValue(
-                        arg, "expected single-stream or parallel-eight")
+                        arg, "expected single-stream, continuous-four (parallel-four), or parallel-eight")
                 }
             case "--rank":
                 let v = try nextValue()

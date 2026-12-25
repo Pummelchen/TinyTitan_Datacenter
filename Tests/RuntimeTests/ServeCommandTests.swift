@@ -466,5 +466,31 @@ final class ServeCommandTests: XCTestCase {
             previous = partial
         }
         XCTAssertEqual(previous, nativeDecoded)
+
+        // Incremental `O(1)` `MistralServeStreamEmitter` parity across long multi-byte UTF-8 + `[THINK]` + `[TOOL_CALLS]` stream:
+        let longProse = String(repeating: "Swift vs C++ — UTF-8 🚀 memory safety & RAII chapter overview. ", count: 8)
+        let fullStreamIDs =
+            [34] + tokenizer.encode("Thinking through chapters 1..10 🚀.") + [35]
+            + tokenizer.encode(longProse)
+            + [9] + tokenizer.encode("execute") + [33] + tokenizer.encode("c1")
+            + [32] + tokenizer.encode("{\"code\":\"return 42;\"}")
+        let emitter = MistralServeStreamEmitter(tokenizer: tokenizer)
+        var emittedConcat = ""
+        for tok in fullStreamIDs {
+            try emitter.appendToken(
+                tok,
+                logprob: nil,
+                topLogprobs: [],
+                emit: { delta in
+                    emittedConcat += delta.text
+                }
+            )
+        }
+        try emitter.finish { delta in
+            emittedConcat += delta.text
+        }
+        let expectedFull = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+            ids: fullStreamIDs, tokenizer: tokenizer, final: true)
+        XCTAssertEqual(emittedConcat, expectedFull)
     }
 }

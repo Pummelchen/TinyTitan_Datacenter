@@ -445,6 +445,7 @@ public enum Mistral5NanoRunCommand {
                     pToks = fixturePromptTokens
                 } else {
                     pToks = try initialTokenizer.encodeChat(
+                        systemPrompt: TTDDSystemPrompt.activeSystemPrompt,
                         messages: [Mistral5NanoChatMessage(role: .user, content: prompt)],
                         reasoningEffort: reasoningEffort
                     )
@@ -493,18 +494,66 @@ public enum Mistral5NanoRunCommand {
                 let decodeStart = Date()
                 var generated: [Int] = []
                 generated.reserveCapacity(maxTokens)
-                for step in 0..<maxTokens {
-                    let sampling = Mistral5NanoServeSampling(
-                        temperature: temperature,
-                        topK: topK,
-                        topP: 1.0,
-                        minP: 0.0,
-                        seed: seed &+ UInt64(step)
+                let mtpMaxDrafts = min(
+                    3,
+                    max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? "2") ?? 2)
+                )
+                if backend.mtpDraftEngine != nil && maxTokens >= 2 {
+                    let s0 = Mistral5NanoServeSampling(
+                        temperature: temperature, topK: topK, topP: 1.0, minP: 0.0, seed: seed
                     )
-                    let token = try backend.sampleNextToken(sampling: sampling)
-                    generated.append(token)
-                    if token == eosID || step + 1 == maxTokens { break }
-                    try backend.advanceSingleToken(token: token)
+                    var currentBonus = try backend.sampleNextToken(sampling: s0)
+                    generated.append(currentBonus)
+                    if currentBonus != eosID {
+                        while generated.count < maxTokens {
+                            let rem = maxTokens - generated.count
+                            if rem == 1 {
+                                try backend.advanceSingleToken(token: currentBonus)
+                                let sf = Mistral5NanoServeSampling(
+                                    temperature: temperature, topK: topK, topP: 1.0, minP: 0.0,
+                                    seed: seed &+ UInt64(generated.count)
+                                )
+                                let lastTok = try backend.sampleNextToken(sampling: sf)
+                                if lastTok != eosID { generated.append(lastTok) }
+                                break
+                            }
+                            let baseSampling = Mistral5NanoServeSampling(
+                                temperature: temperature, topK: topK, topP: 1.0, minP: 0.0, seed: seed
+                            )
+                            let stepOut = try backend.stepSpeculativeMTP(
+                                currentBonusToken: currentBonus,
+                                maxDrafts: min(mtpMaxDrafts, rem - 1),
+                                baseSampling: baseSampling,
+                                stepSeedBase: seed &+ UInt64(generated.count),
+                                eosID: eosID
+                            )
+                            var hitEOS = false
+                            for tok in stepOut.acceptedDrafts + [stepOut.nextBonusToken] {
+                                if tok == eosID {
+                                    hitEOS = true
+                                    break
+                                }
+                                generated.append(tok)
+                                if generated.count >= maxTokens { break }
+                            }
+                            if hitEOS { break }
+                            currentBonus = stepOut.nextBonusToken
+                        }
+                    }
+                } else {
+                    for step in 0..<maxTokens {
+                        let sampling = Mistral5NanoServeSampling(
+                            temperature: temperature,
+                            topK: topK,
+                            topP: 1.0,
+                            minP: 0.0,
+                            seed: seed &+ UInt64(step)
+                        )
+                        let token = try backend.sampleNextToken(sampling: sampling)
+                        generated.append(token)
+                        if token == eosID || step + 1 == maxTokens { break }
+                        try backend.advanceSingleToken(token: token)
+                    }
                 }
                 let decodeSeconds = Date().timeIntervalSince(decodeStart)
                 backend.emitProfileIfEnabled(label: "req\(requestIndex)")
@@ -549,6 +598,7 @@ public enum Mistral5NanoRunCommand {
             promptTokens = fixturePromptTokens
         } else {
             promptTokens = try tokenizer.encodeChat(
+                systemPrompt: TTDDSystemPrompt.defaultPrompt,
                 messages: [
                     Mistral5NanoChatMessage(role: .user, content: prompt),
                 ], reasoningEffort: reasoningEffort)
