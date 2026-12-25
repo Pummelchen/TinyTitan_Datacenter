@@ -25,6 +25,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
     public let blockIndex: Int
     public let maximumOwnedRows: Int
     public let hotCapacity: Int
+    public let compressionMode: NanoKVCompressionMode
     public let fileURL: URL
 
     /// Fixed `2,048 x 256` BF16 (`1 MiB`) replicated keys for `position < 2,048`.
@@ -40,6 +41,8 @@ public final class NanoSparseKVStore: @unchecked Sendable {
     private var hotDirty: [Bool]
     private var hotKeys: [UInt16]
     private var hotValues: [UInt16]
+    private var hotCompKeys: [UInt8]
+    private var hotCompValues: [UInt8]
     private var writeStaging: [UInt8]
 
     public init(
@@ -50,6 +53,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         maximumOwnedRows: Int,
         hotCapacity: Int = 512,
         slotID: Int? = nil,
+        compressionMode: NanoKVCompressionMode? = nil,
         context: MetalContext? = nil
     ) throws {
         guard maximumOwnedRows > 0, hotCapacity > 0, (hotCapacity & (hotCapacity - 1)) == 0 else {
@@ -98,18 +102,153 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             repV = rv
         }
 
+        let resolvedComp = compressionMode ?? NanoKVCompressionMode.fromEnvironment()
         self.blockIndex = blockIndex
         self.maximumOwnedRows = maximumOwnedRows
         self.hotCapacity = hotCapacity
+        self.compressionMode = resolvedComp
         self.fileURL = url
         self.fd = opened
         self.replicatedKeysBuffer = repK
         self.replicatedValuesBuffer = repV
         self.hotTags = [Int](repeating: -1, count: hotCapacity)
         self.hotDirty = [Bool](repeating: false, count: hotCapacity)
-        self.hotKeys = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
-        self.hotValues = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
-        self.writeStaging = [UInt8](repeating: 0, count: 64 * Self.fullRowBytes)
+        if resolvedComp == .bf16 {
+            self.hotKeys = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
+            self.hotValues = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
+            self.hotCompKeys = []
+            self.hotCompValues = []
+        } else {
+            self.hotKeys = []
+            self.hotValues = []
+            self.hotCompKeys = [UInt8](repeating: 0, count: hotCapacity * resolvedComp.encodedHalfRowBytes)
+            self.hotCompValues = [UInt8](repeating: 0, count: hotCapacity * resolvedComp.encodedHalfRowBytes)
+        }
+        self.writeStaging = [UInt8](repeating: 0, count: 64 * resolvedComp.encodedFullRowBytes)
+    }
+
+    public var encodedHalfRowBytes: Int { compressionMode.encodedHalfRowBytes }
+    public var encodedFullRowBytes: Int { compressionMode.encodedFullRowBytes }
+
+    @inline(__always)
+    private func storeHotSlot(_ slot: Int, keyBF16: UnsafePointer<UInt16>, valueBF16: UnsafePointer<UInt16>) {
+        if compressionMode == .bf16 {
+            hotKeys.withUnsafeMutableBufferPointer { hk in
+                if let dst = hk.baseAddress {
+                    memcpy(dst.advanced(by: slot * Self.headDim), keyBF16, Self.halfRowBytes)
+                }
+            }
+            hotValues.withUnsafeMutableBufferPointer { hv in
+                if let dst = hv.baseAddress {
+                    memcpy(dst.advanced(by: slot * Self.headDim), valueBF16, Self.halfRowBytes)
+                }
+            }
+        } else {
+            let stride = compressionMode.encodedHalfRowBytes
+            hotCompKeys.withUnsafeMutableBytes { hk in
+                if let base = hk.baseAddress {
+                    compressionMode.packHalfRow(fromBF16: keyBF16, into: base.advanced(by: slot * stride))
+                }
+            }
+            hotCompValues.withUnsafeMutableBytes { hv in
+                if let base = hv.baseAddress {
+                    compressionMode.packHalfRow(fromBF16: valueBF16, into: base.advanced(by: slot * stride))
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func loadHotSlot(_ slot: Int, keyDst: UnsafeMutablePointer<UInt16>, valueDst: UnsafeMutablePointer<UInt16>) {
+        if compressionMode == .bf16 {
+            hotKeys.withUnsafeBufferPointer { hk in
+                if let src = hk.baseAddress {
+                    memcpy(keyDst, src.advanced(by: slot * Self.headDim), Self.halfRowBytes)
+                }
+            }
+            hotValues.withUnsafeBufferPointer { hv in
+                if let src = hv.baseAddress {
+                    memcpy(valueDst, src.advanced(by: slot * Self.headDim), Self.halfRowBytes)
+                }
+            }
+        } else {
+            let stride = compressionMode.encodedHalfRowBytes
+            hotCompKeys.withUnsafeBytes { hk in
+                if let base = hk.baseAddress {
+                    compressionMode.unpackHalfRow(from: base.advanced(by: slot * stride), intoBF16: keyDst)
+                }
+            }
+            hotCompValues.withUnsafeBytes { hv in
+                if let base = hv.baseAddress {
+                    compressionMode.unpackHalfRow(from: base.advanced(by: slot * stride), intoBF16: valueDst)
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func copyEncodedHotSlotToDiskStage(_ slot: Int, into dst: UnsafeMutableRawPointer) {
+        let halfStride = compressionMode.encodedHalfRowBytes
+        if compressionMode == .bf16 {
+            hotKeys.withUnsafeBufferPointer { hk in
+                if let src = hk.baseAddress {
+                    memcpy(dst, src.advanced(by: slot * Self.headDim), Self.halfRowBytes)
+                }
+            }
+            hotValues.withUnsafeBufferPointer { hv in
+                if let src = hv.baseAddress {
+                    memcpy(dst.advanced(by: Self.halfRowBytes), src.advanced(by: slot * Self.headDim), Self.halfRowBytes)
+                }
+            }
+        } else {
+            hotCompKeys.withUnsafeBytes { hk in
+                if let src = hk.baseAddress {
+                    memcpy(dst, src.advanced(by: slot * halfStride), halfStride)
+                }
+            }
+            hotCompValues.withUnsafeBytes { hv in
+                if let src = hv.baseAddress {
+                    memcpy(dst.advanced(by: halfStride), src.advanced(by: slot * halfStride), halfStride)
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func storeEncodedDiskRowAndUnpack(
+        from src: UnsafeRawPointer,
+        intoHotSlot slot: Int?,
+        keyDst: UnsafeMutablePointer<UInt16>,
+        valueDst: UnsafeMutablePointer<UInt16>
+    ) {
+        let halfStride = compressionMode.encodedHalfRowBytes
+        compressionMode.unpackHalfRow(from: src, intoBF16: keyDst)
+        compressionMode.unpackHalfRow(from: src.advanced(by: halfStride), intoBF16: valueDst)
+        if let slot {
+            if compressionMode == .bf16 {
+                hotKeys.withUnsafeMutableBufferPointer { hk in
+                    if let dst = hk.baseAddress {
+                        memcpy(dst.advanced(by: slot * Self.headDim), keyDst, Self.halfRowBytes)
+                    }
+                }
+                hotValues.withUnsafeMutableBufferPointer { hv in
+                    if let dst = hv.baseAddress {
+                        memcpy(dst.advanced(by: slot * Self.headDim), valueDst, Self.halfRowBytes)
+                    }
+                }
+            } else {
+                hotCompKeys.withUnsafeMutableBytes { hk in
+                    if let dst = hk.baseAddress {
+                        memcpy(dst.advanced(by: slot * halfStride), src, halfStride)
+                    }
+                }
+                hotCompValues.withUnsafeMutableBytes { hv in
+                    if let dst = hv.baseAddress {
+                        memcpy(dst.advanced(by: slot * halfStride), src.advanced(by: halfStride), halfStride)
+                    }
+                }
+            }
+        }
     }
 
     deinit {
@@ -143,24 +282,28 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         let mask = hotCapacity - 1
         var ownK = [UInt16](repeating: 0, count: ownedRows * Self.headDim)
         var ownV = [UInt16](repeating: 0, count: ownedRows * Self.headDim)
-        for row in 0..<ownedRows {
-            let slot = row & mask
-            guard hotTags[slot] == row else { return nil }
-            hotKeys.withUnsafeBufferPointer { hk in
-                ownK.withUnsafeMutableBufferPointer { dk in
-                    if let sb = hk.baseAddress, let db = dk.baseAddress {
-                        memcpy(db.advanced(by: row * Self.headDim), sb.advanced(by: slot * Self.headDim), Self.halfRowBytes)
-                    }
+        var ok = true
+        ownK.withUnsafeMutableBufferPointer { dk in
+            ownV.withUnsafeMutableBufferPointer { dv in
+                guard let dkBase = dk.baseAddress, let dvBase = dv.baseAddress else {
+                    ok = false
+                    return
                 }
-            }
-            hotValues.withUnsafeBufferPointer { hv in
-                ownV.withUnsafeMutableBufferPointer { dv in
-                    if let sb = hv.baseAddress, let db = dv.baseAddress {
-                        memcpy(db.advanced(by: row * Self.headDim), sb.advanced(by: slot * Self.headDim), Self.halfRowBytes)
+                for row in 0..<ownedRows {
+                    let slot = row & mask
+                    guard hotTags[slot] == row else {
+                        ok = false
+                        return
                     }
+                    loadHotSlot(
+                        slot,
+                        keyDst: dkBase.advanced(by: row * Self.headDim),
+                        valueDst: dvBase.advanced(by: row * Self.headDim)
+                    )
                 }
             }
         }
+        guard ok else { return nil }
         return (repK, repV, ownK, ownV)
     }
 
@@ -199,19 +342,16 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         let mask = hotCapacity - 1
         ownedK.withUnsafeBufferPointer { ok in
             ownedV.withUnsafeBufferPointer { ov in
-                hotKeys.withUnsafeMutableBufferPointer { hk in
-                    hotValues.withUnsafeMutableBufferPointer { hv in
-                        guard let okB = ok.baseAddress, let ovB = ov.baseAddress,
-                            let hkB = hk.baseAddress, let hvB = hv.baseAddress
-                        else { return }
-                        for row in 0..<ownedRows {
-                            let slot = row & mask
-                            memcpy(hkB.advanced(by: slot * Self.headDim), okB.advanced(by: row * Self.headDim), Self.halfRowBytes)
-                            memcpy(hvB.advanced(by: slot * Self.headDim), ovB.advanced(by: row * Self.headDim), Self.halfRowBytes)
-                            hotTags[slot] = row
-                            hotDirty[slot] = true
-                        }
-                    }
+                guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
+                for row in 0..<ownedRows {
+                    let slot = row & mask
+                    storeHotSlot(
+                        slot,
+                        keyBF16: okB.advanced(by: row * Self.headDim),
+                        valueBF16: ovB.advanced(by: row * Self.headDim)
+                    )
+                    hotTags[slot] = row
+                    hotDirty[slot] = true
                 }
             }
         }
@@ -244,7 +384,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         ownedRowCount = ownedRows
         if flushedRowCount > ownedRows {
             flushedRowCount = ownedRows
-            _ = Darwin.ftruncate(fd, off_t(ownedRows * Self.fullRowBytes))
+            _ = Darwin.ftruncate(fd, off_t(ownedRows * encodedFullRowBytes))
         }
         replicatedRowCount = replicatedRows
     }
@@ -289,97 +429,125 @@ public final class NanoSparseKVStore: @unchecked Sendable {
 
         if hotTailStart > 0 {
             try source.flushAllDirty()
-            // Copy `[0 ..< hotTailStart]` (`64 KiB` = 64 rows per `F_NOCACHE` chunk) from `source.fd` -> `self.fd`:
-            let chunkRows = 64
-            let chunkBytes = chunkRows * Self.fullRowBytes
-            if writeStaging.count < chunkBytes {
-                writeStaging = [UInt8](repeating: 0, count: chunkBytes)
-            }
-            var rowCursor = 0
-            try writeStaging.withUnsafeMutableBytes { raw in
-                guard let stage = raw.baseAddress else { return }
-                while rowCursor < hotTailStart {
-                    let nRows = min(chunkRows, hotTailStart - rowCursor)
-                    let nBytes = nRows * Self.fullRowBytes
-                    let fOff = UInt64(rowCursor) * UInt64(Self.fullRowBytes)
-                    try Self.preadExactStatic(
-                        fd: source.fd,
-                        destination: stage,
-                        byteCount: nBytes,
-                        fileOffset: fOff
-                    )
-                    var written = 0
-                    while written < nBytes {
-                        let w = Darwin.pwrite(
-                            fd,
-                            stage.advanced(by: written),
-                            nBytes - written,
-                            off_t(fOff) + off_t(written)
+            if source.compressionMode == compressionMode {
+                let rowStride = encodedFullRowBytes
+                let chunkRows = 64
+                let chunkBytes = chunkRows * rowStride
+                if writeStaging.count < chunkBytes {
+                    writeStaging = [UInt8](repeating: 0, count: chunkBytes)
+                }
+                var rowCursor = 0
+                try writeStaging.withUnsafeMutableBytes { raw in
+                    guard let stage = raw.baseAddress else { return }
+                    while rowCursor < hotTailStart {
+                        let nRows = min(chunkRows, hotTailStart - rowCursor)
+                        let nBytes = nRows * rowStride
+                        let fOff = UInt64(rowCursor) * UInt64(rowStride)
+                        try Self.preadExactStatic(
+                            fd: source.fd,
+                            destination: stage,
+                            byteCount: nBytes,
+                            fileOffset: fOff
                         )
-                        if w < 0 {
-                            if errno == EINTR { continue }
-                            throw Mistral5NanoMetalError.invalidBuffer(
-                                "NanoSparseKVStore clonePrefix pwrite failed: errno \(errno)")
+                        var written = 0
+                        while written < nBytes {
+                            let w = Darwin.pwrite(
+                                fd,
+                                stage.advanced(by: written),
+                                nBytes - written,
+                                off_t(fOff) + off_t(written)
+                            )
+                            if w < 0 {
+                                if errno == EINTR { continue }
+                                throw Mistral5NanoMetalError.invalidBuffer(
+                                    "NanoSparseKVStore clonePrefix pwrite failed: errno \(errno)")
+                            }
+                            written += w
                         }
-                        written += w
+                        rowCursor += nRows
                     }
-                    rowCursor += nRows
+                }
+            } else {
+                let srcRowBytes = source.encodedFullRowBytes
+                let srcHalf = source.encodedHalfRowBytes
+                let dstRowBytes = encodedFullRowBytes
+                let dstHalf = encodedHalfRowBytes
+                var srcStage = [UInt8](repeating: 0, count: srcRowBytes)
+                var dstStage = [UInt8](repeating: 0, count: dstRowBytes)
+                var tmpK = [UInt16](repeating: 0, count: Self.headDim)
+                var tmpV = [UInt16](repeating: 0, count: Self.headDim)
+                for rIdx in 0..<hotTailStart {
+                    try srcStage.withUnsafeMutableBytes { sRaw in
+                        guard let sb = sRaw.baseAddress else { return }
+                        try Self.preadExactStatic(
+                            fd: source.fd,
+                            destination: sb,
+                            byteCount: srcRowBytes,
+                            fileOffset: UInt64(rIdx) * UInt64(srcRowBytes)
+                        )
+                        tmpK.withUnsafeMutableBufferPointer { kb in
+                            tmpV.withUnsafeMutableBufferPointer { vb in
+                                if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                                    source.compressionMode.unpackHalfRow(from: sb, intoBF16: kp)
+                                    source.compressionMode.unpackHalfRow(from: sb.advanced(by: srcHalf), intoBF16: vp)
+                                    dstStage.withUnsafeMutableBytes { dRaw in
+                                        if let db = dRaw.baseAddress {
+                                            compressionMode.packHalfRow(fromBF16: kp, into: db)
+                                            compressionMode.packHalfRow(fromBF16: vp, into: db.advanced(by: dstHalf))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    try pwriteExact(
+                        source: dstStage,
+                        byteCount: dstRowBytes,
+                        fileOffset: UInt64(rIdx) * UInt64(dstRowBytes)
+                    )
                 }
             }
             flushedRowCount = hotTailStart
         }
 
         // Populate `[hotTailStart ..< ownedRows]` directly into this slot's RAM hot ring!
+        var tmpK = [UInt16](repeating: 0, count: Self.headDim)
+        var tmpV = [UInt16](repeating: 0, count: Self.headDim)
         for row in hotTailStart..<ownedRows {
             let dSlot = row & dstMask
             let sSlot = row & srcMask
             if source.hotTags[sSlot] == row {
-                source.hotKeys.withUnsafeBufferPointer { shk in
-                    hotKeys.withUnsafeMutableBufferPointer { dhk in
-                        guard let sb = shk.baseAddress, let db = dhk.baseAddress else { return }
-                        memcpy(
-                            db.advanced(by: dSlot * Self.headDim),
-                            sb.advanced(by: sSlot * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                    }
-                }
-                source.hotValues.withUnsafeBufferPointer { shv in
-                    hotValues.withUnsafeMutableBufferPointer { dhv in
-                        guard let sb = shv.baseAddress, let db = dhv.baseAddress else { return }
-                        memcpy(
-                            db.advanced(by: dSlot * Self.headDim),
-                            sb.advanced(by: sSlot * Self.headDim),
-                            Self.halfRowBytes
-                        )
+                tmpK.withUnsafeMutableBufferPointer { kb in
+                    tmpV.withUnsafeMutableBufferPointer { vb in
+                        if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                            source.loadHotSlot(sSlot, keyDst: kp, valueDst: vp)
+                            storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+                        }
                     }
                 }
             } else {
                 // Row had slipped out of a smaller `source` hot ring: read straight from `source.fd`!
                 try source.flushAllDirty()
-                if writeStaging.count < Self.fullRowBytes {
-                    writeStaging = [UInt8](repeating: 0, count: Self.fullRowBytes)
+                let srcRowBytes = source.encodedFullRowBytes
+                let srcHalf = source.encodedHalfRowBytes
+                if writeStaging.count < srcRowBytes {
+                    writeStaging = [UInt8](repeating: 0, count: srcRowBytes)
                 }
                 try writeStaging.withUnsafeMutableBytes { raw in
                     guard let stage = raw.baseAddress else { return }
                     try Self.preadExactStatic(
                         fd: source.fd,
                         destination: stage,
-                        byteCount: Self.fullRowBytes,
-                        fileOffset: UInt64(row) * UInt64(Self.fullRowBytes)
+                        byteCount: srcRowBytes,
+                        fileOffset: UInt64(row) * UInt64(srcRowBytes)
                     )
-                    hotKeys.withUnsafeMutableBufferPointer { dhk in
-                        if let db = dhk.baseAddress {
-                            memcpy(db.advanced(by: dSlot * Self.headDim), stage, Self.halfRowBytes)
-                        }
-                    }
-                    hotValues.withUnsafeMutableBufferPointer { dhv in
-                        if let db = dhv.baseAddress {
-                            memcpy(
-                                db.advanced(by: dSlot * Self.headDim),
-                                stage.advanced(by: Self.halfRowBytes),
-                                Self.halfRowBytes
-                            )
+                    tmpK.withUnsafeMutableBufferPointer { kb in
+                        tmpV.withUnsafeMutableBufferPointer { vb in
+                            if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                                source.compressionMode.unpackHalfRow(from: stage, intoBF16: kp)
+                                source.compressionMode.unpackHalfRow(from: stage.advanced(by: srcHalf), intoBF16: vp)
+                                storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+                            }
                         }
                     }
                 }
@@ -410,14 +578,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             try flushDirtyRunStarting(atSlot: slot)
         }
 
-        hotKeys.withUnsafeMutableBufferPointer { hk in
-            guard let dst = hk.baseAddress else { return }
-            memcpy(dst.advanced(by: slot * Self.headDim), keyBF16, Self.halfRowBytes)
-        }
-        hotValues.withUnsafeMutableBufferPointer { hv in
-            guard let dst = hv.baseAddress else { return }
-            memcpy(dst.advanced(by: slot * Self.headDim), valueBF16, Self.halfRowBytes)
-        }
+        storeHotSlot(slot, keyBF16: keyBF16, valueBF16: valueBF16)
         hotTags[slot] = row
         hotDirty[slot] = true
         ownedRowCount += 1
@@ -442,34 +603,22 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             }
         }
 
-        let byteCount = runCount * Self.fullRowBytes
+        let rowStride = encodedFullRowBytes
+        let byteCount = runCount * rowStride
         if writeStaging.count < byteCount {
             writeStaging = [UInt8](repeating: 0, count: byteCount)
         }
-        hotKeys.withUnsafeBufferPointer { hk in
-            hotValues.withUnsafeBufferPointer { hv in
-                writeStaging.withUnsafeMutableBytes { raw in
-                    guard let hkBase = hk.baseAddress,
-                        let hvBase = hv.baseAddress,
-                        let dstBase = raw.baseAddress
-                    else { return }
-                    for i in 0..<runCount {
-                        let s = (firstRow + i) & mask
-                        let dst = dstBase.advanced(by: i * Self.fullRowBytes)
-                        memcpy(dst, hkBase.advanced(by: s * Self.headDim), Self.halfRowBytes)
-                        memcpy(
-                            dst.advanced(by: Self.halfRowBytes),
-                            hvBase.advanced(by: s * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                    }
-                }
+        writeStaging.withUnsafeMutableBytes { raw in
+            guard let dstBase = raw.baseAddress else { return }
+            for i in 0..<runCount {
+                let s = (firstRow + i) & mask
+                copyEncodedHotSlotToDiskStage(s, into: dstBase.advanced(by: i * rowStride))
             }
         }
         try pwriteExact(
             source: writeStaging,
             byteCount: byteCount,
-            fileOffset: UInt64(firstRow) * UInt64(Self.fullRowBytes)
+            fileOffset: UInt64(firstRow) * UInt64(rowStride)
         )
         for i in 0..<runCount {
             hotDirty[(firstRow + i) & mask] = false
@@ -502,64 +651,47 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         // If everything still fits inside the hot ring without wrapping onto dirty rows, keep it in RAM!
         if ownedRowCount + count <= hotCapacity {
             let startRow = ownedRowCount
-            hotKeys.withUnsafeMutableBufferPointer { hk in
-                hotValues.withUnsafeMutableBufferPointer { hv in
-                    guard let hkBase = hk.baseAddress, let hvBase = hv.baseAddress else { return }
-                    for i in 0..<count {
-                        let row = startRow + i
-                        let slot = row & mask
-                        memcpy(
-                            hkBase.advanced(by: slot * Self.headDim),
-                            keysBF16.advanced(by: i * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                        memcpy(
-                            hvBase.advanced(by: slot * Self.headDim),
-                            valuesBF16.advanced(by: i * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                        hotTags[slot] = row
-                        hotDirty[slot] = true
-                    }
-                }
+            for i in 0..<count {
+                let row = startRow + i
+                let slot = row & mask
+                storeHotSlot(
+                    slot,
+                    keyBF16: keysBF16.advanced(by: i * Self.headDim),
+                    valueBF16: valuesBF16.advanced(by: i * Self.headDim)
+                )
+                hotTags[slot] = row
+                hotDirty[slot] = true
             }
             ownedRowCount += count
             return
         }
 
         try flushAllDirty()
-        let neededBytes = count * Self.fullRowBytes
+        let rowStride = encodedFullRowBytes
+        let neededBytes = count * rowStride
         if writeStaging.count < neededBytes {
             writeStaging = [UInt8](repeating: 0, count: neededBytes)
         }
         let startRow = ownedRowCount
-        hotKeys.withUnsafeMutableBufferPointer { hk in
-            hotValues.withUnsafeMutableBufferPointer { hv in
-                writeStaging.withUnsafeMutableBytes { raw in
-                    guard let hkBase = hk.baseAddress,
-                        let hvBase = hv.baseAddress,
-                        let base = raw.baseAddress
-                    else { return }
-                    for i in 0..<count {
-                        let row = startRow + i
-                        let slot = row & mask
-                        let kSrc = keysBF16.advanced(by: i * Self.headDim)
-                        let vSrc = valuesBF16.advanced(by: i * Self.headDim)
-                        memcpy(hkBase.advanced(by: slot * Self.headDim), kSrc, Self.halfRowBytes)
-                        memcpy(hvBase.advanced(by: slot * Self.headDim), vSrc, Self.halfRowBytes)
-                        hotTags[slot] = row
-                        hotDirty[slot] = false
-                        let dst = base.advanced(by: i * Self.fullRowBytes)
-                        memcpy(dst, kSrc, Self.halfRowBytes)
-                        memcpy(dst.advanced(by: Self.halfRowBytes), vSrc, Self.halfRowBytes)
-                    }
-                }
+        writeStaging.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<count {
+                let row = startRow + i
+                let slot = row & mask
+                storeHotSlot(
+                    slot,
+                    keyBF16: keysBF16.advanced(by: i * Self.headDim),
+                    valueBF16: valuesBF16.advanced(by: i * Self.headDim)
+                )
+                hotTags[slot] = row
+                hotDirty[slot] = false
+                copyEncodedHotSlotToDiskStage(slot, into: base.advanced(by: i * rowStride))
             }
         }
         try pwriteExact(
             source: writeStaging,
             byteCount: neededBytes,
-            fileOffset: UInt64(startRow) * UInt64(Self.fullRowBytes)
+            fileOffset: UInt64(startRow) * UInt64(rowStride)
         )
         ownedRowCount += count
         flushedRowCount = max(flushedRowCount, ownedRowCount)
@@ -576,21 +708,24 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "replicated KV position \(globalPosition) != expected \(replicatedRowCount)")
         }
-        memcpy(
-            replicatedKeysBuffer.contents().advanced(by: globalPosition * Self.halfRowBytes),
-            keyBF16,
-            Self.halfRowBytes
-        )
-        memcpy(
-            replicatedValuesBuffer.contents().advanced(by: globalPosition * Self.halfRowBytes),
-            valueBF16,
-            Self.halfRowBytes
-        )
+        let kDst = replicatedKeysBuffer.contents()
+            .advanced(by: globalPosition * Self.halfRowBytes)
+            .assumingMemoryBound(to: UInt16.self)
+        let vDst = replicatedValuesBuffer.contents()
+            .advanced(by: globalPosition * Self.halfRowBytes)
+            .assumingMemoryBound(to: UInt16.self)
+        memcpy(kDst, keyBF16, Self.halfRowBytes)
+        memcpy(vDst, valueBF16, Self.halfRowBytes)
+        if compressionMode != .bf16 {
+            compressionMode.roundTripInPlaceBF16(kDst)
+            compressionMode.roundTripInPlaceBF16(vDst)
+        }
         replicatedRowCount += 1
     }
 
-    /// Advances `replicatedRowCount` by `count` when a GPU kernel writes BF16 K/V directly into
-    /// `replicatedKeysBuffer` / `replicatedValuesBuffer` at `globalPosition`.
+    /// Advances `replicatedRowCount` by `1` when a GPU kernel writes BF16 K/V directly into
+    /// `replicatedKeysBuffer` / `replicatedValuesBuffer` at `expectedGlobalPosition`.
+    /// Note: When `compressionMode != .bf16`, call `applyReplicatedCompressionRoundTrip(at:)` AFTER the command buffer completes!
     public func recordGPUAppendedReplicated(expectedGlobalPosition: Int) throws {
         guard expectedGlobalPosition < Self.allVisibleLimit else { return }
         guard expectedGlobalPosition == replicatedRowCount else {
@@ -598,6 +733,21 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                 "GPU replicated KV position \(expectedGlobalPosition) != expected \(replicatedRowCount)")
         }
         replicatedRowCount += 1
+    }
+
+    /// Applies in-place `8`-bit / `4`-bit quantize-dequantize round-trip on row `globalPosition` of
+    /// `replicatedKeysBuffer` / `replicatedValuesBuffer` AFTER a GPU kernel has written BF16 K/V directly.
+    @inline(__always)
+    public func applyReplicatedCompressionRoundTripIfNeeded(at globalPosition: Int) {
+        guard compressionMode != .bf16, globalPosition >= 0, globalPosition < Self.allVisibleLimit else { return }
+        let kDst = replicatedKeysBuffer.contents()
+            .advanced(by: globalPosition * Self.halfRowBytes)
+            .assumingMemoryBound(to: UInt16.self)
+        let vDst = replicatedValuesBuffer.contents()
+            .advanced(by: globalPosition * Self.halfRowBytes)
+            .assumingMemoryBound(to: UInt16.self)
+        compressionMode.roundTripInPlaceBF16(kDst)
+        compressionMode.roundTripInPlaceBF16(vDst)
     }
 
     /// Splits `localIndices` (sorted local owned row indices, up to `2,048`) into:
@@ -615,31 +765,21 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         if localIndices.isEmpty { return 0 }
         let mask = hotCapacity - 1
         var hotCount = 0
-        try hotKeys.withUnsafeBufferPointer { hk in
-            try hotValues.withUnsafeBufferPointer { hv in
-                guard let hkBase = hk.baseAddress, let hvBase = hv.baseAddress else { return }
-                for row in localIndices {
-                    guard row >= 0, row < ownedRowCount else {
-                        throw Mistral5NanoMetalError.invalidBuffer(
-                            "NanoSparseKVStore row \(row) out of range 0..<\(ownedRowCount)")
-                    }
-                    let slot = row & mask
-                    if hotTags[slot] == row {
-                        memcpy(
-                            keysDestination.advanced(by: hotCount * Self.headDim),
-                            hkBase.advanced(by: slot * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                        memcpy(
-                            valuesDestination.advanced(by: hotCount * Self.headDim),
-                            hvBase.advanced(by: slot * Self.headDim),
-                            Self.halfRowBytes
-                        )
-                        hotCount += 1
-                    } else {
-                        coldIndicesOut.append(row)
-                    }
-                }
+        for row in localIndices {
+            guard row >= 0, row < ownedRowCount else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "NanoSparseKVStore row \(row) out of range 0..<\(ownedRowCount)")
+            }
+            let slot = row & mask
+            if hotTags[slot] == row {
+                loadHotSlot(
+                    slot,
+                    keyDst: keysDestination.advanced(by: hotCount * Self.headDim),
+                    valueDst: valuesDestination.advanced(by: hotCount * Self.headDim)
+                )
+                hotCount += 1
+            } else {
+                coldIndicesOut.append(row)
             }
         }
         if !coldIndicesOut.isEmpty {
@@ -684,9 +824,12 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         }
 
         let fileDescriptor = self.fd
+        let mode = self.compressionMode
+        let rowStride = mode.encodedFullRowBytes
+        let halfStride = mode.encodedHalfRowBytes
         if spans.count <= 2 {
             let maxRun = spans.map(\.count).max() ?? 1
-            let needed = maxRun * Self.fullRowBytes
+            let needed = maxRun * rowStride
             if writeStaging.count < needed {
                 writeStaging = [UInt8](repeating: 0, count: needed)
             }
@@ -696,17 +839,16 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                     try Self.preadExactStatic(
                         fd: fileDescriptor,
                         destination: stageBase,
-                        byteCount: sp.count * Self.fullRowBytes,
-                        fileOffset: UInt64(sp.startRow) * UInt64(Self.fullRowBytes)
+                        byteCount: sp.count * rowStride,
+                        fileOffset: UInt64(sp.startRow) * UInt64(rowStride)
                     )
                     for off in 0..<sp.count {
-                        let src = stageBase.advanced(by: off * Self.fullRowBytes)
+                        let src = stageBase.advanced(by: off * rowStride)
                         let dIdx = sp.dstStartIdx + off
-                        memcpy(keysDestination.advanced(by: dIdx * Self.headDim), src, Self.halfRowBytes)
-                        memcpy(
-                            valuesDestination.advanced(by: dIdx * Self.headDim),
-                            src.advanced(by: Self.halfRowBytes),
-                            Self.halfRowBytes
+                        mode.unpackHalfRow(from: src, intoBF16: keysDestination.advanced(by: dIdx * Self.headDim))
+                        mode.unpackHalfRow(
+                            from: src.advanced(by: halfStride),
+                            intoBF16: valuesDestination.advanced(by: dIdx * Self.headDim)
                         )
                     }
                 }
@@ -714,7 +856,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             return
         }
 
-        // Parallel `F_NOCACHE` `pread` across 4 worker chunks (`QD >= 4` on ANS2 controller!):
+        // Parallel `F_NOCACHE` `pread` across 4-6 worker chunks (`QD >= 4` on ANS2 controller!):
         let frozenSpans = spans
         let workerChunks = min(6, frozenSpans.count)
         nonisolated(unsafe) let kDstBase = keysDestination
@@ -732,14 +874,14 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                 maxRun = frozenSpans[sIdx].count
             }
             let stage = UnsafeMutableRawPointer.allocate(
-                byteCount: maxRun * Self.fullRowBytes,
+                byteCount: maxRun * rowStride,
                 alignment: 64
             )
             defer { stage.deallocate() }
             for sIdx in lo..<hi {
                 let sp = frozenSpans[sIdx]
-                let byteLen = sp.count * Self.fullRowBytes
-                let fOff = UInt64(sp.startRow) * UInt64(Self.fullRowBytes)
+                let byteLen = sp.count * rowStride
+                let fOff = UInt64(sp.startRow) * UInt64(rowStride)
                 do {
                     try Self.preadExactStatic(
                         fd: fileDescriptor,
@@ -748,13 +890,12 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                         fileOffset: fOff
                     )
                     for off in 0..<sp.count {
-                        let src = stage.advanced(by: off * Self.fullRowBytes)
+                        let src = stage.advanced(by: off * rowStride)
                         let dIdx = sp.dstStartIdx + off
-                        memcpy(kDstBase.advanced(by: dIdx * Self.headDim), src, Self.halfRowBytes)
-                        memcpy(
-                            vDstBase.advanced(by: dIdx * Self.headDim),
-                            src.advanced(by: Self.halfRowBytes),
-                            Self.halfRowBytes
+                        mode.unpackHalfRow(from: src, intoBF16: kDstBase.advanced(by: dIdx * Self.headDim))
+                        mode.unpackHalfRow(
+                            from: src.advanced(by: halfStride),
+                            intoBF16: vDstBase.advanced(by: dIdx * Self.headDim)
                         )
                     }
                 } catch {
@@ -817,22 +958,11 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             }
             let slot = row & mask
             if hotTags[slot] == row {
-                hotKeys.withUnsafeBufferPointer { hk in
-                    guard let src = hk.baseAddress else { return }
-                    memcpy(
-                        keysDestination.advanced(by: cursor * Self.headDim),
-                        src.advanced(by: slot * Self.headDim),
-                        Self.halfRowBytes
-                    )
-                }
-                hotValues.withUnsafeBufferPointer { hv in
-                    guard let src = hv.baseAddress else { return }
-                    memcpy(
-                        valuesDestination.advanced(by: cursor * Self.headDim),
-                        src.advanced(by: slot * Self.headDim),
-                        Self.halfRowBytes
-                    )
-                }
+                loadHotSlot(
+                    slot,
+                    keyDst: keysDestination.advanced(by: cursor * Self.headDim),
+                    valueDst: valuesDestination.advanced(by: cursor * Self.headDim)
+                )
                 cursor += 1
                 continue
             }
@@ -863,7 +993,8 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                 }
             }
 
-            let byteCount = runCount * Self.fullRowBytes
+            let rowStride = encodedFullRowBytes
+            let byteCount = runCount * rowStride
             if writeStaging.count < byteCount {
                 writeStaging = [UInt8](repeating: 0, count: byteCount)
             }
@@ -872,25 +1003,21 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                 try preadExact(
                     destination: base,
                     byteCount: byteCount,
-                    fileOffset: UInt64(startRow) * UInt64(Self.fullRowBytes)
+                    fileOffset: UInt64(startRow) * UInt64(rowStride)
                 )
                 for offset in 0..<runCount {
-                    let src = base.advanced(by: offset * Self.fullRowBytes)
+                    let src = base.advanced(by: offset * rowStride)
                     let dstIdx = runStartPos + offset
                     let kDst = keysDestination.advanced(by: dstIdx * Self.headDim)
                     let vDst = valuesDestination.advanced(by: dstIdx * Self.headDim)
-                    memcpy(kDst, src, Self.halfRowBytes)
-                    memcpy(vDst, src.advanced(by: Self.halfRowBytes), Self.halfRowBytes)
                     let fetchedRow = startRow + offset
                     let fetchedSlot = fetchedRow & mask
-                    hotKeys.withUnsafeMutableBufferPointer { hk in
-                        guard let dst = hk.baseAddress else { return }
-                        memcpy(dst.advanced(by: fetchedSlot * Self.headDim), kDst, Self.halfRowBytes)
-                    }
-                    hotValues.withUnsafeMutableBufferPointer { hv in
-                        guard let dst = hv.baseAddress else { return }
-                        memcpy(dst.advanced(by: fetchedSlot * Self.headDim), vDst, Self.halfRowBytes)
-                    }
+                    storeEncodedDiskRowAndUnpack(
+                        from: src,
+                        intoHotSlot: fetchedSlot,
+                        keyDst: kDst,
+                        valueDst: vDst
+                    )
                     hotTags[fetchedSlot] = fetchedRow
                     hotDirty[fetchedSlot] = false
                 }

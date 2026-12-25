@@ -145,8 +145,8 @@ public final class NanoSessionState: @unchecked Sendable {
     public let moePrefillAssignIdxBuf: MTLBuffer // [B * 10] UInt32
     public let moePrefillSlicesBuf: MTLBuffer    // [512] NanoPrefillUniqueExpertSlice
     public let moePrefillAssignLatentBuf: MTLBuffer // [B * 10 * 768] Float
-    public let specShortcutNormedBuf: MTLBuffer  // [3072] Float
-    public let specGateLogitsBuf: MTLBuffer      // [512] Float
+    public let specShortcutNormedBuf: MTLBuffer  // [4 * 4 * 3072] Float (up to 4 lookahead MoE blocks x V=4)
+    public let specGateLogitsBuf: MTLBuffer      // [4 * 4 * 512] Float (up to 4 lookahead MoE blocks x V=4)
     public let specShortcutNormed2Buf: MTLBuffer // [3072] Float (L+2 lookahead)
     public let specGateLogits2Buf: MTLBuffer     // [512] Float (L+2 lookahead)
 
@@ -177,6 +177,7 @@ public final class NanoSessionState: @unchecked Sendable {
         kvDirectory: URL,
         contextLimit: Int = 262_144,
         maxChunkTokens: Int = 256,
+        kvCompressionMode: NanoKVCompressionMode = .bf16,
         context: MetalContext? = nil
     ) throws {
         let B = max(8, maxChunkTokens)
@@ -239,6 +240,7 @@ public final class NanoSessionState: @unchecked Sendable {
                     rank: rank,
                     maximumOwnedRows: maxOwnedRows,
                     hotCapacity: resolvedHotCap,
+                    compressionMode: kvCompressionMode,
                     context: context
                 )
                 idxStores[block.block] = try Mistral5NanoIndexerKeyStorage(
@@ -295,15 +297,15 @@ public final class NanoSessionState: @unchecked Sendable {
         self.sparseIdxKeyNormBuf = try alloc(B * 128 * 4, label: "sparseIdxKeyNorm")
         self.sparseIdxKeyBF16Buf = try alloc(B * 128 * 2, label: "sparseIdxKeyBF16")
         self.sparseKVPackBF16Buf = try alloc(B * 512 * 2, label: "sparseKVPackBF16")
-        self.sparseGatheredQBuf = try alloc(16 * 256 * 4, label: "sparseGatheredQ")
-        self.sparseGatheredKBF16Buf = try alloc(2_048 * 256 * 2, label: "sparseGatheredKBF16")
-        self.sparseGatheredVBF16Buf = try alloc(2_048 * 256 * 2, label: "sparseGatheredVBF16")
-        self.sparseAttnScoresBuf = try alloc(16 * 2_048 * 4, label: "sparseAttnScores")
-        self.sparseAttnLSEBuf = try alloc(16 * 4, label: "sparseAttnLSE")
+        self.sparseGatheredQBuf = try alloc(V * 16 * 256 * 4, label: "sparseGatheredQ")
+        self.sparseGatheredKBF16Buf = try alloc(V * 2_048 * 256 * 2, label: "sparseGatheredKBF16")
+        self.sparseGatheredVBF16Buf = try alloc(V * 2_048 * 256 * 2, label: "sparseGatheredVBF16")
+        self.sparseAttnScoresBuf = try alloc(V * 16 * 2_048 * 4, label: "sparseAttnScores")
+        self.sparseAttnLSEBuf = try alloc(V * 16 * 4, label: "sparseAttnLSE")
         self.sparseAttnColdScoresBuf = try alloc(16 * 2_048 * 4, label: "sparseAttnColdScores")
         self.sparseAttnColdLSEBuf = try alloc(16 * 4, label: "sparseAttnColdLSE")
         self.sparseAttnColdOutBuf = try alloc(16 * 256 * 4, label: "sparseAttnColdOut")
-        self.sparseAttnOutBuf = try alloc(max(16 * 256, B * 1_024) * 4, label: "sparseAttnOut")
+        self.sparseAttnOutBuf = try alloc(max(V * 16 * 256, B * 1_024) * 4, label: "sparseAttnOut")
         self.indexerVisCountsBuf = try alloc(B * 4, label: "indexerVisCounts")
         self.indexerScoresBuf = try alloc(8_192 * 4, label: "indexerScores")
         self.indexerKeepBuf = try alloc(8_192, label: "indexerKeep")
@@ -333,8 +335,8 @@ public final class NanoSessionState: @unchecked Sendable {
         self.moePrefillSlicesBuf = try alloc(
             512 * MemoryLayout<NanoPrefillUniqueExpertSlice>.stride, label: "moePrefillSlices")
         self.moePrefillAssignLatentBuf = try alloc(B * 10 * 768 * 4, label: "moePrefillAssignLatent")
-        self.specShortcutNormedBuf = try alloc(3_072 * 4, label: "specShortcutNormed")
-        self.specGateLogitsBuf = try alloc(512 * 4, label: "specGateLogits")
+        self.specShortcutNormedBuf = try alloc(4 * V * 3_072 * 4, label: "specShortcutNormed")
+        self.specGateLogitsBuf = try alloc(4 * V * 512 * 4, label: "specGateLogits")
         self.specShortcutNormed2Buf = try alloc(3_072 * 4, label: "specShortcutNormed2")
         self.specGateLogits2Buf = try alloc(512 * 4, label: "specGateLogits2")
 
@@ -409,11 +411,11 @@ public final class NanoSessionState: @unchecked Sendable {
 /// - `NanoSessionState`: persistent GPU state + preallocated scratch for both 100% GPU-resident single-token
 ///   decode (with pre-attention shortcut MoE overlap) and in-place `B=256` chunked GEMM/expert-grouped prefill.
 public final class NanoDistributedBackend: @unchecked Sendable {
-    public static let defaultL1Slots = 2_128
-    public static let defaultL1SlotsShardedDown = 2_416
-    public static let defaultL1SlotsShardedDownUp = 2_544
-    public static let defaultL2Slots = 512
-    public static let defaultL2SlotsShardedDown = 512
+    public static let defaultL1Slots = 2_192
+    public static let defaultL1SlotsShardedDown = 2_208
+    public static let defaultL1SlotsShardedDownUp = 2_272
+    public static let defaultL2Slots = 416
+    public static let defaultL2SlotsShardedDown = 416
     public static let defaultPrefillChunk = 64
     /// Pinned system-prefix milestone (`32 * 64 = 2,048` tokens inside the `2,087`-token universal
     /// Three-Role Agent Architecture `TTDDSystemPrompt.defaultPrompt`), fitting at the exact top of
@@ -451,11 +453,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var lmHeadWallNs: UInt64 = 0
         var lmHeadGPUNs: UInt64 = 0
         var sampleARNs: UInt64 = 0
+        var mtpDraftWallNs: UInt64 = 0
+        var verifyWallNs: UInt64 = 0
+        var verifyNVMeWaitNs: UInt64 = 0
     }
 
     public let rank: Int
     public let worldSize: Int
     public let geometry: Mistral5NanoModelGeometry
+    public let qualityProfile: NanoQualityLossProfile
     public let context: MetalContext
     public let pipelines: NanoMetalPipelines
     public let trunk: NanoTrunkSlab
@@ -465,13 +471,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public let collectives: Mistral5NanoCollectives
     public let mtpDraftEngine: NanoMTPDraftEngine?
     /// Queue of Eagle `(tokenID, targetHidden[3072])` pairs awaiting consumption by `NanoMTPDraftEngine` on the next speculative cycle.
-    private var mtpPendingEagleTokens: [Int] = []
-    private var mtpPendingEagleHiddens: [Float] = []
+    internal var mtpPendingEagleTokens: [Int] = []
+    internal var mtpPendingEagleHiddens: [Float] = []
     public private(set) var mtpAcceptedDraftCount: UInt64 = 0
     public private(set) var mtpProposedDraftCount: UInt64 = 0
     public private(set) var mtpVerifySteps: UInt64 = 0
     internal let nextMoEBlockIndex: [Int: Int]
     internal let secondMoEBlockIndex: [Int: Int]
+    internal let orderedMoEBlockIndices: [Int]
+    internal let moeOrdinalByBlockIndex: [Int: Int]
     internal let useSpecRouterLookahead: Bool
     internal let useSpecL2Lookahead: Bool
     internal let specRouterScanCount: Int
@@ -510,6 +518,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     internal var sessionSlotsStorage: [NanoSessionSlot]?
     internal let kvDirectoryURL: URL
+    private let slabResidencySet: (any MTLResidencySet)?
 
     public init(
         reader: Mistral5NanoPackageReader,
@@ -520,8 +529,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         l1Slots: Int? = nil,
         l2Slots: Int? = nil,
         prefillChunkTokens: Int? = nil,
-        enableMultiSessionSlots: Bool = false
+        enableMultiSessionSlots: Bool = false,
+        qualityProfile: NanoQualityLossProfile? = nil
     ) throws {
+        let resolvedQualityProfile = qualityProfile ?? NanoQualityLossProfile.fromEnvironment()
         let resolvedContext: MetalContext
         if let context {
             resolvedContext = context
@@ -541,22 +552,37 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let envL1 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L1_SLOTS"] ?? "")
         let envL2 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L2_SLOTS"] ?? "")
         let envChunk = Int(ProcessInfo.processInfo.environment["TTDD_NANO_PREFILL_CHUNK"] ?? "")
-        let enableMTP = ProcessInfo.processInfo.environment["TTDD_NANO_MTP"] == "1"
+        // Clean-Sheet MTP v2 policy (`TTDD_NANO_MTP`):
+        // - At `0%` lossless default (`tierPercent == 0`, exact top-10 routing), non-MTP `K = 0` single-token decode
+        //   (`L1 = 2,208` target slots, `1.93 s` cold TTFT, `0.28 s` warm TTFT, `12.14 tok/s` cold decode, `6,016` NVMe reads)
+        //   outperforms cold MTP v2 (`11.65 tok/s`, `10,499` NVMe reads) because rejected speculative drafts pull extra cold
+        //   top-10 experts from SSD; users can still opt into lossless MTP v2 anytime via `TTDD_NANO_MTP=1`.
+        // - At `1%..5%` quality-loss tiers (`tierPercent > 0`, where Q8 trunk compression frees `+512..+1,088` wired L1 slots
+        //   up to `3,008` slots and relaxed logit acceptance yields high draft acceptance), MTP v2 turns ON automatically (`16.09..18.46 tok/s`)!
+        let mtpEnv = ProcessInfo.processInfo.environment["TTDD_NANO_MTP"]
+        let enableMTP: Bool
+        if let mtpEnv {
+            enableMTP = (mtpEnv != "0" && !mtpEnv.isEmpty)
+        } else {
+            enableMTP = (resolvedQualityProfile.tierPercent > 0) && (l1Slots == nil || (l1Slots ?? 0) >= 1_024)
+        }
+        let isolatedMTPSlotsForMode = enableMTP ? nil : 0
         let baseDefaultL1ForMode = (shardDown && shardUp)
             ? Self.defaultL1SlotsShardedDownUp
             : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
-        // When MTP v2 is active (`+75 MiB` `IOGPU` for sharded MTP trunk + `25.5 MiB` GDP/verify checkpoints; `0 MiB` in-place shortlist!),
-        // carve `64` L1 slots (`52 MiB`) and use `L2 = 256` (`204 MiB` victim cache) so peak `IOGPU` stays at `4,267.2 MiB < 4,342 MiB`!
-        let defaultL1AfterMTP = enableMTP ? max(1_024, baseDefaultL1ForMode - 64) : baseDefaultL1ForMode
-        // When 4-slot continuous batching is active (`+3` extra session slots = `+67.1 MiB` `IOGPU` for 3x GDP + 3x replicated KV + 3x 1K indexer),
-        // carve `128` L1 slots (`103.3 MiB` -> `2,288` L1 slots, `IOGPU = 4,242.5 MiB < 4,300 MiB`) and size default `L2` at `128` (`102 MiB` victim cache)
-        // so both 4-session text AND transient Rank-0 Pixtral `vision_weights.safetensors` multimodal encoding execute with `swapOut == 0`!
-        let defaultL1ForMode = enableMultiSessionSlots
-            ? max(1_024, defaultL1AfterMTP - 128)
-            : defaultL1AfterMTP
+        // Zero-Swap 8 GB Unified-Memory Residency Sizing (`IOGPU <= 3,981 MiB` + `L2 = 832/768` slots):
+        // - `trunkSlab` (`2,246.5 MiB`) + `expertSlab` (`1,984` L1 slots = `1,856` target + `128` isolated MTP + `32` prefetch)
+        //   wired at startup via `slabResidencySet` (`0` WKdm page decompressions during cold Request 1, `0` swapouts!).
+        // - `POSIXExpertVictimCache` (`L2 = 832` in `single-stream`, `768` in `continuous-four`) holds the remaining
+        //   `384` protected `mtp_experts.bin` slices (`100%` of all `512` MTP experts permanently in RAM -> `0` MTP SSD reads!)
+        //   plus `448` / `384` lazy target L2 victim slots (`before == boot == after` `0` swapouts across all 4 nodes!):
+        let defaultL1AfterMTP = enableMTP ? max(1_024, baseDefaultL1ForMode - 128) : baseDefaultL1ForMode
+        let defaultL1ForMode = (enableMultiSessionSlots
+            ? max(1_024, defaultL1AfterMTP - 96)
+            : defaultL1AfterMTP) + resolvedQualityProfile.bonusL1SlotsFromQ8Trunk
         let defaultL2ForMode = enableMultiSessionSlots
-            ? 128
-            : (enableMTP ? 256 : (shardDown ? Self.defaultL2SlotsShardedDown : Self.defaultL2Slots))
+            ? 416
+            : Self.defaultL2Slots
         let resolvedL1 = l1Slots ?? envL1 ?? defaultL1ForMode
         let resolvedL2 = l2Slots ?? envL2 ?? defaultL2ForMode
         let resolvedChunk = max(8, ((prefillChunkTokens ?? envChunk ?? Self.defaultPrefillChunk) / 8) * 8)
@@ -570,6 +596,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.rank = collectives.rank
         self.worldSize = collectives.worldSize
         self.geometry = geometry
+        self.qualityProfile = resolvedQualityProfile
         self.context = resolvedContext
         self.pipelines = try NanoMetalPipelines(device: resolvedContext.device)
         self.trunk = try NanoTrunkSlab(
@@ -579,7 +606,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             context: resolvedContext,
             shardRoutedDownProj: shardDown,
             shardRoutedUpProj: shardUp,
-            loadMTP: enableMTP
+            loadMTP: enableMTP,
+            q8TrunkScope: resolvedQualityProfile.q8TrunkScope
         )
         self.embeddings = try NanoEmbeddingStreamer(reader: reader)
         self.experts = try NanoExpertResidency(
@@ -589,7 +617,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             context: resolvedContext,
             l1Slots: resolvedL1,
             l2Slots: resolvedL2,
-            nvmeWorkers: 6
+            nvmeWorkers: 6,
+            mtpDedicatedSlots: isolatedMTPSlotsForMode
         )
         let clampedCtxLimit = min(Mistral5NanoModelGeometry.contextLength, max(2_048, contextLimit))
         self.state = try NanoSessionState(
@@ -600,6 +629,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             kvDirectory: resolvedKVDir,
             contextLimit: clampedCtxLimit,
             maxChunkTokens: resolvedChunk,
+            kvCompressionMode: resolvedQualityProfile.kvMode,
             context: resolvedContext
         )
         if enableMTP, let mtpHandles = self.trunk.mtp {
@@ -615,7 +645,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 state: self.state,
                 collectives: collectives,
                 kvDirectory: resolvedKVDir,
-                contextLimit: clampedCtxLimit
+                contextLimit: clampedCtxLimit,
+                qualityProfile: resolvedQualityProfile
             )
         } else {
             self.mtpDraftEngine = nil
@@ -629,6 +660,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 worldSize: collectives.worldSize,
                 kvDirectory: resolvedKVDir,
                 contextLimit: clampedCtxLimit,
+                kvCompressionMode: resolvedQualityProfile.kvMode,
                 context: resolvedContext
             )
         } else {
@@ -638,7 +670,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.collectives = collectives
         var nextMoEMap: [Int: Int] = [:]
         var secondMoEMap: [Int: Int] = [:]
+        var moeBlockIdxList: [Int] = []
+        var moeOrdMap: [Int: Int] = [:]
         for idx in 0..<geometry.blocks.count {
+            if case .moe = trunk.blocks[idx].ffn, trunk.blocks[idx].shortcutWide != nil {
+                moeOrdMap[idx] = moeBlockIdxList.count
+                moeBlockIdxList.append(idx)
+            }
             var foundFirst: Int?
             for cand in (idx + 1)..<geometry.blocks.count {
                 if case .moe = trunk.blocks[cand].ffn, trunk.blocks[cand].shortcutWide != nil {
@@ -654,6 +692,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         self.nextMoEBlockIndex = nextMoEMap
         self.secondMoEBlockIndex = secondMoEMap
+        self.orderedMoEBlockIndices = moeBlockIdxList
+        self.moeOrdinalByBlockIndex = moeOrdMap
         self.useSpecRouterLookahead = ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_ROUTER"] != "0"
         self.useSpecL2Lookahead = ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_L2"] == "1"
         let envSpecScan = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SPEC_SCAN"] ?? "") ?? 12
@@ -680,21 +720,28 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.useUnretainedCB = ProcessInfo.processInfo.environment["TTDD_NANO_UNRETAINED_CB"] != "0"
         self.profileEnabled = ProcessInfo.processInfo.environment["TTDD_NANO_PROFILE"] == "1"
 
-        let prewarmMode = ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM"] ?? "0"
+        let defaultPrewarm = (collectives is Mistral5NanoRingCollectives) && (resolvedL1 >= 1_024)
+            ? "pos" : "0"
+        let prewarmMode = ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM"] ?? defaultPrewarm
         if prewarmMode != "0" && !prewarmMode.isEmpty {
             let useNegBias = (prewarmMode == "neg_bias")
             let useNormOnly = (prewarmMode == "norm_only")
-            let allowL2Prewarm = ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_L2"] == "1"
+            // Keep `POSIXExpertVictimCache` (`L2`) lazily populated on L1 evictions (`TTDD_NANO_PREWARM_L2=0` default)
+            // so startup allocates `0` dirty anonymous L2 pages (`0` boot swapouts and `0` startup VM compression!).
+            let allowL2Prewarm = (ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_L2"] ?? "0") != "0"
             var blockPriors: [(block: Int, rankedExperts: [Int])] = []
             let trunkPtr = trunk.buffer.contents()
             let hidden = Mistral5NanoModelGeometry.hiddenSize
             let expertCount = Mistral5NanoModelGeometry.routedExperts
-            for (bIdx, block) in geometry.blocks.enumerated() {
-                guard case .moe(let moeH) = trunk.blocks[bIdx].ffn else { continue }
-                let gateBase = trunkPtr.advanced(by: moeH.gateOffset)
-                    .assumingMemoryBound(to: UInt16.self)
-                let preNormBase = trunk.blocks[bIdx].shortcutWide.map {
-                    trunkPtr.advanced(by: $0.normWeight.offset).assumingMemoryBound(to: UInt16.self)
+
+            func rankExpertsForLayer(
+                gateOffset: Int,
+                normOffset: Int?,
+                biases: [Float]
+            ) -> [Int] {
+                let gateBase = trunkPtr.advanced(by: gateOffset).assumingMemoryBound(to: UInt16.self)
+                let preNormBase = normOffset.map {
+                    trunkPtr.advanced(by: $0).assumingMemoryBound(to: UInt16.self)
                 }
                 var scored: [(eid: Int, score: Float)] = []
                 scored.reserveCapacity(expertCount)
@@ -707,10 +754,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         let nw = preNormBase.map { BF16.toFloat($0[col]) } ?? 1.0
                         let v = w * nw
                         normSq += v * v
-                        col += 4 // strided L2 sample (768 taps/row -> <2 ms across all 28 blocks!)
+                        col += 4 // strided L2 sample (768 taps/row -> <2 ms across all 28+1 blocks!)
                     }
                     let rms = (normSq / Float(hidden / 4)).squareRoot()
-                    let bias = moeH.routerBiasesCPU[eid]
+                    let bias = biases[eid]
                     let priorScore: Float
                     if useNormOnly {
                         priorScore = rms
@@ -725,12 +772,57 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     if $0.score != $1.score { return $0.score > $1.score }
                     return $0.eid < $1.eid
                 }
-                blockPriors.append((block.block, scored.map(\.eid)))
+                return scored.map(\.eid)
             }
+
+            for (bIdx, block) in geometry.blocks.enumerated() {
+                guard case .moe(let moeH) = trunk.blocks[bIdx].ffn else { continue }
+                let ranked = rankExpertsForLayer(
+                    gateOffset: moeH.gateOffset,
+                    normOffset: trunk.blocks[bIdx].shortcutWide?.normWeight.offset,
+                    biases: moeH.routerBiasesCPU
+                )
+                blockPriors.append((block.block, ranked))
+            }
+            if enableMTP, let mtpH = trunk.mtp {
+                let mtpRanked = rankExpertsForLayer(
+                    gateOffset: mtpH.moe.gateOffset,
+                    normOffset: mtpH.shortcutPreNorm.offset,
+                    biases: mtpH.moe.routerBiasesCPU
+                )
+                blockPriors.append((NanoExpertResidency.mtpBlockLayer, mtpRanked))
+            }
+            let allowMTPL2Prewarm = (ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_MTP_L2"] ?? "0") != "0"
             try? self.experts.prewarmFromRouterPriors(
                 blockPriors: blockPriors,
-                prewarmL2: allowL2Prewarm
+                prewarmL2: allowL2Prewarm,
+                prewarmMTPL2: allowMTPL2Prewarm
             )
+        }
+
+        // Targeted 2-Buffer `MTLResidencySet` (`trunk.buffer` + `experts.expertSlab` ONLY!):
+        // Wires ONLY the two immutable-size weight slabs (`~3,853 MiB`) into Apple AGX GPU page tables right at server boot
+        // (without wiring transient scratch/KV buffers like global `TTDD_RESIDENCY_SET=1` did!), eliminating `292,000+`
+        // first-request WKdm page decompressions (`~3.8 s` CPU/VM penalty!) while preserving `0` swapouts across all 4 nodes!
+        if (collectives is Mistral5NanoRingCollectives)
+            && ProcessInfo.processInfo.environment["TTDD_NANO_GPU_PREWIRE"] != "0"
+        {
+            let rsDesc = MTLResidencySetDescriptor()
+            rsDesc.label = "ttdd.nano.slabs"
+            rsDesc.initialCapacity = 2
+            if let rs = try? resolvedContext.device.makeResidencySet(descriptor: rsDesc) {
+                resolvedContext.commandQueue.addResidencySet(rs)
+                resolvedContext.specCommandQueue.addResidencySet(rs)
+                rs.addAllocation(self.trunk.buffer)
+                rs.addAllocation(self.experts.expertSlab)
+                rs.commit()
+                rs.requestResidency()
+                self.slabResidencySet = rs
+            } else {
+                self.slabResidencySet = nil
+            }
+        } else {
+            self.slabResidencySet = nil
         }
 
         let iogpuMiB = Double(resolvedContext.device.currentAllocatedSize) / 1_048_576.0
@@ -741,9 +833,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             Data(
                 String(
                     format:
-                        "[nano-engine rank=%d] trunk=%.1fMiB L1=%d(%.1fMiB) L2=%d(%.1fMiB) IOGPU=%.1fMiB chunk=%d ctxLimit=%d\n",
-                    rank, trunkMiB, experts.l1Capacity, l1MiB, experts.l2Capacity, l2MiB, iogpuMiB,
-                    resolvedChunk, self.state.contextLimit
+                        "[nano-engine rank=%d] trunk=%.1fMiB(q8=%d) L1=%d+%d(%.1fMiB) L2=%d(%.1fMiB) IOGPU=%.1fMiB chunk=%d ctxLimit=%d qLoss=%d%% kv=%dbit topK=%d/%d\n",
+                    rank, trunkMiB, resolvedQualityProfile.q8TrunkScope.rawValue,
+                    experts.l1Capacity, experts.mtpCapacity, l1MiB, experts.l2Capacity, l2MiB, iogpuMiB,
+                    resolvedChunk, self.state.contextLimit,
+                    resolvedQualityProfile.tierPercent, resolvedQualityProfile.kvMode.rawValue,
+                    resolvedQualityProfile.decodeActiveExperts, resolvedQualityProfile.prefillActiveExperts
                 ).utf8))
     }
 
@@ -1089,6 +1184,29 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     finalTargetHidden: finalHidden
                 )
             }
+        } else if let mtp = mtpDraftEngine,
+            mtp.nextPosition == processedTokens - 1,
+            mtpPendingEagleTokens.isEmpty,
+            mtpPendingEagleHiddens.isEmpty
+        {
+            // CRITICAL (`chunkCount == 1` prefill tail fix): when `capturePrefixSnapshot()` runs at `snapshotBoundary == tokens.count - 1`
+            // (`cursor == 2,112` on `2,113` tokens!) right after `advancePrefillChunk(2048..<2112)` or `advanceSingleToken`,
+            // make sure `mtpPendingEagleHiddens` ALWAYS holds `[h_{processedTokens - 1}]` BEFORE `advanceSingleToken(tokens[2112])` runs!
+            let hidden = Mistral5NanoModelGeometry.hiddenSize
+            if let cb = try? makeCommandBuffer(), let enc = context.makeDecodeComputeEncoder(cb) {
+                encodeWideRead(
+                    encoder: enc,
+                    streamsOffset: 0,
+                    readHandles: trunk.topLevel.finalReadLogitAndNorm,
+                    output: state.finalHiddenBuf,
+                    tokens: 1,
+                    eps: Float(Mistral5NanoModelGeometry.rmsNormEps)
+                )
+                enc.endEncoding()
+                try? commitAndWait(cb, label: "nano.prefix.primeMTPHidden")
+                let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
+            }
         }
         let wideCount = 3 * Mistral5NanoModelGeometry.hiddenSize
         let widePtr = state.wideStreamsBuf.contents().bindMemory(to: UInt16.self, capacity: wideCount)
@@ -1244,6 +1362,33 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
             if wantPinnedSystemMilestone && cursor == Self.pinnedSystemPrefixMilestone {
                 capturePrefixSnapshot(isPinned: true)
+            }
+            if cursor == tokens.count && snapshotBoundary == tokens.count - 1 {
+                // Ensure `chunkCount == 1` (`advanceSingleToken` on the final token) leaves `mtp.nextPosition == tokens.count - 1`
+                // and `mtpPendingEagleHiddens` holding `[h_{tokens.count - 1}]` even when `capturePrefixSnapshot()` occurred one
+                // token earlier at `snapshotBoundary == tokens.count - 1`!
+                if let mtp = mtpDraftEngine,
+                    mtp.nextPosition == processedTokens - 1,
+                    mtpPendingEagleTokens.isEmpty,
+                    mtpPendingEagleHiddens.isEmpty
+                {
+                    try flushDeferredFinalTailIfNeeded()
+                    let primeCB = try makeCommandBuffer()
+                    if let pEnc = context.makeDecodeComputeEncoder(primeCB) {
+                        encodeWideRead(
+                            encoder: pEnc,
+                            streamsOffset: 0,
+                            readHandles: trunk.topLevel.finalReadLogitAndNorm,
+                            output: state.finalHiddenBuf,
+                            tokens: 1,
+                            eps: Float(Mistral5NanoModelGeometry.rmsNormEps)
+                        )
+                        pEnc.endEncoding()
+                        try commitAndWait(primeCB, label: "nano.prefill.primeMTPTail")
+                        let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                        mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
+                    }
+                }
             }
             onProgress?(cursor - restored)
             if cursor < tokens.count {
@@ -1405,6 +1550,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 + p.attnARNs + p.denseFFNWallNs + p.denseARNs + p.moeHitWallNs
                 + p.moeWave1WallNs + p.moeNVMeWaitNs + p.moeWave2WallNs + p.moeARNs
                 + p.tailFlushWallNs + p.lmHeadWallNs + p.sampleARNs
+                + p.mtpDraftWallNs + p.verifyWallNs
         )
         let amxDec = amxSpecRouter?.decodeDispatches ?? 0
         let amxPf = amxSpecRouter?.prefillDispatches ?? 0
@@ -1413,8 +1559,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let mtpFB = mtpDraftEngine?.fullHeadFallbackSteps ?? 0
         let msg = String(
             format:
-                "[NANO-PROF rank=%d %@ tok=%d] wall=%.2fms gpu=%.2fms | embAR=%.2f prep=%.2f(gpu %.2f) route=%.2f gdp=%.2f(gpu %.2f) sparse=%.2f(gpu %.2f) attnAR=%.2f dense=%.2f(gpu %.2f)+AR=%.2f moeHit=%.2f(gpu %.2f, %.1f/tok) wave1=%.2f(gpu %.2f) nvmeWait=%.2f wave2=%.2f(gpu %.2f, %.1f/tok) moeAR=%.2f tail=%.2f lmHead=%.2f(gpu %.2f) sampAR=%.2f | L1=%llu L2=%llu PF=%llu(ready=%llu inflight=%llu sched=%d serv=%d canc=%d) NVMe=%llu AMXSpec=%llu(pf=%llu,busy=%llu) MTP[steps=%llu acc=%llu/%llu sl=%llu fb=%llu]\n",
+                "[NANO-PROF rank=%d %@ tok=%d] wall=%.2fms gpu=%.2fms | mtpDraft=%.2f verify=%.2f(nvme %.2f) | embAR=%.2f prep=%.2f(gpu %.2f) route=%.2f gdp=%.2f(gpu %.2f) sparse=%.2f(gpu %.2f) attnAR=%.2f dense=%.2f(gpu %.2f)+AR=%.2f moeHit=%.2f(gpu %.2f, %.1f/tok) wave1=%.2f(gpu %.2f) nvmeWait=%.2f wave2=%.2f(gpu %.2f, %.1f/tok) moeAR=%.2f tail=%.2f lmHead=%.2f(gpu %.2f) sampAR=%.2f | L1=%llu L2=%llu PF=%llu(ready=%llu inflight=%llu sched=%d serv=%d canc=%d) NVMe=%llu AMXSpec=%llu(pf=%llu,busy=%llu) MTP[steps=%llu acc=%llu/%llu sl=%llu fb=%llu]\n",
             rank, label, p.tokens, wallTotal, gpuTotal,
+            ms(p.mtpDraftWallNs), ms(p.verifyWallNs), ms(p.verifyNVMeWaitNs),
             ms(p.embedAndARNs),
             ms(p.moePrepWallNs), ms(p.moePrepGPUNs),
             ms(p.cpuRoutePrepNs),
@@ -1921,10 +2068,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 biases: probe.biases,
                 count: specRouterScanCount
             )
+            // Keep `maxL2StageCount: 0` on the main inference thread so `attnAllReduce` never stalls on `816 KiB`
+            // synchronous `memcpy`s; `prepareTopK` copies L2 hits in parallel across P-cores after NVMe DMA starts!
             experts.enqueueLookaheadPrefetch(
                 targetBlock: probe.targetBlockNumber,
                 predictedIDs: topIDs,
-                maxCount: specRouterMaxPrefetch
+                maxCount: specRouterMaxPrefetch,
+                maxL2StageCount: 0
             )
         }
         if let secondProbe {
@@ -2063,7 +2213,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 guard case .sparse = handles.attention,
                     let kv = state.sparseKVStores[block.block]
                 else { return false }
-                let topK = Mistral5NanoModelGeometry.dsaTopK
+                let topK = qualityProfile.dsaWindowTokens
                 return (position + 1) <= topK && (kv.allVisibleCount == position)
             }()
 
@@ -2071,8 +2221,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 if case .gdp = handles.attention { return true }
                 return canSingleCBSparse
             }()) {
-                let useDualX = (shardRows == 0) && (ProcessInfo.processInfo.environment["TTDD_NANO_DUALX_PROJ"] == "1")
-                let useGPURouter = ProcessInfo.processInfo.environment["TTDD_NANO_GPU_ROUTER"] == "1"
+                let useDualX = (shardRows == 0)
+                    && (qualityProfile.q8TrunkScope == .none)
+                    && (ProcessInfo.processInfo.environment["TTDD_NANO_DUALX_PROJ"] == "1")
+                let useGPURouter = (qualityProfile.decodeActiveExperts == 10 && qualityProfile.routerCumulativeMassCap >= 0.9999)
+                    && (ProcessInfo.processInfo.environment["TTDD_NANO_GPU_ROUTER"] == "1")
                 let tFused0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
                 let prepCB = try makeCommandBuffer()
                 guard let prepEnc = context.makeDecodeComputeEncoder(prepCB) else {
@@ -2263,7 +2416,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         .bindMemory(to: Float.self, capacity: 512)
                     routing = try Mistral5NanoRouterCPU.routeFromPointer(
                         logitsPtr: gatePtr,
-                        biases: moeH.routerBiasesCPU
+                        biases: moeH.routerBiasesCPU,
+                        topKLimit: qualityProfile.decodeActiveExperts,
+                        cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                     )
                 }
                 let batch = try experts.prepareTopK(
@@ -2314,9 +2469,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         attnCB.error?.localizedDescription ?? "nano.decode.attnDual.\(block.block)"
                     )
                 }
-                if needSparseOwnedAppend, let kvStore = state.sparseKVStores[block.block] {
-                    let kvPtr = state.sparseKVPackBF16Buf.contents().bindMemory(to: UInt16.self, capacity: 512)
-                    try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
+                if case .sparse = handles.attention, let kvStore = state.sparseKVStores[block.block] {
+                    kvStore.applyReplicatedCompressionRoundTripIfNeeded(at: position)
+                    if needSparseOwnedAppend {
+                        let kvPtr = state.sparseKVPackBF16Buf.contents().bindMemory(to: UInt16.self, capacity: 512)
+                        try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
+                    }
                 }
                 if profileEnabled {
                     attnCB.waitUntilCompleted()
@@ -2339,7 +2497,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 guard case .sparse(let sparseH) = handles.attention else {
                     throw Mistral5NanoMetalError.invalidBuffer("expected sparse attention on >2K fallback")
                 }
-                let useGPURouter = ProcessInfo.processInfo.environment["TTDD_NANO_GPU_ROUTER"] == "1"
+                let useGPURouter = (qualityProfile.decodeActiveExperts == 10 && qualityProfile.routerCumulativeMassCap >= 0.9999)
+                    && (ProcessInfo.processInfo.environment["TTDD_NANO_GPU_ROUTER"] == "1")
                 try executeDecodeSparse(
                     blockIndex: block.block,
                     handles: sparseH,
@@ -2411,7 +2570,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 .bindMemory(to: Float.self, capacity: 512)
                             routing = try Mistral5NanoRouterCPU.routeFromPointer(
                                 logitsPtr: gatePtr,
-                                biases: moeH.routerBiasesCPU
+                                biases: moeH.routerBiasesCPU,
+                                topKLimit: self.qualityProfile.decodeActiveExperts,
+                                cumulativeMassCap: self.qualityProfile.routerCumulativeMassCap
                             )
                         }
                         preparedMoE = try self.experts.prepareTopK(
@@ -2910,7 +3071,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         count: pendingCount
                     )
                 }
-                dispatchMXFP4W2Reduce(encoder: rEnc, descriptorsBuf: state.moeDescriptorsBuf)
+                dispatchMXFP4W2Reduce(
+                    encoder: rEnc,
+                    descriptorsBuf: state.moeDescriptorsBuf,
+                    count: moeBatch.descriptors.count
+                )
                 rEnc.endEncoding()
 
                 guard context.waitCompletionTicketFast(sharedTicket, fallbackCommandBuffer: sharedCB) else {
@@ -3183,78 +3348,205 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
     }
 
-    /// Zero-allocation packing of `<= 2,048` local indexer candidates + `1,024` local query floats into `dst` (`20,480` B).
+    /// Zero-allocation packing of `<= candCap` local indexer candidates + `1,024` local query floats into `dst` (`candCap * 8 + 4,096` B).
+    /// When `keepPtr == nil` (fast path whenever `keyCount <= topK`), packs all `0..<keyCount` directly without running `encodeQSAIndexerSelect`!
+    public static func packSparseStageRecordStatic(
+        rank: Int,
+        worldSize: Int,
+        keyCount: Int,
+        scoresPtr: UnsafePointer<Float>?,
+        keepPtr: UnsafePointer<UInt8>?,
+        localQPtr: UnsafePointer<Float>,
+        topK: Int,
+        candCap: Int? = nil,
+        into dst: UnsafeMutableRawPointer
+    ) {
+        let cap = min(topK, max(1, candCap ?? topK))
+        let budget = min(cap, keyCount)
+        var written = 0
+        if keyCount > 0, let scores = scoresPtr {
+            if let keep = keepPtr {
+                for idx in 0..<keyCount where keep[idx] != 0 {
+                    let gPos = Int32(rank + idx * worldSize)
+                    dst.storeBytes(of: scores[idx].bitPattern, toByteOffset: written * 8, as: UInt32.self)
+                    dst.storeBytes(of: gPos, toByteOffset: written * 8 + 4, as: Int32.self)
+                    written += 1
+                    if written == budget { break }
+                }
+            } else {
+                for idx in 0..<budget {
+                    let gPos = Int32(rank + idx * worldSize)
+                    dst.storeBytes(of: scores[idx].bitPattern, toByteOffset: written * 8, as: UInt32.self)
+                    dst.storeBytes(of: gPos, toByteOffset: written * 8 + 4, as: Int32.self)
+                    written += 1
+                }
+            }
+        }
+        let negInfBits = (-Float.infinity).bitPattern
+        while written < cap {
+            dst.storeBytes(of: negInfBits, toByteOffset: written * 8, as: UInt32.self)
+            dst.storeBytes(of: Int32(-1), toByteOffset: written * 8 + 4, as: Int32.self)
+            written += 1
+        }
+        memcpy(dst.advanced(by: cap * 8), localQPtr, 1_024 * 4)
+    }
+
     internal func packSparseStageRecord(
         keyCount: Int,
         scoresPtr: UnsafePointer<Float>?,
         keepPtr: UnsafePointer<UInt8>?,
         localQPtr: UnsafePointer<Float>,
         topK: Int,
+        candCap: Int? = nil,
         into dst: UnsafeMutableRawPointer
     ) {
-        let budget = min(topK, keyCount)
-        var written = 0
-        if keyCount > 0, let scores = scoresPtr, let keep = keepPtr {
-            for idx in 0..<keyCount where keep[idx] != 0 {
-                let gPos = Int32(rank + idx * worldSize)
-                dst.storeBytes(of: scores[idx].bitPattern, toByteOffset: written * 8, as: UInt32.self)
-                dst.storeBytes(of: gPos, toByteOffset: written * 8 + 4, as: Int32.self)
-                written += 1
-                if written == budget { break }
+        Self.packSparseStageRecordStatic(
+            rank: rank,
+            worldSize: worldSize,
+            keyCount: keyCount,
+            scoresPtr: scoresPtr,
+            keepPtr: keepPtr,
+            localQPtr: localQPtr,
+            topK: topK,
+            candCap: candCap,
+            into: dst
+        )
+    }
+
+    /// `O(N)` Average-Time In-Place Quickselect (`nth_element`) for DCP `(score, position)` top-`K` selection:
+    /// Partitions `arr[0..<arr.count]` so `arr[0..<k]` holds the exact top-`k` candidates under `(score DESC, position ASC)`
+    /// (`0.0`-ULP identical selection to full `Array.sort`, while avoiding `O(N log N)` full sorting of `2,113..8,192` elements!).
+    public static func selectTopKCandidatesInPlace(
+        _ arr: inout [(score: Float, position: Int32)],
+        k: Int
+    ) {
+        let n = arr.count
+        guard k > 0, k < n else { return }
+
+        @inline(__always)
+        func comesBefore(_ lhs: (score: Float, position: Int32), _ rhs: (score: Float, position: Int32)) -> Bool {
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.position < rhs.position
+        }
+
+        // Fast small-drop shortcut when `n - k <= 96` (e.g. `2,049..2,144` global tokens where we only drop `1..96` lowest items!):
+        let dropCount = n - k
+        if dropCount <= 96 {
+            // Maintain a tiny sorted buffer of the `dropCount` WORST candidates in O(N) single pass, then filter!
+            // Or quickselect with median-of-3 pivot: quickselect does ~2N float comparisons (~4,200 ns = 4.2 us!) for ANY k!
+            _ = dropCount
+        }
+
+        var left = 0
+        var right = n - 1
+        let target = k - 1
+        while left < right {
+            if right - left == 1 {
+                if comesBefore(arr[right], arr[left]) {
+                    arr.swapAt(left, right)
+                }
+                return
+            }
+            let mid = left + ((right - left) >> 1)
+            if comesBefore(arr[mid], arr[left]) { arr.swapAt(left, mid) }
+            if comesBefore(arr[right], arr[left]) { arr.swapAt(left, right) }
+            if comesBefore(arr[right], arr[mid]) { arr.swapAt(mid, right) }
+            let pivot = arr[mid]
+            arr.swapAt(mid, right - 1)
+            var i = left
+            var j = right - 1
+            while true {
+                repeat { i += 1 } while comesBefore(arr[i], pivot)
+                repeat { j -= 1 } while j > left && comesBefore(pivot, arr[j])
+                if i >= j { break }
+                arr.swapAt(i, j)
+            }
+            arr.swapAt(i, right - 1)
+            if i == target {
+                return
+            } else if i < target {
+                left = i + 1
+            } else {
+                right = i - 1
             }
         }
-        let negInfBits = (-Float.infinity).bitPattern
-        while written < topK {
-            dst.storeBytes(of: negInfBits, toByteOffset: written * 8, as: UInt32.self)
-            dst.storeBytes(of: Int32(-1), toByteOffset: written * 8 + 4, as: Int32.self)
-            written += 1
-        }
-        memcpy(dst.advanced(by: topK * 8), localQPtr, 1_024 * 4)
     }
 
     /// Zero-Dictionary disjoint-rank DCP top-K merge + `allQueries` extraction from `worldSize` gathered records.
     /// Each rank owns slot `t` inside its `slotStride`-byte slice (`rank * slotStride + slotOffset`).
-    internal func unpackSparseStageAndSelectLocalIndices(
+    public static func unpackSparseStageAndSelectLocalIndicesStatic(
+        rank: Int,
+        worldSize: Int,
         gatheredBase: UnsafeRawPointer,
         rankStrideBytes: Int,
         slotOffsetBytes: Int,
         topK: Int,
+        candCap: Int? = nil,
+        mergedScratch: inout [(score: Float, position: Int32)],
+        localIndicesOut: inout [Int],
         allQueriesDst: UnsafeMutablePointer<Float>
     ) {
-        state.dcpMergedCandidates.removeAll(keepingCapacity: true)
-        let candBytes = topK * 8
+        let cap = min(topK, max(1, candCap ?? topK))
+        mergedScratch.removeAll(keepingCapacity: true)
+        let candBytes = cap * 8
         for r in 0..<worldSize {
             let rRec = gatheredBase.advanced(by: r * rankStrideBytes + slotOffsetBytes)
             memcpy(allQueriesDst.advanced(by: r * 1_024), rRec.advanced(by: candBytes), 1_024 * 4)
-            for idx in 0..<topK {
+            for idx in 0..<cap {
                 let off = idx * 8
                 let pos = rRec.loadUnaligned(fromByteOffset: off + 4, as: Int32.self)
                 guard pos >= 0 else { break }
                 let rawScore = Float(bitPattern: rRec.loadUnaligned(fromByteOffset: off, as: UInt32.self))
                 let score = rawScore.isNaN ? Float.infinity : rawScore
-                state.dcpMergedCandidates.append((score: score, position: pos))
+                mergedScratch.append((score: score, position: pos))
             }
         }
-        state.dcpMergedCandidates.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.position < rhs.position
+        let totalCount = mergedScratch.count
+        let limit = min(topK, totalCount)
+        if totalCount > topK {
+            selectTopKCandidatesInPlace(&mergedScratch, k: topK)
         }
-        state.dcpGlobalTopK.removeAll(keepingCapacity: true)
-        let limit = min(topK, state.dcpMergedCandidates.count)
+        localIndicesOut.removeAll(keepingCapacity: true)
         for i in 0..<limit {
-            state.dcpGlobalTopK.append(Int(state.dcpMergedCandidates[i].position))
+            let pos = Int(mergedScratch[i].position)
+            if (pos % worldSize) == rank {
+                localIndicesOut.append(pos / worldSize)
+            }
         }
-        state.dcpGlobalTopK.sort()
+        // Note: When `totalCount <= topK`, every rank `r`'s candidates were packed in strictly ascending `idx` (`pos = r + idx * worldSize`),
+        // so `localIndicesOut` for `r == rank` is ALREADY strictly sorted! Only sort the `~512` local indices when `totalCount > topK`!
+        if totalCount > topK && localIndicesOut.count > 1 {
+            localIndicesOut.sort()
+        }
+    }
 
-        state.dcpLocalIndices.removeAll(keepingCapacity: true)
-        for pos in state.dcpGlobalTopK where (pos % worldSize) == rank {
-            state.dcpLocalIndices.append(pos / worldSize)
-        }
+    internal func unpackSparseStageAndSelectLocalIndices(
+        gatheredBase: UnsafeRawPointer,
+        rankStrideBytes: Int,
+        slotOffsetBytes: Int,
+        topK: Int,
+        candCap: Int? = nil,
+        allQueriesDst: UnsafeMutablePointer<Float>
+    ) {
+        Self.unpackSparseStageAndSelectLocalIndicesStatic(
+            rank: rank,
+            worldSize: worldSize,
+            gatheredBase: gatheredBase,
+            rankStrideBytes: rankStrideBytes,
+            slotOffsetBytes: slotOffsetBytes,
+            topK: topK,
+            candCap: candCap,
+            mergedScratch: &state.dcpMergedCandidates,
+            localIndicesOut: &state.dcpLocalIndices,
+            allQueriesDst: allQueriesDst
+        )
     }
 
     /// Zero-allocation in-place LSE combine across `worldSize` gathered `16,448`-byte partials, writing
     /// this rank's 4-head (`1,024` float) slice directly into `dst1024` (optionally rounded to BF16).
-    internal func combineGatheredSparsePartialsToLocalSlice(
+    public static func combineGatheredSparsePartialsToLocalSliceStatic(
+        rank: Int,
+        worldSize: Int,
         gatheredBase: UnsafeRawPointer,
         rankStrideBytes: Int,
         slotOffsetBytes: Int,
@@ -3324,6 +3616,24 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
     }
 
+    internal func combineGatheredSparsePartialsToLocalSlice(
+        gatheredBase: UnsafeRawPointer,
+        rankStrideBytes: Int,
+        slotOffsetBytes: Int,
+        roundToBF16: Bool,
+        into dst1024: UnsafeMutablePointer<Float>
+    ) {
+        Self.combineGatheredSparsePartialsToLocalSliceStatic(
+            rank: rank,
+            worldSize: worldSize,
+            gatheredBase: gatheredBase,
+            rankStrideBytes: rankStrideBytes,
+            slotOffsetBytes: slotOffsetBytes,
+            roundToBF16: roundToBF16,
+            into: dst1024
+        )
+    }
+
     /// Exact 2-way log-sum-exp combine of `(outHot, lseHot)` + `(outCold, lseCold)` across `16` MQA heads
     /// (`16 x 256` floats + `16` LSE floats) into a `16,448`-byte `dcpPartialSend` record (`Phase 1A Milestone S4.2`).
     internal static func combineTwoLocalSparsePartials(
@@ -3384,7 +3694,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        let topK = Mistral5NanoModelGeometry.dsaTopK // 2,048
+        let topK = qualityProfile.dsaWindowTokens
         let allVisible = (position + 1) <= topK
         let owns = Mistral5NanoDCP.owns(position: position, rank: rank, worldSize: worldSize)
         guard
@@ -3508,6 +3818,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 try kvStore.appendOwned(keyBF16: kvPackPtr, valueBF16: kvPackPtr.advanced(by: 256))
             }
             try kvStore.recordGPUAppendedReplicated(expectedGlobalPosition: position)
+            kvStore.applyReplicatedCompressionRoundTripIfNeeded(at: position)
             return
         }
 
@@ -3568,14 +3879,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         enc.endEncoding()
 
-        if !allVisible && keyCountForSearch > 0 {
+        if !allVisible && keyCountForSearch > topK {
             try MetalOps.encodeQSAIndexerSelect(
                 context: context,
                 commandBuffer: stageCB,
                 scores: state.indexerScoresBuf,
                 keep: state.indexerKeepBuf,
                 visibleKeys: keyCountForSearch,
-                budget: min(topK, keyCountForSearch),
+                budget: topK,
                 blockRatio: 1
             )
         }
@@ -3645,11 +3956,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // Fast zero-allocation ring DCP path (`Mistral5NanoRingCollectives` + `!allVisible`):
         let localQPtr = state.sparseFusedProjBuf.contents().bindMemory(to: Float.self, capacity: 1_024)
         if !allVisible, let ringColl = collectives as? Mistral5NanoRingCollectives {
-            let recBytes = NanoSessionState.sparseStageRecordBytes
+            let maxPossibleKeys = ((position + worldSize) / worldSize) + 2
+            let candCap = min(topK, max(16, (maxPossibleKeys + 7) & ~7))
+            let recBytes = candCap * 8 + 1_024 * 4
             let sPtr = keyCountForSearch > 0
                 ? UnsafePointer(state.indexerScoresBuf.contents().bindMemory(to: Float.self, capacity: keyCountForSearch))
                 : nil
-            let kPtr = keyCountForSearch > 0
+            let kPtr = (keyCountForSearch > topK)
                 ? UnsafePointer(state.indexerKeepBuf.contents().bindMemory(to: UInt8.self, capacity: keyCountForSearch))
                 : nil
             state.dcpStageSendBuf.withUnsafeMutableBytes { raw in
@@ -3660,6 +3973,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     keepPtr: kPtr,
                     localQPtr: localQPtr,
                     topK: topK,
+                    candCap: candCap,
                     into: dst
                 )
             }
@@ -3678,6 +3992,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     rankStrideBytes: recBytes,
                     slotOffsetBytes: 0,
                     topK: topK,
+                    candCap: candCap,
                     allQueriesDst: qDst
                 )
             }
@@ -3967,10 +4282,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
 
         let woCB = try makeCommandBuffer()
-        try MetalOps.encodeBF16GEMV(
-            context: context,
-            commandBuffer: woCB,
-            weights: trunk.buffer,
+        guard let woEnc = context.makeDecodeComputeEncoder(woCB) else {
+            throw Mistral5NanoMetalError.commandFailed("cannot create fallback DCP sparseWO encoder")
+        }
+        dispatchNanoBF16GEMV(
+            encoder: woEnc,
             weightsOffset: handles.wo.offset,
             x: state.sparseAttnOutBuf,
             xOffset: 0,
@@ -3979,6 +4295,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             rows: hidden,
             cols: 1_024
         )
+        woEnc.endEncoding()
         try commitAndWait(woCB, label: "nano.decode.sparseWO.\(blockIndex)")
     }
 
@@ -4127,23 +4444,38 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     }
                 }
                 prefillMoERoutings.reserveCapacity(N)
+                var freqByExpert = [Int](repeating: 0, count: 512)
                 var uniqueSet = Set<Int>()
                 uniqueSet.reserveCapacity(min(512, N * 10))
                 for t in 0..<N {
                     let gBase = downGateBase.advanced(by: t * 1_280 + 768)
-                    let r = try Mistral5NanoRouterCPU.routeFromPointer(logitsPtr: gBase, biases: moeH.routerBiasesCPU)
+                    let r = try Mistral5NanoRouterCPU.routeFromPointer(
+                        logitsPtr: gBase,
+                        biases: moeH.routerBiasesCPU,
+                        topKLimit: qualityProfile.prefillActiveExperts,
+                        cumulativeMassCap: qualityProfile.routerCumulativeMassCap
+                    )
                     prefillMoERoutings.append(r)
                     for eid in r.expertIDs {
                         uniqueSet.insert(eid)
+                        freqByExpert[eid] += 1
                     }
                 }
                 if let lastRouting = prefillMoERoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
                 let uniqueSorted = uniqueSet.sorted()
+                let totalMoEBlocks = 28 + (experts.mtpCache == nil && mtpDraftEngine != nil ? 1 : 0)
+                let perBlockShieldCap = max(16, min(96, (experts.l1Capacity - 64) / max(1, totalMoEBlocks)))
+                let rankedByFreq = uniqueSorted.sorted {
+                    if freqByExpert[$0] != freqByExpert[$1] { return freqByExpert[$0] > freqByExpert[$1] }
+                    return $0 < $1
+                }
+                let shieldedIDs = Array(rankedByFreq.prefix(perBlockShieldCap))
                 let prepared = try experts.beginPrefillUnionLoad(
                     block: block.block,
-                    uniqueSortedExperts: uniqueSorted
+                    uniqueSortedExperts: uniqueSorted,
+                    shieldedExpertIDs: shieldedIDs
                 )
                 prefillMoEOffsets = prepared.offsets
                 prefillMoENVMeHandle = prepared.handle
@@ -4420,7 +4752,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
             let hiddensPtr = state.mixerNormedBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
             // If a previous chunk left its final token's hidden state waiting for `tokens[0]`:
-            if mtpPendingEagleHiddens.count == hidden && mtpPendingEagleTokens.isEmpty {
+            if mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden {
                 mtpPendingEagleTokens.append(tokens[0])
             }
             let holdLastPairForSnap = (snapCount == N - 1) && (N >= 2)
@@ -4431,23 +4763,22 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     contentsOf: UnsafeBufferPointer(start: hiddensPtr.advanced(by: t * hidden), count: hidden)
                 )
             }
-            // Drain complete Eagle `(token, hidden)` pairs in `batch(4)` passes:
-            while !mtpPendingEagleTokens.isEmpty
+            // Drain complete Eagle `(token, hidden)` pairs in one non-evicting `prefillEagleBatch` pass:
+            if !mtpPendingEagleTokens.isEmpty
                 && mtpPendingEagleHiddens.count >= mtpPendingEagleTokens.count * hidden
             {
-                let batchN = min(NanoMTPDraftEngine.maxBatchV, mtpPendingEagleTokens.count)
-                let batchToks = Array(mtpPendingEagleTokens.prefix(batchN))
+                let drainCount = mtpPendingEagleTokens.count
                 try mtpPendingEagleHiddens.withUnsafeBufferPointer { hBuf in
                     guard let hBase = hBuf.baseAddress else { return }
-                    _ = try mtp.forwardBatch(tokens: batchToks, targetHiddensPtr: hBase)
+                    try mtp.prefillEagleBatch(tokens: mtpPendingEagleTokens, targetHiddensPtr: hBase)
                 }
-                mtpPendingEagleTokens.removeFirst(batchN)
-                mtpPendingEagleHiddens.removeFirst(batchN * hidden)
+                mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+                mtpPendingEagleHiddens.removeFirst(drainCount * hidden)
             }
             if holdLastPairForSnap {
                 inPlaceSnapMTPCursor = mtp.captureCursorSnapshot()
                 let tLast = N - 2
-                _ = try mtp.forwardBatch(
+                try mtp.prefillEagleBatch(
                     tokens: [tokens[tLast + 1]],
                     targetHiddensPtr: hiddensPtr.advanced(by: tLast * hidden)
                 )
@@ -4638,24 +4969,37 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
                 let allGatesBase = state.superGateLogitsBuf.contents().bindMemory(to: Float.self, capacity: M * 512)
                 blockRoutings.reserveCapacity(M)
+                var freqByExpert = [Int](repeating: 0, count: 512)
                 var uniqueSet = Set<Int>()
                 uniqueSet.reserveCapacity(min(512, M * 10))
                 for t in 0..<M {
                     let r = try Mistral5NanoRouterCPU.routeFromPointer(
                         logitsPtr: allGatesBase.advanced(by: t * 512),
-                        biases: moeH.routerBiasesCPU
+                        biases: moeH.routerBiasesCPU,
+                        topKLimit: qualityProfile.prefillActiveExperts,
+                        cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                     )
                     blockRoutings.append(r)
                     for eid in r.expertIDs {
                         uniqueSet.insert(eid)
+                        freqByExpert[eid] += 1
                     }
                 }
                 if let lastRouting = blockRoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
+                let uniqueSorted = uniqueSet.sorted()
+                let totalMoEBlocks = 28 + (experts.mtpCache == nil && mtpDraftEngine != nil ? 1 : 0)
+                let perBlockShieldCap = max(16, min(96, (experts.l1Capacity - 64) / max(1, totalMoEBlocks)))
+                let rankedByFreq = uniqueSorted.sorted {
+                    if freqByExpert[$0] != freqByExpert[$1] { return freqByExpert[$0] > freqByExpert[$1] }
+                    return $0 < $1
+                }
+                let shieldedIDs = Array(rankedByFreq.prefix(perBlockShieldCap))
                 let prepared = try experts.beginPrefillUnionLoad(
                     block: block.block,
-                    uniqueSortedExperts: uniqueSet.sorted()
+                    uniqueSortedExperts: uniqueSorted,
+                    shieldedExpertIDs: shieldedIDs
                 )
                 blockMoEOffsets = prepared.offsets
                 pendingBlockNVMeHandle = prepared.handle
@@ -4985,8 +5329,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
 
-        // 3. If MTP v2 is active, advance `mtpDraftEngine` across all `M` tokens in `B`-sized sub-chunks
-        //    (so MTP's `layer = 255` MoE also enjoys 100% L1 residency across the `M`-token span!):
+        // 3. If MTP v2 is active, advance `mtpDraftEngine` across all `M` tokens in one non-evicting
+        //    KV-only `prefillEagleBatch` pass (`0` target L1 eviction, `6x` faster cold MTP prefill!):
         if let mtp = mtpDraftEngine {
             var subStart = 0
             while subStart < M {
@@ -5008,7 +5352,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 try commitAndWait(finalReadCB, label: "nano.superPrefill.mtpFinalHiddens")
 
                 let hiddensPtr = state.mixerNormedBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
-                if mtpPendingEagleHiddens.count == hidden && mtpPendingEagleTokens.isEmpty {
+                if mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden {
                     mtpPendingEagleTokens.append(tokens[subStart])
                 }
                 for t in 0..<(N - 1) {
@@ -5017,22 +5361,21 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         contentsOf: UnsafeBufferPointer(start: hiddensPtr.advanced(by: t * hidden), count: hidden)
                     )
                 }
-                while !mtpPendingEagleTokens.isEmpty
-                    && mtpPendingEagleHiddens.count >= mtpPendingEagleTokens.count * hidden
-                {
-                    let batchN = min(NanoMTPDraftEngine.maxBatchV, mtpPendingEagleTokens.count)
-                    let batchToks = Array(mtpPendingEagleTokens.prefix(batchN))
-                    try mtpPendingEagleHiddens.withUnsafeBufferPointer { hBuf in
-                        guard let hBase = hBuf.baseAddress else { return }
-                        _ = try mtp.forwardBatch(tokens: batchToks, targetHiddensPtr: hBase)
-                    }
-                    mtpPendingEagleTokens.removeFirst(batchN)
-                    mtpPendingEagleHiddens.removeFirst(batchN * hidden)
-                }
                 mtpPendingEagleHiddens.append(
                     contentsOf: UnsafeBufferPointer(start: hiddensPtr.advanced(by: (N - 1) * hidden), count: hidden)
                 )
                 subStart += N
+            }
+            if !mtpPendingEagleTokens.isEmpty
+                && mtpPendingEagleHiddens.count >= mtpPendingEagleTokens.count * hidden
+            {
+                let drainCount = mtpPendingEagleTokens.count
+                try mtpPendingEagleHiddens.withUnsafeBufferPointer { hBuf in
+                    guard let hBase = hBuf.baseAddress else { return }
+                    try mtp.prefillEagleBatch(tokens: mtpPendingEagleTokens, targetHiddensPtr: hBase)
+                }
+                mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+                mtpPendingEagleHiddens.removeFirst(drainCount * hidden)
             }
         }
 
@@ -5186,7 +5529,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         tokens N: Int
     ) throws {
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        let topK = Mistral5NanoModelGeometry.dsaTopK
+        let topK = qualityProfile.dsaWindowTokens
         let anyLong = (startPosition + N) > topK
         guard
             let kvStore = state.sparseKVStores[blockIndex],
@@ -5397,6 +5740,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
                 visPtr[t] = UInt32(idxStore.count)
             }
+            let maxPossibleKeys = ((startPosition + N + worldSize - 1) / worldSize) + 2
+            let candCap = min(topK, max(16, (maxPossibleKeys + 7) & ~7))
+            let recBytes = candCap * 8 + 1_024 * 4
             let maxKeyCount = idxStore.count
             let subBatchCap = 16
             let strideKeys = ((max(1, maxKeyCount) + 15) & ~15) // 16-float aligned (64-byte aligned for Metal setBuffer offset!)
@@ -5427,7 +5773,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     sEnc.endEncoding()
                     for subIdx in 0..<subN {
                         let vis = Int(visPtr[baseT + subIdx])
-                        if vis > 0 {
+                        if vis > topK {
                             try MetalOps.encodeQSAIndexerSelect(
                                 context: context,
                                 commandBuffer: sCB,
@@ -5436,14 +5782,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 keep: state.indexerKeepBuf,
                                 keepOffset: subIdx * strideKeys,
                                 visibleKeys: vis,
-                                budget: min(topK, vis),
+                                budget: topK,
                                 blockRatio: 1
                             )
                         }
                     }
                     try commitAndWait(sCB, label: "nano.prefill.idxSelectBatch.\(blockIndex).\(baseT)")
 
-                    let recBytes = NanoSessionState.sparseStageRecordBytes
                     let scoresBase = state.indexerScoresBuf.contents().bindMemory(
                         to: Float.self, capacity: subN * strideKeys)
                     let keepBase = state.indexerKeepBuf.contents().bindMemory(
@@ -5456,9 +5801,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             packSparseStageRecord(
                                 keyCount: vis,
                                 scoresPtr: scoresBase.advanced(by: subIdx * strideKeys),
-                                keepPtr: keepBase.advanced(by: subIdx * strideKeys),
+                                keepPtr: (vis > topK) ? keepBase.advanced(by: subIdx * strideKeys) : nil,
                                 localQPtr: fusedBase.advanced(by: t * 1_668),
                                 topK: topK,
+                                candCap: candCap,
                                 into: base.advanced(by: t * recBytes)
                             )
                         }
@@ -5466,7 +5812,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     baseT += subN
                 }
             } else {
-                let recBytes = NanoSessionState.sparseStageRecordBytes
                 state.dcpStageSendBuf.withUnsafeMutableBytes { raw in
                     guard let base = raw.baseAddress else { return }
                     for t in 0..<N {
@@ -5476,6 +5821,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             keepPtr: nil,
                             localQPtr: fusedBase.advanced(by: t * 1_668),
                             topK: topK,
+                            candCap: candCap,
                             into: base.advanced(by: t * recBytes)
                         )
                     }
@@ -5483,7 +5829,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
 
             // ONE batched `allGatherRaw` for all `N` tokens' candidates + local queries!
-            let recBytes = NanoSessionState.sparseStageRecordBytes
             let totalStageBytes = N * recBytes
             try state.dcpStageSendBuf.withUnsafeBytes { sendRaw in
                 try state.dcpStageRecvBuf.withUnsafeMutableBytes { recvRaw in
@@ -5498,163 +5843,266 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
 
             let partBytes = NanoSessionState.sparsePartialRecordBytes
-            let qDst = state.sparseGatheredQBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
-            for t in 0..<N {
-                state.dcpStageRecvBuf.withUnsafeBytes { recvRaw in
-                    guard let rBase = recvRaw.baseAddress else { return }
-                    unpackSparseStageAndSelectLocalIndices(
-                        gatheredBase: rBase,
-                        rankStrideBytes: totalStageBytes,
-                        slotOffsetBytes: t * recBytes,
-                        topK: topK,
-                        allQueriesDst: qDst
-                    )
-                }
-                let localCount = state.dcpLocalIndices.count
-                if localCount == 0 {
-                    state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
-                        guard let base = raw.baseAddress else { return }
-                        let dst = base.advanced(by: t * partBytes)
-                        memset(dst, 0, 16 * 256 * 4)
-                        let negInfBits = (-Float.infinity).bitPattern
-                        for h in 0..<16 {
-                            dst.storeBytes(of: negInfBits, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self)
-                        }
+            let useHotColdSplit = ProcessInfo.processInfo.environment["TTDD_NANO_DCP_HOT_COLD_SPLIT"] != "0"
+            // Fast single-CB batched DCP attention when `N <= 4` (`verifyCausalTokens`!) and all `N` positions hit the hot ring (`coldCount == 0`, 100% true up to `16,384` global tokens!):
+            var batchedHotTokens: [(t: Int, localCount: Int)] = []
+            var canBatchVerifyDCP = useHotColdSplit && (N <= NanoSessionState.maxVerifyV)
+            var gatheredHotKRows = 0
+            if canBatchVerifyDCP {
+                batchedHotTokens.reserveCapacity(N)
+                for t in 0..<N {
+                    let qSlotDst = state.sparseGatheredQBuf.contents()
+                        .advanced(by: t * 16 * 256 * 4)
+                        .bindMemory(to: Float.self, capacity: 16 * 256)
+                    state.dcpStageRecvBuf.withUnsafeBytes { recvRaw in
+                        guard let rBase = recvRaw.baseAddress else { return }
+                        unpackSparseStageAndSelectLocalIndices(
+                            gatheredBase: rBase,
+                            rankStrideBytes: totalStageBytes,
+                            slotOffsetBytes: t * recBytes,
+                            topK: topK,
+                            candCap: candCap,
+                            allQueriesDst: qSlotDst
+                        )
                     }
-                } else {
-                    let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(
-                        to: UInt16.self, capacity: localCount * 256)
-                    let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(
-                        to: UInt16.self, capacity: localCount * 256)
-                    let useHotColdSplit = ProcessInfo.processInfo.environment["TTDD_NANO_DCP_HOT_COLD_SPLIT"] != "0"
-                    let hotCount = useHotColdSplit
-                        ? try kvStore.gatherHotRowsAndCollectCold(
-                            localIndices: state.dcpLocalIndices,
-                            keysDestination: kDst,
-                            valuesDestination: vDst,
-                            coldIndicesOut: &state.dcpColdIndices
-                        )
-                        : 0
-                    let coldCount = useHotColdSplit ? state.dcpColdIndices.count : localCount
+                    let localCount = state.dcpLocalIndices.count
+                    if localCount == 0 {
+                        batchedHotTokens.append((t, 0))
+                        continue
+                    }
+                    if gatheredHotKRows + localCount > NanoSessionState.maxVerifyV * 2_048 {
+                        canBatchVerifyDCP = false
+                        break
+                    }
+                    let kDst = state.sparseGatheredKBF16Buf.contents()
+                        .advanced(by: gatheredHotKRows * 256 * 2)
+                        .bindMemory(to: UInt16.self, capacity: localCount * 256)
+                    let vDst = state.sparseGatheredVBF16Buf.contents()
+                        .advanced(by: gatheredHotKRows * 256 * 2)
+                        .bindMemory(to: UInt16.self, capacity: localCount * 256)
+                    _ = try kvStore.gatherHotRowsAndCollectCold(
+                        localIndices: state.dcpLocalIndices,
+                        keysDestination: kDst,
+                        valuesDestination: vDst,
+                        coldIndicesOut: &state.dcpColdIndices
+                    )
+                    if !state.dcpColdIndices.isEmpty {
+                        canBatchVerifyDCP = false
+                        break
+                    }
+                    batchedHotTokens.append((t, localCount))
+                    gatheredHotKRows += localCount
+                }
+            }
 
-                    if useHotColdSplit && hotCount > 0 && coldCount > 0 {
-                        let dHotCB = try makeCommandBuffer()
-                        guard let hEnc = context.makeDecodeComputeEncoder(dHotCB) else {
-                            throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP hot attn encoder")
-                        }
-                        pipelines.encodeCoalescedSparseAttention(
-                            encoder: hEnc,
-                            qBuffer: state.sparseGatheredQBuf,
-                            qOffset: 0,
-                            keysBuffer: state.sparseGatheredKBF16Buf,
-                            valuesBuffer: state.sparseGatheredVBF16Buf,
-                            scoresBuffer: state.sparseAttnScoresBuf,
-                            lseBuffer: state.sparseAttnLSEBuf,
-                            outBuffer: state.ffnMidBuf,
-                            outOffset: 0,
-                            count: hotCount,
-                            heads: 16
-                        )
-                        hEnc.endEncoding()
-                        let hotTicket = context.commitAsyncWithTicket(dHotCB)
-
-                        do {
-                            try kvStore.preadColdRowsParallel(
-                                coldIndices: state.dcpColdIndices,
-                                keysDestination: kDst.advanced(by: hotCount * 256),
-                                valuesDestination: vDst.advanced(by: hotCount * 256)
-                            )
-                        } catch {
-                            _ = context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB)
-                            throw error
-                        }
-
-                        let dColdCB = try makeCommandBuffer()
-                        guard let cEnc = context.makeDecodeComputeEncoder(dColdCB) else {
-                            _ = context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB)
-                            throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP cold attn encoder")
-                        }
-                        let coldByteOff = hotCount * 256 * 2
-                        pipelines.encodeCoalescedSparseAttention(
-                            encoder: cEnc,
-                            qBuffer: state.sparseGatheredQBuf,
-                            qOffset: 0,
-                            keysBuffer: state.sparseGatheredKBF16Buf,
-                            valuesBuffer: state.sparseGatheredVBF16Buf,
-                            kvByteOffset: coldByteOff,
-                            scoresBuffer: state.sparseAttnColdScoresBuf,
-                            lseBuffer: state.sparseAttnColdLSEBuf,
-                            outBuffer: state.sparseAttnColdOutBuf,
-                            outOffset: 0,
-                            count: coldCount,
-                            heads: 16
-                        )
-                        cEnc.endEncoding()
-                        let coldTicket = context.commitAsyncWithTicket(dColdCB)
-
-                        guard context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB),
-                            context.waitCompletionTicketFast(coldTicket, fallbackCommandBuffer: dColdCB)
-                        else {
-                            throw Mistral5NanoMetalError.commandFailed(
-                                "nano.prefill.sparseDCPHotCold.\(blockIndex).\(t)")
-                        }
-
-                        let hotOutPtr = state.ffnMidBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
-                        let hotLSEPtr = state.sparseAttnLSEBuf.contents().bindMemory(to: Float.self, capacity: 16)
-                        let coldOutPtr = state.sparseAttnColdOutBuf.contents().bindMemory(
-                            to: Float.self, capacity: 16 * 256)
-                        let coldLSEPtr = state.sparseAttnColdLSEBuf.contents().bindMemory(
-                            to: Float.self, capacity: 16)
-                        state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
-                            guard let base = raw.baseAddress else { return }
-                            Self.combineTwoLocalSparsePartials(
-                                hotOut: hotOutPtr,
-                                hotLSE: hotLSEPtr,
-                                coldOut: coldOutPtr,
-                                coldLSE: coldLSEPtr,
-                                into: base.advanced(by: t * partBytes)
-                            )
-                        }
-                    } else {
-                        if !useHotColdSplit {
-                            try kvStore.gatherRows(
-                                localIndices: state.dcpLocalIndices,
-                                keysDestination: kDst,
-                                valuesDestination: vDst
-                            )
-                        } else if coldCount > 0 {
-                            try kvStore.preadColdRowsParallel(
-                                coldIndices: state.dcpColdIndices,
-                                keysDestination: kDst,
-                                valuesDestination: vDst
-                            )
-                        }
-
-                        let dCB = try makeCommandBuffer()
-                        guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
-                            throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP attn encoder")
-                        }
+            if canBatchVerifyDCP && batchedHotTokens.count == N {
+                if batchedHotTokens.contains(where: { $0.localCount > 0 }) {
+                    let dCB = try makeCommandBuffer()
+                    guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
+                        throw Mistral5NanoMetalError.commandFailed("cannot create batched verify DCP attn encoder")
+                    }
+                    var kvRowBase = 0
+                    for item in batchedHotTokens where item.localCount > 0 {
                         pipelines.encodeCoalescedSparseAttention(
                             encoder: dEnc,
                             qBuffer: state.sparseGatheredQBuf,
-                            qOffset: 0,
+                            qOffset: item.t * 16 * 256 * 4,
                             keysBuffer: state.sparseGatheredKBF16Buf,
                             valuesBuffer: state.sparseGatheredVBF16Buf,
+                            kvByteOffset: kvRowBase * 256 * 2,
                             scoresBuffer: state.sparseAttnScoresBuf,
+                            scoresOffset: item.t * 16 * 2_048 * 4,
                             lseBuffer: state.sparseAttnLSEBuf,
+                            lseOffset: item.t * 16 * 4,
                             outBuffer: state.ffnMidBuf,
-                            outOffset: 0,
-                            count: localCount,
+                            outOffset: item.t * 16 * 256 * 4,
+                            count: item.localCount,
                             heads: 16
                         )
-                        dEnc.endEncoding()
-                        try commitAndWait(dCB, label: "nano.prefill.sparseDCP.\(blockIndex).\(t)")
-
+                        kvRowBase += item.localCount
+                    }
+                    dEnc.endEncoding()
+                    try commitAndWait(dCB, label: "nano.verify.sparseDCPBatch.\(blockIndex)")
+                }
+                state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                    guard let sendBase = raw.baseAddress else { return }
+                    for item in batchedHotTokens {
+                        let dst = sendBase.advanced(by: item.t * partBytes)
+                        if item.localCount == 0 {
+                            memset(dst, 0, 16 * 256 * 4)
+                            let negInfBits = (-Float.infinity).bitPattern
+                            for h in 0..<16 {
+                                dst.storeBytes(of: negInfBits, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self)
+                            }
+                        } else {
+                            memcpy(dst, state.ffnMidBuf.contents().advanced(by: item.t * 16 * 256 * 4), 16 * 256 * 4)
+                            memcpy(
+                                dst.advanced(by: 16 * 256 * 4),
+                                state.sparseAttnLSEBuf.contents().advanced(by: item.t * 16 * 4),
+                                16 * 4
+                            )
+                        }
+                    }
+                }
+            } else {
+                let qDst = state.sparseGatheredQBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
+                for t in 0..<N {
+                    state.dcpStageRecvBuf.withUnsafeBytes { recvRaw in
+                        guard let rBase = recvRaw.baseAddress else { return }
+                        unpackSparseStageAndSelectLocalIndices(
+                            gatheredBase: rBase,
+                            rankStrideBytes: totalStageBytes,
+                            slotOffsetBytes: t * recBytes,
+                            topK: topK,
+                            candCap: candCap,
+                            allQueriesDst: qDst
+                        )
+                    }
+                    let localCount = state.dcpLocalIndices.count
+                    if localCount == 0 {
                         state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
                             guard let base = raw.baseAddress else { return }
                             let dst = base.advanced(by: t * partBytes)
-                            memcpy(dst, state.ffnMidBuf.contents(), 16 * 256 * 4)
-                            memcpy(dst.advanced(by: 16 * 256 * 4), state.sparseAttnLSEBuf.contents(), 16 * 4)
+                            memset(dst, 0, 16 * 256 * 4)
+                            let negInfBits = (-Float.infinity).bitPattern
+                            for h in 0..<16 {
+                                dst.storeBytes(of: negInfBits, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self)
+                            }
+                        }
+                    } else {
+                        let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(
+                            to: UInt16.self, capacity: localCount * 256)
+                        let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(
+                            to: UInt16.self, capacity: localCount * 256)
+                        let hotCount = useHotColdSplit
+                            ? try kvStore.gatherHotRowsAndCollectCold(
+                                localIndices: state.dcpLocalIndices,
+                                keysDestination: kDst,
+                                valuesDestination: vDst,
+                                coldIndicesOut: &state.dcpColdIndices
+                            )
+                            : 0
+                        let coldCount = useHotColdSplit ? state.dcpColdIndices.count : localCount
+
+                        if useHotColdSplit && hotCount > 0 && coldCount > 0 {
+                            let dHotCB = try makeCommandBuffer()
+                            guard let hEnc = context.makeDecodeComputeEncoder(dHotCB) else {
+                                throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP hot attn encoder")
+                            }
+                            pipelines.encodeCoalescedSparseAttention(
+                                encoder: hEnc,
+                                qBuffer: state.sparseGatheredQBuf,
+                                qOffset: 0,
+                                keysBuffer: state.sparseGatheredKBF16Buf,
+                                valuesBuffer: state.sparseGatheredVBF16Buf,
+                                scoresBuffer: state.sparseAttnScoresBuf,
+                                lseBuffer: state.sparseAttnLSEBuf,
+                                outBuffer: state.ffnMidBuf,
+                                outOffset: 0,
+                                count: hotCount,
+                                heads: 16
+                            )
+                            hEnc.endEncoding()
+                            let hotTicket = context.commitAsyncWithTicket(dHotCB)
+
+                            do {
+                                try kvStore.preadColdRowsParallel(
+                                    coldIndices: state.dcpColdIndices,
+                                    keysDestination: kDst.advanced(by: hotCount * 256),
+                                    valuesDestination: vDst.advanced(by: hotCount * 256)
+                                )
+                            } catch {
+                                _ = context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB)
+                                throw error
+                            }
+
+                            let dColdCB = try makeCommandBuffer()
+                            guard let cEnc = context.makeDecodeComputeEncoder(dColdCB) else {
+                                _ = context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB)
+                                throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP cold attn encoder")
+                            }
+                            let coldByteOff = hotCount * 256 * 2
+                            pipelines.encodeCoalescedSparseAttention(
+                                encoder: cEnc,
+                                qBuffer: state.sparseGatheredQBuf,
+                                qOffset: 0,
+                                keysBuffer: state.sparseGatheredKBF16Buf,
+                                valuesBuffer: state.sparseGatheredVBF16Buf,
+                                kvByteOffset: coldByteOff,
+                                scoresBuffer: state.sparseAttnColdScoresBuf,
+                                lseBuffer: state.sparseAttnColdLSEBuf,
+                                outBuffer: state.sparseAttnColdOutBuf,
+                                outOffset: 0,
+                                count: coldCount,
+                                heads: 16
+                            )
+                            cEnc.endEncoding()
+                            let coldTicket = context.commitAsyncWithTicket(dColdCB)
+
+                            guard context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: dHotCB),
+                                context.waitCompletionTicketFast(coldTicket, fallbackCommandBuffer: dColdCB)
+                            else {
+                                throw Mistral5NanoMetalError.commandFailed(
+                                    "nano.prefill.sparseDCPHotCold.\(blockIndex).\(t)")
+                            }
+
+                            let hotOutPtr = state.ffnMidBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
+                            let hotLSEPtr = state.sparseAttnLSEBuf.contents().bindMemory(to: Float.self, capacity: 16)
+                            let coldOutPtr = state.sparseAttnColdOutBuf.contents().bindMemory(
+                                to: Float.self, capacity: 16 * 256)
+                            let coldLSEPtr = state.sparseAttnColdLSEBuf.contents().bindMemory(
+                                to: Float.self, capacity: 16)
+                            state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                Self.combineTwoLocalSparsePartials(
+                                    hotOut: hotOutPtr,
+                                    hotLSE: hotLSEPtr,
+                                    coldOut: coldOutPtr,
+                                    coldLSE: coldLSEPtr,
+                                    into: base.advanced(by: t * partBytes)
+                                )
+                            }
+                        } else {
+                            if !useHotColdSplit {
+                                try kvStore.gatherRows(
+                                    localIndices: state.dcpLocalIndices,
+                                    keysDestination: kDst,
+                                    valuesDestination: vDst
+                                )
+                            } else if coldCount > 0 {
+                                try kvStore.preadColdRowsParallel(
+                                    coldIndices: state.dcpColdIndices,
+                                    keysDestination: kDst,
+                                    valuesDestination: vDst
+                                )
+                            }
+
+                            let dCB = try makeCommandBuffer()
+                            guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
+                                throw Mistral5NanoMetalError.commandFailed("cannot create prefill DCP attn encoder")
+                            }
+                            pipelines.encodeCoalescedSparseAttention(
+                                encoder: dEnc,
+                                qBuffer: state.sparseGatheredQBuf,
+                                qOffset: 0,
+                                keysBuffer: state.sparseGatheredKBF16Buf,
+                                valuesBuffer: state.sparseGatheredVBF16Buf,
+                                scoresBuffer: state.sparseAttnScoresBuf,
+                                lseBuffer: state.sparseAttnLSEBuf,
+                                outBuffer: state.ffnMidBuf,
+                                outOffset: 0,
+                                count: localCount,
+                                heads: 16
+                            )
+                            dEnc.endEncoding()
+                            try commitAndWait(dCB, label: "nano.prefill.sparseDCP.\(blockIndex).\(t)")
+
+                            state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                let dst = base.advanced(by: t * partBytes)
+                                memcpy(dst, state.ffnMidBuf.contents(), 16 * 256 * 4)
+                                memcpy(dst.advanced(by: 16 * 256 * 4), state.sparseAttnLSEBuf.contents(), 16 * 4)
+                            }
                         }
                     }
                 }
@@ -5901,10 +6349,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
         )
         rEnc.endEncoding()
-        try MetalOps.encodeBF16GEMM(
-            context: context,
+        try encodeNanoBF16GEMM(
             commandBuffer: woCB,
-            weights: trunk.buffer,
             weightsOffset: handles.wo.offset,
             x: state.sparseAttnOutBuf,
             y: state.blockUpdateBuf,
@@ -6003,7 +6449,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         tagged.reserveCapacity(N * 10)
         for t in 0..<N {
             let r = tokenRoutings[t]
-            for slot in 0..<10 {
+            let rCount = min(10, r.expertIDs.count)
+            for slot in 0..<rCount {
                 let eid = r.expertIDs[slot]
                 let wt = r.weights[slot]
                 guard let slabOff = slabOffsets[eid] else {
@@ -6033,6 +6480,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             to: NanoPrefillExpertAssignment.self, capacity: N * 10)
         let indexDst = state.moePrefillAssignIdxBuf.contents().bindMemory(
             to: UInt32.self, capacity: N * 10)
+        if tagged.count < N * 10 {
+            for i in 0..<(N * 10) {
+                indexDst[i] = UInt32.max
+            }
+        }
         let sliceDst = state.moePrefillSlicesBuf.contents().bindMemory(
             to: NanoPrefillUniqueExpertSlice.self, capacity: 512)
 
@@ -6293,6 +6745,37 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         cols K: Int,
         tokenCount N: Int
     ) throws {
+        if trunk.isInlineQ8Offset(weightsOffset) {
+            if N == 1 {
+                try MetalOps.encodeInlineQ8GEMV(
+                    context: context,
+                    commandBuffer: commandBuffer,
+                    tiles: trunk.buffer,
+                    tilesOffset: weightsOffset,
+                    x: x,
+                    xOffset: 0,
+                    y: y,
+                    yOffset: 0,
+                    rows: M,
+                    cols: K
+                )
+            } else {
+                try MetalOps.encodeInlineQ8GEMM(
+                    context: context,
+                    commandBuffer: commandBuffer,
+                    tiles: trunk.buffer,
+                    tilesOffset: weightsOffset,
+                    x: x,
+                    xOffset: 0,
+                    y: y,
+                    yOffset: 0,
+                    rows: M,
+                    cols: K,
+                    tokenCount: N
+                )
+            }
+            return
+        }
         if N >= 1 && N <= NanoSessionState.maxVerifyV && K <= 6_144 && (K & 3) == 0 && (weightsOffset & 7) == 0 {
             guard let enc = context.makeDecodeComputeEncoder(commandBuffer) else {
                 throw Mistral5NanoMetalError.commandFailed("cannot create batch4 BF16 GEMM encoder")
@@ -6391,6 +6874,21 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         rows M: Int,
         cols K: Int
     ) {
+        if trunk.isInlineQ8Offset(weightsOffset) {
+            MetalOps.dispatchInlineQ8GEMV(
+                context: context,
+                encoder: encoder,
+                tiles: trunk.buffer,
+                tilesOffset: weightsOffset,
+                x: x,
+                xOffset: xOffset,
+                y: y,
+                yOffset: yOffset,
+                rows: M,
+                cols: K
+            )
+            return
+        }
         if K <= 1_024 && (K & 3) == 0 && M >= 64
             && (xOffset & 15) == 0 && (weightsOffset & 7) == 0
             && ProcessInfo.processInfo.environment["TTDD_NANO_BF16_SMALLK"] != "0"
@@ -6529,8 +7027,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     @inline(__always)
     private func dispatchMXFP4W2Reduce(
         encoder: MTLComputeCommandEncoder,
-        descriptorsBuf: MTLBuffer
+        descriptorsBuf: MTLBuffer,
+        count: Int = 10
     ) {
+        var countU = UInt32(count)
         let pso: MTLComputePipelineState
         let tgCount: Int
         if useDirectLUTMXFP4 {
@@ -6548,6 +7048,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         encoder.setBuffer(descriptorsBuf, offset: 0, index: 1)
         encoder.setBuffer(state.moeExpertHiddenBuf, offset: 0, index: 2)
         encoder.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 3)
+        encoder.setBytes(&countU, length: 4, index: 4)
         encoder.dispatchThreadgroups(
             MTLSize(width: tgCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -6570,7 +7071,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         if includeAllW1 {
             dispatchMXFP4W1(encoder: enc, descriptorsBuf: state.moeDescriptorsBuf, count: descriptors.count)
         }
-        dispatchMXFP4W2Reduce(encoder: enc, descriptorsBuf: state.moeDescriptorsBuf)
+        dispatchMXFP4W2Reduce(encoder: enc, descriptorsBuf: state.moeDescriptorsBuf, count: descriptors.count)
         enc.endEncoding()
         return cb
     }
@@ -6689,7 +7190,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 descriptorsBuf: state.moeDescriptorsBuf,
                 count: moeBatch.descriptors.count
             )
-            dispatchMXFP4W2Reduce(encoder: hEnc, descriptorsBuf: state.moeDescriptorsBuf)
+            dispatchMXFP4W2Reduce(
+                encoder: hEnc,
+                descriptorsBuf: state.moeDescriptorsBuf,
+                count: moeBatch.descriptors.count
+            )
         }
         hEnc.endEncoding()
         return NanoPreEncodedMoE(cb: hitCB, probe: specProbe, specTicket: specTicket)
@@ -7015,6 +7520,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         streamsOffset: Int,
         readHandles: NanoWideReadHandles,
         output: MTLBuffer,
+        outputOffset: Int = 0,
         tokens: Int,
         eps: Float
     ) {
@@ -7024,7 +7530,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         encoder.setBuffer(streamsBuffer ?? state.wideStreamsBuf, offset: streamsOffset, index: 0)
         encoder.setBuffer(trunk.buffer, offset: readHandles.readLogit.offset, index: 1)
         encoder.setBuffer(trunk.buffer, offset: readHandles.normWeight.offset, index: 2)
-        encoder.setBuffer(output, offset: 0, index: 3)
+        encoder.setBuffer(output, offset: outputOffset, index: 3)
         encoder.setBytes(&tokU, length: 4, index: 4)
         encoder.setBytes(&epsVal, length: 4, index: 5)
         encoder.dispatchThreadgroups(
@@ -7121,6 +7627,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard processedTokens + V <= state.contextLimit else {
             throw Mistral5NanoMetalError.invalidBuffer("verifyCausalTokens exceeds context limit (\(state.contextLimit))")
         }
+        let tVerify0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         try flushDeferredFinalTailIfNeeded()
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let startPosition = processedTokens
@@ -7137,6 +7644,126 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let initCB = try makeCommandBuffer()
         try encodeWideInit(tokens: V, into: initCB)
         try commitAndWait(initCB, label: "nano.verify.wideInit")
+
+        // Deep Multi-Block (`L+1 .. L+4`) GPU `specCommandQueue` Lookahead Helper:
+        // Evaluates up to `4` upcoming MoE blocks' `shortcutWide + gate` (`~35 us`/block on `specCommandQueue`!)
+        // in parallel with `Blocks 0..4` (`~7 ms` dense/GDP lead time!) AND in parallel with `attnAllReduce`
+        // across the 28 MoE blocks (`~6–9 ms` lead time!), keeping all 6 `F_NOCACHE` `NVMeSliceReader` workers
+        // streaming continuously at `1.35–1.55 GB/s` across the entire 40-block verification step!
+        struct VerifySpecTarget {
+            let slot: Int
+            let targetBlockNumber: Int
+            let biases: [Float]
+            let maxPerBlock: Int
+        }
+        func launchMultiBlockVerifySpec(
+            blockIndices: [Int],
+            maxPerBlockList: [Int]
+        ) -> (cb: MTLCommandBuffer, ticket: UInt64, targets: [VerifySpecTarget])? {
+            guard useSpecRouterLookahead, !blockIndices.isEmpty else { return nil }
+            let specCB = useUnretainedCB
+                ? context.specCommandQueue.makeCommandBufferWithUnretainedReferences()
+                : context.specCommandQueue.makeCommandBuffer()
+            guard let specCB, let sEnc = context.makeDecodeComputeEncoder(specCB) else { return nil }
+            var targets: [VerifySpecTarget] = []
+            targets.reserveCapacity(min(4, blockIndices.count))
+            for (slot, bIdx) in blockIndices.prefix(4).enumerated() {
+                guard bIdx >= 0,
+                    bIdx < geometry.blocks.count,
+                    case .moe(let mH) = trunk.blocks[bIdx].ffn,
+                    let shortW = trunk.blocks[bIdx].shortcutWide
+                else { continue }
+                let xOff = slot * V * hidden * 4
+                let yOff = slot * V * 512 * 4
+                encodeWideRead(
+                    encoder: sEnc,
+                    streamsOffset: 0,
+                    readHandles: shortW,
+                    output: state.specShortcutNormedBuf,
+                    outputOffset: xOff,
+                    tokens: V,
+                    eps: eps
+                )
+                dispatchVerifyBatchBF16(
+                    encoder: sEnc,
+                    weightsOffset: mH.gateOffset,
+                    x: state.specShortcutNormedBuf,
+                    xOffset: xOff,
+                    y: state.specGateLogitsBuf,
+                    yOffset: yOff,
+                    rows: Mistral5NanoModelGeometry.routedExperts,
+                    cols: hidden,
+                    tokens: V
+                )
+                let cap = slot < maxPerBlockList.count ? maxPerBlockList[slot] : 6
+                targets.append(
+                    VerifySpecTarget(
+                        slot: slot,
+                        targetBlockNumber: geometry.blocks[bIdx].block,
+                        biases: mH.routerBiasesCPU,
+                        maxPerBlock: cap
+                    ))
+            }
+            sEnc.endEncoding()
+            guard !targets.isEmpty else { return nil }
+            let ticket = context.commitAsyncWithTicket(specCB, onSeparateSpecQueue: true)
+            return (specCB, ticket, targets)
+        }
+
+        func harvestMultiBlockVerifySpec(
+            _ inflight: (cb: MTLCommandBuffer, ticket: UInt64, targets: [VerifySpecTarget])?
+        ) throws {
+            guard let inflight else { return }
+            guard context.waitCompletionTicketFast(inflight.ticket, fallbackCommandBuffer: inflight.cb) else {
+                throw Mistral5NanoMetalError.commandFailed(
+                    inflight.cb.error?.localizedDescription ?? "nano.verify.multiBlockSpec"
+                )
+            }
+            let gateAllBase = state.specGateLogitsBuf.contents().bindMemory(
+                to: Float.self, capacity: 4 * V * 512)
+            var blockPreds: [(targetBlock: Int, predictedIDs: [Int], maxPerBlock: Int)] = []
+            blockPreds.reserveCapacity(inflight.targets.count)
+            for item in inflight.targets {
+                let gateBase = gateAllBase.advanced(by: item.slot * V * 512)
+                var orderedPreds: [Int] = []
+                var seenPreds = Set<Int>()
+                orderedPreds.reserveCapacity(18)
+                for t in 0..<V {
+                    let perTokScan = (t == 0) ? 14 : 9
+                    let topForTok = Mistral5NanoRouterCPU.topCandidateIDsFromPointer(
+                        logitsPtr: gateBase.advanced(by: t * 512),
+                        biases: item.biases,
+                        count: perTokScan
+                    )
+                    let takeCap = (t == 0) ? 7 : 4
+                    var taken = 0
+                    for eid in topForTok where !seenPreds.contains(eid) {
+                        seenPreds.insert(eid)
+                        orderedPreds.append(eid)
+                        taken += 1
+                        if taken >= takeCap { break }
+                    }
+                }
+                blockPreds.append((item.targetBlockNumber, orderedPreds, item.maxPerBlock))
+            }
+            experts.enqueueMultiBlockLookaheadPrefetch(
+                blockPredictions: blockPreds,
+                maxTotalEnqueue: 12,
+                maxInFlightCap: 16,
+                maxL2StagePerBlock: 0
+            )
+        }
+
+        // Deferred-Wait Speculative Prefetch Claiming (`0 ms` mid-GDP/mid-Sparse stall!):
+        // Do NOT wait on in-flight `PrefetchStagingPool` slots here before `openCB` (`GDP`/`Sparse`) finishes!
+        // Instead, pass `claimedPoolSlots` along with `demandHandle` into `executeVerifyMoE` so both `PrefetchStagingPool`
+        // AND `NVMeSliceReader` demand DMA overlap `openCB` (`GDP`/`Sparse`) + `attnAllReduce` + `prepCB` (`sharedMoE` + Wave-1 W1)!
+        var earlyOpeningSpec = (useSpecRouterLookahead && useSpecDuringAttnAR && orderedMoEBlockIndices.count >= 2)
+            ? launchMultiBlockVerifySpec(
+                blockIndices: Array(orderedMoEBlockIndices.prefix(2)),
+                maxPerBlockList: [8, 6]
+            )
+            : nil
 
         // Deferred inter-block tail (`wideWrite` or `moeFinish` = `latentNorm + moe.up + addShared + wideWrite`)
         // fused directly into the NEXT block's opening command buffer (`-39` CB commits/step!), while GDP blocks
@@ -7213,6 +7840,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             var routings: [Mistral5NanoRouterResult] = []
             var unionOffsets: [Int: UInt64] = [:]
             var unionHandle: NVMeAsyncReadHandle?
+            var unionClaimedPoolSlots: [Int] = []
 
             if case .gdp(let gdpH) = handles.attention {
                 // Fused Single-CB Opening + Router Signal + Checkpointed GDP!
@@ -7242,28 +7870,17 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 var hasMoE = false
                 if case .moe(let moeH) = handles.ffn {
                     hasMoE = true
-                    if moeH.shardedDownRows > 0 {
-                        // Dispatch ONLY the `512`-row `gate` before `routerReadySignal` so NVMe demand DMA launches immediately!
-                        dispatchVerifyBatchBF16(
-                            encoder: rEnc,
-                            weightsOffset: moeH.gateOffset,
-                            x: state.shortcutNormedBuf,
-                            y: state.moeSharedOutBuf,
-                            rows: Mistral5NanoModelGeometry.routedExperts,
-                            cols: hidden,
-                            tokens: V
-                        )
-                    } else {
-                        dispatchVerifyBatchBF16(
-                            encoder: rEnc,
-                            weightsOffset: moeH.fusedDownGate.offset,
-                            x: state.shortcutNormedBuf,
-                            y: state.moeDownGateBuf,
-                            rows: 1_280,
-                            cols: hidden,
-                            tokens: V
-                        )
-                    }
+                    // Single-dispatch `[down_shard (192) | gate (512)]` (`704` contiguous BF16 rows in `moeH.fusedDownGate`)
+                    // or `[down (768) | gate (512)]` (`1,280` rows):
+                    dispatchVerifyBatchBF16(
+                        encoder: rEnc,
+                        weightsOffset: moeH.fusedDownGate.offset,
+                        x: state.shortcutNormedBuf,
+                        y: moeH.shardedDownRows > 0 ? state.moeSharedOutBuf : state.moeDownGateBuf,
+                        rows: moeH.shardedDownRows > 0 ? (moeH.shardedDownRows + Mistral5NanoModelGeometry.routedExperts) : 1_280,
+                        cols: hidden,
+                        tokens: V
+                    )
                 }
                 var routerTicket: UInt64 = 0
                 if hasMoE {
@@ -7271,17 +7888,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     routerTicket = context.encodeRouterReadySignal(into: openCB)
                     guard let gEnc = context.makeDecodeComputeEncoder(openCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create verify fused GDP body encoder")
-                    }
-                    if case .moe(let moeH) = handles.ffn, moeH.shardedDownRows > 0 {
-                        dispatchVerifyBatchBF16(
-                            encoder: gEnc,
-                            weightsOffset: moeH.downOffset,
-                            x: state.shortcutNormedBuf,
-                            y: state.moeDownShardBuf,
-                            rows: moeH.shardedDownRows,
-                            cols: hidden,
-                            tokens: V
-                        )
                     }
                     try encodeVerifyGDPCheckpointed(into: gEnc, blockIndex: block.block, handles: gdpH, tokens: V)
                     gEnc.endEncoding()
@@ -7296,9 +7902,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         context.waitRouterTicket(routerTicket, fallbackCommandBuffer: openCB, isMidMegaCB: true)
                         let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
                         if moeH.shardedDownRows > 0 {
-                            let gateSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * 512)
+                            let shardRows = moeH.shardedDownRows
+                            let fusedStride = shardRows + 512
+                            let fusedSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * fusedStride)
+                            let shardDst = state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: V * shardRows)
                             for t in 0..<V {
-                                memcpy(downGateBase.advanced(by: t * 1_280 + 768), gateSrc.advanced(by: t * 512), 512 * 4)
+                                memcpy(shardDst.advanced(by: t * shardRows), fusedSrc.advanced(by: t * fusedStride), shardRows * 4)
+                                memcpy(downGateBase.advanced(by: t * 1_280 + 768), fusedSrc.advanced(by: t * fusedStride + shardRows), 512 * 4)
                             }
                         }
                         routings.reserveCapacity(V)
@@ -7307,7 +7917,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         for t in 0..<V {
                             let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                 logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
-                                biases: moeH.routerBiasesCPU
+                                biases: moeH.routerBiasesCPU,
+                                topKLimit: qualityProfile.decodeActiveExperts,
+                                cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                             )
                             routings.append(r)
                             if t == 0 {
@@ -7326,8 +7938,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         )
                         unionOffsets = prepared.offsets
                         unionHandle = prepared.handle
+                        unionClaimedPoolSlots = prepared.claimedPoolSlots
 
-                        if let amxSpecRouter,
+                        // If `useSpecDuringAttnAR` is off, fall back to CPU AMX cross-block lookahead here;
+                        // when `useSpecDuringAttnAR` is on (default), `48 us` GPU `specCommandQueue` runs `L+1`
+                        // inside `attnAllReduce` (`> 1.8 ms` ahead of `L+1`) and CPU AMX handles `L+2`!
+                        if !useSpecDuringAttnAR,
+                            let amxSpecRouter,
                             let nextIdx = nextMoEBlockIndex[index],
                             case .moe(let nextMoEH) = trunk.blocks[nextIdx].ffn,
                             let nextShortW = trunk.blocks[nextIdx].shortcutWide
@@ -7341,9 +7958,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                     normWeightOffset: nextShortW.normWeight.offset,
                                     gateWeightOffset: nextMoEH.gateOffset,
                                     biases: nextMoEH.routerBiasesCPU,
-                                    scanCount: 10,
-                                    maxPrefetch: 3,
-                                    maxInFlightCap: 6
+                                    scanCount: 14,
+                                    maxPrefetch: 8,
+                                    maxInFlightCap: 14
                                 )
                             )
                         }
@@ -7354,137 +7971,915 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             openCB.error?.localizedDescription ?? "nano.verify.fusedGDP.\(block.block)"
                         )
                     }
-                } catch {
-                    _ = context.waitCompletionTicketFast(gdpDoneTicket, fallbackCommandBuffer: openCB)
-                    _ = try? unionHandle?.wait()
-                    throw error
-                }
+                    } catch {
+                        _ = context.waitCompletionTicketFast(gdpDoneTicket, fallbackCommandBuffer: openCB)
+                        for s in unionClaimedPoolSlots { _ = experts.prefetchPool.waitClaimed(slot: s) }
+                        _ = try? unionHandle?.wait()
+                        throw error
+                    }
             } else if case .sparse(let sparseH) = handles.attention {
-                let readCB = try makeCommandBuffer()
-                guard let rEnc = context.makeDecodeComputeEncoder(readCB) else {
-                    throw Mistral5NanoMetalError.commandFailed("cannot create verify sparse wide read encoder")
+                guard
+                    let kvStore = state.sparseKVStores[block.block],
+                    let idxStore = state.sparseIndexerKeys[block.block]
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer("missing sparse store for block \(block.block)")
                 }
-                encodePendingVerifyTail(into: rEnc)
-                encodeWideRead(
-                    encoder: rEnc,
-                    streamsOffset: 0,
-                    readHandles: handles.attentionWide.read,
-                    output: state.mixerNormedBuf,
-                    tokens: V,
-                    eps: eps
-                )
-                if let shortW = handles.shortcutWide {
+                // Pre-compute post-step owned/replicated/indexer cursor checkpoints for `0..<V`:
+                let baseIdxCount = idxStore.count
+                var curOwned = kvStore.localCount
+                var curRep = kvStore.allVisibleCount
+                var curIdx = baseIdxCount
+                var ownedCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
+                var repCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
+                var idxCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
+                let topK = qualityProfile.dsaWindowTokens
+                let useFastFusedDCP = (startPosition >= topK) && (collectives is Mistral5NanoRingCollectives)
+                let visPtr = state.indexerVisCountsBuf.contents().bindMemory(to: UInt32.self, capacity: V)
+                var ownedTokenRows = SIMD4<UInt32>(0, 0, 0, 0)
+                var ownedInBatch: Int = 0
+                for t in 0..<V {
+                    let pos = startPosition + t
+                    if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
+                        if useFastFusedDCP {
+                            _ = try idxStore.reserveSlot()
+                            ownedTokenRows[ownedInBatch] = UInt32(t)
+                            ownedInBatch += 1
+                        }
+                        curOwned += 1
+                        curIdx += 1
+                    }
+                    if pos < NanoSparseKVStore.allVisibleLimit && curRep == pos {
+                        curRep += 1
+                    }
+                    ownedCkpt[t] = curOwned
+                    repCkpt[t] = curRep
+                    idxCkpt[t] = curIdx
+                    if useFastFusedDCP {
+                        visPtr[t] = UInt32(curIdx)
+                    }
+                }
+                state.verifySparseOwnedCkpt[block.block] = ownedCkpt
+                state.verifySparseRepCkpt[block.block] = repCkpt
+                state.verifyIndexerCkpt[block.block] = idxCkpt
+
+                if useFastFusedDCP, let ringColl = collectives as? Mistral5NanoRingCollectives {
+                    // Single-CB Fused Sparse MoE Verify Opening (`-2` full `commitAndWait` barriers per Sparse block = `-16`/step!):
+                    // Fuses `pendingVerifyTail + wideRead + shortcutWide + gate -> routerReadySignal -> downShard + fusedQKVIndexerKW
+                    // + bf16Round + kvPack + kNorm + indexerWQB + GPU idxStore append + indexerScoresBatchPSO` into ONE `projCB`!
+                    let maxKeyCount = idxStore.count
+                    let strideKeys = ((max(1, maxKeyCount) + 15) & ~15)
+                    if maxKeyCount > 0 {
+                        try state.ensureIndexerScratchCapacity(
+                            device: context.device, keyCount: V * strideKeys, context: context)
+                    }
+                    let projCB = try makeCommandBuffer()
+                    guard let rEnc = context.makeDecodeComputeEncoder(projCB) else {
+                        throw Mistral5NanoMetalError.commandFailed("cannot create fused verify sparse encoder")
+                    }
+                    encodePendingVerifyTail(into: rEnc)
                     encodeWideRead(
                         encoder: rEnc,
                         streamsOffset: 0,
-                        readHandles: shortW,
-                        output: state.shortcutNormedBuf,
+                        readHandles: handles.attentionWide.read,
+                        output: state.mixerNormedBuf,
                         tokens: V,
                         eps: eps
                     )
-                }
-                if case .moe(let moeH) = handles.ffn {
-                    if moeH.shardedDownRows > 0 {
-                        dispatchVerifyBatchBF16(
+                    if let shortW = handles.shortcutWide {
+                        encodeWideRead(
                             encoder: rEnc,
-                            weightsOffset: moeH.downOffset,
-                            x: state.shortcutNormedBuf,
-                            y: state.moeDownShardBuf,
-                            rows: moeH.shardedDownRows,
-                            cols: hidden,
-                            tokens: V
+                            streamsOffset: 0,
+                            readHandles: shortW,
+                            output: state.shortcutNormedBuf,
+                            tokens: V,
+                            eps: eps
                         )
-                        dispatchVerifyBatchBF16(
-                            encoder: rEnc,
-                            weightsOffset: moeH.gateOffset,
-                            x: state.shortcutNormedBuf,
-                            y: state.moeSharedOutBuf,
-                            rows: Mistral5NanoModelGeometry.routedExperts,
-                            cols: hidden,
-                            tokens: V
-                        )
-                    } else {
+                    }
+                    var hasMoE = false
+                    if case .moe(let moeH) = handles.ffn {
+                        hasMoE = true
                         dispatchVerifyBatchBF16(
                             encoder: rEnc,
                             weightsOffset: moeH.fusedDownGate.offset,
                             x: state.shortcutNormedBuf,
-                            y: state.moeDownGateBuf,
-                            rows: 1_280,
+                            y: moeH.shardedDownRows > 0 ? state.moeSharedOutBuf : state.moeDownGateBuf,
+                            rows: moeH.shardedDownRows > 0 ? (moeH.shardedDownRows + Mistral5NanoModelGeometry.routedExperts) : 1_280,
                             cols: hidden,
                             tokens: V
                         )
                     }
-                }
-                rEnc.endEncoding()
-                try commitAndWait(readCB, label: "nano.verify.sparseRead.\(block.block)")
+                    rEnc.endEncoding()
+                    let spRouterTicket: UInt64 = hasMoE ? context.encodeRouterReadySignal(into: projCB) : 0
 
-                if case .moe(let moeH) = handles.ffn {
-                    let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
-                    if moeH.shardedDownRows > 0 {
-                        let gateSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * 512)
-                        for t in 0..<V {
-                            memcpy(downGateBase.advanced(by: t * 1_280 + 768), gateSrc.advanced(by: t * 512), 512 * 4)
-                        }
+                    guard let pEnc = context.makeDecodeComputeEncoder(projCB) else {
+                        throw Mistral5NanoMetalError.commandFailed("cannot create fused verify sparse body encoder")
                     }
-                    routings.reserveCapacity(V)
-                    var guaranteedSet = Set<Int>()
-                    var specOnlySet = Set<Int>()
-                    for t in 0..<V {
-                        let r = try Mistral5NanoRouterCPU.routeFromPointer(
-                            logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
-                            biases: moeH.routerBiasesCPU
+                    dispatchVerifyBatchBF16(
+                        encoder: pEnc,
+                        weightsOffset: sparseH.fusedQKVIndexerKW.offset,
+                        x: state.mixerNormedBuf,
+                        y: state.sparseFusedProjBuf,
+                        rows: 1_668,
+                        cols: hidden,
+                        tokens: V
+                    )
+                    var totalProjFloats = UInt32(V * 1_668)
+                    pEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
+                    pEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 0)
+                    pEnc.setBytes(&totalProjFloats, length: 4, index: 1)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: (V * 1_668 + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    var cols512: UInt32 = 512
+                    var rowsV = UInt32(V)
+                    var stride1668: UInt32 = 1_668
+                    pEnc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                    pEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_024 * 4, index: 0)
+                    pEnc.setBuffer(state.sparseKVPackBF16Buf, offset: 0, index: 1)
+                    pEnc.setBytes(&cols512, length: 4, index: 2)
+                    pEnc.setBytes(&rowsV, length: 4, index: 3)
+                    pEnc.setBytes(&stride1668, length: 4, index: 4)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: (V * 512 + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    var dim128: UInt32 = 128
+                    var epsLN: Float = 1e-6
+                    pEnc.setComputePipelineState(pipelines.layerNormBatchPSO)
+                    pEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_536 * 4, index: 0)
+                    pEnc.setBuffer(trunk.buffer, offset: sparseH.kNormWeight.offset, index: 1)
+                    pEnc.setBuffer(trunk.buffer, offset: sparseH.kNormBias.offset, index: 2)
+                    pEnc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 3)
+                    pEnc.setBytes(&dim128, length: 4, index: 4)
+                    pEnc.setBytes(&rowsV, length: 4, index: 5)
+                    pEnc.setBytes(&epsLN, length: 4, index: 6)
+                    pEnc.setBytes(&stride1668, length: 4, index: 7)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: V, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                    )
+                    pEnc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                    pEnc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
+                    pEnc.setBuffer(state.sparseIdxKeyBF16Buf, offset: 0, index: 1)
+                    pEnc.setBytes(&dim128, length: 4, index: 2)
+                    pEnc.setBytes(&rowsV, length: 4, index: 3)
+                    pEnc.setBytes(&dim128, length: 4, index: 4)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: (V * 128 + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    if ownedInBatch > 0 {
+                        var dstBaseU = UInt32(baseIdxCount)
+                        var rowCountU = UInt32(ownedInBatch)
+                        pEnc.setComputePipelineState(pipelines.copyBF16RowsIndexedPSO)
+                        pEnc.setBuffer(state.sparseIdxKeyBF16Buf, offset: 0, index: 0)
+                        pEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
+                        pEnc.setBytes(&ownedTokenRows, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+                        pEnc.setBytes(&dstBaseU, length: 4, index: 3)
+                        pEnc.setBytes(&rowCountU, length: 4, index: 4)
+                        pEnc.dispatchThreads(
+                            MTLSize(width: 128, height: ownedInBatch, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                         )
-                        routings.append(r)
-                        if t == 0 {
-                            for eid in r.expertIDs { guaranteedSet.insert(eid) }
-                        } else {
-                            for eid in r.expertIDs where !guaranteedSet.contains(eid) {
-                                specOnlySet.insert(eid)
+                    }
+                    var dim3072 = UInt32(hidden)
+                    pEnc.setComputePipelineState(pipelines.layerNormBatchPSO)
+                    pEnc.setBuffer(state.mixerNormedBuf, offset: 0, index: 0)
+                    pEnc.setBuffer(trunk.buffer, offset: sparseH.qInputNormWeight.offset, index: 1)
+                    pEnc.setBuffer(trunk.buffer, offset: sparseH.qInputNormBias.offset, index: 2)
+                    pEnc.setBuffer(state.sparseLNOutBuf, offset: 0, index: 3)
+                    pEnc.setBytes(&dim3072, length: 4, index: 4)
+                    pEnc.setBytes(&rowsV, length: 4, index: 5)
+                    pEnc.setBytes(&epsLN, length: 4, index: 6)
+                    pEnc.setBytes(&dim3072, length: 4, index: 7)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: V, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                    )
+                    var scaleW = Float(1.0 / (128.0 * 4.0).squareRoot())
+                    var cols4: UInt32 = 4
+                    pEnc.setComputePipelineState(pipelines.f32ScaleInplacePSO)
+                    pEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_664 * 4, index: 0)
+                    pEnc.setBytes(&scaleW, length: 4, index: 1)
+                    pEnc.setBytes(&cols4, length: 4, index: 2)
+                    pEnc.setBytes(&rowsV, length: 4, index: 3)
+                    pEnc.setBytes(&stride1668, length: 4, index: 4)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: (V * 4 + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    // NOTE: `layerNormBatchPSO` writes unrounded FP32 into `sparseLNOutBuf`, so use exact
+                    // FP32-input `gemmBF16Batch4PSO` (for `V >= 2`) or `dispatchNanoBF16GEMV` (`V == 1`)!
+                    if V == 1 {
+                        dispatchNanoBF16GEMV(
+                            encoder: pEnc,
+                            weightsOffset: sparseH.indexerWQB.offset,
+                            x: state.sparseLNOutBuf,
+                            xOffset: 0,
+                            y: state.sparseIdxQueryBuf,
+                            yOffset: 0,
+                            rows: 512,
+                            cols: hidden
+                        )
+                    } else {
+                        var rows512U: UInt32 = 512
+                        var colsHU = UInt32(hidden)
+                        var tokVU = UInt32(V)
+                        pEnc.setComputePipelineState(pipelines.gemmBF16Batch4PSO)
+                        pEnc.setBuffer(trunk.buffer, offset: sparseH.indexerWQB.offset, index: 0)
+                        pEnc.setBuffer(state.sparseLNOutBuf, offset: 0, index: 1)
+                        pEnc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 2)
+                        pEnc.setBytes(&rows512U, length: 4, index: 3)
+                        pEnc.setBytes(&colsHU, length: 4, index: 4)
+                        pEnc.setBytes(&tokVU, length: 4, index: 5)
+                        pEnc.dispatchThreadgroups(
+                            MTLSize(width: 512 / 16, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        )
+                    }
+                    var qTotal = UInt32(V * 512)
+                    pEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
+                    pEnc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 0)
+                    pEnc.setBytes(&qTotal, length: 4, index: 1)
+                    pEnc.dispatchThreadgroups(
+                        MTLSize(width: (V * 512 + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    if maxKeyCount > 0 {
+                        var strideU = UInt32(strideKeys)
+                        var subNU = UInt32(V)
+                        pEnc.setComputePipelineState(pipelines.indexerScoresBatchPSO)
+                        pEnc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 0)
+                        pEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
+                        pEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 2)
+                        pEnc.setBuffer(state.indexerVisCountsBuf, offset: 0, index: 3)
+                        pEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 4)
+                        pEnc.setBytes(&strideU, length: 4, index: 5)
+                        pEnc.setBytes(&subNU, length: 4, index: 6)
+                        pEnc.dispatchThreadgroups(
+                            MTLSize(width: (strideKeys + 3) / 4, height: V, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        )
+                    }
+                    pEnc.endEncoding()
+                    if maxKeyCount > topK {
+                        for t in 0..<V {
+                            let vis = Int(visPtr[t])
+                            if vis > topK {
+                                try MetalOps.encodeQSAIndexerSelect(
+                                    context: context,
+                                    commandBuffer: projCB,
+                                    scores: state.indexerScoresBuf,
+                                    scoresOffset: t * strideKeys * 4,
+                                    keep: state.indexerKeepBuf,
+                                    keepOffset: t * strideKeys,
+                                    visibleKeys: vis,
+                                    budget: topK,
+                                    blockRatio: 1
+                                )
                             }
                         }
                     }
-                    state.verifyBlockRoutings[block.block] = routings
-                    let prepared = try experts.beginSpeculativeVerifyLoad(
-                        block: block.block,
-                        guaranteedSortedExperts: guaranteedSet.sorted(),
-                        speculativeOnlySortedExperts: specOnlySet.sorted()
-                    )
-                    unionOffsets = prepared.offsets
-                    unionHandle = prepared.handle
-                }
 
-                do {
-                    try executeVerifySparseCheckpointed(
-                        blockIndex: block.block,
-                        handles: sparseH,
-                        startPosition: startPosition,
-                        tokens: V
-                    )
-                    if case .moe = handles.ffn,
-                        let amxSpecRouter,
-                        let nextIdx = nextMoEBlockIndex[index],
-                        case .moe(let nextMoEH) = trunk.blocks[nextIdx].ffn,
-                        let nextShortW = trunk.blocks[nextIdx].shortcutWide
-                    {
-                        amxSpecRouter.submitPrefillCrossBlockLookahead(
-                            wideStreamsPtr: UnsafeRawPointer(state.wideStreamsBuf.contents()),
-                            tokenCount: V,
-                            nextProbe: NanoAMXSpeculativeRouter.ProbeSpec(
-                                targetBlockNumber: geometry.blocks[nextIdx].block,
-                                readLogitOffset: nextShortW.readLogit.offset,
-                                normWeightOffset: nextShortW.normWeight.offset,
-                                gateWeightOffset: nextMoEH.gateOffset,
-                                biases: nextMoEH.routerBiasesCPU,
-                                scanCount: 12,
-                                maxPrefetch: 4,
-                                maxInFlightCap: 8
+                    let projDoneTicket = context.commitAsyncWithTicket(projCB)
+                    do {
+                        if hasMoE, case .moe(let moeH) = handles.ffn {
+                            context.waitRouterTicket(spRouterTicket, fallbackCommandBuffer: projCB, isMidMegaCB: true)
+                            let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
+                            if moeH.shardedDownRows > 0 {
+                                let shardRows = moeH.shardedDownRows
+                                let fusedStride = shardRows + 512
+                                let fusedSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * fusedStride)
+                                let shardDst = state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: V * shardRows)
+                                for t in 0..<V {
+                                    memcpy(shardDst.advanced(by: t * shardRows), fusedSrc.advanced(by: t * fusedStride), shardRows * 4)
+                                    memcpy(downGateBase.advanced(by: t * 1_280 + 768), fusedSrc.advanced(by: t * fusedStride + shardRows), 512 * 4)
+                                }
+                            }
+                            routings.reserveCapacity(V)
+                            var guaranteedSet = Set<Int>()
+                            var specOnlySet = Set<Int>()
+                            for t in 0..<V {
+                                let r = try Mistral5NanoRouterCPU.routeFromPointer(
+                                    logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
+                                    biases: moeH.routerBiasesCPU,
+                                    topKLimit: qualityProfile.decodeActiveExperts,
+                                    cumulativeMassCap: qualityProfile.routerCumulativeMassCap
+                                )
+                                routings.append(r)
+                                if t == 0 {
+                                    for eid in r.expertIDs { guaranteedSet.insert(eid) }
+                                } else {
+                                    for eid in r.expertIDs where !guaranteedSet.contains(eid) {
+                                        specOnlySet.insert(eid)
+                                    }
+                                }
+                            }
+                            state.verifyBlockRoutings[block.block] = routings
+                            let prepared = try experts.beginSpeculativeVerifyLoad(
+                                block: block.block,
+                                guaranteedSortedExperts: guaranteedSet.sorted(),
+                                speculativeOnlySortedExperts: specOnlySet.sorted()
                             )
+                            unionOffsets = prepared.offsets
+                            unionHandle = prepared.handle
+                        }
+                        guard context.waitCompletionTicketFast(projDoneTicket, fallbackCommandBuffer: projCB) else {
+                            throw Mistral5NanoMetalError.commandFailed(
+                                projCB.error?.localizedDescription ?? "nano.verify.sparseProjFused.\(block.block)"
+                            )
+                        }
+
+                        // Append owned KV rows (`0..1` row), pack compact DCP stage records, run batched hot DCP attention + `wo`:
+                        let kvPackBase = state.sparseKVPackBF16Buf.contents().bindMemory(to: UInt16.self, capacity: V * 512)
+                        let fusedBase = state.sparseFusedProjBuf.contents().bindMemory(to: Float.self, capacity: V * 1_668)
+                        for t in 0..<V {
+                            let pos = startPosition + t
+                            if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
+                                let kvPtr = kvPackBase.advanced(by: t * 512)
+                                try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
+                            }
+                        }
+                        let maxPossibleKeys = ((startPosition + V + worldSize - 1) / worldSize) + 2
+                        let candCap = min(topK, max(16, (maxPossibleKeys + 7) & ~7))
+                        let recBytes = candCap * 8 + 1_024 * 4
+                        if maxKeyCount > 0 {
+                            let scoresBase = state.indexerScoresBuf.contents().bindMemory(
+                                to: Float.self, capacity: V * strideKeys)
+                            let keepBase = state.indexerKeepBuf.contents().bindMemory(
+                                to: UInt8.self, capacity: V * strideKeys)
+                            state.dcpStageSendBuf.withUnsafeMutableBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                for t in 0..<V {
+                                    let vis = Int(visPtr[t])
+                                    packSparseStageRecord(
+                                        keyCount: vis,
+                                        scoresPtr: scoresBase.advanced(by: t * strideKeys),
+                                        keepPtr: (vis > topK) ? keepBase.advanced(by: t * strideKeys) : nil,
+                                        localQPtr: fusedBase.advanced(by: t * 1_668),
+                                        topK: topK,
+                                        candCap: candCap,
+                                        into: base.advanced(by: t * recBytes)
+                                    )
+                                }
+                            }
+                        } else {
+                            state.dcpStageSendBuf.withUnsafeMutableBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                for t in 0..<V {
+                                    packSparseStageRecord(
+                                        keyCount: 0,
+                                        scoresPtr: nil,
+                                        keepPtr: nil,
+                                        localQPtr: fusedBase.advanced(by: t * 1_668),
+                                        topK: topK,
+                                        candCap: candCap,
+                                        into: base.advanced(by: t * recBytes)
+                                    )
+                                }
+                            }
+                        }
+                        let totalStageBytes = V * recBytes
+                        try state.dcpStageSendBuf.withUnsafeBytes { sendRaw in
+                            try state.dcpStageRecvBuf.withUnsafeMutableBytes { recvRaw in
+                                guard let sBase = sendRaw.baseAddress, let rBase = recvRaw.baseAddress else { return }
+                                try ringColl.allGatherRaw(
+                                    local: sBase,
+                                    output: rBase,
+                                    chunkBytes: totalStageBytes,
+                                    layer: UInt8(clamping: block.block)
+                                )
+                            }
+                        }
+
+                        let partBytes = NanoSessionState.sparsePartialRecordBytes
+                        let useHotColdSplit = ProcessInfo.processInfo.environment["TTDD_NANO_DCP_HOT_COLD_SPLIT"] != "0"
+                        var batchedHotTokens: [(t: Int, localCount: Int)] = []
+                        var canBatchHot = useHotColdSplit
+                        var gatheredHotKRows = 0
+                        if canBatchHot {
+                            batchedHotTokens.reserveCapacity(V)
+                            for t in 0..<V {
+                                let qSlotDst = state.sparseGatheredQBuf.contents()
+                                    .advanced(by: t * 16 * 256 * 4)
+                                    .bindMemory(to: Float.self, capacity: 16 * 256)
+                                state.dcpStageRecvBuf.withUnsafeBytes { recvRaw in
+                                    guard let rBase = recvRaw.baseAddress else { return }
+                                    unpackSparseStageAndSelectLocalIndices(
+                                        gatheredBase: rBase,
+                                        rankStrideBytes: totalStageBytes,
+                                        slotOffsetBytes: t * recBytes,
+                                        topK: topK,
+                                        candCap: candCap,
+                                        allQueriesDst: qSlotDst
+                                    )
+                                }
+                                let localCount = state.dcpLocalIndices.count
+                                if localCount == 0 {
+                                    batchedHotTokens.append((t, 0))
+                                    continue
+                                }
+                                if gatheredHotKRows + localCount > NanoSessionState.maxVerifyV * 2_048 {
+                                    canBatchHot = false
+                                    break
+                                }
+                                let kDst = state.sparseGatheredKBF16Buf.contents()
+                                    .advanced(by: gatheredHotKRows * 256 * 2)
+                                    .bindMemory(to: UInt16.self, capacity: localCount * 256)
+                                let vDst = state.sparseGatheredVBF16Buf.contents()
+                                    .advanced(by: gatheredHotKRows * 256 * 2)
+                                    .bindMemory(to: UInt16.self, capacity: localCount * 256)
+                                _ = try kvStore.gatherHotRowsAndCollectCold(
+                                    localIndices: state.dcpLocalIndices,
+                                    keysDestination: kDst,
+                                    valuesDestination: vDst,
+                                    coldIndicesOut: &state.dcpColdIndices
+                                )
+                                if !state.dcpColdIndices.isEmpty {
+                                    canBatchHot = false
+                                    break
+                                }
+                                batchedHotTokens.append((t, localCount))
+                                gatheredHotKRows += localCount
+                            }
+                        }
+                        if canBatchHot && batchedHotTokens.count == V {
+                            if batchedHotTokens.contains(where: { $0.localCount > 0 }) {
+                                let dCB = try makeCommandBuffer()
+                                guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
+                                    throw Mistral5NanoMetalError.commandFailed("cannot create fused verify DCP encoder")
+                                }
+                                var kvRowBase = 0
+                                for item in batchedHotTokens where item.localCount > 0 {
+                                    pipelines.encodeCoalescedSparseAttention(
+                                        encoder: dEnc,
+                                        qBuffer: state.sparseGatheredQBuf,
+                                        qOffset: item.t * 16 * 256 * 4,
+                                        keysBuffer: state.sparseGatheredKBF16Buf,
+                                        valuesBuffer: state.sparseGatheredVBF16Buf,
+                                        kvByteOffset: kvRowBase * 256 * 2,
+                                        scoresBuffer: state.sparseAttnScoresBuf,
+                                        scoresOffset: item.t * 16 * 2_048 * 4,
+                                        lseBuffer: state.sparseAttnLSEBuf,
+                                        lseOffset: item.t * 16 * 4,
+                                        outBuffer: state.ffnMidBuf,
+                                        outOffset: item.t * 16 * 256 * 4,
+                                        count: item.localCount,
+                                        heads: 16
+                                    )
+                                    kvRowBase += item.localCount
+                                }
+                                dEnc.endEncoding()
+                                try commitAndWait(dCB, label: "nano.verify.sparseDCPBatchFused.\(block.block)")
+                            }
+                            state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                                guard let sendBase = raw.baseAddress else { return }
+                                for item in batchedHotTokens {
+                                    let dst = sendBase.advanced(by: item.t * partBytes)
+                                    if item.localCount == 0 {
+                                        memset(dst, 0, 16 * 256 * 4)
+                                        let negInfBits = (-Float.infinity).bitPattern
+                                        for h in 0..<16 {
+                                            dst.storeBytes(of: negInfBits, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self)
+                                        }
+                                    } else {
+                                        memcpy(dst, state.ffnMidBuf.contents().advanced(by: item.t * 16 * 256 * 4), 16 * 256 * 4)
+                                        memcpy(
+                                            dst.advanced(by: 16 * 256 * 4),
+                                            state.sparseAttnLSEBuf.contents().advanced(by: item.t * 16 * 4),
+                                            16 * 4
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            // Cold-ring (>16K global context) fallback:
+                            let qDst = state.sparseGatheredQBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
+                            for t in 0..<V {
+                                state.dcpStageRecvBuf.withUnsafeBytes { recvRaw in
+                                    guard let rBase = recvRaw.baseAddress else { return }
+                                    unpackSparseStageAndSelectLocalIndices(
+                                        gatheredBase: rBase,
+                                        rankStrideBytes: totalStageBytes,
+                                        slotOffsetBytes: t * recBytes,
+                                        topK: topK,
+                                        candCap: candCap,
+                                        allQueriesDst: qDst
+                                    )
+                                }
+                                let localCount = state.dcpLocalIndices.count
+                                if localCount == 0 {
+                                    state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                                        guard let base = raw.baseAddress else { return }
+                                        let dst = base.advanced(by: t * partBytes)
+                                        memset(dst, 0, 16 * 256 * 4)
+                                        let negInfBits = (-Float.infinity).bitPattern
+                                        for h in 0..<16 {
+                                            dst.storeBytes(of: negInfBits, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self)
+                                        }
+                                    }
+                                } else {
+                                    let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(
+                                        to: UInt16.self, capacity: localCount * 256)
+                                    let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(
+                                        to: UInt16.self, capacity: localCount * 256)
+                                    try kvStore.gatherRows(
+                                        localIndices: state.dcpLocalIndices,
+                                        keysDestination: kDst,
+                                        valuesDestination: vDst
+                                    )
+                                    let dCB = try makeCommandBuffer()
+                                    guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
+                                        throw Mistral5NanoMetalError.commandFailed("cannot create cold verify DCP encoder")
+                                    }
+                                    pipelines.encodeCoalescedSparseAttention(
+                                        encoder: dEnc,
+                                        qBuffer: state.sparseGatheredQBuf,
+                                        qOffset: 0,
+                                        keysBuffer: state.sparseGatheredKBF16Buf,
+                                        valuesBuffer: state.sparseGatheredVBF16Buf,
+                                        scoresBuffer: state.sparseAttnScoresBuf,
+                                        lseBuffer: state.sparseAttnLSEBuf,
+                                        outBuffer: state.ffnMidBuf,
+                                        outOffset: 0,
+                                        count: localCount,
+                                        heads: 16
+                                    )
+                                    dEnc.endEncoding()
+                                    try commitAndWait(dCB, label: "nano.verify.sparseDCPCold.\(block.block).\(t)")
+                                    state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
+                                        guard let base = raw.baseAddress else { return }
+                                        let dst = base.advanced(by: t * partBytes)
+                                        memcpy(dst, state.ffnMidBuf.contents(), 16 * 256 * 4)
+                                        memcpy(dst.advanced(by: 16 * 256 * 4), state.sparseAttnLSEBuf.contents(), 16 * 4)
+                                    }
+                                }
+                            }
+                        }
+
+                        let totalPartBytes = V * partBytes
+                        try state.dcpPartialSendBuf.withUnsafeBytes { sendRaw in
+                            try state.dcpPartialRecvBuf.withUnsafeMutableBytes { recvRaw in
+                                guard let sBase = sendRaw.baseAddress, let rBase = recvRaw.baseAddress else { return }
+                                try ringColl.allGatherRaw(
+                                    local: sBase,
+                                    output: rBase,
+                                    chunkBytes: totalPartBytes,
+                                    layer: UInt8(clamping: block.block)
+                                )
+                            }
+                        }
+                        let attnOutBase = state.sparseAttnOutBuf.contents().bindMemory(to: Float.self, capacity: V * 1_024)
+                        state.dcpPartialRecvBuf.withUnsafeBytes { recvRaw in
+                            guard let rBase = recvRaw.baseAddress else { return }
+                            for t in 0..<V {
+                                combineGatheredSparsePartialsToLocalSlice(
+                                    gatheredBase: rBase,
+                                    rankStrideBytes: totalPartBytes,
+                                    slotOffsetBytes: t * partBytes,
+                                    roundToBF16: false,
+                                    into: attnOutBase.advanced(by: t * 1_024)
+                                )
+                            }
+                        }
+                        let woCB = try makeCommandBuffer()
+                        guard let wEnc = context.makeDecodeComputeEncoder(woCB) else {
+                            throw Mistral5NanoMetalError.commandFailed("cannot create fused verify sparseWO encoder")
+                        }
+                        var outTotal = UInt32(V * 1_024)
+                        wEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
+                        wEnc.setBuffer(state.sparseAttnOutBuf, offset: 0, index: 0)
+                        wEnc.setBytes(&outTotal, length: 4, index: 1)
+                        wEnc.dispatchThreadgroups(
+                            MTLSize(width: (V * 1_024 + 63) / 64, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                        dispatchVerifyBatchBF16(
+                            encoder: wEnc,
+                            weightsOffset: sparseH.wo.offset,
+                            x: state.sparseAttnOutBuf,
+                            y: state.blockUpdateBuf,
+                            rows: hidden,
+                            cols: 1_024,
+                            tokens: V
+                        )
+                        wEnc.endEncoding()
+                        try commitAndWait(woCB, label: "nano.verify.sparseWOFused.\(block.block)")
+                    } catch {
+                        _ = context.waitCompletionTicketFast(projDoneTicket, fallbackCommandBuffer: projCB)
+                        for s in unionClaimedPoolSlots { _ = experts.prefetchPool.waitClaimed(slot: s) }
+                        _ = try? unionHandle?.wait()
+                        throw error
+                    }
+                } else {
+                    // Short-context (`<= 2,048`) or straddling/mock Sparse Verify:
+                    // When entirely all-visible (`startPosition + V <= 2,048`), fuse `pendingVerifyTail + wideRead + shortcutWide
+                    // + fusedDownGate -> routerReadySignal -> fusedQKV + bf16Round + kvPack + kNorm` into ONE `readCB` so NVMe demand
+                    // DMA overlaps `fusedQKV` AND `allVisCB` (`-8` `commitAndWait`s/step on short context!)!
+                    let shortAllVisFast = ((startPosition + V) <= topK) && (kvStore.allVisibleCount == startPosition)
+                    let readCB = try makeCommandBuffer()
+                    guard let rEnc = context.makeDecodeComputeEncoder(readCB) else {
+                        throw Mistral5NanoMetalError.commandFailed("cannot create verify sparse wide read encoder")
+                    }
+                    encodePendingVerifyTail(into: rEnc)
+                    encodeWideRead(
+                        encoder: rEnc,
+                        streamsOffset: 0,
+                        readHandles: handles.attentionWide.read,
+                        output: state.mixerNormedBuf,
+                        tokens: V,
+                        eps: eps
+                    )
+                    if let shortW = handles.shortcutWide {
+                        encodeWideRead(
+                            encoder: rEnc,
+                            streamsOffset: 0,
+                            readHandles: shortW,
+                            output: state.shortcutNormedBuf,
+                            tokens: V,
+                            eps: eps
                         )
                     }
-                } catch {
-                    _ = try? unionHandle?.wait()
-                    throw error
+                    var hasShortMoE = false
+                    if case .moe(let moeH) = handles.ffn {
+                        hasShortMoE = true
+                        dispatchVerifyBatchBF16(
+                            encoder: rEnc,
+                            weightsOffset: moeH.fusedDownGate.offset,
+                            x: state.shortcutNormedBuf,
+                            y: moeH.shardedDownRows > 0 ? state.moeSharedOutBuf : state.moeDownGateBuf,
+                            rows: moeH.shardedDownRows > 0 ? (moeH.shardedDownRows + Mistral5NanoModelGeometry.routedExperts) : 1_280,
+                            cols: hidden,
+                            tokens: V
+                        )
+                    }
+                    var shortSpTicket: UInt64 = 0
+                    if shortAllVisFast {
+                        if hasShortMoE {
+                            rEnc.endEncoding()
+                            shortSpTicket = context.encodeRouterReadySignal(into: readCB)
+                        }
+                        guard let qEnc = hasShortMoE ? context.makeDecodeComputeEncoder(readCB) : Optional(rEnc) else {
+                            throw Mistral5NanoMetalError.commandFailed("cannot create verify short sparse body encoder")
+                        }
+                        dispatchVerifyBatchBF16(
+                            encoder: qEnc,
+                            weightsOffset: sparseH.fusedQKVIndexerKW.offset,
+                            x: state.mixerNormedBuf,
+                            y: state.sparseFusedProjBuf,
+                            rows: 1_668,
+                            cols: hidden,
+                            tokens: V
+                        )
+                        var totalProjFloats = UInt32(V * 1_668)
+                        qEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
+                        qEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 0)
+                        qEnc.setBytes(&totalProjFloats, length: 4, index: 1)
+                        qEnc.dispatchThreadgroups(
+                            MTLSize(width: (V * 1_668 + 63) / 64, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                        var cols512: UInt32 = 512
+                        var rowsV = UInt32(V)
+                        var stride1668: UInt32 = 1_668
+                        qEnc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                        qEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_024 * 4, index: 0)
+                        qEnc.setBuffer(state.sparseKVPackBF16Buf, offset: 0, index: 1)
+                        qEnc.setBytes(&cols512, length: 4, index: 2)
+                        qEnc.setBytes(&rowsV, length: 4, index: 3)
+                        qEnc.setBytes(&stride1668, length: 4, index: 4)
+                        qEnc.dispatchThreadgroups(
+                            MTLSize(width: (V * 512 + 63) / 64, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                        var dim128: UInt32 = 128
+                        var epsLN: Float = 1e-6
+                        qEnc.setComputePipelineState(pipelines.layerNormBatchPSO)
+                        qEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_536 * 4, index: 0)
+                        qEnc.setBuffer(trunk.buffer, offset: sparseH.kNormWeight.offset, index: 1)
+                        qEnc.setBuffer(trunk.buffer, offset: sparseH.kNormBias.offset, index: 2)
+                        qEnc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 3)
+                        qEnc.setBytes(&dim128, length: 4, index: 4)
+                        qEnc.setBytes(&rowsV, length: 4, index: 5)
+                        qEnc.setBytes(&epsLN, length: 4, index: 6)
+                        qEnc.setBytes(&stride1668, length: 4, index: 7)
+                        qEnc.dispatchThreadgroups(
+                            MTLSize(width: V, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                        )
+                        qEnc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                        qEnc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
+                        qEnc.setBuffer(state.sparseIdxKeyBF16Buf, offset: 0, index: 1)
+                        qEnc.setBytes(&dim128, length: 4, index: 2)
+                        qEnc.setBytes(&rowsV, length: 4, index: 3)
+                        qEnc.setBytes(&dim128, length: 4, index: 4)
+                        qEnc.dispatchThreadgroups(
+                            MTLSize(width: (V * 128 + 63) / 64, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                        qEnc.endEncoding()
+                        let readDoneTicket = context.commitAsyncWithTicket(readCB)
+                        do {
+                            if hasShortMoE, case .moe(let moeH) = handles.ffn {
+                                context.waitRouterTicket(shortSpTicket, fallbackCommandBuffer: readCB, isMidMegaCB: true)
+                                let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
+                                if moeH.shardedDownRows > 0 {
+                                    let shardRows = moeH.shardedDownRows
+                                    let fusedStride = shardRows + 512
+                                    let fusedSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * fusedStride)
+                                    let shardDst = state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: V * shardRows)
+                                    for t in 0..<V {
+                                        memcpy(shardDst.advanced(by: t * shardRows), fusedSrc.advanced(by: t * fusedStride), shardRows * 4)
+                                        memcpy(downGateBase.advanced(by: t * 1_280 + 768), fusedSrc.advanced(by: t * fusedStride + shardRows), 512 * 4)
+                                    }
+                                }
+                                routings.reserveCapacity(V)
+                                var guaranteedSet = Set<Int>()
+                                var specOnlySet = Set<Int>()
+                                for t in 0..<V {
+                                    let r = try Mistral5NanoRouterCPU.routeFromPointer(
+                                        logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
+                                        biases: moeH.routerBiasesCPU,
+                                        topKLimit: qualityProfile.decodeActiveExperts,
+                                        cumulativeMassCap: qualityProfile.routerCumulativeMassCap
+                                    )
+                                    routings.append(r)
+                                    if t == 0 {
+                                        for eid in r.expertIDs { guaranteedSet.insert(eid) }
+                                    } else {
+                                        for eid in r.expertIDs where !guaranteedSet.contains(eid) {
+                                            specOnlySet.insert(eid)
+                                        }
+                                    }
+                                }
+                                state.verifyBlockRoutings[block.block] = routings
+                                let prepared = try experts.beginSpeculativeVerifyLoad(
+                                    block: block.block,
+                                    guaranteedSortedExperts: guaranteedSet.sorted(),
+                                    speculativeOnlySortedExperts: specOnlySet.sorted()
+                                )
+                                unionOffsets = prepared.offsets
+                                unionHandle = prepared.handle
+                                unionClaimedPoolSlots = prepared.claimedPoolSlots
+                            }
+                            guard context.waitCompletionTicketFast(readDoneTicket, fallbackCommandBuffer: readCB) else {
+                                throw Mistral5NanoMetalError.commandFailed(
+                                    readCB.error?.localizedDescription ?? "nano.verify.sparseShortProj.\(block.block)"
+                                )
+                            }
+                            let kvPackBase = state.sparseKVPackBF16Buf.contents().bindMemory(to: UInt16.self, capacity: V * 512)
+                            let idxKeyBase = state.sparseIdxKeyBF16Buf.contents().bindMemory(to: UInt16.self, capacity: V * 128)
+                            for t in 0..<V {
+                                let pos = startPosition + t
+                                let kvPtr = kvPackBase.advanced(by: t * 512)
+                                if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
+                                    let slot = try idxStore.reserveSlot()
+                                    memcpy(
+                                        idxStore.bf16Buffer.contents().advanced(by: slot * 128 * 2),
+                                        idxKeyBase.advanced(by: t * 128),
+                                        128 * 2
+                                    )
+                                    try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
+                                }
+                                try kvStore.appendReplicatedIfWithinLimit(
+                                    globalPosition: pos,
+                                    keyBF16: kvPtr,
+                                    valueBF16: kvPtr.advanced(by: 256)
+                                )
+                            }
+                            let allVisCB = try makeCommandBuffer()
+                            guard let aEnc = context.makeDecodeComputeEncoder(allVisCB) else {
+                                throw Mistral5NanoMetalError.commandFailed("cannot create verify short allVis encoder")
+                            }
+                            for t in 0..<V {
+                                pipelines.encodeCoalescedSparseAttention(
+                                    encoder: aEnc,
+                                    qBuffer: state.sparseFusedProjBuf,
+                                    qOffset: t * 1_668 * 4,
+                                    keysBuffer: kvStore.replicatedKeysBuffer,
+                                    valuesBuffer: kvStore.replicatedValuesBuffer,
+                                    scoresBuffer: state.sparseAttnScoresBuf,
+                                    scoresOffset: t * 16 * 2_048 * 4,
+                                    lseBuffer: state.sparseAttnLSEBuf,
+                                    lseOffset: t * 16 * 4,
+                                    outBuffer: state.sparseAttnOutBuf,
+                                    outOffset: t * 1_024 * 4,
+                                    count: startPosition + t + 1,
+                                    heads: 4
+                                )
+                            }
+                            var outTotal = UInt32(V * 1_024)
+                            aEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
+                            aEnc.setBuffer(state.sparseAttnOutBuf, offset: 0, index: 0)
+                            aEnc.setBytes(&outTotal, length: 4, index: 1)
+                            aEnc.dispatchThreadgroups(
+                                MTLSize(width: (V * 1_024 + 63) / 64, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                            )
+                            dispatchVerifyBatchBF16(
+                                encoder: aEnc,
+                                weightsOffset: sparseH.wo.offset,
+                                x: state.sparseAttnOutBuf,
+                                y: state.blockUpdateBuf,
+                                rows: hidden,
+                                cols: 1_024,
+                                tokens: V
+                            )
+                            aEnc.endEncoding()
+                            try commitAndWait(allVisCB, label: "nano.verify.sparseShortAllVis.\(block.block)")
+                        } catch {
+                            _ = context.waitCompletionTicketFast(readDoneTicket, fallbackCommandBuffer: readCB)
+                            for s in unionClaimedPoolSlots { _ = experts.prefetchPool.waitClaimed(slot: s) }
+                            _ = try? unionHandle?.wait()
+                            throw error
+                        }
+                    } else {
+                        rEnc.endEncoding()
+                        try commitAndWait(readCB, label: "nano.verify.sparseRead.\(block.block)")
+
+                        if case .moe(let moeH) = handles.ffn {
+                            let downGateBase = state.moeDownGateBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
+                            if moeH.shardedDownRows > 0 {
+                                let shardRows = moeH.shardedDownRows
+                                let fusedStride = shardRows + 512
+                                let fusedSrc = state.moeSharedOutBuf.contents().bindMemory(to: Float.self, capacity: V * fusedStride)
+                                let shardDst = state.moeDownShardBuf.contents().bindMemory(to: Float.self, capacity: V * shardRows)
+                                for t in 0..<V {
+                                    memcpy(shardDst.advanced(by: t * shardRows), fusedSrc.advanced(by: t * fusedStride), shardRows * 4)
+                                    memcpy(downGateBase.advanced(by: t * 1_280 + 768), fusedSrc.advanced(by: t * fusedStride + shardRows), 512 * 4)
+                                }
+                            }
+                            routings.reserveCapacity(V)
+                            var guaranteedSet = Set<Int>()
+                            var specOnlySet = Set<Int>()
+                            for t in 0..<V {
+                                let r = try Mistral5NanoRouterCPU.routeFromPointer(
+                                    logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
+                                    biases: moeH.routerBiasesCPU,
+                                    topKLimit: qualityProfile.decodeActiveExperts,
+                                    cumulativeMassCap: qualityProfile.routerCumulativeMassCap
+                                )
+                                routings.append(r)
+                                if t == 0 {
+                                    for eid in r.expertIDs { guaranteedSet.insert(eid) }
+                                } else {
+                                    for eid in r.expertIDs where !guaranteedSet.contains(eid) {
+                                        specOnlySet.insert(eid)
+                                    }
+                                }
+                            }
+                            state.verifyBlockRoutings[block.block] = routings
+                            let prepared = try experts.beginSpeculativeVerifyLoad(
+                                block: block.block,
+                                guaranteedSortedExperts: guaranteedSet.sorted(),
+                                speculativeOnlySortedExperts: specOnlySet.sorted()
+                            )
+                            unionOffsets = prepared.offsets
+                            unionHandle = prepared.handle
+                            unionClaimedPoolSlots = prepared.claimedPoolSlots
+                        }
+
+                        do {
+                            try executePrefillSparse(
+                                blockIndex: block.block,
+                                handles: sparseH,
+                                startPosition: startPosition,
+                                tokens: V
+                            )
+                        } catch {
+                            for s in unionClaimedPoolSlots { _ = experts.prefetchPool.waitClaimed(slot: s) }
+                            _ = try? unionHandle?.wait()
+                            throw error
+                        }
+                    }
                 }
+            }
+
+            // Conservative Precision-First 2-Block (`m + 1`, plus `m + 2` for `V <= 2`) GPU `specCommandQueue` Lookahead:
+            // Avoids over-scheduling low-accuracy `m + 4` prefetches (`29,364 sched` vs `13,330 serv` previously burned `13.4 GiB`
+            // of wasted NVMe bandwidth!), keeping ANS2 focused 100% on high-hit `m + 1` & `m + 2` misses!
+            var multiVerifySpec: (cb: MTLCommandBuffer, ticket: UInt64, targets: [VerifySpecTarget])?
+            if index == 0, let early = earlyOpeningSpec {
+                multiVerifySpec = early
+                earlyOpeningSpec = nil
+            } else if useSpecRouterLookahead && useSpecDuringAttnAR,
+                let moeOrd = moeOrdinalByBlockIndex[index]
+            {
+                var lookaheadIndices: [Int] = []
+                var caps: [Int] = []
+                if moeOrd + 1 < orderedMoEBlockIndices.count {
+                    lookaheadIndices.append(orderedMoEBlockIndices[moeOrd + 1])
+                    caps.append(min(8, 3 + 2 * V))
+                }
+                if moeOrd + 2 < orderedMoEBlockIndices.count {
+                    lookaheadIndices.append(orderedMoEBlockIndices[moeOrd + 2])
+                    caps.append(4)
+                }
+                multiVerifySpec = launchMultiBlockVerifySpec(
+                    blockIndices: lookaheadIndices,
+                    maxPerBlockList: caps
+                )
             }
 
             // Attention Ring All-Reduce (+ piggybacked `V * 192` sharded `down_proj` gather):
@@ -7528,7 +8923,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     try allReduceInPlace(
                         buffer: state.blockUpdateBuf, count: V * hidden, layer: block.block, phase: .attention)
                 }
+                try harvestMultiBlockVerifySpec(multiVerifySpec)
             } catch {
+                if let spec = multiVerifySpec {
+                    _ = context.waitCompletionTicketFast(spec.ticket, fallbackCommandBuffer: spec.cb)
+                }
+                for s in unionClaimedPoolSlots { _ = experts.prefetchPool.waitClaimed(slot: s) }
                 _ = try? unionHandle?.wait()
                 throw error
             }
@@ -7600,6 +9000,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     tokenRoutings: routings,
                     slabOffsets: unionOffsets,
                     nvmeHandle: unionHandle,
+                    claimedPoolSlots: unionClaimedPoolSlots,
                     eps: eps,
                     maxForget: maxForget
                 )
@@ -7650,6 +9051,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         processedTokens += V
         processedTokenHistory.append(contentsOf: tokens)
         mtpVerifySteps &+= 1
+        if profileEnabled {
+            stageProfile.verifyWallNs &+= DispatchTime.now().uptimeNanoseconds &- tVerify0
+        }
     }
 
     /// Commits the accepted prefix `0...acceptedIndex` (`acceptedIndex = acceptedDrafts in 0..<(V)`) of the most recent
@@ -7825,6 +9229,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
 
         // 1. Batched Catch-Up + Draft Step 1 (`batch(A)` where `A = mtpPendingEagleTokens.count + 1 in 1..4`):
+        let tDraft0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         mtpPendingEagleTokens.append(currentBonusToken)
         let catchupTokens = mtpPendingEagleTokens
         let lastSlot = catchupTokens.count - 1
@@ -7841,20 +9246,63 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let mtpSnapAfterBonus = mtp.captureCursorSnapshot()
 
         let useShortlist = ProcessInfo.processInfo.environment["TTDD_NANO_MTP_SHORTLIST"] != "0"
-        // Default `adaptiveStopMargin = 1.10`: drafts `d_2..d_K` ONLY when the draft head's top-1 vs top-2 logit
-        // margin is `>= 1.10` (`> 75%` confidence), cutting rejected speculative cold-expert NVMe reads by ~50%
-        // while keeping high-confidence 2-3 token streaks!
+        // Confidence-gated `c1` skip-verify (`TTDD_NANO_MTP_C1_MIN_MARGIN`):
+        // At `0%` lossless (`mtpRelaxLogitTolerance == 0`), target verification computes exact top-10 experts for every
+        // verified candidate, so `1.25 / 1.75 / 1.25` avoids speculative NVMe reads on low-margin tokens (`~63%+` acceptance,
+        // `-36%` NVMe reads vs `0.45`). When `mtpRelaxLogitTolerance > 0` (`1%..5%` tiers), relaxed logit acceptance
+        // accepts near-tie drafts so thresholds tighten down proportionally (`0.75..0.95`) for higher draft yield!
+        let relaxShift = min(Float(0.50), qualityProfile.mtpRelaxLogitTolerance)
+        let defaultC1Min = String(format: "%.2f", max(Float(0.65), Float(1.25) - relaxShift))
+        let defaultStopMin = String(format: "%.2f", max(Float(1.10), Float(1.75) - relaxShift))
+        let defaultD2Min = String(format: "%.2f", max(Float(0.85), Float(1.25) - relaxShift))
+        let c1MinMargin = Float(
+            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_C1_MIN_MARGIN"] ?? defaultC1Min
+        ) ?? (Float(1.25) - relaxShift)
         let adaptiveStopMargin = Float(
-            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_STOP_MARGIN"] ?? "1.10"
-        ) ?? 1.10
+            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_STOP_MARGIN"] ?? defaultStopMin
+        ) ?? (Float(1.75) - relaxShift)
+        let d2MinMargin = Float(
+            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_D2_MIN_MARGIN"] ?? defaultD2Min
+        ) ?? (Float(1.25) - relaxShift)
+        let shortlistFallbackMargin = Float(
+            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_FALLBACK_MARGIN"] ?? "0.50"
+        ) ?? 0.50
+        let allowC1FullFallback = ProcessInfo.processInfo.environment["TTDD_NANO_MTP_FULL_FALLBACK"] == "1"
+
+        let c1 = try mtp.sampleDraftToken(
+            fromHiddenSlot: lastSlot,
+            useShortlist: useShortlist,
+            fallbackMarginThreshold: shortlistFallbackMargin,
+            allowFullFallback: allowC1FullFallback
+        )
+        if c1.top1Margin < c1MinMargin {
+            if profileEnabled {
+                stageProfile.mtpDraftWallNs &+= DispatchTime.now().uptimeNanoseconds &- tDraft0
+            }
+            // Rewind MTP cursors to `mtpSnapAfterBonus` (`mtpPendingEagleTokens/Hiddens` were already drained in `mtp.forwardBatch(catchupTokens)` above!),
+            // advance `currentBonusToken` via fast 1-token decode (`computeLocalLogitsPointer` automatically queues `h_{currentBonus}`!), and sample `nextTok`!
+            try mtp.rewind(to: mtpSnapAfterBonus)
+            try advanceSingleToken(token: currentBonusToken)
+            let s = Mistral5NanoServeSampling(
+                temperature: baseSampling.temperature,
+                topK: baseSampling.topK,
+                topP: baseSampling.topP,
+                minP: baseSampling.minP,
+                seed: stepSeedBase,
+                captureLogprobs: false,
+                topLogprobs: 0
+            )
+            let nextTok = try sampleNextToken(sampling: s, cancelRequested: cancelRequested)
+            return ([], nextTok)
+        }
 
         var drafts: [Int] = []
         drafts.reserveCapacity(clampedK)
-        let c1 = try mtp.sampleDraftToken(fromHiddenSlot: lastSlot, useShortlist: useShortlist)
         drafts.append(c1.tokenID)
 
         // Adaptive confidence-gated Draft Steps `2..clampedK` (`Pillar 6`):
-        // Stop drafting early if `c_prev` hit `eosID` or had high entropy (`top1Margin < adaptiveStopMargin`)!
+        // Stop drafting early if `c_prev` hit `eosID` or had high entropy (`top1Margin < adaptiveStopMargin`),
+        // and only append `candNext` when `candNext.top1Margin >= d2MinMargin`!
         var prevCand = c1
         var draftHiddenScratch = [Float](repeating: 0, count: hidden)
         while drafts.count < clampedK
@@ -7868,7 +9316,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
                 return try mtp.forwardBatch(tokens: [prevCand.tokenID], targetHiddensPtr: hBase)
             }
-            let candNext = try mtp.sampleDraftToken(fromHiddenSlot: 0, useShortlist: useShortlist)
+            let candNext = try mtp.sampleDraftToken(
+                fromHiddenSlot: 0,
+                useShortlist: useShortlist,
+                fallbackMarginThreshold: shortlistFallbackMargin,
+                allowFullFallback: false
+            )
+            if candNext.top1Margin < d2MinMargin {
+                break
+            }
             drafts.append(candNext.tokenID)
             prevCand = candNext
         }
@@ -7876,6 +9332,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         // Rewind MTP cursors back to `mtpSnapAfterBonus` in `O(1)` before target verification!
         try mtp.rewind(to: mtpSnapAfterBonus)
+        if profileEnabled {
+            stageProfile.mtpDraftWallNs &+= DispatchTime.now().uptimeNanoseconds &- tDraft0
+        }
 
         // 2. Single-pass Causal `V`-Token Target Verification (`V = 1 + drafts.count in 2..4`):
         var verifyBatch = [Int]()
@@ -7895,10 +9354,22 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         )
 
         var acceptedCount = 0
+        let relaxTol = qualityProfile.mtpRelaxLogitTolerance
         while acceptedCount < drafts.count {
-            if targetTokens[acceptedCount] == drafts[acceptedCount] {
+            let dTok = drafts[acceptedCount]
+            let tTok = targetTokens[acceptedCount]
+            var accepted = (tTok == dTok)
+            if !accepted && relaxTol > 0 && baseSampling.temperature == 0 {
+                accepted = try isDraftWithinLogitTolerance(
+                    slot: acceptedCount,
+                    draftToken: dTok,
+                    targetToken: tTok,
+                    tolerance: relaxTol
+                )
+            }
+            if accepted {
                 acceptedCount += 1
-                if drafts[acceptedCount - 1] == eosID {
+                if dTok == eosID {
                     break
                 }
             } else {
@@ -7911,6 +9382,54 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // 4. `< 0.08 ms` Zero-Replay Rollback / Commit to `acceptedCount`:
         try commitVerifiedPrefix(acceptedDrafts: acceptedCount, verifiedTokens: verifyBatch)
         return (Array(drafts.prefix(acceptedCount)), nextBonus)
+    }
+
+    private func isDraftWithinLogitTolerance(
+        slot: Int,
+        draftToken: Int,
+        targetToken: Int,
+        tolerance: Float
+    ) throws -> Bool {
+        let localCount = trunk.topLevel.lmHeadLocalRows
+        let localStart = rank * localCount
+        let lPtr = verifyLocalLogitsPointer(slot: slot)
+        let localDraftLogit: Float = (draftToken >= localStart && draftToken < localStart + localCount)
+            ? lPtr[draftToken - localStart]
+            : -Float.infinity
+        let localTargetLogit: Float = (targetToken >= localStart && targetToken < localStart + localCount)
+            ? lPtr[targetToken - localStart]
+            : -Float.infinity
+        if let ringColl = collectives as? Mistral5NanoRingCollectives {
+            var pair = (localDraftLogit.bitPattern, localTargetLogit.bitPattern)
+            var gathered = [(UInt32, UInt32)](repeating: (0, 0), count: worldSize)
+            try withUnsafeBytes(of: &pair) { sRaw in
+                try gathered.withUnsafeMutableBytes { rRaw in
+                    if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
+                        try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: 8, layer: 0xFD)
+                    }
+                }
+            }
+            var dVal = -Float.infinity
+            var tVal = -Float.infinity
+            for r in 0..<worldSize {
+                let dv = Float(bitPattern: gathered[r].0)
+                let tv = Float(bitPattern: gathered[r].1)
+                if dv.isFinite && dv > dVal { dVal = dv }
+                if tv.isFinite && tv > tVal { tVal = tv }
+            }
+            return dVal.isFinite && tVal.isFinite && (dVal + tolerance >= tVal)
+        }
+        if worldSize == 1 || !(collectives is Mistral5NanoRingCollectives) {
+            let localSlice = Array(UnsafeBufferPointer(start: lPtr, count: localCount))
+            let all = try collectives.allGatherLogits(localSlice)
+            guard draftToken >= 0, draftToken < all.count, targetToken >= 0, targetToken < all.count else {
+                return false
+            }
+            let dVal = all[draftToken]
+            let tVal = all[targetToken]
+            return dVal.isFinite && tVal.isFinite && (dVal + tolerance >= tVal)
+        }
+        return false
     }
 
     private func sampleVerifiedTargetTokens(
@@ -8143,7 +9662,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         encoder: MTLComputeCommandEncoder,
         weightsOffset: Int,
         x: MTLBuffer,
+        xOffset: Int = 0,
         y: MTLBuffer,
+        yOffset: Int = 0,
         rows M: Int,
         cols K: Int,
         tokens V: Int
@@ -8153,31 +9674,64 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 encoder: encoder,
                 weightsOffset: weightsOffset,
                 x: x,
-                xOffset: 0,
+                xOffset: xOffset,
                 y: y,
-                yOffset: 0,
+                yOffset: yOffset,
                 rows: M,
                 cols: K
+            )
+            return
+        }
+        if trunk.isInlineQ8Offset(weightsOffset) {
+            var rows = UInt32(M)
+            var columns = UInt32(K)
+            var tokens = UInt32(V)
+            encoder.setComputePipelineState(context.gemmQ8InlinePSO)
+            encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+            encoder.setBuffer(x, offset: xOffset, index: 1)
+            encoder.setBuffer(y, offset: yOffset, index: 2)
+            encoder.setBytes(&rows, length: 4, index: 3)
+            encoder.setBytes(&columns, length: 4, index: 4)
+            encoder.setBytes(&tokens, length: 4, index: 5)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (M + 7) / 8, height: (V + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
             return
         }
         var rowsU = UInt32(M)
         var colsU = UInt32(K)
         var tokU = UInt32(V)
-        // All `K <= 3072` `verifyCausalTokens` inputs EXCEPT `state.ffnActBuf` (`clampedReLU2` output into `dense.w2`/`sharedW2`)
-        // and `state.moeLatentNormedBuf` (`rmsNormBatchPSO` into `moe.up`) are BF16-rounded (`nano_round_bf16_f32`),
-        // so `8.0 KiB`-SRAM `32`-row/TG `nano_gemm_bf16_batch4_fast` (`4` TGs/core = `2x` higher AGX occupancy & `2x` fewer TGs!)
-        // is `0.0`-ULP lossless!
-        let canUseFastBatch4 = K <= 3_072 && (K & 3) == 0
+        let fastAligned = (K & 3) == 0
             && (weightsOffset & 7) == 0
+            && (xOffset & 15) == 0
+            && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH4_FAST"] != "0"
+        // BF16-rounded inputs (`K <= 3072`) use `8.0 KiB` BF16-SRAM `nano_gemm_bf16_batch4_fast` (`32` rows/TG, `4` TGs/core);
+        // unrounded FP32 inputs (`ffnActBuf`, `moeLatentNormedBuf`, `sparseLNOutBuf`) use `8.0 KiB` exact-FP32-SRAM
+        // `nano_gemm_bf16_batch4_f32x_fast` (`32` rows/TG, `4` TGs/core, `0.0`-ULP lossless!).
+        if fastAligned && K <= 3_072
             && x !== state.ffnActBuf
             && x !== state.moeLatentNormedBuf
-            && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH4_FAST"] != "0"
-        if canUseFastBatch4 {
+            && x !== state.sparseLNOutBuf
+        {
             encoder.setComputePipelineState(pipelines.gemmBF16Batch4FastPSO)
             encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
-            encoder.setBuffer(x, offset: 0, index: 1)
-            encoder.setBuffer(y, offset: 0, index: 2)
+            encoder.setBuffer(x, offset: xOffset, index: 1)
+            encoder.setBuffer(y, offset: yOffset, index: 2)
+            encoder.setBytes(&rowsU, length: 4, index: 3)
+            encoder.setBytes(&colsU, length: 4, index: 4)
+            encoder.setBytes(&tokU, length: 4, index: 5)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (M + 31) / 32, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
+        if fastAligned && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH4_F32X_FAST"] != "0" {
+            encoder.setComputePipelineState(pipelines.gemmBF16Batch4F32XFastPSO)
+            encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+            encoder.setBuffer(x, offset: xOffset, index: 1)
+            encoder.setBuffer(y, offset: yOffset, index: 2)
             encoder.setBytes(&rowsU, length: 4, index: 3)
             encoder.setBytes(&colsU, length: 4, index: 4)
             encoder.setBytes(&tokU, length: 4, index: 5)
@@ -8189,8 +9743,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         encoder.setComputePipelineState(pipelines.gemmBF16Batch4PSO)
         encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
-        encoder.setBuffer(x, offset: 0, index: 1)
-        encoder.setBuffer(y, offset: 0, index: 2)
+        encoder.setBuffer(x, offset: xOffset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
         encoder.setBytes(&rowsU, length: 4, index: 3)
         encoder.setBytes(&colsU, length: 4, index: 4)
         encoder.setBytes(&tokU, length: 4, index: 5)
@@ -8283,65 +9837,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         )
     }
 
-    private func executeVerifyGDPCheckpointed(
-        blockIndex: Int,
-        handles: NanoGDPHandles,
-        tokens V: Int
-    ) throws {
-        let cb = try makeCommandBuffer()
-        guard let enc = context.makeDecodeComputeEncoder(cb) else {
-            throw Mistral5NanoMetalError.commandFailed("cannot create verify GDP encoder")
-        }
-        try encodeVerifyGDPCheckpointed(into: enc, blockIndex: blockIndex, handles: handles, tokens: V)
-        enc.endEncoding()
-        try commitAndWait(cb, label: "nano.verify.gdp.\(blockIndex)")
-    }
-
-    private func executeVerifySparseCheckpointed(
-        blockIndex: Int,
-        handles: NanoSparseHandles,
-        startPosition: Int,
-        tokens V: Int
-    ) throws {
-        guard
-            let kvStore = state.sparseKVStores[blockIndex],
-            let idxStore = state.sparseIndexerKeys[blockIndex]
-        else {
-            throw Mistral5NanoMetalError.invalidBuffer("missing sparse store for block \(blockIndex)")
-        }
-        // Predict exact post-step owned/replicated/indexer cursor checkpoints for each `t in 0..<V` BEFORE calling
-        // `executePrefillSparse` (which appends `V` causal tokens in exact order `startPosition ..< startPosition + V`)!
-        var curOwned = kvStore.localCount
-        var curRep = kvStore.allVisibleCount
-        var curIdx = idxStore.count
-        var ownedCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
-        var repCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
-        var idxCkpt = [Int](repeating: 0, count: NanoSessionState.maxVerifyV)
-        for t in 0..<V {
-            let pos = startPosition + t
-            if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                curOwned += 1
-                curIdx += 1
-            }
-            if pos < NanoSparseKVStore.allVisibleLimit && curRep == pos {
-                curRep += 1
-            }
-            ownedCkpt[t] = curOwned
-            repCkpt[t] = curRep
-            idxCkpt[t] = curIdx
-        }
-        state.verifySparseOwnedCkpt[blockIndex] = ownedCkpt
-        state.verifySparseRepCkpt[blockIndex] = repCkpt
-        state.verifyIndexerCkpt[blockIndex] = idxCkpt
-
-        try executePrefillSparse(
-            blockIndex: blockIndex,
-            handles: handles,
-            startPosition: startPosition,
-            tokens: V
-        )
-    }
-
     @discardableResult
     internal func executeVerifyMoE(
         blockIndex: Int,
@@ -8352,6 +9847,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         tokenRoutings: [Mistral5NanoRouterResult],
         slabOffsets: [Int: UInt64],
         nvmeHandle: NVMeAsyncReadHandle?,
+        claimedPoolSlots: [Int] = [],
         eps: Float,
         maxForget: Float
     ) throws -> Bool {
@@ -8359,7 +9855,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var tokV = UInt32(V)
         var stride1280: UInt32 = 1_280
 
-        let alreadyReady = (nvmeHandle == nil) || (nvmeHandle?.isCompleted == true)
+        let allClaimedDone = claimedPoolSlots.allSatisfy { experts.prefetchPool.isClaimedCompleted(slot: $0) }
+        let alreadyReady = ((nvmeHandle == nil) || (nvmeHandle?.isCompleted == true)) && allClaimedDone
         let pendingSet = alreadyReady ? Set<Int>() : experts.lastUnionPendingExpertIDs
 
         struct TaggedAssign {
@@ -8373,7 +9870,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         tagged.reserveCapacity(V * 10)
         for t in 0..<V {
             let r = tokenRoutings[t]
-            for slot in 0..<10 {
+            let rCount = min(10, r.expertIDs.count)
+            for slot in 0..<rCount {
                 let eid = r.expertIDs[slot]
                 guard let off = slabOffsets[eid] else {
                     _ = try? nvmeHandle?.wait()
@@ -8405,6 +9903,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             to: NanoPrefillExpertAssignment.self, capacity: V * 10)
         let indexDst = state.moePrefillAssignIdxBuf.contents().bindMemory(
             to: UInt32.self, capacity: V * 10)
+        if tagged.count < V * 10 {
+            for i in 0..<(V * 10) {
+                indexDst[i] = UInt32.max
+            }
+        }
         let sliceDst = state.moePrefillSlicesBuf.contents().bindMemory(
             to: NanoPrefillUniqueExpertSlice.self, capacity: 512)
         var uniqueCount = 0
@@ -8436,7 +9939,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let descDst = state.moeDescriptorsBuf.contents().bindMemory(
                 to: NanoMXFP4SliceDescriptor.self, capacity: 10)
             let r0 = tokenRoutings[0]
-            for slot in 0..<10 {
+            let r0Count = min(10, r0.expertIDs.count)
+            for slot in 0..<r0Count {
                 let eid = r0.expertIDs[slot]
                 guard let off = slabOffsets[eid] else {
                     _ = try? nvmeHandle?.wait()
@@ -8459,8 +9963,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 dispatchNanoBF16GEMV(encoder: fEnc, weightsOffset: handles.sharedW1.offset, x: state.ffnNormedBuf, xOffset: 0, y: state.ffnMidBuf, yOffset: 0, rows: handles.sharedIntermediateSize, cols: hidden)
                 encodeClampedReLU2(encoder: fEnc, input: state.ffnMidBuf, output: state.ffnActBuf, count: handles.sharedIntermediateSize)
                 dispatchNanoBF16GEMV(encoder: fEnc, weightsOffset: handles.sharedW2.offset, x: state.ffnActBuf, xOffset: 0, y: state.moeCombinedReduceBuf, yOffset: 768 * 4, rows: hidden, cols: handles.sharedIntermediateSize)
-                dispatchMXFP4W1(encoder: fEnc, descriptorsBuf: state.moeDescriptorsBuf, count: 10)
-                dispatchMXFP4W2Reduce(encoder: fEnc, descriptorsBuf: state.moeDescriptorsBuf)
+                dispatchMXFP4W1(encoder: fEnc, descriptorsBuf: state.moeDescriptorsBuf, count: r0Count)
+                dispatchMXFP4W2Reduce(encoder: fEnc, descriptorsBuf: state.moeDescriptorsBuf, count: r0Count)
                 fEnc.endEncoding()
                 try commitAndWait(fusedCB, label: "nano.verify1.moeFused.\(blockIndex)")
             } else {
@@ -8487,8 +9991,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     _ = context.waitCompletionTicketFast(prepTicket, fallbackCommandBuffer: prepCB)
                     throw Mistral5NanoMetalError.commandFailed("cannot create V=1 routed MoE encoder")
                 }
-                dispatchMXFP4W1(encoder: eEnc, descriptorsBuf: state.moeDescriptorsBuf, count: 10)
-                dispatchMXFP4W2Reduce(encoder: eEnc, descriptorsBuf: state.moeDescriptorsBuf)
+                dispatchMXFP4W1(encoder: eEnc, descriptorsBuf: state.moeDescriptorsBuf, count: r0Count)
+                dispatchMXFP4W2Reduce(encoder: eEnc, descriptorsBuf: state.moeDescriptorsBuf, count: r0Count)
                 eEnc.endEncoding()
                 guard context.waitCompletionTicketFast(prepTicket, fallbackCommandBuffer: prepCB) else {
                     throw Mistral5NanoMetalError.commandFailed("V=1 MoE prep CB failed on block \(blockIndex)")
@@ -8533,9 +10037,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             return false
         }
 
+        let verifyW1PSO = (V <= 4) ? pipelines.mxfp4VerifyW1DirectLUTPSO : pipelines.mxfp4PrefillW1PSO
+        let latBytes = V * 768 * 4
+
         func encodeRoutedMXFP4(into eEnc: MTLComputeCommandEncoder) {
             guard uniqueCount > 0 else { return }
-            eEnc.setComputePipelineState(pipelines.mxfp4PrefillW1PSO)
+            eEnc.setComputePipelineState(verifyW1PSO)
             eEnc.setBuffer(experts.expertSlab, offset: 0, index: 0)
             eEnc.setBuffer(state.moePrefillSlicesBuf, offset: 0, index: 1)
             eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 2)
@@ -8553,7 +10060,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 1)
                 eEnc.setBuffer(state.moePrefillAssignIdxBuf, offset: 0, index: 2)
                 eEnc.setBuffer(state.moeExpertHiddenBuf, offset: 0, index: 3)
-                eEnc.setBuffer(state.moeLatentPartialBuf, offset: 0, index: 4)
+                eEnc.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 4)
                 eEnc.setBytes(&tokV, length: 4, index: 5)
                 eEnc.dispatchThreadgroups(
                     MTLSize(width: 48, height: V, depth: 1),
@@ -8574,7 +10081,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 0)
                 eEnc.setBuffer(state.moePrefillAssignIdxBuf, offset: 0, index: 1)
                 eEnc.setBuffer(state.moePrefillAssignLatentBuf, offset: 0, index: 2)
-                eEnc.setBuffer(state.moeLatentPartialBuf, offset: 0, index: 3)
+                eEnc.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 3)
                 eEnc.setBytes(&tokV, length: 4, index: 4)
                 eEnc.dispatchThreads(
                     MTLSize(width: 768, height: V, depth: 1),
@@ -8584,6 +10091,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
 
         if alreadyReady {
+            for poolSlot in claimedPoolSlots {
+                if !experts.prefetchPool.waitClaimed(slot: poolSlot) {
+                    _ = try? nvmeHandle?.wait()
+                    throw Mistral5NanoMetalError.commandFailed("claimed verify prefetch read failed on block \(blockIndex)")
+                }
+            }
             if let h = nvmeHandle {
                 try h.wait()
             }
@@ -8626,7 +10139,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 encoder: fEnc,
                 weightsOffset: handles.sharedW2.offset,
                 x: state.ffnActBuf,
-                y: state.moeSharedOutBuf,
+                y: state.moeCombinedReduceBuf,
+                yOffset: latBytes,
                 rows: hidden,
                 cols: handles.sharedIntermediateSize,
                 tokens: V
@@ -8675,7 +10189,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 encoder: pEnc,
                 weightsOffset: handles.sharedW2.offset,
                 x: state.ffnActBuf,
-                y: state.moeSharedOutBuf,
+                y: state.moeCombinedReduceBuf,
+                yOffset: latBytes,
                 rows: hidden,
                 cols: handles.sharedIntermediateSize,
                 tokens: V
@@ -8683,7 +10198,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             // Wave-1 MXFP4 W1: run all resident (`readySliceCount`) unique experts on GPU while NVMe DMA finishes!
             if readySliceCount > 0 {
                 var readyU = UInt32(readySliceCount)
-                pEnc.setComputePipelineState(pipelines.mxfp4PrefillW1PSO)
+                pEnc.setComputePipelineState(verifyW1PSO)
                 pEnc.setBuffer(experts.expertSlab, offset: 0, index: 0)
                 pEnc.setBuffer(state.moePrefillSlicesBuf, offset: 0, index: 1)
                 pEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 2)
@@ -8709,7 +10224,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             if pendingSliceCount > 0 {
                 var pendingU = UInt32(pendingSliceCount)
-                eEnc.setComputePipelineState(pipelines.mxfp4PrefillW1PSO)
+                eEnc.setComputePipelineState(verifyW1PSO)
                 eEnc.setBuffer(experts.expertSlab, offset: 0, index: 0)
                 eEnc.setBuffer(state.moePrefillSlicesBuf, offset: readySliceCount * sliceStride, index: 1)
                 eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 2)
@@ -8728,7 +10243,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 1)
                 eEnc.setBuffer(state.moePrefillAssignIdxBuf, offset: 0, index: 2)
                 eEnc.setBuffer(state.moeExpertHiddenBuf, offset: 0, index: 3)
-                eEnc.setBuffer(state.moeLatentPartialBuf, offset: 0, index: 4)
+                eEnc.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 4)
                 eEnc.setBytes(&tokV, length: 4, index: 5)
                 eEnc.dispatchThreadgroups(
                     MTLSize(width: 48, height: V, depth: 1),
@@ -8749,7 +10264,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 eEnc.setBuffer(state.moePrefillAssignsBuf, offset: 0, index: 0)
                 eEnc.setBuffer(state.moePrefillAssignIdxBuf, offset: 0, index: 1)
                 eEnc.setBuffer(state.moePrefillAssignLatentBuf, offset: 0, index: 2)
-                eEnc.setBuffer(state.moeLatentPartialBuf, offset: 0, index: 3)
+                eEnc.setBuffer(state.moeCombinedReduceBuf, offset: 0, index: 3)
                 eEnc.setBytes(&tokV, length: 4, index: 4)
                 eEnc.dispatchThreads(
                     MTLSize(width: 768, height: V, depth: 1),
@@ -8759,8 +10274,18 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             eEnc.endEncoding()
 
             do {
+                let tW0 = profileEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+                for poolSlot in claimedPoolSlots {
+                    if !experts.prefetchPool.waitClaimed(slot: poolSlot) {
+                        _ = try? nvmeHandle?.wait()
+                        throw Mistral5NanoMetalError.commandFailed("claimed verify prefetch read failed on block \(blockIndex)")
+                    }
+                }
                 if let h = nvmeHandle {
                     try h.wait()
+                }
+                if profileEnabled && (!claimedPoolSlots.isEmpty || nvmeHandle != nil) {
+                    stageProfile.verifyNVMeWaitNs &+= DispatchTime.now().uptimeNanoseconds &- tW0
                 }
             } catch {
                 _ = context.waitCompletionTicketFast(prepTicket, fallbackCommandBuffer: prepCB)
@@ -8772,10 +10297,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             try commitAndWait(expCB, label: "nano.verify.routed.\(blockIndex)")
         }
 
-        let combPtr = state.moeCombinedReduceBuf.contents()
-        let latBytes = V * 768 * 4
-        memcpy(combPtr, state.moeLatentPartialBuf.contents(), latBytes)
-        memcpy(combPtr.advanced(by: latBytes), state.moeSharedOutBuf.contents(), V * hidden * 4)
+        if uniqueCount == 0 {
+            memset(state.moeCombinedReduceBuf.contents(), 0, latBytes)
+        }
         try allReduceInPlace(buffer: state.moeCombinedReduceBuf, count: V * 3_840, layer: blockIndex, phase: .ffn)
 
         if handles.shardedUpRows > 0, let ringColl = collectives as? Mistral5NanoRingCollectives {

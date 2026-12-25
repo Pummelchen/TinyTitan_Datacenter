@@ -84,11 +84,14 @@ public enum Mistral5NanoRouterCPU {
         }
     }
 
-    /// Zero-intermediate-buffer pointer router (`512` floats directly from shared `MTLBuffer` -> top-10 result).
-    /// Bit-identical to `route(logits:biases:)` while eliminating 3 per-call `512`-element heap array allocations.
+    /// Selects top-`K` (`1 <= topKLimit <= 10`, optionally stopping early once `rawSum / totalSelectedSum >= cumulativeMassCap`)
+    /// from `logitsPtr` + `biases`. At the `0%` lossless default (`topKLimit == 10, cumulativeMassCap >= 1.0`), executes the
+    /// exact bit-identical 10-expert path with zero extra operations.
     public static func routeFromPointer(
         logitsPtr: UnsafePointer<Float>,
-        biases: [Float]
+        biases: [Float],
+        topKLimit: Int = Mistral5NanoModelGeometry.topKExperts,
+        cumulativeMassCap: Float = 1.0
     ) throws -> Mistral5NanoRouterResult {
         let expertCount = Mistral5NanoModelGeometry.routedExperts
         guard biases.count == expertCount else {
@@ -98,7 +101,30 @@ public enum Mistral5NanoRouterCPU {
             guard let bPtr = bBuf.baseAddress else {
                 throw Mistral5NanoMetalError.invalidBuffer("empty router biases")
             }
-            return try routeFromRawPointers(logitsPtr: logitsPtr, biasesPtr: bPtr)
+            let full = try routeFromRawPointers(logitsPtr: logitsPtr, biasesPtr: bPtr)
+            let capK = min(Mistral5NanoModelGeometry.topKExperts, max(1, topKLimit))
+            if capK >= Mistral5NanoModelGeometry.topKExperts && cumulativeMassCap >= 0.9999 {
+                return full
+            }
+            let fullTotal = full.weights.reduce(0, +)
+            var keptCount = 1
+            if capK > 1 && fullTotal > 0 {
+                var acc = full.weights[0]
+                while keptCount < capK && (acc / fullTotal) < cumulativeMassCap {
+                    acc += full.weights[keptCount]
+                    keptCount += 1
+                }
+            }
+            let subIDs = Array(full.expertIDs.prefix(keptCount))
+            var subWeights = Array(full.weights.prefix(keptCount))
+            let subSum = subWeights.reduce(0, +)
+            if subSum > 0 {
+                let scale = Float(Mistral5NanoModelGeometry.routedScale) / subSum
+                for idx in 0..<subWeights.count {
+                    subWeights[idx] *= scale
+                }
+            }
+            return Mistral5NanoRouterResult(expertIDs: subIDs, weights: subWeights)
         }
     }
 

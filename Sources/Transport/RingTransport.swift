@@ -636,18 +636,25 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                 causalPhaseFlags: causalPhaseFlags)
             return
         }
-        // Fast 1-frame FP16 wire path for hiddenDim=2560 (5,120 B + 32 B hdr <= 8,832 B -> single L2 inline frame!).
-        // Uses Accelerate AMX/NEON vImageConvert + vDSP_vadd + vDSP_sve finiteness check.
+        // Fast 1-frame FP16 wire path (`<= 8,800 B` payload = `4,400` FP16 elements per inline L2 frame!).
+        // CRITICAL: Any payload `> inlinePayloadLimit` (`8,800 B`) drops out of `WTB4_FLAG_INLINE` nonblocking
+        // L2 inline TX into multi-packet `START + DATA + PARITY + FIN` + `malloc` + worker thread wakeups (`3x` slower!),
+        // which hit `allReduce(V * 3,072)` at `V >= 2` (`12,288..24,576 B`) and `allReduce(V * 3,840)` at `V >= 2`
+        // (`15,360..30,720 B`) across all 68 collectives per MTP v2 verify / `continuous-four` step!
+        // Slicing at `maxInlineFP16Elems` (`4,352` elements = `8,704 B <= 8,800 B`) keeps EVERY slice 100% on the
+        // nonblocking synchronous L2 `WTB4_FLAG_INLINE` fast path with `0.0`-ULP identical elementwise reduction!
+        let maxInlineFP16Elems = (Self.inlinePayloadLimit / MemoryLayout<Float16>.size) & ~63 // 4,352 elems = 8,704 B
         if count > 0
             && (count % 2560 == 0 || Self.useFP16WireAnyCount)
             && count <= 2560 * 64 && !useFP32Wire
         {
-            // Split at whole hidden vectors so every FP16 slice fits in the receive buffers.
-            let maxSliceCount = min(2560 * 64, (maxPayloadBytes / (2 * 2560)) * 2560)
-            if maxSliceCount >= 2560 && count > maxSliceCount {
+            let sliceCap = Self.useFP16WireAnyCount
+                ? min(maxInlineFP16Elems, maxPayloadBytes / MemoryLayout<Float16>.size)
+                : min(2560 * 64, (min(Self.inlinePayloadLimit, maxPayloadBytes) / (2 * 2560)) * 2560)
+            if sliceCap >= 64 && count > sliceCap {
                 var offset = 0
                 while offset < count {
-                    let chunk = min(maxSliceCount, count - offset)
+                    let chunk = min(sliceCap, count - offset)
                     try allReduceFP32(
                         inPlace: ptr.advanced(by: offset), count: chunk,
                         layer: layer, causalPhaseFlags: causalPhaseFlags
@@ -755,11 +762,13 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let fp16Bytes = reduceCount * MemoryLayout<Float16>.size
         let shardWireBytes = shardCount * (compressShardToBF16 ? MemoryLayout<UInt16>.size : MemoryLayout<Float>.size)
         let totalBytes = fp16Bytes + shardWireBytes
-        // Fall back to 2 separate calls only if FP32 wire / unidirectional debug mode or buffer capacity requires it.
+        // Fall back to 2 separate sliced inline calls whenever `totalBytes > inlinePayloadLimit` (`8,800 B` — e.g.
+        // `V >= 2` MTP verify or `D >= 2` multi-session where `V * 3072 * 2 + V * 192 * 4 = 13,824..27,648 B > 8,800 B`!)
+        // so BOTH `allReduceFP32` and `allGather` stay 100% on the nonblocking synchronous `WTB4_FLAG_INLINE` L2 fast path!
         if Self.unidirectionalRing
             || useFP32Wire
             || !(reduceCount % 2560 == 0 || Self.useFP16WireAnyCount)
-            || totalBytes > min(maxPayloadBytes, 2560 * 64 * 2)
+            || totalBytes > min(Self.inlinePayloadLimit, min(maxPayloadBytes, 2560 * 64 * 2))
         {
             try allReduceFP32(
                 inPlace: reducePtr, count: reduceCount, layer: layer, causalPhaseFlags: causalPhaseFlags)
@@ -1068,6 +1077,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     /// All-gathers `chunkBytes` from each rank into `output` ordered by rank `0, 1, 2, 3`.
+    /// Automatically slices payloads `> inlinePayloadLimit` (`8,800 B`) into `<= 8,800 B` nonblocking
+    /// `WTB4_FLAG_INLINE` L2 transfers so multi-token DCP `dcpStage` / `dcpPartial` gathers never fall into
+    /// slow multi-packet FEC + `malloc` + worker-wakeup bulk transfers!
     public func allGather(
         local: UnsafeRawPointer,
         output: UnsafeMutableRawPointer,
@@ -1075,6 +1087,34 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         layer: UInt8 = 0xFF
     ) throws {
         try validatePayloadBytes(chunkBytes)
+        if Self.syncInlineEnabled,
+            chunkBytes > Self.inlinePayloadLimit,
+            sockNext.supportsNonBlockingInlineSend,
+            sockPrev.supportsNonBlockingInlineSend
+        {
+            let maxInlineChunk = Self.inlinePayloadLimit & ~63 // 8,768 B per slice
+            var byteOffset = 0
+            while byteOffset < chunkBytes {
+                let sliceBytes = min(maxInlineChunk, chunkBytes - byteOffset)
+                _ = try twoHopGather(
+                    local: local.advanced(by: byteOffset),
+                    byteCount: sliceBytes,
+                    messageType: .allGather,
+                    layer: layer,
+                    causalPhaseFlags: CausalEventFlags.ringPhaseAux
+                )
+                for r in Rank.allCases {
+                    let src = sourcePointer(forRank: r, selfPtr: local.advanced(by: byteOffset))
+                    memcpy(
+                        output.advanced(by: Int(r.rawValue) * chunkBytes + byteOffset),
+                        src,
+                        sliceBytes
+                    )
+                }
+                byteOffset += sliceBytes
+            }
+            return
+        }
         let phaseFlags =
             (chunkBytes == 8 && layer == 0xFF)
             ? CausalEventFlags.ringPhaseDecision

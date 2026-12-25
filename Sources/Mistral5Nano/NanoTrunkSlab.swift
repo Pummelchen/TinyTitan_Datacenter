@@ -144,6 +144,13 @@ public final class NanoTrunkSlab: @unchecked Sendable {
     public let blocks: [NanoBlockHandles]
     public let topLevel: NanoTopLevelHandles
     public let mtp: NanoMTPHandles?
+    public let q8TrunkScope: NanoQualityLossProfile.Q8TrunkScope
+    public let inlineQ8Offsets: Set<Int>
+
+    @inline(__always)
+    public func isInlineQ8Offset(_ offset: Int) -> Bool {
+        !inlineQ8Offsets.isEmpty && inlineQ8Offsets.contains(offset)
+    }
 
     public init(
         reader: Mistral5NanoPackageReader,
@@ -152,9 +159,11 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         context: MetalContext? = nil,
         shardRoutedDownProj: Bool = false,
         shardRoutedUpProj: Bool = false,
-        loadMTP: Bool = false
+        loadMTP: Bool = false,
+        q8TrunkScope: NanoQualityLossProfile.Q8TrunkScope = .none
     ) throws {
         var planOffset = 0
+        var q8Offsets = Set<Int>()
         func align16(_ value: Int) -> Int {
             (value + 15) & ~15
         }
@@ -170,24 +179,49 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             let fileOffset: UInt64
             let dstOffset: Int
             let length: Int
+            let q8Rows: Int
+            let q8Cols: Int
         }
         var copyOps: [CopyOp] = []
         copyOps.reserveCapacity(1_100)
 
-        func scheduleTensor(_ name: String) throws -> NanoSlabSlice {
+        func scheduleTensor(_ name: String, q8MatrixShape: (rows: Int, cols: Int)? = nil) throws -> NanoSlabSlice {
             let loc = try reader.tensorLocation(named: name)
+            if let shape = q8MatrixShape,
+                shape.cols % 64 == 0,
+                loc.length == shape.rows * shape.cols * 2
+            {
+                let q8Bytes = NanoInlineQ8Quantizer.encodedByteCount(rows: shape.rows, cols: shape.cols)
+                let slice = reserve(q8Bytes)
+                q8Offsets.insert(slice.offset)
+                copyOps.append(
+                    CopyOp(
+                        fileURL: loc.url,
+                        fileOffset: loc.offset,
+                        dstOffset: slice.offset,
+                        length: loc.length,
+                        q8Rows: shape.rows,
+                        q8Cols: shape.cols
+                    ))
+                return slice
+            }
             let slice = reserve(loc.length)
             copyOps.append(
                 CopyOp(
                     fileURL: loc.url,
                     fileOffset: loc.offset,
                     dstOffset: slice.offset,
-                    length: loc.length
+                    length: loc.length,
+                    q8Rows: 0,
+                    q8Cols: 0
                 ))
             return slice
         }
 
-        func scheduleConcat(_ names: [String]) throws -> (total: NanoSlabSlice, parts: [NanoSlabSlice]) {
+        func scheduleConcat(
+            _ names: [String],
+            quantizeQ8Cols: Int? = nil
+        ) throws -> (total: NanoSlabSlice, parts: [NanoSlabSlice]) {
             var totalLen = 0
             var locs: [(url: URL, offset: UInt64, length: Int)] = []
             locs.reserveCapacity(names.count)
@@ -195,6 +229,36 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 let loc = try reader.tensorLocation(named: name)
                 locs.append((loc.url, loc.offset, loc.length))
                 totalLen += loc.length
+            }
+            if let cols = quantizeQ8Cols,
+                cols % 64 == 0,
+                locs.allSatisfy({ $0.length % (cols * 2) == 0 })
+            {
+                planOffset = align16(planOffset)
+                let base = planOffset
+                var cursor = base
+                var parts: [NanoSlabSlice] = []
+                parts.reserveCapacity(names.count)
+                for loc in locs {
+                    let rows = loc.length / (cols * 2)
+                    let q8Len = NanoInlineQ8Quantizer.encodedByteCount(rows: rows, cols: cols)
+                    let part = NanoSlabSlice(offset: cursor, byteCount: q8Len)
+                    parts.append(part)
+                    q8Offsets.insert(cursor)
+                    copyOps.append(
+                        CopyOp(
+                            fileURL: loc.url,
+                            fileOffset: loc.offset,
+                            dstOffset: cursor,
+                            length: loc.length,
+                            q8Rows: rows,
+                            q8Cols: cols
+                        ))
+                    cursor += q8Len
+                }
+                planOffset = cursor
+                q8Offsets.insert(base)
+                return (NanoSlabSlice(offset: base, byteCount: cursor - base), parts)
             }
             planOffset = align16(planOffset)
             let base = planOffset
@@ -209,13 +273,19 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         fileURL: loc.url,
                         fileOffset: loc.offset,
                         dstOffset: cursor,
-                        length: loc.length
+                        length: loc.length,
+                        q8Rows: 0,
+                        q8Cols: 0
                     ))
                 cursor += loc.length
             }
             planOffset = cursor
             return (NanoSlabSlice(offset: base, byteCount: totalLen), parts)
         }
+
+        let q8FFN = (q8TrunkScope != .none)
+        let q8Bulk = (q8TrunkScope == .fullBulkMatrices)
+        let hiddenSize = Mistral5NanoModelGeometry.hiddenSize
 
         struct BiasFixup {
             let dstOffset: Int
@@ -242,18 +312,24 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             let attention: NanoBlockAttentionHandles
             switch block.mixer {
             case .gdp:
-                let fused = try scheduleConcat([
-                    "\(attnPrefix).wq.weight",
-                    "\(attnPrefix).wk.weight",
-                    "\(attnPrefix).wv.weight",
-                    "\(attnPrefix).wo_gate.weight",
-                    "\(attnPrefix).w_decay.weight",
-                    "\(attnPrefix).w_beta.weight",
-                ])
+                let fused = try scheduleConcat(
+                    [
+                        "\(attnPrefix).wq.weight",
+                        "\(attnPrefix).wk.weight",
+                        "\(attnPrefix).wv.weight",
+                        "\(attnPrefix).wo_gate.weight",
+                        "\(attnPrefix).w_decay.weight",
+                        "\(attnPrefix).w_beta.weight",
+                    ],
+                    quantizeQ8Cols: q8Bulk ? hiddenSize : nil
+                )
                 attention = .gdp(
                     NanoGDPHandles(
                         fusedProjection: fused.total,
-                        wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                        wo: try scheduleTensor(
+                            "\(attnPrefix).wo.weight",
+                            q8MatrixShape: q8Bulk ? (rows: hiddenSize, cols: 384) : nil
+                        ),
                         qConv: try scheduleTensor("\(attnPrefix).q_conv1d.weight"),
                         kConv: try scheduleTensor("\(attnPrefix).k_conv1d.weight"),
                         vConv: try scheduleTensor("\(attnPrefix).v_conv1d.weight"),
@@ -278,7 +354,10 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         wvOffset: fused.parts[2].offset,
                         indexerWKOffset: fused.parts[3].offset,
                         indexerWeightsProjOffset: fused.parts[4].offset,
-                        wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                        wo: try scheduleTensor(
+                            "\(attnPrefix).wo.weight",
+                            q8MatrixShape: q8Bulk ? (rows: hiddenSize, cols: 1_024) : nil
+                        ),
                         qInputNormWeight: try scheduleTensor("\(idxPrefix).q_input_norm.weight"),
                         qInputNormBias: try scheduleTensor("\(idxPrefix).q_input_norm.bias"),
                         indexerWQB: try scheduleTensor("\(idxPrefix).wq_b.weight"),
@@ -302,12 +381,19 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 )
                 switch block.ffn {
                 case .dense:
+                    let localDenseMid = Mistral5NanoModelGeometry.denseFFNIntermediateSize
+                        / Mistral5NanoModelGeometry.ranks
                     ffnHandles = .dense(
                         NanoDenseFFNHandles(
-                            w1: try scheduleTensor("layers.\(ffnLayer).ffn.ffn.w1.weight"),
-                            w2: try scheduleTensor("layers.\(ffnLayer).ffn.ffn.w2.weight"),
-                            localIntermediateSize: Mistral5NanoModelGeometry.denseFFNIntermediateSize
-                                / Mistral5NanoModelGeometry.ranks
+                            w1: try scheduleTensor(
+                                "layers.\(ffnLayer).ffn.ffn.w1.weight",
+                                q8MatrixShape: q8FFN ? (rows: localDenseMid, cols: hiddenSize) : nil
+                            ),
+                            w2: try scheduleTensor(
+                                "layers.\(ffnLayer).ffn.ffn.w2.weight",
+                                q8MatrixShape: q8FFN ? (rows: hiddenSize, cols: localDenseMid) : nil
+                            ),
+                            localIntermediateSize: localDenseMid
                         ))
                 case .moe:
                     let hidden = Mistral5NanoModelGeometry.hiddenSize
@@ -335,7 +421,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                                 fileURL: downLoc.url,
                                 fileOffset: downLoc.offset + UInt64(reader.rank * shardBytes),
                                 dstOffset: downOff,
-                                length: shardBytes
+                                length: shardBytes,
+                                q8Rows: 0,
+                                q8Cols: 0
                             ))
                         gateOff = downOff + shardBytes
                         copyOps.append(
@@ -343,7 +431,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                                 fileURL: gateLoc.url,
                                 fileOffset: gateLoc.offset,
                                 dstOffset: gateOff,
-                                length: gateLoc.length
+                                length: gateLoc.length,
+                                q8Rows: 0,
+                                q8Cols: 0
                             ))
                         planOffset = gateOff + gateLoc.length
                         fusedSlice = NanoSlabSlice(offset: downOff, byteCount: shardBytes + gateLoc.length)
@@ -379,19 +469,29 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                             throw Mistral5NanoMetalError.invalidBuffer(
                                 "routed_expert_up_proj has \(upLoc.length) B, expected \(hidden * latent * 2)")
                         }
-                        upSlice = reserve(upShardBytes)
+                        let upStoredBytes = q8Bulk
+                            ? NanoInlineQ8Quantizer.encodedByteCount(rows: upShardRows, cols: latent)
+                            : upShardBytes
+                        upSlice = reserve(upStoredBytes)
+                        if q8Bulk { q8Offsets.insert(upSlice.offset) }
                         copyOps.append(
                             CopyOp(
                                 fileURL: upLoc.url,
                                 fileOffset: upLoc.offset + UInt64(reader.rank * upShardBytes),
                                 dstOffset: upSlice.offset,
-                                length: upShardBytes
+                                length: upShardBytes,
+                                q8Rows: q8Bulk ? upShardRows : 0,
+                                q8Cols: q8Bulk ? latent : 0
                             ))
                         localUpRows = upShardRows
                     } else {
-                        upSlice = try scheduleTensor("layers.\(ffnLayer).routed_expert_up_proj.weight")
+                        upSlice = try scheduleTensor(
+                            "layers.\(ffnLayer).routed_expert_up_proj.weight",
+                            q8MatrixShape: q8Bulk ? (rows: hidden, cols: latent) : nil
+                        )
                         localUpRows = 0
                     }
+                    let sharedMid = Mistral5NanoModelGeometry.expertHiddenSize / Mistral5NanoModelGeometry.ranks
                     ffnHandles = .moe(
                         NanoMoEFFNHandles(
                             fusedDownGate: fusedSlice,
@@ -403,10 +503,15 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                             latentNorm: try scheduleTensor("layers.\(ffnLayer).routed_expert_norm.weight"),
                             up: upSlice,
                             shardedUpRows: localUpRows,
-                            sharedW1: try scheduleTensor("layers.\(ffnLayer).shared_experts.w1.weight"),
-                            sharedW2: try scheduleTensor("layers.\(ffnLayer).shared_experts.w2.weight"),
-                            sharedIntermediateSize: Mistral5NanoModelGeometry.expertHiddenSize
-                                / Mistral5NanoModelGeometry.ranks,
+                            sharedW1: try scheduleTensor(
+                                "layers.\(ffnLayer).shared_experts.w1.weight",
+                                q8MatrixShape: q8FFN ? (rows: sharedMid, cols: hidden) : nil
+                            ),
+                            sharedW2: try scheduleTensor(
+                                "layers.\(ffnLayer).shared_experts.w2.weight",
+                                q8MatrixShape: q8FFN ? (rows: hidden, cols: sharedMid) : nil
+                            ),
+                            sharedIntermediateSize: sharedMid,
                             expertBlockIndex: expertBlock.index,
                             expertFileOffsetBase: expertBlock.offset
                         ))
@@ -433,7 +538,10 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         let localRows = Mistral5NanoModelGeometry.vocabularySize / Mistral5NanoModelGeometry.ranks
         let localStart = reader.rank * localRows
         let topHandles = NanoTopLevelHandles(
-            lmHead: try scheduleTensor(Mistral5NanoGlobalTensorNames.output),
+            lmHead: try scheduleTensor(
+                Mistral5NanoGlobalTensorNames.output,
+                q8MatrixShape: q8FFN ? (rows: localRows, cols: hiddenSize) : nil
+            ),
             lmHeadLocalStart: localStart,
             lmHeadLocalRows: localRows,
             finalNorm: try scheduleTensor(Mistral5NanoGlobalTensorNames.finalNorm),
@@ -463,17 +571,26 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             if shardRoutedDownProj && hidden % ranks == 0 && linLoc.length == fullLinBytes {
                 let rowsPerRank = hidden / ranks // 768
                 let shardBytes = rowsPerRank * (2 * hidden) * 2 // 9,437,184 B (9.00 MiB)
-                linSlice = reserve(shardBytes)
+                let storedBytes = q8FFN
+                    ? NanoInlineQ8Quantizer.encodedByteCount(rows: rowsPerRank, cols: 2 * hidden)
+                    : shardBytes
+                linSlice = reserve(storedBytes)
+                if q8FFN { q8Offsets.insert(linSlice.offset) }
                 copyOps.append(
                     CopyOp(
                         fileURL: linLoc.url,
                         fileOffset: linLoc.offset + UInt64(reader.rank * shardBytes),
                         dstOffset: linSlice.offset,
-                        length: shardBytes
+                        length: shardBytes,
+                        q8Rows: q8FFN ? rowsPerRank : 0,
+                        q8Cols: q8FFN ? (2 * hidden) : 0
                     ))
                 localLinRows = rowsPerRank
             } else {
-                linSlice = try scheduleTensor("mtp_linear.weight")
+                linSlice = try scheduleTensor(
+                    "mtp_linear.weight",
+                    q8MatrixShape: q8FFN ? (rows: hidden, cols: 2 * hidden) : nil
+                )
                 localLinRows = hidden
             }
 
@@ -519,7 +636,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         fileURL: downLoc.url,
                         fileOffset: downLoc.offset + UInt64(reader.rank * shardBytes),
                         dstOffset: downOff,
-                        length: shardBytes
+                        length: shardBytes,
+                        q8Rows: 0,
+                        q8Cols: 0
                     ))
                 gateOff = downOff + shardBytes
                 copyOps.append(
@@ -527,7 +646,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         fileURL: gateLoc.url,
                         fileOffset: gateLoc.offset,
                         dstOffset: gateOff,
-                        length: gateLoc.length
+                        length: gateLoc.length,
+                        q8Rows: 0,
+                        q8Cols: 0
                     ))
                 planOffset = gateOff + gateLoc.length
                 fusedSlice = NanoSlabSlice(offset: downOff, byteCount: shardBytes + gateLoc.length)
@@ -551,8 +672,12 @@ public final class NanoTrunkSlab: @unchecked Sendable {
 
             // Always keep the single `4.50 MiB` `mtp_layers.0.routed_expert_up_proj.weight` replicated so
             // `NanoMTPDraftEngine` never pays an extra `allGatherRaw` ring hop on draft steps!
-            let upSlice = try scheduleTensor("\(prefix).routed_expert_up_proj.weight")
+            let upSlice = try scheduleTensor(
+                "\(prefix).routed_expert_up_proj.weight",
+                q8MatrixShape: q8Bulk ? (rows: hidden, cols: latent) : nil
+            )
             let localUpRows = 0
+            let mtpSharedMid = Mistral5NanoModelGeometry.expertHiddenSize / Mistral5NanoModelGeometry.ranks
 
             let mtpExpBlock = reader.node.mtpExpertBlocks[0]
             let mtpMoE = NanoMoEFFNHandles(
@@ -565,10 +690,15 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 latentNorm: try scheduleTensor("\(prefix).routed_expert_norm.weight"),
                 up: upSlice,
                 shardedUpRows: localUpRows,
-                sharedW1: try scheduleTensor("\(prefix).shared_experts.w1.weight"),
-                sharedW2: try scheduleTensor("\(prefix).shared_experts.w2.weight"),
-                sharedIntermediateSize: Mistral5NanoModelGeometry.expertHiddenSize
-                    / Mistral5NanoModelGeometry.ranks,
+                sharedW1: try scheduleTensor(
+                    "\(prefix).shared_experts.w1.weight",
+                    q8MatrixShape: q8FFN ? (rows: mtpSharedMid, cols: hidden) : nil
+                ),
+                sharedW2: try scheduleTensor(
+                    "\(prefix).shared_experts.w2.weight",
+                    q8MatrixShape: q8FFN ? (rows: hidden, cols: mtpSharedMid) : nil
+                ),
+                sharedIntermediateSize: mtpSharedMid,
                 expertBlockIndex: 255,
                 expertFileOffsetBase: mtpExpBlock.offset
             )
@@ -611,6 +741,13 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             if $0.fileURL.path != $1.fileURL.path { return $0.fileURL.path < $1.fileURL.path }
             return $0.fileOffset < $1.fileOffset
         }
+        let maxQ8SourceBytes = sortedOps.reduce(0) { max($0, $1.q8Rows > 0 ? $1.length : 0) }
+        let q8ReadScratch: UnsafeMutableRawPointer? = maxQ8SourceBytes > 0
+            ? UnsafeMutableRawPointer.allocate(byteCount: maxQ8SourceBytes, alignment: 16_384)
+            : nil
+        defer {
+            q8ReadScratch?.deallocate()
+        }
         for op in sortedOps {
             let path = op.fileURL.path
             let fd: Int32
@@ -626,12 +763,27 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 fdsByPath[path] = opened
                 fd = opened
             }
-            try Self.preadExact(
-                fd: fd,
-                destination: basePtr.advanced(by: op.dstOffset),
-                byteCount: op.length,
-                fileOffset: op.fileOffset
-            )
+            if op.q8Rows > 0, let scratch = q8ReadScratch {
+                try Self.preadExact(
+                    fd: fd,
+                    destination: scratch,
+                    byteCount: op.length,
+                    fileOffset: op.fileOffset
+                )
+                NanoInlineQ8Quantizer.quantizeBF16Matrix(
+                    bf16Source: UnsafeRawPointer(scratch),
+                    rows: op.q8Rows,
+                    cols: op.q8Cols,
+                    into: basePtr.advanced(by: op.dstOffset)
+                )
+            } else {
+                try Self.preadExact(
+                    fd: fd,
+                    destination: basePtr.advanced(by: op.dstOffset),
+                    byteCount: op.length,
+                    fileOffset: op.fileOffset
+                )
+            }
         }
 
         for fix in biasFixups {
@@ -646,6 +798,8 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         self.blocks = blockHandles
         self.topLevel = topHandles
         self.mtp = mtpHandles
+        self.q8TrunkScope = q8TrunkScope
+        self.inlineQ8Offsets = q8Offsets
     }
 
     private static func decodeFloat32Array(_ data: Data, expectedCount: Int) throws -> [Float] {

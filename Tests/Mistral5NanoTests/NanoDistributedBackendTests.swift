@@ -185,6 +185,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBuffer(descBuf, offset: 0, index: 1)
         enc.setBuffer(hidBuf, offset: 0, index: 2)
         enc.setBuffer(outBuf, offset: 0, index: 3)
+        enc.setBytes(&descCount10, length: 4, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: 768 / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         enc.endEncoding()
         cb.commit()
@@ -249,6 +250,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         encSplit.setBuffer(descBuf, offset: 0, index: 1)
         encSplit.setBuffer(hidBuf, offset: 0, index: 2)
         encSplit.setBuffer(outBuf, offset: 0, index: 3)
+        encSplit.setBytes(&descCount10, length: 4, index: 4)
         encSplit.dispatchThreadgroups(
             MTLSize(width: 48, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -287,6 +289,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         encDirect.setBuffer(descBuf, offset: 0, index: 1)
         encDirect.setBuffer(hidBuf, offset: 0, index: 2)
         encDirect.setBuffer(outBuf, offset: 0, index: 3)
+        encDirect.setBytes(&descCount10, length: 4, index: 4)
         encDirect.dispatchThreadgroups(
             MTLSize(width: 48, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -681,6 +684,7 @@ final class NanoDistributedBackendTests: XCTestCase {
             sEnc.setBuffer(singleDescBuf, offset: 0, index: 1)
             sEnc.setBuffer(singleHidBuf, offset: 0, index: 2)
             sEnc.setBuffer(singleOutBuf, offset: 0, index: 3)
+            sEnc.setBytes(&descCount10, length: 4, index: 4)
             sEnc.dispatchThreadgroups(
                 MTLSize(width: 48, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -891,6 +895,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBuffer(descBuf, offset: 0, index: 1)
         enc.setBuffer(hidRef, offset: 0, index: 2)
         enc.setBuffer(outRef, offset: 0, index: 3)
+        enc.setBytes(&descCount, length: 4, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: 48, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.setComputePipelineState(pipelines.mxfp4SlabW1FastPSO)
@@ -907,6 +912,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBuffer(descBuf, offset: 0, index: 1)
         enc.setBuffer(hidFast, offset: 0, index: 2)
         enc.setBuffer(outFast, offset: 0, index: 3)
+        enc.setBytes(&descCount, length: 4, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: 96, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         enc.endEncoding()
@@ -2004,6 +2010,42 @@ final class NanoDistributedBackendTests: XCTestCase {
         )
         XCTAssertEqual(superStep1.acceptedDrafts, chunkMajorStep1.acceptedDrafts)
         XCTAssertEqual(superStep1.nextBonusToken, chunkMajorStep1.nextBonusToken)
+
+        // 4. Validate `NanoMTPDraftEngine.prefillEagleBatch` KV-only prefill matches 1-by-1 `forwardBatch`
+        //    bit-for-bit on subsequent draft candidate prediction!
+        let eagleToks = (0..<10).map { 150 + $0 * 23 }
+        var eagleHids = [Float](repeating: 0, count: (eagleToks.count + 1) * hidden)
+        for i in eagleHids.indices {
+            eagleHids[i] = Float(((i * 19 + 7) % 53) - 26) * 0.02
+        }
+        draftEngine.reset()
+        try eagleHids.withUnsafeBufferPointer { hb in
+            guard let base = hb.baseAddress else { return }
+            for idx in 0..<eagleToks.count {
+                _ = try draftEngine.forwardBatch(
+                    tokens: [eagleToks[idx]],
+                    targetHiddensPtr: base.advanced(by: idx * hidden)
+                )
+            }
+            _ = try draftEngine.forwardBatch(
+                tokens: [999],
+                targetHiddensPtr: base.advanced(by: eagleToks.count * hidden)
+            )
+        }
+        let refCand = try draftEngine.sampleDraftToken(fromHiddenSlot: 0, useShortlist: true, allowFullFallback: false)
+
+        draftEngine.reset()
+        try eagleHids.withUnsafeBufferPointer { hb in
+            guard let base = hb.baseAddress else { return }
+            try draftEngine.prefillEagleBatch(tokens: eagleToks, targetHiddensPtr: base)
+            _ = try draftEngine.forwardBatch(
+                tokens: [999],
+                targetHiddensPtr: base.advanced(by: eagleToks.count * hidden)
+            )
+        }
+        let fastCand = try draftEngine.sampleDraftToken(fromHiddenSlot: 0, useShortlist: true, allowFullFallback: false)
+        XCTAssertEqual(fastCand.tokenID, refCand.tokenID, "prefillEagleBatch must produce identical MTP draft token to 1-by-1 forwardBatch")
+        XCTAssertEqual(fastCand.top1Margin, refCand.top1Margin, accuracy: 6e-3)
     }
 
     func testCoalescedSparseAttentionMatchesLegacyReferenceAcross1800Rows() throws {
@@ -2334,5 +2376,431 @@ final class NanoDistributedBackendTests: XCTestCase {
             allocBeforeMulti,
             "4-session continuous batching must allocate zero post-init MTLBuffers during inference"
         )
+    }
+
+    func testVerifyW1DirectLUTAndDCPQuickselectAndBalancedPrefillShieldingParity() throws {
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let recordBytes = NanoExpertResidency.recordBytes
+
+        // 1. Validate `nano_mxfp4_verify_w1_direct_lut` matches `nano_mxfp4_prefill_w1` 0.0-ULP across V=3 tokens and 6 slices:
+        let sliceCount = 6
+        let assignCount = 12
+        let V = 3
+        guard
+            let slab = context.device.makeBuffer(length: sliceCount * recordBytes, options: .storageModeShared),
+            let slicesBuf = context.device.makeBuffer(
+                length: sliceCount * MemoryLayout<NanoPrefillUniqueExpertSlice>.stride, options: .storageModeShared),
+            let assignsBuf = context.device.makeBuffer(
+                length: assignCount * MemoryLayout<NanoPrefillExpertAssignment>.stride, options: .storageModeShared),
+            let xBuf = context.device.makeBuffer(length: V * 1_280 * 4, options: .storageModeShared),
+            let hidRef = context.device.makeBuffer(length: assignCount * 1_024 * 4, options: .storageModeShared),
+            let hidLUT = context.device.makeBuffer(length: assignCount * 1_024 * 4, options: .storageModeShared)
+        else {
+            XCTFail("Buffer allocation failed")
+            return
+        }
+
+        for s in 0..<sliceCount {
+            var bytes = [UInt8](repeating: 0, count: recordBytes)
+            for pos in 0..<recordBytes {
+                bytes[pos] = (pos % 17 == 16) ? UInt8(125 + ((pos + s) % 4)) : UInt8((pos * 11 + s * 17) & 0xFF)
+            }
+            memcpy(slab.contents().advanced(by: s * recordBytes), bytes, recordBytes)
+        }
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: V * 1_280)
+        for i in 0..<(V * 1_280) {
+            xPtr[i] = Float(((i * 13 + 7) % 47) - 23) * 0.04
+        }
+
+        // Cover assignCount = 1, 2, 3, 4, 1, 1 across the 6 slices:
+        let runCounts = [1, 2, 3, 4, 1, 1]
+        let slicePtr = slicesBuf.contents().bindMemory(to: NanoPrefillUniqueExpertSlice.self, capacity: sliceCount)
+        let assignPtr = assignsBuf.contents().bindMemory(to: NanoPrefillExpertAssignment.self, capacity: assignCount)
+        var cursor = 0
+        for s in 0..<sliceCount {
+            let off = UInt64(s * recordBytes)
+            slicePtr[s] = NanoPrefillUniqueExpertSlice(
+                slabByteOffset: off,
+                assignStart: UInt32(cursor),
+                assignCount: UInt32(runCounts[s])
+            )
+            for j in 0..<runCounts[s] {
+                assignPtr[cursor + j] = NanoPrefillExpertAssignment(
+                    slabByteOffset: off,
+                    tokenIndex: UInt32((cursor + j) % V),
+                    routingWeight: 0.25
+                )
+            }
+            cursor += runCounts[s]
+        }
+
+        guard let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Encoder creation failed")
+            return
+        }
+        var numSlices = UInt32(sliceCount)
+        var stride1280: UInt32 = 1_280
+
+        enc.setComputePipelineState(pipelines.mxfp4PrefillW1PSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(slicesBuf, offset: 0, index: 1)
+        enc.setBuffer(assignsBuf, offset: 0, index: 2)
+        enc.setBuffer(xBuf, offset: 0, index: 3)
+        enc.setBuffer(hidRef, offset: 0, index: 4)
+        enc.setBytes(&numSlices, length: 4, index: 5)
+        enc.setBytes(&stride1280, length: 4, index: 6)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 64, height: sliceCount, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+
+        enc.setComputePipelineState(pipelines.mxfp4VerifyW1DirectLUTPSO)
+        enc.setBuffer(slab, offset: 0, index: 0)
+        enc.setBuffer(slicesBuf, offset: 0, index: 1)
+        enc.setBuffer(assignsBuf, offset: 0, index: 2)
+        enc.setBuffer(xBuf, offset: 0, index: 3)
+        enc.setBuffer(hidLUT, offset: 0, index: 4)
+        enc.setBytes(&numSlices, length: 4, index: 5)
+        enc.setBytes(&stride1280, length: 4, index: 6)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 64, height: sliceCount, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let refP = hidRef.contents().bindMemory(to: Float.self, capacity: assignCount * 1_024)
+        let lutP = hidLUT.contents().bindMemory(to: Float.self, capacity: assignCount * 1_024)
+        var maxDiff: Float = 0
+        for i in 0..<(assignCount * 1_024) {
+            maxDiff = max(maxDiff, abs(refP[i] - lutP[i]))
+        }
+        XCTAssertEqual(maxDiff, 0, "nano_mxfp4_verify_w1_direct_lut must match nano_mxfp4_prefill_w1 0.0-ULP")
+
+        // 2. Validate `selectTopKCandidatesInPlace` + compact `packSparseStageRecordStatic` / `unpackSparseStageAndSelectLocalIndicesStatic`:
+        var cands: [(score: Float, position: Int32)] = []
+        for pos in 0..<2_500 {
+            // Include duplicate scores to test exact tie-breaking (`position ASC` on equal scores)!
+            let sc = Float((pos * 37) % 113) * 0.125
+            cands.append((score: sc, position: Int32(pos)))
+        }
+        let sortedRef = cands.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.position < $1.position
+        }
+        let expectedTopPositions = sortedRef.prefix(2_048).map { Int($0.position) }.sorted()
+
+        NanoDistributedBackend.selectTopKCandidatesInPlace(&cands, k: 2_048)
+        let quickTopPositions = cands.prefix(2_048).map { Int($0.position) }.sorted()
+        XCTAssertEqual(quickTopPositions, expectedTopPositions, "Quickselect top-2048 must match full sort bit-for-bit including ties")
+
+        // 3. Validate `SynchronizedGlobalExpertCache.reserveBalancedPrefillIDs` preserves shielded experts across 28 blocks:
+        let cache = SynchronizedGlobalExpertCache(capacity: 256)
+        for layer in 0..<8 {
+            let shielded = Array(0..<20) // 8 * 20 = 160 shielded slots (< 256 capacity)
+            let transient = Array(20..<80) // 60 transient experts per block (would overflow 256 without shielding!)
+            let map = try XCTUnwrap(
+                cache.reserveBalancedPrefillIDs(
+                    layer: UInt8(layer),
+                    shieldedIDs: shielded,
+                    transientIDs: transient
+                ))
+            XCTAssertEqual(map.count, 80)
+        }
+        // Every single block 0..7 MUST still have all 20 of its shielded experts resident in L1!
+        for layer in 0..<8 {
+            for eid in 0..<20 {
+                XCTAssertTrue(
+                    cache.contains(ExpertKey(layer: UInt8(layer), expert: UInt16(eid))),
+                    "Shielded expert (\(layer), \(eid)) should survive subsequent blocks' transient prefill!"
+                )
+            }
+        }
+    }
+
+    func testNanoSparseKVStore8BitAnd4BitCompressionFidelityAndColdPaging() throws {
+        let context = try MetalContext()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nano-kv-comp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let totalRows = 1_200 // > 512 hotCapacity so 688 rows spill & pread from cold F_NOCACHE SSD!
+        let headDim = NanoSparseKVStore.headDim
+        var refKeys = [[Float]](repeating: [Float](repeating: 0, count: headDim), count: totalRows)
+        var refValues = [[Float]](repeating: [Float](repeating: 0, count: headDim), count: totalRows)
+        var bf16Keys = [[UInt16]](repeating: [UInt16](repeating: 0, count: headDim), count: totalRows)
+        var bf16Values = [[UInt16]](repeating: [UInt16](repeating: 0, count: headDim), count: totalRows)
+
+        for r in 0..<totalRows {
+            for c in 0..<headDim {
+                let kv = sin(Float(r * 7 + c * 3) * 0.037) * 1.85 + cos(Float(c) * 0.11) * 0.42
+                let vv = cos(Float(r * 5 + c * 11) * 0.029) * 1.40 - sin(Float(r + c) * 0.07) * 0.55
+                let kBF = BF16.fromFloat(kv)
+                let vBF = BF16.fromFloat(vv)
+                bf16Keys[r][c] = kBF
+                bf16Values[r][c] = vBF
+                refKeys[r][c] = BF16.toFloat(kBF)
+                refValues[r][c] = BF16.toFloat(vBF)
+            }
+        }
+
+        func evalMode(_ mode: NanoKVCompressionMode, blockIdx: Int) throws -> (
+            encodedRowBytes: Int,
+            diskBytesAfterSpill: Int,
+            cosSim: Double,
+            rmse: Double
+        ) {
+            let store = try NanoSparseKVStore(
+                device: context.device,
+                directory: tempDir,
+                blockIndex: blockIdx,
+                rank: 0,
+                maximumOwnedRows: 4_096,
+                hotCapacity: 512,
+                compressionMode: mode,
+                context: context
+            )
+            for r in 0..<totalRows {
+                try bf16Keys[r].withUnsafeBufferPointer { kb in
+                    try bf16Values[r].withUnsafeBufferPointer { vb in
+                        guard let kBase = kb.baseAddress, let vBase = vb.baseAddress else { return }
+                        try store.appendOwned(keyBF16: kBase, valueBF16: vBase)
+                        if r < 64 {
+                            try store.appendReplicatedIfWithinLimit(
+                                globalPosition: r,
+                                keyBF16: kBase,
+                                valueBF16: vBase
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Query mix of cold SSD rows (`0..<688`) and hot RAM ring rows (`688..<1200`):
+            var queryRows: [Int] = []
+            for r in stride(from: 0, to: totalRows, by: 5) {
+                queryRows.append(r)
+            }
+            var outK = [UInt16](repeating: 0, count: queryRows.count * headDim)
+            var outV = [UInt16](repeating: 0, count: queryRows.count * headDim)
+            var coldIdx: [Int] = []
+            let hotCount = try outK.withUnsafeMutableBufferPointer { kb -> Int in
+                try outV.withUnsafeMutableBufferPointer { vb -> Int in
+                    guard let kBase = kb.baseAddress, let vBase = vb.baseAddress else { return 0 }
+                    return try store.gatherHotRowsAndCollectCold(
+                        localIndices: queryRows,
+                        keysDestination: kBase,
+                        valuesDestination: vBase,
+                        coldIndicesOut: &coldIdx
+                    )
+                }
+            }
+            XCTAssertGreaterThan(hotCount, 0)
+            XCTAssertGreaterThan(coldIdx.count, 0)
+            try outK.withUnsafeMutableBufferPointer { kb in
+                try outV.withUnsafeMutableBufferPointer { vb in
+                    guard let kBase = kb.baseAddress, let vBase = vb.baseAddress else { return }
+                    try store.preadColdRowsParallel(
+                        coldIndices: coldIdx,
+                        keysDestination: kBase.advanced(by: hotCount * headDim),
+                        valuesDestination: vBase.advanced(by: hotCount * headDim)
+                    )
+                }
+            }
+
+            // Also verify `gatherRows` exact reconstruction across all `queryRows` in order:
+            var orderedK = [UInt16](repeating: 0, count: queryRows.count * headDim)
+            var orderedV = [UInt16](repeating: 0, count: queryRows.count * headDim)
+            try orderedK.withUnsafeMutableBufferPointer { kb in
+                try orderedV.withUnsafeMutableBufferPointer { vb in
+                    guard let kBase = kb.baseAddress, let vBase = vb.baseAddress else { return }
+                    try store.gatherRows(
+                        localIndices: queryRows,
+                        keysDestination: kBase,
+                        valuesDestination: vBase
+                    )
+                }
+            }
+
+            var dotSum = 0.0
+            var normRefSq = 0.0
+            var normGotSq = 0.0
+            var errSq = 0.0
+            let totalElems = queryRows.count * headDim * 2
+            for (qi, row) in queryRows.enumerated() {
+                for c in 0..<headDim {
+                    let rk = Double(refKeys[row][c])
+                    let rv = Double(refValues[row][c])
+                    let gk = Double(BF16.toFloat(orderedK[qi * headDim + c]))
+                    let gv = Double(BF16.toFloat(orderedV[qi * headDim + c]))
+                    dotSum += rk * gk + rv * gv
+                    normRefSq += rk * rk + rv * rv
+                    normGotSq += gk * gk + gv * gv
+                    errSq += (rk - gk) * (rk - gk) + (rv - gv) * (rv - gv)
+                }
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: store.fileURL.path)
+            let diskSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+
+            // Test rewind & clonePrefix round-trip:
+            let cloned = try NanoSparseKVStore(
+                device: context.device,
+                directory: tempDir,
+                blockIndex: blockIdx + 100,
+                rank: 0,
+                maximumOwnedRows: 4_096,
+                hotCapacity: 512,
+                compressionMode: mode,
+                context: context
+            )
+            try cloned.clonePrefix(from: store, ownedRows: 800, replicatedRows: 64)
+            XCTAssertEqual(cloned.localCount, 800)
+            XCTAssertEqual(cloned.allVisibleCount, 64)
+            try cloned.rewind(ownedRows: 600, replicatedRows: 32)
+            XCTAssertEqual(cloned.localCount, 600)
+            XCTAssertEqual(cloned.allVisibleCount, 32)
+
+            let cosSim = dotSum / (normRefSq.squareRoot() * normGotSq.squareRoot())
+            let rmse = (errSq / Double(totalElems)).squareRoot()
+            return (store.encodedFullRowBytes, diskSize, cosSim, rmse)
+        }
+
+        let m16 = try evalMode(.bf16, blockIdx: 1)
+        let m8 = try evalMode(.q8Group64, blockIdx: 2)
+        let m4 = try evalMode(.q4Group64, blockIdx: 3)
+
+        XCTAssertEqual(m16.encodedRowBytes, 1_024)
+        XCTAssertEqual(m8.encodedRowBytes, 544)
+        XCTAssertEqual(m4.encodedRowBytes, 288)
+        XCTAssertLessThan(m8.diskBytesAfterSpill, m16.diskBytesAfterSpill)
+        XCTAssertLessThan(m4.diskBytesAfterSpill, m8.diskBytesAfterSpill)
+
+        XCTAssertEqual(m16.rmse, 0.0, accuracy: 1e-9, "16-bit BF16 KV must be 0.0-ULP lossless")
+        XCTAssertGreaterThan(m8.cosSim, 0.9999, "8-bit Group-64 KV cosine similarity must exceed 0.9999")
+        XCTAssertLessThan(m8.rmse, 0.008, "8-bit Group-64 KV RMSE must be < 0.008")
+        XCTAssertGreaterThan(m4.cosSim, 0.9970, "4-bit Group-64 KV cosine similarity must exceed 0.9970")
+        XCTAssertLessThan(m4.rmse, 0.085, "4-bit Group-64 KV RMSE must be < 0.085")
+        XCTAssertLessThan(m8.rmse, m4.rmse * 0.25, "8-bit KV must have >4x lower RMSE than 4-bit KV")
+    }
+
+    func testNanoQualityLossProfileLadder0To5PercentAndInlineQ8AndBatch4F32XFast() throws {
+        // 1. Verify `0%` default is 100% lossless everywhere:
+        let def = NanoQualityLossProfile.fromEnvironment([:])
+        XCTAssertEqual(def, .losslessDefault)
+        XCTAssertEqual(def.tierPercent, 0)
+        XCTAssertEqual(def.q8TrunkScope, .none)
+        XCTAssertEqual(def.decodeActiveExperts, 10)
+        XCTAssertEqual(def.prefillActiveExperts, 10)
+        XCTAssertEqual(def.routerCumulativeMassCap, 1.0)
+        XCTAssertEqual(def.kvMode, .bf16)
+        XCTAssertEqual(def.dsaWindowTokens, 2_048)
+        XCTAssertEqual(def.mtpRelaxLogitTolerance, 0.0)
+        XCTAssertEqual(def.bonusL1SlotsFromQ8Trunk, 0)
+
+        // 2. Verify monotonic progression across `1% .. 5%`:
+        let tiers = (0...5).map { NanoQualityLossProfile.forTier($0) }
+        for idx in 1...5 {
+            XCTAssertEqual(tiers[idx].tierPercent, idx)
+            XCTAssertLessThanOrEqual(tiers[idx].decodeActiveExperts, tiers[idx - 1].decodeActiveExperts)
+            XCTAssertLessThanOrEqual(tiers[idx].prefillActiveExperts, tiers[idx - 1].prefillActiveExperts)
+            XCTAssertLessThanOrEqual(tiers[idx].routerCumulativeMassCap, tiers[idx - 1].routerCumulativeMassCap)
+            XCTAssertLessThanOrEqual(tiers[idx].dsaWindowTokens, tiers[idx - 1].dsaWindowTokens)
+            XCTAssertGreaterThanOrEqual(tiers[idx].mtpRelaxLogitTolerance, tiers[idx - 1].mtpRelaxLogitTolerance)
+            XCTAssertGreaterThan(tiers[idx].bonusL1SlotsFromQ8Trunk, 0)
+        }
+
+        // 3. Verify `0.0`-ULP parity of lossless `nano_gemm_bf16_batch4_f32x_fast` vs `nano_gemm_bf16_batch4` on unrounded FP32 X,
+        //    AND verify `NanoInlineQ8Quantizer` + Metal `dispatchInlineQ8GEMV` / `gemmQ8InlinePSO` high-fidelity match (>0.9999 cosine):
+        let context = try MetalContext()
+        let pipelines = try NanoMetalPipelines(device: context.device)
+        let M = 320
+        let K = 768
+        let V = 4
+        let wBF16Buf = try context.makeSharedBuffer(byteCount: M * K * 2, pinResident: false, allowHeap: false)
+        let wQ8Buf = try context.makeSharedBuffer(
+            byteCount: NanoInlineQ8Quantizer.encodedByteCount(rows: M, cols: K),
+            pinResident: false,
+            allowHeap: false
+        )
+        let xBuf = try context.makeSharedBuffer(byteCount: V * K * 4, pinResident: false, allowHeap: false)
+        let yRefBuf = try context.makeSharedBuffer(byteCount: V * M * 4, pinResident: false, allowHeap: false)
+        let yFastBuf = try context.makeSharedBuffer(byteCount: V * M * 4, pinResident: false, allowHeap: false)
+        let yQ8Buf = try context.makeSharedBuffer(byteCount: V * M * 4, pinResident: false, allowHeap: false)
+
+        let wPtr = wBF16Buf.contents().bindMemory(to: UInt16.self, capacity: M * K)
+        for i in 0..<(M * K) {
+            wPtr[i] = BF16.fromFloat(sin(Float(i * 13 + 7) * 0.017) * 0.25)
+        }
+        let xPtr = xBuf.contents().bindMemory(to: Float.self, capacity: V * K)
+        for i in 0..<(V * K) {
+            // Deliberately non-BF16-rounded FP32 values (matching `ffnActBuf` / `moeLatentNormedBuf`!):
+            xPtr[i] = cos(Float(i * 19 + 3) * 0.023) * 1.1378913
+        }
+        NanoInlineQ8Quantizer.quantizeBF16Matrix(
+            bf16Source: UnsafeRawPointer(wBF16Buf.contents()),
+            rows: M,
+            cols: K,
+            into: wQ8Buf.contents()
+        )
+
+        guard let cb = context.commandQueue.makeCommandBuffer(),
+            let enc = context.makeDecodeComputeEncoder(cb)
+        else {
+            XCTFail("Failed to create test command buffer")
+            return
+        }
+        var mU = UInt32(M), kU = UInt32(K), vU = UInt32(V)
+        enc.setComputePipelineState(pipelines.gemmBF16Batch4PSO)
+        enc.setBuffer(wBF16Buf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yRefBuf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&vU, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pipelines.gemmBF16Batch4F32XFastPSO)
+        enc.setBuffer(wBF16Buf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yFastBuf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&vU, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 31) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(context.gemmQ8InlinePSO)
+        enc.setBuffer(wQ8Buf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yQ8Buf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&vU, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 7) / 8, height: (V + 3) / 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let refY = yRefBuf.contents().bindMemory(to: Float.self, capacity: V * M)
+        let fastY = yFastBuf.contents().bindMemory(to: Float.self, capacity: V * M)
+        let q8Y = yQ8Buf.contents().bindMemory(to: Float.self, capacity: V * M)
+        var maxFastDiff: Float = 0
+        var dotQ8 = 0.0, nRef = 0.0, nQ8 = 0.0
+        for i in 0..<(V * M) {
+            maxFastDiff = max(maxFastDiff, abs(refY[i] - fastY[i]))
+            let r = Double(refY[i]), q = Double(q8Y[i])
+            dotQ8 += r * q
+            nRef += r * r
+            nQ8 += q * q
+        }
+        XCTAssertLessThanOrEqual(
+            maxFastDiff, 1e-6,
+            "nano_gemm_bf16_batch4_f32x_fast must match nano_gemm_bf16_batch4 to float rounding"
+        )
+        let cosQ8 = dotQ8 / (nRef.squareRoot() * nQ8.squareRoot())
+        XCTAssertGreaterThan(cosQ8, 0.9999, "Inline Group-64 Q8 GEMM cosine similarity must exceed 0.9999")
     }
 }

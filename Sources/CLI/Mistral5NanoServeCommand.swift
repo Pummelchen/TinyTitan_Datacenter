@@ -637,6 +637,10 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
             case let .sampleInitial(slotID, stepIndex, cancelSlot):
                 if cumulativeDecode == 0 && cumulativePrefill > 0 {
                     liveMetrics.completePrefill(completed: cumulativePrefill)
+                    if activeSlotsCount == 1 {
+                        backend.experts.resetTelemetry()
+                        backend.resetProfile()
+                    }
                 }
                 let tok = try backend.sampleSlotInitialToken(
                     slotID: slotID,
@@ -647,17 +651,30 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     cumulativeDecode += 1
                     liveMetrics.decodeProgress(generated: cumulativeDecode)
                 }
-            case let .decodeStep(activeSlots, inputTokens, stepIndices, cancelMask, _):
-                let sampled = try backend.stepMultiSessionDecode(
-                    activeSlots: activeSlots,
-                    inputTokens: inputTokens,
-                    stepIndices: stepIndices,
-                    cancelMask: cancelMask
-                )
-                let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
-                if validEmitted > 0 {
-                    cumulativeDecode += validEmitted
-                    liveMetrics.decodeProgress(generated: cumulativeDecode)
+            case let .decodeStep(activeSlots, inputTokens, stepIndices, cancelMask, mtpMaxDrafts):
+                if mtpMaxDrafts > 0 && activeSlots.count == 1 && activeSlots[0] == 0 {
+                    if let specRes = try backend.stepSlot0SpeculativeMTP(
+                        currentBonusToken: inputTokens[0],
+                        stepIndex: stepIndices[0],
+                        maxDrafts: mtpMaxDrafts,
+                        cancelSlot0: (cancelMask & 1) != 0
+                    ) {
+                        let validEmitted = specRes.acceptedDrafts.count + 1
+                        cumulativeDecode += validEmitted
+                        liveMetrics.decodeProgress(generated: cumulativeDecode)
+                    }
+                } else {
+                    let sampled = try backend.stepMultiSessionDecode(
+                        activeSlots: activeSlots,
+                        inputTokens: inputTokens,
+                        stepIndices: stepIndices,
+                        cancelMask: cancelMask
+                    )
+                    let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+                    if validEmitted > 0 {
+                        cumulativeDecode += validEmitted
+                        liveMetrics.decodeProgress(generated: cumulativeDecode)
+                    }
                 }
             }
         }
@@ -699,15 +716,19 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
 
             if activeSlots.isEmpty {
                 liveMetrics.finish(error: nil)
+                backend.emitProfileIfEnabled(label: "continuous4")
                 if traceTiming {
                     let elapsed = max(1e-6, Date().timeIntervalSince(epochStart))
                     let vmDelta = MachVMStatsSnapshot.capture().delta(since: vmEpochStart)
                     let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / (1024.0 * 1024.0)
                     let line = String(
                         format:
-                            "NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=%d decodeGen=%d wall=%.3fs(agg=%.2ftok/s) L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu swapIn=%llu swapOut=%llu IOGPU=%.1fMiB\n",
+                            "NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=%d decodeGen=%d wall=%.3fs(agg=%.2ftok/s) mtp[steps=%llu acc=%llu/%llu sl=%llu fb=%llu] L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu swapIn=%llu swapOut=%llu IOGPU=%.1fMiB\n",
                         epochPrefillTokens, epochDecodeTokens, elapsed,
                         Double(epochDecodeTokens) / elapsed,
+                        backend.mtpVerifySteps, backend.mtpAcceptedDraftCount, backend.mtpProposedDraftCount,
+                        backend.mtpDraftEngine?.shortlistDraftSteps ?? 0,
+                        backend.mtpDraftEngine?.fullHeadFallbackSteps ?? 0,
                         backend.experts.l1HitCount, backend.experts.l2HitCount,
                         backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
                         vmDelta.swapins, vmDelta.swapouts, iogpuMiB
@@ -755,6 +776,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     epochDecodeTokens = 0
                     vmEpochStart = MachVMStatsSnapshot.capture()
                     backend.experts.resetTelemetry()
+                    backend.resetProfile()
                     liveMetrics.beginAttempt(promptTokens: 262_144, maxTokens: 262_144, attempt: 1, maxAttempts: 1)
                 }
                 do {
@@ -810,6 +832,14 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 do {
                     if epochDecodeTokens == 0 && epochPrefillTokens > 0 {
                         liveMetrics.completePrefill(completed: epochPrefillTokens)
+                        if activeSlots.count == 1 {
+                            // Reset telemetry & VM snapshot right after solo prefill so `NANO_CONTINUOUS4_EPOCH`
+                            // reports pure decode wall/tok/s, L1/L2/NVMe, and decode swap deltas!
+                            epochStart = Date()
+                            vmEpochStart = MachVMStatsSnapshot.capture()
+                            backend.experts.resetTelemetry()
+                            backend.resetProfile()
+                        }
                     }
                     _ = try control.broadcastContinuousStep(
                         .sampleInitial(slotID: initSID, stepIndex: 0, cancelSlot: cancelNow)
@@ -962,6 +992,26 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 }
             }
 
+            let defaultKStr = backend.qualityProfile.mtpRelaxLogitTolerance > 0 ? "3" : "2"
+            let defaultMTPK = min(
+                3,
+                max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? defaultKStr) ?? 2)
+            )
+            var soloMTPBudget = 0
+            if decodingIDs.count == 1,
+                decodingIDs[0] == 0,
+                prefillingIDs.isEmpty,
+                backend.mtpDraftEngine != nil,
+                let st0 = activeSlots[0],
+                st0.job.preparedConstraint == nil,
+                !st0.job.sampling.captureLogprobs
+            {
+                let rem0 = st0.job.maxTokens - st0.generated.count
+                if rem0 >= 2 {
+                    soloMTPBudget = min(defaultMTPK, rem0 - 1)
+                }
+            }
+
             do {
                 _ = try control.broadcastContinuousStep(
                     .decodeStep(
@@ -969,39 +1019,75 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         inputTokens: inTokens,
                         stepIndices: stepIdxs,
                         cancelMask: cancelMask,
-                        mtpMaxDrafts: 0
+                        mtpMaxDrafts: soloMTPBudget
                     )
                 )
-                let sampled = try backend.stepMultiSessionDecode(
-                    activeSlots: decodingIDs,
-                    inputTokens: inTokens,
-                    stepIndices: stepIdxs,
-                    cancelMask: cancelMask
-                )
-                decodeStepsSincePrefill += 1
-
-                for (lane, sid) in decodingIDs.enumerated() {
-                    guard let st = activeSlots[sid] else { continue }
-                    guard let tok = sampled[lane] else {
-                        finishSlot(sid, stopped: false, cancelled: true)
+                if soloMTPBudget > 0, let st0 = activeSlots[0] {
+                    guard let specRes = try backend.stepSlot0SpeculativeMTP(
+                        currentBonusToken: inTokens[0],
+                        stepIndex: stepIdxs[0],
+                        maxDrafts: soloMTPBudget,
+                        cancelSlot0: (cancelMask & 1) != 0
+                    ) else {
+                        finishSlot(0, stopped: false, cancelled: true)
                         continue
                     }
-                    epochDecodeTokens += 1
-                    liveMetrics.decodeProgress(generated: epochDecodeTokens)
-                    if tok == st.job.eosID {
-                        finishSlot(sid, stopped: true, cancelled: false)
-                    } else {
-                        st.generated.append(tok)
-                        st.currentInputToken = tok
-                        st.stepIndex += 1
-                        let slotRef = try backend.sessionSlot(sid)
-                        st.job.asyncEmitter.enqueue(
-                            token: tok,
-                            logprob: slotRef.lastTokenLogprob,
-                            topLogprobs: slotRef.lastTopLogprobs
-                        )
-                        if st.generated.count >= st.job.maxTokens {
-                            finishSlot(sid, stopped: false, cancelled: false)
+                    decodeStepsSincePrefill += 1
+                    var emittedNow = specRes.acceptedDrafts
+                    emittedNow.append(specRes.nextBonusToken)
+                    var hitEOS = false
+                    for tok in emittedNow {
+                        if tok == st0.job.eosID {
+                            hitEOS = true
+                            break
+                        }
+                        epochDecodeTokens += 1
+                        liveMetrics.decodeProgress(generated: epochDecodeTokens)
+                        st0.generated.append(tok)
+                        st0.currentInputToken = tok
+                        st0.stepIndex += 1
+                        st0.job.asyncEmitter.enqueue(token: tok, logprob: nil, topLogprobs: [])
+                        if st0.generated.count >= st0.job.maxTokens {
+                            break
+                        }
+                    }
+                    if hitEOS {
+                        finishSlot(0, stopped: true, cancelled: false)
+                    } else if st0.generated.count >= st0.job.maxTokens {
+                        finishSlot(0, stopped: false, cancelled: false)
+                    }
+                } else {
+                    let sampled = try backend.stepMultiSessionDecode(
+                        activeSlots: decodingIDs,
+                        inputTokens: inTokens,
+                        stepIndices: stepIdxs,
+                        cancelMask: cancelMask
+                    )
+                    decodeStepsSincePrefill += 1
+
+                    for (lane, sid) in decodingIDs.enumerated() {
+                        guard let st = activeSlots[sid] else { continue }
+                        guard let tok = sampled[lane] else {
+                            finishSlot(sid, stopped: false, cancelled: true)
+                            continue
+                        }
+                        epochDecodeTokens += 1
+                        liveMetrics.decodeProgress(generated: epochDecodeTokens)
+                        if tok == st.job.eosID {
+                            finishSlot(sid, stopped: true, cancelled: false)
+                        } else {
+                            st.generated.append(tok)
+                            st.currentInputToken = tok
+                            st.stepIndex += 1
+                            let slotRef = try backend.sessionSlot(sid)
+                            st.job.asyncEmitter.enqueue(
+                                token: tok,
+                                logprob: slotRef.lastTokenLogprob,
+                                topLogprobs: slotRef.lastTopLogprobs
+                            )
+                            if st.generated.count >= st.job.maxTokens {
+                                finishSlot(sid, stopped: false, cancelled: false)
+                            }
                         }
                     }
                 }
@@ -1057,8 +1143,10 @@ public enum Mistral5NanoServeCommand {
         FileHandle.standardError.write(Data(
             "TTDD Mistral 5 Nano serving path: \(pathLabel)\n".utf8))
         let packageRoot = options.packagesDirectory
-        let reader = try Mistral5NanoPackageReader(
-            rootDirectory: packageRoot, rank: Int(options.rank.rawValue))
+        let reader: Mistral5NanoPackageReader = try autoreleasepool {
+            try Mistral5NanoPackageReader(
+                rootDirectory: packageRoot, rank: Int(options.rank.rawValue))
+        }
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         if ProcessInfo.processInfo.environment["TTDD_RING_FP16_ANY"] == nil {
             setenv("TTDD_RING_FP16_ANY", "1", 1)
@@ -1186,7 +1274,9 @@ public enum Mistral5NanoServeCommand {
             }
             return
         }
-        let tokenizer = try Mistral5NanoTokenizer(reader: reader)
+        let tokenizer: Mistral5NanoTokenizer = try autoreleasepool {
+            try Mistral5NanoTokenizer(reader: reader)
+        }
         var scheduler: MistralServeScheduler?
         var continuousScheduler: MistralContinuousFourScheduler?
         if servingPath == .continuousFour, let backend = unifiedBackend {
@@ -1204,21 +1294,34 @@ public enum Mistral5NanoServeCommand {
             parallelScheduler.start()
             scheduler = parallelScheduler
         }
-        let grammarEngine: XGrammarConstraintEngine?
-        if unifiedBackend != nil, scheduler == nil {
-            do {
-                grammarEngine = try XGrammarConstraintEngine(
-                    tokenizer: tokenizer,
-                    vocabularySize: Mistral5NanoModelGeometry.vocabularySize,
-                    stopTokenIDs: [tokenizer.eosID],
-                    toolCallFormat: .mistralJSON)
-            } catch {
-                grammarEngine = nil
-                FileHandle.standardError.write(
-                    Data("constraint grammar engine unavailable: \(error)\n".utf8))
+        let lazyGrammarLock = NSLock()
+        nonisolated(unsafe) var cachedGrammarEngine: XGrammarConstraintEngine?
+        nonisolated(unsafe) var grammarInitAttempted = false
+        let eagerGrammar = ProcessInfo.processInfo.environment["TTDD_EAGER_XGRAMMAR"] == "1"
+        func resolveGrammarEngineIfNeeded() -> XGrammarConstraintEngine? {
+            guard unifiedBackend != nil, scheduler == nil else { return nil }
+            lazyGrammarLock.lock()
+            defer { lazyGrammarLock.unlock() }
+            if !grammarInitAttempted {
+                grammarInitAttempted = true
+                do {
+                    cachedGrammarEngine = try autoreleasepool {
+                        try XGrammarConstraintEngine(
+                            tokenizer: tokenizer,
+                            vocabularySize: Mistral5NanoModelGeometry.vocabularySize,
+                            stopTokenIDs: [tokenizer.eosID],
+                            toolCallFormat: .mistralJSON)
+                    }
+                } catch {
+                    cachedGrammarEngine = nil
+                    FileHandle.standardError.write(
+                        Data("constraint grammar engine unavailable: \(error)\n".utf8))
+                }
             }
-        } else {
-            grammarEngine = nil
+            return cachedGrammarEngine
+        }
+        if eagerGrammar {
+            _ = resolveGrammarEngineIfNeeded()
         }
         let constraintBox = MistralServeConstraintBox()
         let visionAvailable = Mistral5NanoVisionEncoder.isAvailable(
@@ -1334,7 +1437,7 @@ public enum Mistral5NanoServeCommand {
                 }
                 let activeConstraint = constraintBox.current
                 let preparedConstraint: PreparedTokenConstraint?
-                if let activeConstraint, let grammarEngine {
+                if let activeConstraint, let grammarEngine = resolveGrammarEngineIfNeeded() {
                     preparedConstraint = try grammarEngine.prepare(activeConstraint)
                 } else {
                     preparedConstraint = nil
@@ -1535,7 +1638,7 @@ public enum Mistral5NanoServeCommand {
             supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
             promptFormatterHandlesAttachments: true,
             applyConstraint: { constraintBox.set($0) },
-            supportsTokenConstraints: grammarEngine != nil,
+            supportsTokenConstraints: unifiedBackend != nil && scheduler == nil,
             applyPromptCache: { MistralServePromptCacheTLS.set($0) },
             serializeGeneration: servingPath == .singleStream,
             liveMetrics: liveMetrics)
@@ -2273,9 +2376,10 @@ public enum Mistral5NanoServeCommand {
         var stopped = false
         var streamWriteCancelled = false
         let baseSampling = request.samplings[0]
+        let defaultKStr = backend.qualityProfile.mtpRelaxLogitTolerance > 0 ? "3" : "2"
         let mtpMaxDrafts = min(
             3,
-            max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? "3") ?? 3)
+            max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? defaultKStr) ?? 2)
         )
         let useSpeculativeMTP =
             (backend.mtpDraftEngine != nil)
