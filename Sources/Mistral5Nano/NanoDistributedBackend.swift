@@ -969,11 +969,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard isPrefixCacheEnabled, promptTokens.count > 16 else { return nil }
         for milestone in Self.pinnedPrefixMilestones
         where milestone > cursor && promptTokens.count > milestone {
-            let prefix = promptTokens.prefix(milestone)
-            let alreadyCaptured = prefixSnapshots.contains { snap in
-                snap.isPinned && snap.tokenIDs.count == milestone
-                    && snap.tokenIDs.elementsEqual(prefix)
-            }
+            let prefix = Array(promptTokens.prefix(milestone))
+            let alreadyCaptured =
+                prefixSnapshots.contains { snap in
+                    snap.isPinned && snap.tokenIDs.count == milestone
+                        && snap.tokenIDs.elementsEqual(prefix)
+                }
+                || NanoPrefixCachePersistence.containsSnapshot(
+                    tokenIDs: prefix, isPinned: true)
             if !alreadyCaptured { return milestone }
         }
         return nil
@@ -983,9 +986,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// to prefill so final logits are computed cleanly) and returns the number of restored tokens.
     public func restoreLongestPrefixIfAvailable(promptTokens: [Int]) throws -> Int {
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
+        var loadedPersistentIDs: [Int]?
         defer {
-            prefixSnapshots.removeAll {
-                !$0.isPinned && NanoPrefixCachePersistence.isBlockCheckpointTokenCount($0.tokenIDs.count)
+            prefixSnapshots.removeAll { snap in
+                if let loadedPersistentIDs, snap.tokenIDs == loadedPersistentIDs { return true }
+                return !snap.isPinned
+                    && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
             }
         }
         let now = Date()
@@ -1002,6 +1008,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let persistent = NanoPrefixCachePersistence.loadLongest(
                 promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
         {
+            loadedPersistentIDs = persistent.tokenIDs
             insertPrefixSnapshot(persistent, persist: false)
         }
         var bestIdx: Int?
@@ -1227,9 +1234,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 warmByBlock[block] = Array(ids.prefix(64))
             }
             NanoPrefixCachePersistence.store(snap, expertWarmByBlock: warmByBlock)
+            // Large self-contained snapshots (pinned 2K/8.5K and block checkpoints) are
+            // reloaded on demand from SQLite; retaining several 40–58 MiB copies in RAM
+            // pushed the 8 GB nodes into swapout during concurrent cold prefills.
+            if TTDDCacheStore.shared.enabled { return }
         }
-        // Block-level checkpoints live on SSD/SQLite only; keeping several 40–55 MiB
-        // checkpoint snapshots in RAM pushed the 8 GB nodes into swapout during cold prefill.
         if persist && isBlockCheckpoint { return }
         prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
         prefixSnapshots.append(snap)

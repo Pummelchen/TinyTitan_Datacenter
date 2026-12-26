@@ -360,9 +360,12 @@ extension NanoDistributedBackend {
             return 0
         }
 
+        var loadedPersistentIDs: [Int]?
         defer {
-            prefixSnapshots.removeAll {
-                !$0.isPinned && NanoPrefixCachePersistence.isBlockCheckpointTokenCount($0.tokenIDs.count)
+            prefixSnapshots.removeAll { snap in
+                if let loadedPersistentIDs, snap.tokenIDs == loadedPersistentIDs { return true }
+                return !snap.isPinned
+                    && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
             }
         }
         let now = Date()
@@ -379,6 +382,7 @@ extension NanoDistributedBackend {
             let persistent = NanoPrefixCachePersistence.loadLongest(
                 promptTokens: fullPromptTokens, minTokenCount: inMemoryBest + 1)
         {
+            loadedPersistentIDs = persistent.tokenIDs
             insertPrefixSnapshot(persistent, persist: false)
         }
         var bestIdx: Int?
@@ -1267,6 +1271,8 @@ extension NanoDistributedBackend {
             for milestone in Self.pinnedPrefixMilestones
             where slot.processedTokens == milestone
                 && !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
+                && !NanoPrefixCachePersistence.containsSnapshot(
+                    tokenIDs: slot.processedTokenHistory, isPinned: true)
             {
                 captureSlotPrefixSnapshot(slot: slot, isPinned: true)
             }
@@ -1839,6 +1845,8 @@ extension NanoDistributedBackend {
             for milestone in Self.pinnedPrefixMilestones
             where slot.processedTokens == milestone
                 && !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
+                && !NanoPrefixCachePersistence.containsSnapshot(
+                    tokenIDs: slot.processedTokenHistory, isPinned: true)
             {
                 captureSlotPrefixSnapshot(slot: slot, isPinned: true)
             }

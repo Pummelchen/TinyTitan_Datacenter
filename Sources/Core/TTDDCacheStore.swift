@@ -440,7 +440,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
             guard hash == cand.key else { continue }
             let data: Data?
             if let path = cand.path {
-                data = try? Data(contentsOf: URL(fileURLWithPath: path))
+                data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
             } else {
                 data = cand.value
             }
@@ -636,7 +636,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
             return nil
         }
         if let path = columnString(stmt, 1) {
-            return try? Data(contentsOf: URL(fileURLWithPath: path))
+            return try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
         }
         return columnData(stmt, 0)
     }
