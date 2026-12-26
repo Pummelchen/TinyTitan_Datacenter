@@ -1486,7 +1486,10 @@ public enum Mistral5NanoServeCommand {
                 let responseCache = TTDDCacheStore.shared
                 let responseCacheStochastic = ProcessInfo.processInfo.environment[
                     "TTDD_RESPONSE_CACHE_STOCHASTIC"] == "1"
-                let responseCacheEligible = attachments.isEmpty
+                let responseCacheEnabled = ProcessInfo.processInfo.environment[
+                    "TTDD_RESPONSE_CACHE"] != "0"
+                let responseCacheEligible = responseCacheEnabled
+                    && attachments.isEmpty
                     && preparedConstraint == nil && !serviceSampling.captureLogprobs
                     && (serviceSampling.temperature == 0 || responseCacheStochastic)
                 let responseCacheKey: String? = responseCacheEligible
