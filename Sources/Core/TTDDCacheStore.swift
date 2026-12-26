@@ -500,14 +500,11 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     private func maybeWriteMetricsLocked(force: Bool) {
-        let now = Date().timeIntervalSince1970
-        if !force, now - lastMetricsWrite < 0.25 { return }
         writeMetricsLocked(force: force)
     }
 
     private func writeMetricsLocked(force: Bool) {
         let now = Date().timeIntervalSince1970
-        if !force, now - lastMetricsWrite < 0.25 { return }
         lastMetricsWrite = now
         let metrics = buildMetricsLocked()
         let encoder = JSONEncoder()
