@@ -532,6 +532,21 @@ extension NanoDistributedBackend {
         return snap.tokenIDs.count
     }
 
+    /// Captures a pinned self-contained prefix snapshot at the slot's current position
+    /// (exact end-of-tools boundary or client prompt-cache breakpoint).
+    public func captureSlotPinnedSnapshotIfAvailable(
+        slotID: Int, ttlSeconds: Double? = nil
+    ) {
+        guard let slot = try? sessionSlot(slotID), slot.allowPrefixCache,
+            isPrefixCacheEnabled, slot.processedTokenHistory.count >= 15
+        else { return }
+        let key = TTDDCacheKey.prefixHash(tokenIDs: slot.processedTokenHistory)
+        if TTDDCacheStore.shared.contains(.prefixSnapshot, key: key) { return }
+        captureSlotPrefixSnapshot(
+            slot: slot, tokensOverride: slot.processedTokenHistory,
+            isPinned: true, ttlSecondsOverride: ttlSeconds)
+    }
+
     private func captureSlotPrefixSnapshot(
         slot: NanoSessionSlot,
         wideOverride: [UInt16]? = nil,
@@ -541,18 +556,27 @@ extension NanoDistributedBackend {
         mtpCursorOverride: NanoMTPDraftEngine.CursorSnapshot? = nil,
         tokensOverride: [Int]? = nil,
         isPinned: Bool = false,
-        allowExtendedSelfContained: Bool = false
+        allowExtendedSelfContained: Bool = false,
+        ttlSecondsOverride: Double? = nil
     ) {
         guard slot.allowPrefixCache, isPrefixCacheEnabled else { return }
+        if TTDDCacheStore.shared.enabled && !isPinned && !allowExtendedSelfContained {
+            return
+        }
         let snapTokens = tokensOverride ?? slot.processedTokenHistory
         guard snapTokens.count >= 15 else { return }
 
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = gdpOverride ?? []
         var sparseOwned: [Int] = sparseOwnedOverride ?? []
         var sparseRep: [Int] = sparseRepOverride ?? []
-        let selfContainedLimit = (isPinned || allowExtendedSelfContained)
+        let selfContainedLimit = isPinned
             ? Self.maxSelfContainedPinnedTokens
-            : min(NanoSparseKVStore.allVisibleLimit, 2_048)
+            : (allowExtendedSelfContained ? Self.maxSelfContainedSnapshotTokens : min(NanoSparseKVStore.allVisibleLimit, 2_048))
+        if TTDDCacheStore.shared.enabled, (isPinned || allowExtendedSelfContained),
+            snapTokens.count > selfContainedLimit
+        {
+            return
+        }
         let wantSelfContained = snapTokens.count <= selfContainedLimit
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? = wantSelfContained ? [] : nil
 
@@ -658,10 +682,11 @@ extension NanoDistributedBackend {
             }
         }
 
+        let resolvedTTL = ttlSecondsOverride ?? (isPinned ? 86_400 * 365 : 7 * 24 * 3600)
         let snap = NanoPrefixCacheSnapshot(
             tokenIDs: snapTokens,
             createdAt: Date(),
-            ttlSeconds: isPinned ? 86_400 * 365 : 1_800,
+            ttlSeconds: resolvedTTL,
             isPinned: isPinned,
             finalWideStreamsBF16: wideCopy,
             gdpSnapshots: gdpSnaps,

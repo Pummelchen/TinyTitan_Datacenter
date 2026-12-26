@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Core
@@ -78,5 +79,21 @@ final class TTDDCacheStoreTests: XCTestCase {
         XCTAssertEqual(metrics.caches["expert_hotness"]?.entries, 1)
         let seeds = TTDDExpertHotness().activateSeeds(cache: store)
         XCTAssertEqual(seeds[3]?.count, 4)
+    }
+
+    func testPrefixHashBindsEngineFingerprint() {
+        let previous = ProcessInfo.processInfo.environment["TTDD_CACHE_FINGERPRINT"]
+        defer {
+            if let previous {
+                _ = setenv("TTDD_CACHE_FINGERPRINT", previous, 1)
+            } else {
+                _ = unsetenv("TTDD_CACHE_FINGERPRINT")
+            }
+        }
+        _ = setenv("TTDD_CACHE_FINGERPRINT", "fp-test-a", 1)
+        let first = TTDDCacheKey.prefixHash(tokenIDs: [1, 2, 3, 4])
+        _ = setenv("TTDD_CACHE_FINGERPRINT", "fp-test-b", 1)
+        let second = TTDDCacheKey.prefixHash(tokenIDs: [1, 2, 3, 4])
+        XCTAssertNotEqual(first, second)
     }
 }

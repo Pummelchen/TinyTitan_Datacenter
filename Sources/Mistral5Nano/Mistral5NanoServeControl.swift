@@ -28,6 +28,16 @@ public struct Mistral5NanoServeSampling: Equatable, Sendable {
 }
 
 /// One batched serve request broadcast by rank 0.
+public struct MistralServePrefixMilestone: Sendable, Equatable {
+    public let position: Int
+    public let ttlSeconds: Double?
+
+    public init(position: Int, ttlSeconds: Double? = nil) {
+        self.position = position
+        self.ttlSeconds = ttlSeconds
+    }
+}
+
 public struct Mistral5NanoServeRequest: Sendable {
     public let requestID: Int
     public let prompts: [[Int]]
@@ -39,11 +49,15 @@ public struct Mistral5NanoServeRequest: Sendable {
     public let allowPrefixCache: Bool
     /// True when rank 0 armed a token-level grammar mask for this request.
     public let constraintActive: Bool
+    /// Per-prompt pinned checkpoints requested by the prompt composition
+    /// (exact end of the invisible system+tools preamble and client cache breakpoints).
+    public let prefixMilestones: [[MistralServePrefixMilestone]]
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: [Int],
         samplings: [Mistral5NanoServeSampling], eosID: Int,
-        allowPrefixCache: Bool = true, constraintActive: Bool = false
+        allowPrefixCache: Bool = true, constraintActive: Bool = false,
+        prefixMilestones: [[MistralServePrefixMilestone]] = []
     ) {
         self.requestID = requestID
         self.prompts = prompts
@@ -52,12 +66,14 @@ public struct Mistral5NanoServeRequest: Sendable {
         self.eosID = eosID
         self.allowPrefixCache = allowPrefixCache
         self.constraintActive = constraintActive
+        self.prefixMilestones = prefixMilestones
     }
 
     public init(
         requestID: Int, prompts: [[Int]], maxTokens: Int,
         temperature: Float, topK: Int?, seed: UInt64, eosID: Int,
-        allowPrefixCache: Bool = true, constraintActive: Bool = false
+        allowPrefixCache: Bool = true, constraintActive: Bool = false,
+        prefixMilestones: [[MistralServePrefixMilestone]] = []
     ) {
         self.requestID = requestID
         self.prompts = prompts
@@ -70,6 +86,7 @@ public struct Mistral5NanoServeRequest: Sendable {
         self.eosID = eosID
         self.allowPrefixCache = allowPrefixCache
         self.constraintActive = constraintActive
+        self.prefixMilestones = prefixMilestones
     }
 }
 
@@ -78,7 +95,8 @@ public struct Mistral5NanoServeRequest: Sendable {
 /// and receive rank 0's request. Prompts follow the header in fixed-size
 /// all-gather chunks.
 public final class Mistral5NanoServeControl: @unchecked Sendable {
-    public static let headerWords = 88
+    public static let headerWords = 152
+    private static let maxPrefixMilestonesPerSequence = 4
     public static let maximumSequences = 8
     public static let defaultPromptChunkTokens = 4_096
 
@@ -148,6 +166,19 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             header[4] = Float(bitPattern: UInt32(truncatingIfNeeded: total))
             header[69] = request.allowPrefixCache ? 1 : 0
             header[70] = request.constraintActive ? 1 : 0
+            for index in 0..<request.prompts.count {
+                let milestones = index < request.prefixMilestones.count
+                    ? Array(request.prefixMilestones[index].prefix(Self.maxPrefixMilestonesPerSequence))
+                    : []
+                for slot in 0..<Self.maxPrefixMilestonesPerSequence {
+                    guard slot < milestones.count else { continue }
+                    let milestone = milestones[slot]
+                    header[88 + index * Self.maxPrefixMilestonesPerSequence + slot] =
+                        Float(bitPattern: UInt32(truncatingIfNeeded: milestone.position))
+                    header[120 + index * Self.maxPrefixMilestonesPerSequence + slot] =
+                        Float(milestone.ttlSeconds ?? 0)
+                }
+            }
         }
         let headerData = header.withUnsafeBytes { Data($0) }
         var gatheredHeader = Data(count: worldSize * headerData.count)
@@ -190,6 +221,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         var promptCounts: [Int] = []
         var maxTokens: [Int] = []
         var samplings: [Mistral5NanoServeSampling] = []
+        var prefixMilestones: [[MistralServePrefixMilestone]] = []
         for index in 0..<sequenceCount {
             let count = Int(rootHeader[5 + index].bitPattern)
             let limit = Int(rootHeader[13 + index].bitPattern)
@@ -206,12 +238,23 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "Mistral serve prompt/max-token count must be positive")
             }
+            var milestones: [MistralServePrefixMilestone] = []
+            for slot in 0..<Self.maxPrefixMilestonesPerSequence {
+                let rawPosition = rootHeader[88 + index * Self.maxPrefixMilestonesPerSequence + slot]
+                    .bitPattern
+                guard rawPosition != 0 else { continue }
+                let rawTTL = rootHeader[120 + index * Self.maxPrefixMilestonesPerSequence + slot]
+                let ttl = rawTTL > 0 ? Double(rawTTL) : nil
+                milestones.append(
+                    MistralServePrefixMilestone(position: Int(rawPosition), ttlSeconds: ttl))
+            }
             promptCounts.append(count)
             maxTokens.append(limit)
             samplings.append(Mistral5NanoServeSampling(
                 temperature: temperature, topK: topK, topP: topP,
                 minP: minP, seed: seed,
                 captureLogprobs: captureLogprobs, topLogprobs: topLogprobs))
+            prefixMilestones.append(milestones)
         }
         guard promptCounts.reduce(0, +) == totalPrompt else {
             throw Mistral5NanoMetalError.invalidBuffer(
@@ -264,7 +307,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             prompts: prompts, maxTokens: maxTokens,
             samplings: samplings, eosID: eosID,
             allowPrefixCache: Int(rootHeader[69].bitPattern) != 0,
-            constraintActive: Int(rootHeader[70].bitPattern) != 0)
+            constraintActive: Int(rootHeader[70].bitPattern) != 0,
+            prefixMilestones: prefixMilestones)
     }
 
     // MARK: - Phase 2 (`Milestone M4.1`) 4-Slot Continuous Batching Lockstep Control Frame
@@ -294,6 +338,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             captureSnapshotBeforeLastToken: Bool,
             promoteToDecodeLRU: Bool
         )
+        /// Capture a pinned prefix snapshot at the current slot cursor (exact end-of-tools / client breakpoint).
+        case capturePinnedSnapshot(slotID: Int, ttlSeconds: Double?)
         /// Attempt cross-slot prefix restore for `slotID` against `fullPromptTokens` (`returns restored token count` identically on all 4 ranks!).
         case restorePrefix(slotID: Int, fullPromptTokens: [Int])
         /// Sample the initial post-prefill token on `slotID` (`stepIndex == 0`).
@@ -348,6 +394,12 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 hdr[2] = UInt32(tokens.count)
                 hdr[3] = (isFirstChunk ? 1 : 0) | (captureSnapshot ? 2 : 0) | (promoteToDecodeLRU ? 4 : 0)
                 variableTokens = tokens.map { Int32(truncatingIfNeeded: $0) }
+            case let .capturePinnedSnapshot(slotID, ttlSeconds):
+                hdr[0] = 7
+                hdr[1] = UInt32(clamping: slotID)
+                let bits = ttlSeconds?.bitPattern ?? 0
+                hdr[2] = UInt32(truncatingIfNeeded: bits)
+                hdr[3] = UInt32(truncatingIfNeeded: bits >> 32)
             case let .restorePrefix(slotID, fullPromptTokens):
                 hdr[0] = 4
                 hdr[1] = UInt32(clamping: slotID)
@@ -483,6 +535,12 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 stepIndices: steps,
                 cancelMask: cancelMask,
                 mtpMaxDrafts: mtpK
+            )
+        case 7:
+            let bits = (UInt64(gatheredHdr[3]) << 32) | UInt64(gatheredHdr[2])
+            return .capturePinnedSnapshot(
+                slotID: Int(gatheredHdr[1]),
+                ttlSeconds: bits == 0 ? nil : Double(bitPattern: bits)
             )
         default:
             throw Mistral5NanoMetalError.invalidBuffer("unknown continuous control op \(op)")

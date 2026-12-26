@@ -15,9 +15,30 @@ enum NanoPrefixCachePersistence {
         return (parsed / 64) * 64
     }
 
+    /// Optional denser checkpoint stride for the first `denseBlockLimitTokens`
+    /// (off by default; each checkpoint carries ~19 MiB of fixed GDP state).
+    static var denseBlockTokens: Int? {
+        let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_DENSE_BLOCK_TOKENS"] ?? "0"
+        guard let parsed = Int(raw), parsed >= 64 else { return nil }
+        let rounded = (parsed / 64) * 64
+        return rounded > 0 && rounded < blockTokens ? rounded : nil
+    }
+
+    static var denseBlockLimitTokens: Int {
+        let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_DENSE_LIMIT_TOKENS"] ?? "32768"
+        return max(64, Int(raw) ?? 32_768)
+    }
+
     static func isBlockCheckpointTokenCount(_ count: Int) -> Bool {
-        guard count > 0, count % blockTokens == 0 else { return false }
-        return !NanoDistributedBackend.pinnedPrefixMilestones.contains(count)
+        guard count > 0 else { return false }
+        if NanoDistributedBackend.pinnedPrefixMilestones.contains(count) { return false }
+        if count % blockTokens == 0 { return true }
+        if let dense = denseBlockTokens, count <= denseBlockLimitTokens,
+            count % dense == 0
+        {
+            return true
+        }
+        return false
     }
 
     // MARK: - Streaming binary codec
@@ -335,7 +356,7 @@ enum NanoPrefixCachePersistence {
         let kind: TTDDCacheKind = snap.isPinned ? .prefixSnapshot : .prefixTrie
         let key = key(tokenIDs: snap.tokenIDs)
         if cache.contains(kind, key: key) { return }
-        let ttl = snap.isPinned ? 365 * 24 * 3600.0 : 7 * 24 * 3600.0
+        let ttl = max(1, snap.ttlSeconds)
         let tmpURL = cache.temporaryBlobURL()
         let stored: Bool
         do {
@@ -364,7 +385,7 @@ enum NanoPrefixCachePersistence {
         {
             cache.putData(
                 .expertWarm, key: key, data: warmData,
-                ttlSeconds: snap.isPinned ? 30 * 24 * 3600 : 7 * 24 * 3600,
+                ttlSeconds: snap.isPinned ? max(ttl, 30 * 24 * 3600) : ttl,
                 tokenIDs: snap.tokenIDs, recordEntryMetrics: true)
         }
     }
@@ -403,7 +424,7 @@ enum NanoPrefixCachePersistence {
         if snap.isPinned {
             cache.recordHit(.prefixSnapshot)
         } else if snap.selfContainedSparse != nil,
-            snap.tokenIDs.count % blockTokens == 0
+            isBlockCheckpointTokenCount(snap.tokenIDs.count)
         {
             cache.recordHit(.prefixTrie)
         } else {

@@ -97,6 +97,19 @@ public final class Mistral5NanoTokenizer {
     private let specialTokens: [String]
     private let specialTokenIDs: [String: Int]
 
+    private struct ChatTemplateSpecials {
+        let beginSystem: Int
+        let endSystem: Int
+        let beginInst: Int
+        let endInst: Int
+        let beginSettings: Int
+        let endSettings: Int
+    }
+
+    private let chatTemplateCacheLock = NSLock()
+    private var cachedChatSpecials: ChatTemplateSpecials?
+    private var settingsTokensCache: [String: [Int]] = [:]
+
     public convenience init(contentsOf url: URL) throws {
         try self.init(data: Data(contentsOf: url))
     }
@@ -300,30 +313,80 @@ public final class Mistral5NanoTokenizer {
     /// Marks where a chat message carries an image/PDF/video attachment.
     public static let contentPlaceholder = "\u{FFFC}"
 
+    private func chatTemplateSpecials() throws -> ChatTemplateSpecials {
+        chatTemplateCacheLock.lock()
+        defer { chatTemplateCacheLock.unlock() }
+        if let cached = cachedChatSpecials { return cached }
+        let resolved = ChatTemplateSpecials(
+            beginSystem: try requiredSpecial("[SYSTEM_PROMPT]"),
+            endSystem: try requiredSpecial("[/SYSTEM_PROMPT]"),
+            beginInst: try requiredSpecial("[INST]"),
+            endInst: try requiredSpecial("[/INST]"),
+            beginSettings: try requiredSpecial("[MODEL_SETTINGS]"),
+            endSettings: try requiredSpecial("[/MODEL_SETTINGS]"))
+        cachedChatSpecials = resolved
+        return resolved
+    }
+
+    private func cachedSettingsTokens(
+        reasoningEffort: String,
+        segmentEncoder: ((String) -> [Int])?
+    ) -> [Int] {
+        chatTemplateCacheLock.lock()
+        if let cached = settingsTokensCache[reasoningEffort] {
+            chatTemplateCacheLock.unlock()
+            return cached
+        }
+        chatTemplateCacheLock.unlock()
+        let settings = "{\"reasoning_effort\": \"\(reasoningEffort)\"}"
+        let ids = segmentEncoder?(settings) ?? encode(settings)
+        chatTemplateCacheLock.lock()
+        settingsTokensCache[reasoningEffort] = ids
+        chatTemplateCacheLock.unlock()
+        return ids
+    }
+
     public func encodeChat(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
         reasoningEffort: String = "high",
-        placeholderExpansions: [[Int]]? = nil
+        placeholderExpansions: [[Int]]? = nil,
+        segmentEncoder: ((String) -> [Int])? = nil
     ) throws -> [Int] {
+        try encodeChatWithBoundaries(
+            systemPrompt: systemPrompt, messages: messages,
+            reasoningEffort: reasoningEffort,
+            placeholderExpansions: placeholderExpansions,
+            segmentEncoder: segmentEncoder).ids
+    }
+
+    /// Encodes a chat turn sequence and reports the exact token boundary after the
+    /// leading system/tool preamble (`leadingSystemEnd`) so the KV cache can pin a
+    /// snapshot exactly at the end of the invisible system+tools prompt.
+    public func encodeChatWithBoundaries(
+        systemPrompt: String? = nil,
+        messages: [Mistral5NanoChatMessage],
+        reasoningEffort: String = "high",
+        placeholderExpansions: [[Int]]? = nil,
+        segmentEncoder: ((String) -> [Int])? = nil
+    ) throws -> (ids: [Int], leadingSystemEnd: Int?) {
         guard ["low", "high", "max"].contains(reasoningEffort) else {
             throw Mistral5NanoTokenizerError.invalidFile(
                 "unsupported reasoning effort \(reasoningEffort)")
         }
-        let beginSystem = try requiredSpecial("[SYSTEM_PROMPT]")
-        let endSystem = try requiredSpecial("[/SYSTEM_PROMPT]")
-        let beginInst = try requiredSpecial("[INST]")
-        let endInst = try requiredSpecial("[/INST]")
-        let beginSettings = try requiredSpecial("[MODEL_SETTINGS]")
-        let endSettings = try requiredSpecial("[/MODEL_SETTINGS]")
+        let specials = try chatTemplateSpecials()
         var result = [bosID]
         var placeholderCursor = 0
+        func encodeText(_ text: String) -> [Int] {
+            if let segmentEncoder { return segmentEncoder(text) }
+            return encode(text)
+        }
         func encodeContent(_ text: String) -> [Int] {
-            guard text.contains(Self.contentPlaceholder) else { return encode(text) }
+            guard text.contains(Self.contentPlaceholder) else { return encodeText(text) }
             let parts = text.components(separatedBy: Self.contentPlaceholder)
             var output: [Int] = []
             for (index, part) in parts.enumerated() {
-                if !part.isEmpty { output += encode(part) }
+                if !part.isEmpty { output += encodeText(part) }
                 if index < parts.count - 1 {
                     if let expansions = placeholderExpansions,
                         placeholderCursor < expansions.count
@@ -337,30 +400,39 @@ public final class Mistral5NanoTokenizer {
             }
             return output
         }
+        var leadingSystemEnd: Int?
+        var seenNonSystem = false
         if let systemPrompt {
-            result += [beginSystem]
+            result += [specials.beginSystem]
             result += encodeContent(systemPrompt)
-            result += [endSystem]
+            result += [specials.endSystem]
+            leadingSystemEnd = result.count
         }
         var settingsEmitted = false
         for message in messages {
             switch message.role {
             case .system:
-                result += [beginSystem]
+                result += [specials.beginSystem]
                 result += encodeContent(message.content)
-                result += [endSystem]
+                result += [specials.endSystem]
+                if !seenNonSystem {
+                    leadingSystemEnd = result.count
+                }
             case .user:
+                seenNonSystem = true
                 if !settingsEmitted {
-                    let settings = "{\"reasoning_effort\": \"\(reasoningEffort)\"}"
-                    result += [beginSettings]
-                    result += encode(settings)
-                    result += [endSettings]
+                    let settingsIDs = cachedSettingsTokens(
+                        reasoningEffort: reasoningEffort, segmentEncoder: segmentEncoder)
+                    result += [specials.beginSettings]
+                    result += settingsIDs
+                    result += [specials.endSettings]
                     settingsEmitted = true
                 }
-                result += [beginInst]
+                result += [specials.beginInst]
                 result += encodeContent(message.content)
-                result += [endInst]
+                result += [specials.endInst]
             case .assistant:
+                seenNonSystem = true
                 var content = message.content
                 while content.last == " " { content.removeLast() }
                 result += encodeContent(content)
@@ -371,7 +443,7 @@ public final class Mistral5NanoTokenizer {
             throw Mistral5NanoTokenizerError.invalidFile(
                 "chat message has \(placeholderCursor) placeholders, expected \(placeholderExpansions.count)")
         }
-        return result
+        return (ids: result, leadingSystemEnd: leadingSystemEnd)
     }
 
     public func encode(

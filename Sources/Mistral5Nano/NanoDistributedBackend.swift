@@ -448,16 +448,59 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         return extendedPinnedPrefixMilestoneDefault
     }
-    public static var pinnedPrefixMilestones: [Int] {
-        var milestones = [pinnedSystemPrefixMilestone]
-        let extended = extendedPinnedPrefixMilestone
-        if extended > pinnedSystemPrefixMilestone && !milestones.contains(extended) {
-            milestones.append(extended)
+    private final class PinnedMilestoneRegistry: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [Int] = []
+    }
+
+    private static let dynamicMilestoneRegistry = PinnedMilestoneRegistry()
+
+    /// Registers runtime-measured template boundaries (for example the exact end of the
+    /// TTDD system prompt) as additional pinned prefix milestones on all ranks.
+    public static func registerDynamicPinnedMilestones(_ values: [Int]) {
+        let filtered = values.filter { $0 >= 64 && $0 <= 32_768 }
+        guard !filtered.isEmpty else { return }
+        dynamicMilestoneRegistry.lock.lock()
+        for value in filtered where !dynamicMilestoneRegistry.values.contains(value) {
+            dynamicMilestoneRegistry.values.append(value)
         }
-        return milestones
+        dynamicMilestoneRegistry.lock.unlock()
+    }
+
+    public static var pinnedPrefixMilestones: [Int] {
+        var milestones: [Int] = []
+        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_PREFIX_MILESTONES"],
+            !raw.isEmpty
+        {
+            milestones = raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                .filter { $0 >= 64 && $0 <= 32_768 }
+        } else {
+            milestones = [pinnedSystemPrefixMilestone]
+            let extended = extendedPinnedPrefixMilestone
+            if extended > pinnedSystemPrefixMilestone && !milestones.contains(extended) {
+                milestones.append(extended)
+            }
+        }
+        dynamicMilestoneRegistry.lock.lock()
+        milestones.append(contentsOf: dynamicMilestoneRegistry.values)
+        dynamicMilestoneRegistry.lock.unlock()
+        return Array(Set(milestones)).sorted()
+    }
+    private static var configuredSelfContainedLimit: Int {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_MAX_SELF_CONTAINED_TOKENS"],
+            let parsed = Int(raw)
+        {
+            return max(64, min(32_768, parsed))
+        }
+        return 16_384
     }
     public static var maxSelfContainedPinnedTokens: Int {
-        pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone
+        max(pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone, configuredSelfContainedLimit)
+    }
+    /// Maximum token count for self-contained block checkpoints (extends beyond the
+    /// 8,576-token OpenCode milestone so large first-user-prompt templates can checkpoint).
+    public static var maxSelfContainedSnapshotTokens: Int {
+        max(pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone, configuredSelfContainedLimit)
     }
     private static let maxPrefixSnapshots = 8
 
@@ -1252,18 +1295,29 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     }
 
     private func capturePrefixSnapshot(
-        ttlSeconds: Double = 1_800,
+        ttlSeconds: Double? = nil,
         isPinned: Bool = false,
         allowExtendedSelfContained: Bool = false
     ) {
         guard isPrefixCacheEnabled, processedTokens >= 15 else { return }
+        if TTDDCacheStore.shared.enabled && !isPinned && !allowExtendedSelfContained {
+            return
+        }
         try? flushDeferredFinalTailIfNeeded()
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = []
         var sparseOwned: [Int] = []
         var sparseRep: [Int] = []
+        let selfContainedLimit = isPinned
+            ? Self.maxSelfContainedPinnedTokens
+            : (allowExtendedSelfContained ? Self.maxSelfContainedSnapshotTokens : 2_048)
+        if TTDDCacheStore.shared.enabled, (isPinned || allowExtendedSelfContained),
+            processedTokens > selfContainedLimit
+        {
+            return
+        }
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? =
             ((isPinned || allowExtendedSelfContained)
-                && processedTokens <= Self.maxSelfContainedPinnedTokens) ? [] : nil
+                && processedTokens <= selfContainedLimit) ? [] : nil
         for block in geometry.blocks {
             switch block.mixer {
             case .gdp:
@@ -1369,10 +1423,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let wideCount = 3 * Mistral5NanoModelGeometry.hiddenSize
         let widePtr = state.wideStreamsBuf.contents().bindMemory(to: UInt16.self, capacity: wideCount)
         let wideCopy = Array(UnsafeBufferPointer(start: widePtr, count: wideCount))
+        let resolvedTTL = ttlSeconds ?? (isPinned ? 86_400 * 365 : 7 * 24 * 3600)
         let snap = NanoPrefixCacheSnapshot(
             tokenIDs: processedTokenHistory,
             createdAt: Date(),
-            ttlSeconds: isPinned ? 86_400 * 365 : ttlSeconds,
+            ttlSeconds: resolvedTTL,
             isPinned: isPinned,
             finalWideStreamsBF16: wideCopy,
             gdpSnapshots: gdpSnaps,
@@ -1395,6 +1450,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         tokens: [Int],
         allowPrefixCache: Bool = true,
         mediaRows: [Float]? = nil,
+        extraMilestones: [MistralServePrefixMilestone] = [],
         shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Int) -> Void)? = nil
     ) throws -> Int {
@@ -1440,15 +1496,27 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 mediaCursor += 1
             }
         }
+        let extraMilestoneSpecs = extraMilestones
+            .filter { $0.position > 0 && $0.position < tokens.count }
+            .sorted { $0.position < $1.position }
+        var capturedExtraMilestones: Set<Int> = []
         var cursor = restored
         while cursor < tokens.count {
             // Stop cleanly at the next uncaptured pinned prefix milestone (`2,048` universal Three-Role
-            // prompt + `8,576` extended OpenCode system+tools prefix) on the first request after startup
-            // so we capture immortal self-contained snapshots shared by EVERY subsequent new session!
-            let pendingPinnedMilestone: Int? =
+            // prompt + `8,576` extended OpenCode system+tools prefix, plus exact template/client
+            // breakpoint boundaries) so we capture self-contained snapshots shared by later sessions.
+            let staticMilestone: Int? =
                 (prefixCacheAllowed && isPrefixCacheEnabled)
                 ? nextUncapturedPinnedPrefixMilestone(cursor: cursor, promptTokens: tokens)
                 : nil
+            let extraMilestone: Int? = (prefixCacheAllowed && isPrefixCacheEnabled)
+                ? extraMilestoneSpecs.first {
+                    $0.position > cursor && $0.position < tokens.count
+                        && !capturedExtraMilestones.contains($0.position)
+                }?.position
+                : nil
+            let pendingPinnedMilestone: Int? =
+                [staticMilestone, extraMilestone].compactMap { $0 }.min()
             let nextStop: Int = {
                 if let milestone = pendingPinnedMilestone, cursor < milestone {
                     return milestone
@@ -1514,7 +1582,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
 
             if let milestone = pendingPinnedMilestone, cursor == milestone {
-                capturePrefixSnapshot(isPinned: true)
+                if let extra = extraMilestoneSpecs.first(where: { $0.position == milestone }) {
+                    capturedExtraMilestones.insert(milestone)
+                    let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
+                    if !TTDDCacheStore.shared.contains(.prefixSnapshot, key: key) {
+                        capturePrefixSnapshot(ttlSeconds: extra.ttlSeconds, isPinned: true)
+                    }
+                } else {
+                    capturePrefixSnapshot(isPinned: true)
+                }
             }
             if prefixCacheAllowed, isPrefixCacheEnabled,
                 NanoPrefixCachePersistence.isBlockCheckpointTokenCount(cursor)

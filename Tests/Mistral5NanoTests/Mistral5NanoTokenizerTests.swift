@@ -59,5 +59,26 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
             1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
             3, 21424, 4,
         ])
+        let segmented = try tokenizer.encodeChat(
+            systemPrompt: "You are helpful.",
+            messages: [
+                Mistral5NanoChatMessage(role: .user, content: "Hello"),
+                Mistral5NanoChatMessage(role: .assistant, content: "Hi!"),
+                Mistral5NanoChatMessage(role: .user, content: "How are you?"),
+            ],
+            segmentEncoder: { tokenizer.encode($0) })
+        XCTAssertEqual(segmented, chat)
+        let detailed = try tokenizer.encodeChatWithBoundaries(
+            systemPrompt: "You are helpful.",
+            messages: [
+                Mistral5NanoChatMessage(role: .user, content: "Hello"),
+            ],
+            segmentEncoder: { tokenizer.encode($0) })
+        XCTAssertEqual(detailed.ids, [
+            1, 17, 8683, 1907, 30469, 1046, 18,
+            36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
+            3, 21424, 4,
+        ])
+        XCTAssertEqual(detailed.leadingSystemEnd, 7)
     }
 }
