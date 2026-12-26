@@ -343,6 +343,7 @@ enum NanoPrefixCachePersistence {
                 return
             }
             let handle = try FileHandle(forWritingTo: tmpURL)
+            _ = Darwin.fcntl(handle.fileDescriptor, F_NOCACHE, 1)
             try writeSnapshot(snap, to: handle)
             try handle.close()
             let attributes = try FileManager.default.attributesOfItem(atPath: tmpURL.path)

@@ -899,6 +899,7 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             url.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
         var written = 0
         let chunk = 8 * 1024 * 1024
         while written < byteCount {

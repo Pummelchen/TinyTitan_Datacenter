@@ -77,7 +77,8 @@ public enum TTDDCacheKey {
     }
 
     public static func prefixHash(tokenIDs: [Int]) -> String {
-        var data = Data(capacity: tokenIDs.count * 4)
+        var data = Data("prefix-v2|\(fingerprint())|".utf8)
+        data.reserveCapacity(data.count + tokenIDs.count * 4)
         for token in tokenIDs {
             var value = UInt32(truncatingIfNeeded: token).littleEndian
             withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
@@ -86,7 +87,8 @@ public enum TTDDCacheKey {
     }
 
     public static func prefixHash(tokenIDs: ArraySlice<Int>) -> String {
-        var data = Data(capacity: tokenIDs.count * 4)
+        var data = Data("prefix-v2|\(fingerprint())|".utf8)
+        data.reserveCapacity(data.count + tokenIDs.count * 4)
         for token in tokenIDs {
             var value = UInt32(truncatingIfNeeded: token).littleEndian
             withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
