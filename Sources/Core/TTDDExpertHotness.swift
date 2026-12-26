@@ -71,8 +71,6 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         if Date().timeIntervalSince(lastFlush) >= 2.0 {
             flushLocked(cache: .shared)
         }
-            flushLocked(cache: .shared)
-        }
         lock.unlock()
     }
 
