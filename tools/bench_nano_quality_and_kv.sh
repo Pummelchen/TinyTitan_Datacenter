@@ -225,10 +225,10 @@ PY
 MODE="${1:-all}"
 
 if [[ "$MODE" == "lossless" || "$MODE" == "all" ]]; then
-    # 0% Default Lossless Single-Session Cold & Warm Qualification (`K=0` default + `TTDD_NANO_MTP=1` comparison):
-    run_cluster_case "loss0_raw_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16" 256 0 1
-    run_cluster_case "loss0_mtp_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16 TTDD_NANO_MTP=1" 256 0 1
-    run_cluster_case "loss0_prod_cont4" "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16" 256 1 1
+    # 0% Default (8-bit KV default) Single-Session Cold & Warm Qualification (`K=0` default + `TTDD_NANO_MTP=1` comparison):
+    run_cluster_case "loss0_raw_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0" 256 0 1
+    run_cluster_case "loss0_mtp_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_MTP=1" 256 0 1
+    run_cluster_case "loss0_prod_cont4" "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0" 256 1 1
 fi
 
 if [[ "$MODE" == "ladder" || "$MODE" == "all" ]]; then

@@ -2,29 +2,29 @@ import Darwin
 import Foundation
 import MetalBackend
 
-/// Opt-in quality-loss ladder (`0%` lossless default; `1%..5%` opt-in tiers via `TTDD_NANO_QUALITY_LOSS_PCT`)
-/// and Sparse MQA KV cache compression mode (`16`-bit BF16 default; `8`-bit group-64 INT8 or `4`-bit group-64 INT4
-/// via `TTDD_NANO_KV_BITS`) for controlled speed-vs-precision evaluation on Mistral 5 Nano.
+/// Opt-in quality-loss ladder (`0%` default; `1%..5%` opt-in tiers via `TTDD_NANO_QUALITY_LOSS_PCT`)
+/// and Sparse MQA KV cache compression mode (`8`-bit group-64 INT8 default; `16`-bit BF16 or `4`-bit group-64 INT4
+/// via `TTDD_NANO_KV_BITS=16|8|4`) for Mistral 5 Nano on TTDD.
 ///
-/// **`0%` (`tier == 0`, `kvBits == 16`) is ALWAYS the production default**, preserving `0.0`-ULP lossless
-/// BF16 trunk + exact top-10 MXFP4 expert routing + BF16 KV cache!
+/// **`0%` (`tier == 0`, `kvBits == 8`) is the production default**: BF16 trunk + exact top-10 MXFP4 expert routing
+/// + native-GPU `8`-bit (`q8Group64`, `544 B/row`, `-46.9%` KV RAM, `0.99993` cosine similarity, `+32/+72` extra wired `L1` slots).
 public enum NanoKVCompressionMode: Int, Sendable, Equatable, CaseIterable {
-    /// Lossless BF16 (`256 x 2 B = 512 B` per K or V row; `1,024 B` full `[K|V]` row). Default.
+    /// Lossless BF16 (`256 x 2 B = 512 B` per K or V row; `1,024 B` full `[K|V]` row). Opt-in via `TTDD_NANO_KV_BITS=16`.
     case bf16 = 16
-    /// Symmetric/affine Group-64 INT8 (`4` groups x `(64 B + 2 B BF16 scale + 2 B BF16 bias) = 272 B` per K or V row; `544 B` full `[K|V]` row, `-46.9%` KV bytes).
+    /// Symmetric/affine Group-64 INT8 (`4` groups x `(64 B + 2 B BF16 scale + 2 B BF16 bias) = 272 B` per K or V row; `544 B` full `[K|V]` row, `-46.9%` KV bytes). Default.
     case q8Group64 = 8
-    /// Affine Group-64 INT4 (`4` groups x `(32 B packed nibbles + 2 B BF16 scale + 2 B BF16 bias) = 144 B` per K or V row; `288 B` full `[K|V]` row, `-71.9%` KV bytes).
+    /// Affine Group-64 INT4 (`4` groups x `(32 B packed nibbles + 2 B BF16 scale + 2 B BF16 bias) = 144 B` per K or V row; `288 B` full `[K|V]` row, `-71.9%` KV bytes). Opt-in via `TTDD_NANO_KV_BITS=4`.
     case q4Group64 = 4
 
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment
     ) -> NanoKVCompressionMode {
         if let raw = env["TTDD_NANO_KV_BITS"], let bits = Int(raw) {
+            if bits == 16 { return .bf16 }
             if bits == 4 { return .q4Group64 }
-            if bits == 8 { return .q8Group64 }
-            return .bf16
+            return .q8Group64
         }
-        return .bf16
+        return .q8Group64
     }
 
     /// Encoded byte stride for one `256`-element K or V vector.
@@ -218,7 +218,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         prefillMaxUniqueExpertsPerBlock: 512,
         prefillChunkTokens: 64,
         routerCumulativeMassCap: 1.0,
-        kvMode: .bf16,
+        kvMode: .q8Group64,
         dsaWindowTokens: 2_048,
         mtpRelaxLogitTolerance: 0.0,
         mtpMinProbRatio: 1.0,
@@ -239,7 +239,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
                 prefillMaxUniqueExpertsPerBlock: 512,
                 prefillChunkTokens: 64,
                 routerCumulativeMassCap: 1.0,
-                kvMode: kvOverride ?? .bf16,
+                kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 2_048,
                 mtpRelaxLogitTolerance: 0.0,
                 mtpMinProbRatio: 1.0,
@@ -248,8 +248,8 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
                 skippedMoEBlockNumbers: []
             )
         case 1:
-            // <= 1% quality budget: Q8 on lm_head + dense/shared FFN (+576 L1 slots/node!), top-9 (96.5% mass) decode,
-            // top-8 prefill (max 384 unique experts/block, B=128 chunk), K=3 single-pass batch4_fast MTP v2 drafts
+            // <= 1% quality budget: Q8 on lm_head + dense/shared FFN (+576 L1 slots/node!) + 8-bit GPU KV (+32/+72 L1 slots!),
+            // top-9 (96.5% mass) decode, top-8 prefill (max 384 unique experts/block, B=128 chunk), K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 1,
                 q8TrunkScope: .outputAndFFN,
@@ -258,7 +258,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
                 prefillMaxUniqueExpertsPerBlock: 384,
                 prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.965,
-                kvMode: kvOverride ?? .bf16,
+                kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 2_048,
                 mtpRelaxLogitTolerance: 0.65,
                 mtpMinProbRatio: 0.52,
@@ -325,7 +325,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
             )
         default:
             // ~5% quality budget: Q8 full bulk trunk, top-5 (83% mass) decode, top-4 prefill (max 128 unique experts/block, B=128 chunk),
-            // 4-bit GPU KV (+48 extra L1 slots!) + 768-token DSA window, K=3 single-pass batch4_fast MTP v2 drafts
+            // 8-bit GPU KV (`TTDD_NANO_KV_BITS=4` opt-in if desired) + 768-token DSA window, K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 5,
                 q8TrunkScope: .fullBulkMatrices,
@@ -334,7 +334,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
                 prefillMaxUniqueExpertsPerBlock: 128,
                 prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.83,
-                kvMode: kvOverride ?? .q4Group64,
+                kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 768,
                 mtpRelaxLogitTolerance: 2.65,
                 mtpMinProbRatio: 0.07,

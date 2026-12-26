@@ -181,7 +181,7 @@ public final class NanoSessionState: @unchecked Sendable {
         kvDirectory: URL,
         contextLimit: Int = 262_144,
         maxChunkTokens: Int = 256,
-        kvCompressionMode: NanoKVCompressionMode = .bf16,
+        kvCompressionMode: NanoKVCompressionMode = .q8Group64,
         context: MetalContext? = nil
     ) throws {
         let B = max(8, maxChunkTokens)

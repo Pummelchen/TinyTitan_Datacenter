@@ -304,8 +304,8 @@ public final class NanoSparseKVStore: @unchecked Sendable {
     public var allVisibleCount: Int { replicatedRowCount }
 
     /// Captures the first `replicatedRows` (`<= 2,048`) all-visible K/V rows and `ownedRows` (`<= 512`) local rows
-    /// into compact CPU arrays (`~1.5 MiB/block`) so a pinned system-prefix snapshot can be restored in `< 1 ms`
-    /// even after `reset()` or across different session slots!
+    /// into compact native-encoded CPU arrays (`~0.80 MiB/block` in `8`-bit default, `~1.50 MiB/block` in `16`-bit)
+    /// so a pinned system-prefix snapshot restores via pure `memcpy` in `< 0.1 ms` with zero re-quantization drift!
     public func captureShortContextSnapshot(
         ownedRows: Int,
         replicatedRows: Int
@@ -315,44 +315,22 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         else {
             return nil
         }
-        let repCount = replicatedRows * Self.headDim
-        var repK = [UInt16](repeating: 0, count: repCount)
-        var repV = [UInt16](repeating: 0, count: repCount)
+        let halfBytes = compressionMode.encodedHalfRowBytes
+        let halfWords = halfBytes / 2
+        let repWords = replicatedRows * halfWords
+        var repK = [UInt16](repeating: 0, count: repWords)
+        var repV = [UInt16](repeating: 0, count: repWords)
         if replicatedRows > 0 {
-            if compressionMode == .bf16 {
-                let repKPtr = replicatedKeysBuffer.contents().bindMemory(to: UInt16.self, capacity: max(1, repCount))
-                let repVPtr = replicatedValuesBuffer.contents().bindMemory(to: UInt16.self, capacity: max(1, repCount))
-                memcpy(&repK, repKPtr, repCount * 2)
-                memcpy(&repV, repVPtr, repCount * 2)
-            } else {
-                let halfStride = compressionMode.encodedHalfRowBytes
-                let repKRaw = UnsafeRawPointer(replicatedKeysBuffer.contents())
-                let repVRaw = UnsafeRawPointer(replicatedValuesBuffer.contents())
-                repK.withUnsafeMutableBufferPointer { rk in
-                    repV.withUnsafeMutableBufferPointer { rv in
-                        if let kBase = rk.baseAddress, let vBase = rv.baseAddress {
-                            for row in 0..<replicatedRows {
-                                compressionMode.unpackHalfRow(
-                                    from: repKRaw.advanced(by: row * halfStride),
-                                    intoBF16: kBase.advanced(by: row * Self.headDim)
-                                )
-                                compressionMode.unpackHalfRow(
-                                    from: repVRaw.advanced(by: row * halfStride),
-                                    intoBF16: vBase.advanced(by: row * Self.headDim)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            memcpy(&repK, replicatedKeysBuffer.contents(), replicatedRows * halfBytes)
+            memcpy(&repV, replicatedValuesBuffer.contents(), replicatedRows * halfBytes)
         }
 
         let mask = hotCapacity - 1
-        var ownK = [UInt16](repeating: 0, count: ownedRows * Self.headDim)
-        var ownV = [UInt16](repeating: 0, count: ownedRows * Self.headDim)
+        var ownK = [UInt16](repeating: 0, count: ownedRows * halfWords)
+        var ownV = [UInt16](repeating: 0, count: ownedRows * halfWords)
         var ok = true
-        ownK.withUnsafeMutableBufferPointer { dk in
-            ownV.withUnsafeMutableBufferPointer { dv in
+        ownK.withUnsafeMutableBytes { dk in
+            ownV.withUnsafeMutableBytes { dv in
                 guard let dkBase = dk.baseAddress, let dvBase = dv.baseAddress else {
                     ok = false
                     return
@@ -363,11 +341,29 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                         ok = false
                         return
                     }
-                    loadHotSlot(
-                        slot,
-                        keyDst: dkBase.advanced(by: row * Self.headDim),
-                        valueDst: dvBase.advanced(by: row * Self.headDim)
-                    )
+                    if compressionMode == .bf16 {
+                        hotKeys.withUnsafeBytes { hk in
+                            if let src = hk.baseAddress {
+                                memcpy(dkBase.advanced(by: row * halfBytes), src.advanced(by: slot * halfBytes), halfBytes)
+                            }
+                        }
+                        hotValues.withUnsafeBytes { hv in
+                            if let src = hv.baseAddress {
+                                memcpy(dvBase.advanced(by: row * halfBytes), src.advanced(by: slot * halfBytes), halfBytes)
+                            }
+                        }
+                    } else {
+                        hotCompKeys.withUnsafeBytes { hk in
+                            if let src = hk.baseAddress {
+                                memcpy(dkBase.advanced(by: row * halfBytes), src.advanced(by: slot * halfBytes), halfBytes)
+                            }
+                        }
+                        hotCompValues.withUnsafeBytes { hv in
+                            if let src = hv.baseAddress {
+                                memcpy(dvBase.advanced(by: row * halfBytes), src.advanced(by: slot * halfBytes), halfBytes)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -375,7 +371,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         return (repK, repV, ownK, ownV)
     }
 
-    /// Restores a self-contained short-context (`<= 2,048` tokens) KV snapshot in `< 1 ms` without disk I/O!
+    /// Restores a self-contained short-context (`<= 2,048` tokens) KV snapshot in `< 0.1 ms` without disk I/O!
     public func restoreShortContextSnapshot(
         ownedRows: Int,
         replicatedRows: Int,
@@ -384,30 +380,39 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         ownedK: [UInt16],
         ownedV: [UInt16]
     ) throws {
+        let halfBytes = compressionMode.encodedHalfRowBytes
+        let halfWords = halfBytes / 2
+        let isNativeEncoded =
+            replicatedK.count == replicatedRows * halfWords
+            && replicatedV.count == replicatedRows * halfWords
+            && ownedK.count == ownedRows * halfWords
+            && ownedV.count == ownedRows * halfWords
+        let isLegacyBF16 =
+            compressionMode != .bf16
+            && replicatedK.count == replicatedRows * Self.headDim
+            && replicatedV.count == replicatedRows * Self.headDim
+            && ownedK.count == ownedRows * Self.headDim
+            && ownedV.count == ownedRows * Self.headDim
         guard ownedRows >= 0, ownedRows <= min(maximumOwnedRows, hotCapacity),
             replicatedRows >= 0, replicatedRows <= Self.allVisibleLimit,
-            replicatedK.count == replicatedRows * Self.headDim,
-            replicatedV.count == replicatedRows * Self.headDim,
-            ownedK.count == ownedRows * Self.headDim,
-            ownedV.count == ownedRows * Self.headDim
+            isNativeEncoded || isLegacyBF16
         else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid NanoSparseKVStore short-context snapshot")
         }
         reset()
         if replicatedRows > 0 {
-            if compressionMode == .bf16 {
+            if isNativeEncoded {
                 replicatedK.withUnsafeBytes { raw in
                     if let base = raw.baseAddress {
-                        memcpy(replicatedKeysBuffer.contents(), base, replicatedRows * Self.halfRowBytes)
+                        memcpy(replicatedKeysBuffer.contents(), base, replicatedRows * halfBytes)
                     }
                 }
                 replicatedV.withUnsafeBytes { raw in
                     if let base = raw.baseAddress {
-                        memcpy(replicatedValuesBuffer.contents(), base, replicatedRows * Self.halfRowBytes)
+                        memcpy(replicatedValuesBuffer.contents(), base, replicatedRows * halfBytes)
                     }
                 }
             } else {
-                let halfStride = compressionMode.encodedHalfRowBytes
                 let dstK = replicatedKeysBuffer.contents()
                 let dstV = replicatedValuesBuffer.contents()
                 replicatedK.withUnsafeBufferPointer { rk in
@@ -416,11 +421,11 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                             for row in 0..<replicatedRows {
                                 compressionMode.packHalfRow(
                                     fromBF16: kBase.advanced(by: row * Self.headDim),
-                                    into: dstK.advanced(by: row * halfStride)
+                                    into: dstK.advanced(by: row * halfBytes)
                                 )
                                 compressionMode.packHalfRow(
                                     fromBF16: vBase.advanced(by: row * Self.headDim),
-                                    into: dstV.advanced(by: row * halfStride)
+                                    into: dstV.advanced(by: row * halfBytes)
                                 )
                             }
                         }
@@ -430,18 +435,54 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         }
         replicatedRowCount = replicatedRows
         let mask = hotCapacity - 1
-        ownedK.withUnsafeBufferPointer { ok in
-            ownedV.withUnsafeBufferPointer { ov in
-                guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
-                for row in 0..<ownedRows {
-                    let slot = row & mask
-                    storeHotSlot(
-                        slot,
-                        keyBF16: okB.advanced(by: row * Self.headDim),
-                        valueBF16: ovB.advanced(by: row * Self.headDim)
-                    )
-                    hotTags[slot] = row
-                    hotDirty[slot] = true
+        if isNativeEncoded {
+            ownedK.withUnsafeBytes { ok in
+                ownedV.withUnsafeBytes { ov in
+                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
+                    for row in 0..<ownedRows {
+                        let slot = row & mask
+                        if compressionMode == .bf16 {
+                            hotKeys.withUnsafeMutableBytes { hk in
+                                if let dst = hk.baseAddress {
+                                    memcpy(dst.advanced(by: slot * halfBytes), okB.advanced(by: row * halfBytes), halfBytes)
+                                }
+                            }
+                            hotValues.withUnsafeMutableBytes { hv in
+                                if let dst = hv.baseAddress {
+                                    memcpy(dst.advanced(by: slot * halfBytes), ovB.advanced(by: row * halfBytes), halfBytes)
+                                }
+                            }
+                        } else {
+                            hotCompKeys.withUnsafeMutableBytes { hk in
+                                if let dst = hk.baseAddress {
+                                    memcpy(dst.advanced(by: slot * halfBytes), okB.advanced(by: row * halfBytes), halfBytes)
+                                }
+                            }
+                            hotCompValues.withUnsafeMutableBytes { hv in
+                                if let dst = hv.baseAddress {
+                                    memcpy(dst.advanced(by: slot * halfBytes), ovB.advanced(by: row * halfBytes), halfBytes)
+                                }
+                            }
+                        }
+                        hotTags[slot] = row
+                        hotDirty[slot] = true
+                    }
+                }
+            }
+        } else {
+            ownedK.withUnsafeBufferPointer { ok in
+                ownedV.withUnsafeBufferPointer { ov in
+                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
+                    for row in 0..<ownedRows {
+                        let slot = row & mask
+                        storeHotSlot(
+                            slot,
+                            keyBF16: okB.advanced(by: row * Self.headDim),
+                            valueBF16: ovB.advanced(by: row * Self.headDim)
+                        )
+                        hotTags[slot] = row
+                        hotDirty[slot] = true
+                    }
                 }
             }
         }

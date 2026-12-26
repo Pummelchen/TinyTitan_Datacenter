@@ -73,7 +73,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
         worldSize: Int,
         kvDirectory: URL,
         contextLimit: Int,
-        kvCompressionMode: NanoKVCompressionMode = .bf16,
+        kvCompressionMode: NanoKVCompressionMode = .q8Group64,
         context: MetalContext?
     ) throws -> [NanoSessionSlot] {
         func alloc(_ bytes: Int, label: String) throws -> MTLBuffer {

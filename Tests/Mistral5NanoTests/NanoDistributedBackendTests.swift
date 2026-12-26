@@ -64,7 +64,8 @@ final class NanoDistributedBackendTests: XCTestCase {
             blockIndex: 3,
             rank: 0,
             maximumOwnedRows: 256,
-            hotCapacity: 8
+            hotCapacity: 8,
+            compressionMode: .bf16
         )
         // Write 24 rows (> hotCapacity 8) so rows 0..<16 must fall back to F_NOCACHE SSD pread
         // while rows 16..<24 hit the hot ring!
@@ -378,7 +379,8 @@ final class NanoDistributedBackendTests: XCTestCase {
             contextLimit: 32_768,
             l1Slots: 512,
             l2Slots: 256,
-            prefillChunkTokens: 16
+            prefillChunkTokens: 16,
+            qualityProfile: .forTier(0, kvOverride: .bf16)
         )
 
         let allocatedAfterInit = context.device.currentAllocatedSize
@@ -1849,7 +1851,8 @@ final class NanoDistributedBackendTests: XCTestCase {
             contextLimit: 4_096,
             l1Slots: 256,
             l2Slots: 64,
-            prefillChunkTokens: 16
+            prefillChunkTokens: 16,
+            qualityProfile: .forTier(0, kvOverride: .bf16)
         )
         guard let draftEngine = backendMTP.mtpDraftEngine else {
             XCTFail("Expected NanoMTPDraftEngine to initialize when TTDD_NANO_MTP=1")
@@ -2208,12 +2211,23 @@ final class NanoDistributedBackendTests: XCTestCase {
                 }
             }
         }
+        XCTAssertEqual(kv.compressionMode, .q8Group64, "Default NanoSparseKVStore mode must be 8-bit q8Group64")
+        var beforeResetK = [UInt16](repeating: 0, count: 32 * 256)
+        var beforeResetV = [UInt16](repeating: 0, count: 32 * 256)
+        try beforeResetK.withUnsafeMutableBufferPointer { kp in
+            try beforeResetV.withUnsafeMutableBufferPointer { vp in
+                guard let kb = kp.baseAddress, let vb = vp.baseAddress else { return }
+                try kv.gatherRows(localIndices: Array(0..<32), keysDestination: kb, valuesDestination: vb)
+            }
+        }
         guard let snap = kv.captureShortContextSnapshot(ownedRows: 32, replicatedRows: 128),
             let idxSnap = idx.captureFirstRows(32)
         else {
             XCTFail("captureShortContextSnapshot returned nil")
             return
         }
+        XCTAssertEqual(snap.ownedK.count, 32 * (NanoKVCompressionMode.q8Group64.encodedHalfRowBytes / 2))
+        XCTAssertEqual(snap.replicatedK.count, 128 * (NanoKVCompressionMode.q8Group64.encodedHalfRowBytes / 2))
 
         // Reset completely (simulating a brand-new user prompt after `forceResetSequenceState()`) and restore!
         kv.reset()
@@ -2242,8 +2256,8 @@ final class NanoDistributedBackendTests: XCTestCase {
                 try kv.gatherRows(localIndices: Array(0..<32), keysDestination: kb, valuesDestination: vb)
             }
         }
-        XCTAssertEqual(gatheredK, snap.ownedK)
-        XCTAssertEqual(gatheredV, snap.ownedV)
+        XCTAssertEqual(gatheredK, beforeResetK, "Native 8-bit short-context snapshot restore must have zero re-quantization drift")
+        XCTAssertEqual(gatheredV, beforeResetV, "Native 8-bit short-context snapshot restore must have zero re-quantization drift")
     }
 
     func testRealPackageFourSessionContinuousBatchMatchesSoloDecodeBitForBit() throws {
@@ -2688,7 +2702,11 @@ final class NanoDistributedBackendTests: XCTestCase {
     }
 
     func testNanoQualityLossProfileLadder0To5PercentAndInlineQ8AndBatch4F32XFast() throws {
-        // 1. Verify `0%` default is 100% lossless everywhere:
+        // 1. Verify `0%` default uses 100% BF16 trunk + exact top-10 experts + default 8-bit (`q8Group64`) KV cache:
+        XCTAssertEqual(NanoKVCompressionMode.fromEnvironment([:]), .q8Group64)
+        XCTAssertEqual(NanoKVCompressionMode.fromEnvironment(["TTDD_NANO_KV_BITS": "16"]), .bf16)
+        XCTAssertEqual(NanoKVCompressionMode.fromEnvironment(["TTDD_NANO_KV_BITS": "8"]), .q8Group64)
+        XCTAssertEqual(NanoKVCompressionMode.fromEnvironment(["TTDD_NANO_KV_BITS": "4"]), .q4Group64)
         let def = NanoQualityLossProfile.fromEnvironment([:])
         XCTAssertEqual(def, .losslessDefault)
         XCTAssertEqual(def.tierPercent, 0)
@@ -2696,7 +2714,7 @@ final class NanoDistributedBackendTests: XCTestCase {
         XCTAssertEqual(def.decodeActiveExperts, 10)
         XCTAssertEqual(def.prefillActiveExperts, 10)
         XCTAssertEqual(def.routerCumulativeMassCap, 1.0)
-        XCTAssertEqual(def.kvMode, .bf16)
+        XCTAssertEqual(def.kvMode, .q8Group64)
         XCTAssertEqual(def.dsaWindowTokens, 2_048)
         XCTAssertEqual(def.mtpRelaxLogitTolerance, 0.0)
         XCTAssertEqual(def.bonusL1SlotsFromQ8Trunk, 0)
