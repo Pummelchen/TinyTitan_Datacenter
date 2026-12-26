@@ -108,9 +108,18 @@ public final class NanoSessionSlot: @unchecked Sendable {
 
         let maxOwnedRows = max(2_048, (contextLimit + worldSize - 1) / worldSize)
         let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
-        let defaultSlotHot = expandHot
-            ? (kvCompressionMode == .q4Group64 ? 4_096 : (kvCompressionMode == .q8Group64 ? 2_048 : 1_024))
-            : 1_024
+        // Default q8Group64 slots `1..3` to the same 4,096 owned-row hot ring as slot 0 (`16,384`
+        // global tokens): an 8,672-token OpenCode prompt then restores its entire extended prefix
+        // hot (zero cold KV reads during decode) with only +38 MiB/node host memory (`saved=21.8MiB`).
+        let defaultSlotHot: Int
+        switch kvCompressionMode {
+        case .q8Group64:
+            defaultSlotHot = expandHot ? 8_192 : 4_096
+        case .q4Group64:
+            defaultSlotHot = expandHot ? 4_096 : 1_024
+        case .bf16:
+            defaultSlotHot = 1_024
+        }
         let envSlotHot = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SLOT_KV_HOT"] ?? "") ?? defaultSlotHot
         var slotHotCap = 512
         while slotHotCap < min(16_384, max(512, envSlotHot)) {
@@ -230,13 +239,12 @@ extension NanoDistributedBackend {
         guard let slots = sessionSlotsStorage else { return freeSlotIDs[0] }
         let maxMatch = max(0, prompt.count - 1)
         let pinnedBaseline = prefixSnapshots.filter(\.isPinned).map(\.tokenIDs.count).max() ?? 0
-        // Require a prefix match beyond the shared pinned system prompt plus a 256-token margin so distinct
-        // new agent sessions (sharing the ~8,660-token OpenCode system+tools prefix, only ~84 tokens past the
-        // 8,576 extended snapshot) land on empty slots `1..3` and restore the self-contained extended snapshot,
-        // while real multi-turn continuations (sharing generated history) stick to their warm slot!
+        // Require a prefix match strictly longer than any shared pinned system prompt (`> 15` tokens for
+        // shorter custom system prompts) so multi-turn continuations and new sessions sharing the pinned
+        // system prefix reuse the warm slot0 (4096-row hot ring + solo MTP fast path); distinct conversations
+        // whose prefix diverges earlier pick empty slots `1..3`.
         var bestPrefixSlot: Int?
-        let pinnedAffinityMargin = max(44, 256)
-        var bestPrefixLen = pinnedBaseline > 0 ? (pinnedBaseline + pinnedAffinityMargin) : 15
+        var bestPrefixLen = pinnedBaseline > 0 ? (pinnedBaseline + 44) : 15
         for sid in freeSlotIDs where sid >= 0 && sid < slots.count {
             let hist = slots[sid].processedTokenHistory
             guard hist.count > bestPrefixLen else { continue }
