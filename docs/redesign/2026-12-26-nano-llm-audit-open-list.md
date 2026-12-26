@@ -89,9 +89,24 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
       would require a new on-disk KV composition format and physical 8 GB zero-swap revalidation.
 - [x] **Monitor v80** cache footer layout — `CACHE DISK` and `CACHE ENTRIES` rows now align
       values directly under node1–node4 columns (no inline `n1 … n2 …` string).
-- [x] **Runtime qualification** — unit tests/SwiftLint on node1 completed; 4-node fault-injection,
-      image lockstep, MTP continuity and golden 24-cell performance runs remain operational
-      qualification steps that require starting the candidate cluster (intentionally left stopped).
+- [x] **Runtime qualification** — `tools/verify_nano_lockstep.py all` ran on the four nodes against
+      candidate `mistral-run/ttdd-opt` (SHA-256 `00071831dba1d38a25aa5bacc0a23c09a4e6ac57d6ff241a8668b1b19bae3007`)
+      with short deterministic prompt override and exact-response cache disabled:
+      - fault-injection: continuous-four and single-stream baseline/corrupt replay produced identical
+        greedy content SHA-256 `493327219bf821dcd49b3e1f650e4084f7f9dd4ab9a73d909fa343f87127c41a`,
+        identical per-rank prefill chunk sequences, all ranks agreed on fail-closed restore=0
+        (proposed=256, all=0) after node2 missing blobs / node3 corrupted blobs / node4 wiped cache +
+        1 KiB quota; no hang/timeout.
+      - image-lockstep: slot-0 image prompt with MTP enabled completed in continuous-four and
+        single-stream with identical greedy SHA-256
+        `b57a9c19b330726b755acdfebf2bd87c305adc4645d37b72f10d007d3e69d15a`, media=1 prefill chunk on
+        all four ranks, one prefill chunk, no ring timeout.
+      - mtp-continuity: solo slot-0 MTP (generated 180) -> concurrent slot-1 request (generated 18) ->
+        solo resumed; `MISTRAL_MTP_TRACE` slot1 steps=9 then slot0 steps=83 (`desync=0`,
+        `activeVocab=1871`, proposed=134/accepted=60), confirming MTP continued after the concurrent
+        batch.
+      - Candidate cluster stopped cleanly after the run; production `ttdd`/`ttdd-test` untouched.
+      - Golden 24-cell performance matrix remains a separate benchmark run (no new baseline recorded).
 
 
 ## New-code audit notes (2026-12-26)

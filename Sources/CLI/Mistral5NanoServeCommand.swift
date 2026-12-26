@@ -801,6 +801,8 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
         var cumulativePrefill = 0
         var cumulativeDecode = 0
         var activeSlotsCount = 0
+        let traceLockstep = ProcessInfo.processInfo.environment[
+            "MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1"
         func logWorkerError(_ action: String, _ error: Error) {
             FileHandle.standardError.write(Data(
                 "MISTRAL_SERVE_WORKER_ERROR action=\(action) rank=\(backend.rank) error=\(error)\n".utf8))
@@ -855,8 +857,9 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     available = false
                 }
                 let allAvailable = try control.allTrue(available)
+                var restoredCount = 0
                 do {
-                    _ = try backend.restoreSlotPrefixIfAvailable(
+                    restoredCount = try backend.restoreSlotPrefixIfAvailable(
                         slotID: slotID, fullPromptTokens: fullPromptTokens,
                         agreedTokenCount: (proposedTokenCount > 0 && allAvailable)
                             ? proposedTokenCount : 0)
@@ -865,7 +868,12 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     // cleanly and continue consuming the broadcast stream with peers.
                     backend.recoverSlotAfterCacheRestoreFailure(slotID: slotID)
                 }
+                if traceLockstep {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_LOCKSTEP role=worker rank=\(backend.rank) action=restore slot=\(slotID) proposed=\(proposedTokenCount) all=\(allAvailable ? 1 : 0) restored=\(restoredCount)\n".utf8))
+                }
             case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU, hasMedia, mediaStartIndex):
+                let cursorBefore = (try? backend.sessionSlot(slotID).processedTokens) ?? -1
                 do {
                     try backend.prefillSlotChunk(
                         slotID: slotID,
@@ -880,6 +888,10 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     cumulativePrefill += tokens.count
                     if cumulativeDecode == 0 {
                         liveMetrics.prefillProgress(completed: cumulativePrefill)
+                    }
+                    if traceLockstep {
+                        FileHandle.standardError.write(Data(
+                            "MISTRAL_LOCKSTEP role=worker rank=\(backend.rank) action=prefill slot=\(slotID) cursor=\(cursorBefore) n=\(tokens.count) first=\(isFirstChunk ? 1 : 0) media=\(hasMedia ? 1 : 0) mediaStart=\(mediaStartIndex)\n".utf8))
                     }
                 } catch {
                     logWorkerError("prefillChunk", error)
@@ -971,6 +983,16 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     ))
             }
             st.job.semaphore.signal()
+            if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
+                FileHandle.standardError.write(Data(
+                    String(
+                        format: "MISTRAL_MTP_TRACE rank=0 slot=%d mtpSteps=%llu mtpAcc=%llu mtpProp=%llu desync=%llu activeVocab=%llu generated=%d\n",
+                        slotID, backend.mtpVerifySteps, backend.mtpAcceptedDraftCount,
+                        backend.mtpProposedDraftCount, backend.mtpDesyncFallbackCount,
+                        backend.mtpDraftEngine?.activeVocabCandidateEvaluations ?? 0,
+                        st.generated.count
+                    ).utf8))
+            }
 
             if activeSlots.isEmpty {
                 liveMetrics.finish(error: nil)
@@ -981,12 +1003,13 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     let iogpuMiB = Double(backend.context.device.currentAllocatedSize) / (1024.0 * 1024.0)
                     let line = String(
                         format:
-                            "NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=%d decodeGen=%d wall=%.3fs(agg=%.2ftok/s) mtp[steps=%llu acc=%llu/%llu sl=%llu fb=%llu] L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu swapIn=%llu swapOut=%llu IOGPU=%.1fMiB\n",
+                            "NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=%d decodeGen=%d wall=%.3fs(agg=%.2ftok/s) mtp[steps=%llu acc=%llu/%llu sl=%llu fb=%llu desync=%llu] L1hit=%llu L2hit=%llu PFhit=%llu NVMe=%llu swapIn=%llu swapOut=%llu IOGPU=%.1fMiB\n",
                         epochPrefillTokens, epochDecodeTokens, elapsed,
                         Double(epochDecodeTokens) / elapsed,
                         backend.mtpVerifySteps, backend.mtpAcceptedDraftCount, backend.mtpProposedDraftCount,
                         backend.mtpDraftEngine?.shortlistDraftSteps ?? 0,
                         backend.mtpDraftEngine?.fullHeadFallbackSteps ?? 0,
+                        backend.mtpDesyncFallbackCount,
                         backend.experts.l1HitCount, backend.experts.l2HitCount,
                         backend.experts.prefetchHitCount, backend.experts.nvmeDemandCount,
                         vmDelta.swapins, vmDelta.swapouts, iogpuMiB
@@ -1174,6 +1197,10 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         )
                         st.restoredTokens = restored
                         st.prefillCursor = restored
+                        if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
+                            FileHandle.standardError.write(Data(
+                                "MISTRAL_LOCKSTEP role=rank0 rank=0 action=restore slot=\(pfSID) proposed=\(proposed) all=\(allAvailable ? 1 : 0) restored=\(restored)\n".utf8))
+                        }
                     }
 
                     let total = st.job.prompt.count
@@ -1252,6 +1279,10 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         mediaRows: st.job.mediaRows,
                         mediaStartIndex: st.mediaCursor
                     )
+                    if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
+                        FileHandle.standardError.write(Data(
+                            "MISTRAL_LOCKSTEP role=rank0 rank=0 action=prefill slot=\(pfSID) cursor=\(cursor) n=\(chunk.count) first=\(isFirst ? 1 : 0) media=\(st.job.mediaRows != nil ? 1 : 0) mediaStart=\(st.mediaCursor)\n".utf8))
+                    }
                     if st.job.mediaRows != nil {
                         st.mediaCursor += chunk.reduce(0) {
                             $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
@@ -3087,6 +3118,11 @@ public enum Mistral5NanoServeCommand {
         } catch {
             metricsError = String(describing: error)
             throw error
+        }
+        if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
+            let proposed = agreedRestoreTokenCount ?? -1
+            FileHandle.standardError.write(Data(
+                "MISTRAL_LOCKSTEP role=single rank=\(backend.rank) action=restore slot=0 proposed=\(proposed) all=\(proposed >= 0 ? 1 : 0) restored=\(restored)\n".utf8))
         }
         let prefillComputedTokens = max(0, prompt.count - restored)
         if !startedMetrics {

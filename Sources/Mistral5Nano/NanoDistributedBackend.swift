@@ -1891,7 +1891,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let cacheScheduleEnabled = TTDDCacheStore.shared.enabled
         let cacheAvailable = cacheScheduleEnabled && TTDDCacheStore.shared.operational
         var cursor = restored
+        let traceLockstep = ProcessInfo.processInfo.environment[
+            "MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1"
         while cursor < tokens.count {
+            let chunkStartCursor = cursor
             // Stop cleanly at the next uncaptured pinned prefix milestone (`2,048` universal Three-Role
             // prompt + `8,576` extended OpenCode system+tools prefix, plus exact template/client
             // breakpoint boundaries) so we capture self-contained snapshots shared by later sessions.
@@ -2031,6 +2034,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
                     }
                 }
+            }
+            if traceLockstep {
+                FileHandle.standardError.write(Data(
+                    "MISTRAL_LOCKSTEP role=single rank=\(rank) action=prefill cursor=\(chunkStartCursor) n=\(cursor - chunkStartCursor) media=\(mediaTokenCount > 0 ? 1 : 0)\n".utf8))
             }
             onProgress?(cursor - restored)
             if cursor < tokens.count {
