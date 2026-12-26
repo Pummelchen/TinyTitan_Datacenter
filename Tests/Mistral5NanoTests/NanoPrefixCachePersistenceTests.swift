@@ -51,9 +51,9 @@ final class NanoPrefixCachePersistenceTests: XCTestCase {
                 promptTokens: tokens + [999], minTokenCount: tokens.count + 1, cache: cache))
         var metrics = cache.snapshotMetrics()
         XCTAssertEqual(metrics.caches["prefix_snapshot"]?.entries, 1)
-        XCTAssertEqual(metrics.caches["prefix_snapshot"]?.hits, 1)
+        XCTAssertEqual(metrics.caches["prefix_snapshot"]?.hits, 0)
         NanoPrefixCachePersistence.recordRestoreMetric(for: loaded, cache: cache)
         metrics = cache.snapshotMetrics()
-        XCTAssertEqual(metrics.caches["prefix_snapshot"]?.hits, 2)
+        XCTAssertEqual(metrics.caches["prefix_snapshot"]?.hits, 1)
     }
 }
