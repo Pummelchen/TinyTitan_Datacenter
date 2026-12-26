@@ -983,6 +983,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// to prefill so final logits are computed cleanly) and returns the number of restored tokens.
     public func restoreLongestPrefixIfAvailable(promptTokens: [Int]) throws -> Int {
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
+        defer {
+            prefixSnapshots.removeAll {
+                !$0.isPinned && NanoPrefixCachePersistence.isBlockCheckpointTokenCount($0.tokenIDs.count)
+            }
+        }
         if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: promptTokens) {
             insertPrefixSnapshot(persistent, persist: false)
         }
@@ -1199,17 +1204,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     }
 
     internal func insertPrefixSnapshot(_ snap: NanoPrefixCacheSnapshot, persist: Bool = true) {
-        prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
-        prefixSnapshots.append(snap)
-        while prefixSnapshots.count > Self.maxPrefixSnapshots {
-            if let evictIdx = prefixSnapshots.firstIndex(where: { !$0.isPinned }) {
-                prefixSnapshots.remove(at: evictIdx)
-            } else {
-                prefixSnapshots.removeFirst()
-            }
-        }
+        let isBlockCheckpoint = !snap.isPinned
+            && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
         if persist, snap.selfContainedSparse != nil,
-            snap.isPinned || NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
+            snap.isPinned || isBlockCheckpoint
         {
             var warmByBlock: [Int: [Int]] = [:]
             for key in experts.l1Cache.residentKeys() where key.layer < 64 {
@@ -1219,6 +1217,18 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 warmByBlock[block] = Array(ids.prefix(64))
             }
             NanoPrefixCachePersistence.store(snap, expertWarmByBlock: warmByBlock)
+        }
+        // Block-level checkpoints live on SSD/SQLite only; keeping several 40–55 MiB
+        // checkpoint snapshots in RAM pushed the 8 GB nodes into swapout during cold prefill.
+        if persist && isBlockCheckpoint { return }
+        prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
+        prefixSnapshots.append(snap)
+        while prefixSnapshots.count > Self.maxPrefixSnapshots {
+            if let evictIdx = prefixSnapshots.firstIndex(where: { !$0.isPinned }) {
+                prefixSnapshots.remove(at: evictIdx)
+            } else {
+                prefixSnapshots.removeFirst()
+            }
         }
     }
 

@@ -360,6 +360,11 @@ extension NanoDistributedBackend {
             return 0
         }
 
+        defer {
+            prefixSnapshots.removeAll {
+                !$0.isPinned && NanoPrefixCachePersistence.isBlockCheckpointTokenCount($0.tokenIDs.count)
+            }
+        }
         if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: fullPromptTokens) {
             insertPrefixSnapshot(persistent, persist: false)
         }

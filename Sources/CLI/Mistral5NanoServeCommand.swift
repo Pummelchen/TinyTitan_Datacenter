@@ -1492,13 +1492,15 @@ public enum Mistral5NanoServeCommand {
                     && attachments.isEmpty
                     && preparedConstraint == nil && !serviceSampling.captureLogprobs
                     && (serviceSampling.temperature == 0 || responseCacheStochastic)
+                let responseCacheSeed: UInt64 =
+                    serviceSampling.temperature == 0 ? 0 : serviceSampling.seed
                 let responseCacheKey: String? = responseCacheEligible
                     ? TTDDCacheKey.sha256Hex(
                         "resp-v1|\(TTDDCacheKey.fingerprint())|"
                             + "\(promptIDs.map(String.init).joined(separator: ","))|"
                             + "max=\(limit)|t=\(serviceSampling.temperature)|"
                             + "k=\(serviceSampling.topK ?? -1)|p=\(serviceSampling.topP)|"
-                            + "m=\(serviceSampling.minP)|s=\(serviceSampling.seed)|"
+                            + "m=\(serviceSampling.minP)|s=\(responseCacheSeed)|"
                             + "pc=\(allowPrefixCache)")
                     : nil
                 if let responseCacheKey,

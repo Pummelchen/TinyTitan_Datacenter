@@ -877,9 +877,11 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         defer { Darwin.close(fd) }
         _ = Darwin.fcntl(fd, F_NOCACHE, 1)
         var completed = 0
+        let chunk = 8 * 1024 * 1024
         while completed < byteCount {
+            let request = min(chunk, byteCount - completed)
             let n = Darwin.read(
-                fd, destination.advanced(by: completed), byteCount - completed)
+                fd, destination.advanced(by: completed), request)
             if n < 0 {
                 if errno == EINTR { continue }
                 return false
@@ -898,9 +900,11 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
         var written = 0
+        let chunk = 8 * 1024 * 1024
         while written < byteCount {
+            let request = min(chunk, byteCount - written)
             let n = Darwin.write(
-                fd, source.advanced(by: written), byteCount - written)
+                fd, source.advanced(by: written), request)
             if n < 0 {
                 if errno == EINTR { continue }
                 return false
