@@ -38,6 +38,7 @@ The new file `Sources/Core/TTDDExpertHotness.swift` implements #4; `Sources/Mist
 - New `Sources/TTDDMonitor/TTDDCacheMetrics.swift` reads `ttdd-cache.metrics.json`; `NodeTelemetry` now carries optional `cache` so remote telemetry agents (v77) relay each node's cache stats.
 - Page shows all 9 layers as rows with per-node hit rate and hits/misses; `CACHE DISK x / 16 GiB`, entries, and `4/4 ONLINE`.
 - Rank-0-only caches (#5, #6, #8, #9) populate only on node1 (HTTP request path); shared node-local caches (#1–#4, #7) populate on all nodes.
+- **v78 update (2026-12-26):** cache page now renders per-node cache disk usage (`n1 2.4/16.0G  n2 …`) and per-node cache entry counts (`CACHE ENTRIES  n1 31  n2 24 …`) from every node's `TTDDCacheMetricsFile`, and works with the async coalesced cache-metrics writer added in the durability/latency fix. `ttdd-monitor` v78 SHA-256 `7c8c7fecfbe6c27389fb71f109b2fcd1d37fa18b93fce384247b056c9301da9e` built via `tools/build_ttdd_monitor.sh` and deployed to node1–node4; `--once --view cache` verified 9 rows × 4 nodes + per-node disk/entries.
 
 Verified output from node1:
 

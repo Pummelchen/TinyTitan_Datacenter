@@ -359,17 +359,29 @@ enum MonitorRenderer {
             lines.append(line)
         }
         lines.append("")
-        if let local = nodes.first?.cache {
-            let quotaGiB = Double(local.quotaBytes ?? 0) / 1_073_741_824.0
-            let usedGiB = Double(local.usedBytes ?? 0) / 1_073_741_824.0
-            let cacheEntries = cacheIdeas.compactMap {
-                local.stat(for: $0.kindId, fallbackID: $0.id)
+        if nodes.contains(where: { $0.cache != nil }) {
+            var diskCells: [String] = []
+            var entryCells: [String] = []
+            for rank in 0..<4 {
+                if nodes.indices.contains(rank), let cache = nodes[rank].cache {
+                    let usedGiB = Double(cache.usedBytes ?? 0) / 1_073_741_824.0
+                    let quotaGiB = Double(cache.quotaBytes ?? 0) / 1_073_741_824.0
+                    diskCells.append(
+                        String(format: "n%d %.1f/%.1fG", rank + 1, usedGiB, quotaGiB))
+                    let entries = cacheIdeas.compactMap {
+                        cache.stat(for: $0.kindId, fallbackID: $0.id)
+                    }.reduce(0) { $0 + ($1.entries ?? 0) }
+                    entryCells.append("n\(rank + 1) \(entries)")
+                } else {
+                    diskCells.append("n\(rank + 1) --")
+                    entryCells.append("n\(rank + 1) --")
+                }
             }
-            let totalEntries = cacheEntries.reduce(0) { $0 + ($1.entries ?? 0) }
-            let summary = String(
-                format: "CACHE DISK  %.2f / %.2f GiB   ENTRIES %d   (cell = hit rate, hits/misses)",
-                usedGiB, quotaGiB, totalEntries)
-            lines.append(MonitorANSI.paint(summary, MonitorPalette.secondary))
+            let diskLine = "CACHE DISK  " + diskCells.joined(separator: "  ")
+            let entryLine = "CACHE ENTRIES  " + entryCells.joined(separator: "  ")
+                + "   (cell = hit rate, hits/misses)"
+            lines.append(MonitorANSI.paint(diskLine, MonitorPalette.secondary))
+            lines.append(MonitorANSI.paint(entryLine, MonitorPalette.secondary))
         }
         let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)
