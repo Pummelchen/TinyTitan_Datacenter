@@ -2672,7 +2672,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             Darwin.close(fd)
             throw OpenAIServerError.socketFailed("bind", err)
         }
-        guard Darwin.listen(fd, 16) == 0 else {
+        guard Darwin.listen(fd, 128) == 0 else {
             let err = errno
             Darwin.close(fd)
             throw OpenAIServerError.socketFailed("listen", err)

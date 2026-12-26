@@ -1800,7 +1800,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             stageProfile.lmHeadWallNs &+= DispatchTime.now().uptimeNanoseconds &- t0
             stageProfile.lmHeadGPUNs &+= Self.gpuDurationNs(cb)
         }
-        if tokenSlot == 0, mtpDraftEngine != nil, mtpPendingEagleTokens.isEmpty, mtpPendingEagleHiddens.isEmpty {
+        if tokenSlot == 0,
+            let mtp = mtpDraftEngine,
+            mtp.nextPosition == max(0, processedTokens - 1),
+            mtpPendingEagleTokens.isEmpty,
+            mtpPendingEagleHiddens.isEmpty
+        {
             let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
             mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
         }
@@ -9614,9 +9619,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
 
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        // Ensure `mtpPendingEagleHiddens` has `(mtpPendingEagleTokens.count + 1) * hidden` floats, appending `currentBonusToken`!
-        guard mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden else {
-            // Fallback if Eagle hidden state wasn't primed:
+        // Ensure `mtpPendingEagleHiddens` has `(mtpPendingEagleTokens.count + 1) * hidden` floats AND `mtp.nextPosition`
+        // aligns with `processedTokens` (if Slot 0 previously decoded inside a `D >= 2` multi-slot batch, fall back cleanly to `K = 0`!):
+        guard mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden,
+            mtp.nextPosition + mtpPendingEagleTokens.count == max(0, processedTokens - 1)
+        else {
+            mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+            mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
             try advanceSingleToken(token: currentBonusToken)
             let s = Mistral5NanoServeSampling(
                 temperature: baseSampling.temperature,

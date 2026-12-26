@@ -1338,8 +1338,9 @@ extension OpenAIClusterRouter {
         promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
         eventHandler: ((GenerationEvent) throws -> Void)? = nil
     ) throws -> (result: OpenAIGenerationResult, text: String, reasoning: String?, stop: String) {
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
+        let lockHeld = serializeGeneration
+        if lockHeld { sessionLock.lock() }
+        defer { if lockHeld { sessionLock.unlock() } }
         applySampling(sampling)
         defer { applySampling(.greedy) }
         applyPromptCache?(promptCache)

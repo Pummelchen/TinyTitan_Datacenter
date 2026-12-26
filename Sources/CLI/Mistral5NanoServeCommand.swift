@@ -55,20 +55,25 @@ private enum MistralServePromptCacheTLS {
     }
 }
 
-private final class MistralServeConstraintBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: GenerationConstraint?
-
-    func set(_ newValue: GenerationConstraint?) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
+private enum MistralServeConstraintTLS {
+    private final class Box {
+        let constraint: GenerationConstraint
+        init(_ constraint: GenerationConstraint) {
+            self.constraint = constraint
+        }
     }
 
-    var current: GenerationConstraint? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+    private static let key = "MistralServeConstraint"
+    static func set(_ newValue: GenerationConstraint?) {
+        if let newValue {
+            Thread.current.threadDictionary[key] = Box(newValue)
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: key)
+        }
+    }
+
+    static func current() -> GenerationConstraint? {
+        (Thread.current.threadDictionary[key] as? Box)?.constraint
     }
 }
 
@@ -541,7 +546,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
         backend: NanoDistributedBackend,
         control: Mistral5NanoServeControl,
         liveMetrics: TTDDLiveMetrics,
-        maxQueuedWaiting: Int = 16
+        maxQueuedWaiting: Int = 32
     ) {
         self.backend = backend
         self.control = control
@@ -1327,7 +1332,6 @@ public enum Mistral5NanoServeCommand {
         if eagerGrammar {
             _ = resolveGrammarEngineIfNeeded()
         }
-        let constraintBox = MistralServeConstraintBox()
         let visionAvailable = Mistral5NanoVisionEncoder.isAvailable(
             in: options.packagesDirectory)
         let adapter = OpenAIURLModelAdapter(
@@ -1439,7 +1443,7 @@ public enum Mistral5NanoServeCommand {
                             "logprobs requires single-stream Mistral serving")
                     }
                 }
-                let activeConstraint = constraintBox.current
+                let activeConstraint = MistralServeConstraintTLS.current()
                 let preparedConstraint: PreparedTokenConstraint?
                 if let activeConstraint, let grammarEngine = resolveGrammarEngineIfNeeded() {
                     preparedConstraint = try grammarEngine.prepare(activeConstraint)
@@ -1641,7 +1645,7 @@ public enum Mistral5NanoServeCommand {
             embedsToolCallPrefillInPrompt: true,
             supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
             promptFormatterHandlesAttachments: true,
-            applyConstraint: { constraintBox.set($0) },
+            applyConstraint: { MistralServeConstraintTLS.set($0) },
             supportsTokenConstraints: unifiedBackend != nil && scheduler == nil,
             applyPromptCache: { MistralServePromptCacheTLS.set($0) },
             serializeGeneration: servingPath == .singleStream,
