@@ -58,7 +58,7 @@ func usage() -> String {
       --cache-metrics-file PATH local cache hit-rate metrics JSON (default: run/ttdd-cache.metrics.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
-      --view now|history       start in live NOW or 5-minute HISTORY view (default now)
+      --view now|history|cache start in live NOW, 5-minute HISTORY, or CACHE view (default now)
       --history-metric M       HISTORY metric: ram, soc, gpu, ane, pcpu, ecpu, tb4, ssd (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
       --soc-max-gb-s N         SoC unified memory bandwidth ceiling for the % gauge (default 100)
@@ -177,7 +177,7 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --view")
             }
             guard let view = MonitorView(rawValue: arguments[index].uppercased()) else {
-                throw MonitorArgumentError.message("view must be now or history")
+                throw MonitorArgumentError.message("view must be now, history, or cache")
             }
             options.view = view
             index += 1

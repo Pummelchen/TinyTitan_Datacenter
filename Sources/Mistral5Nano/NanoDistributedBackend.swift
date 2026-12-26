@@ -610,6 +610,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// (proposal -> exact availability check -> restore) to avoid decoding the same
     /// 20–30 MiB snapshot three times per request. Cleared after restore.
     internal var stagedExactPrefixSnapshot: NanoPrefixCacheSnapshot?
+    internal var stagedExactPrefixKind: TTDDCacheKind?
     public internal(set) var tokenMaskActive = false
     public var tokenMaskSource: (any DistributedTokenMaskSource)?
     public internal(set) var lastTokenLogprob: Double?
@@ -732,6 +733,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let resolvedChunk = max(
             8,
             ((prefillChunkTokens ?? envChunk ?? resolvedQualityProfile.prefillChunkTokens) / 8) * 8
+        )
+        TTDDCacheKey.configureRuntimeIdentity(
+            modelManifestHash: reader.manifestDigest,
+            engineProfileTag: resolvedQualityProfile.canonicalCacheTag(
+                shardRoutedDownProj: shardDown,
+                shardRoutedUpProj: shardUp,
+                enableMTP: enableMTP)
         )
 
         let resolvedKVDir =
@@ -940,15 +948,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 )
                 blockPriors.append((NanoExpertResidency.mtpBlockLayer, mtpRanked))
             }
-            let hotSeeds = TTDDExpertHotness.shared.activateSeeds()
-            if !hotSeeds.isEmpty {
-                blockPriors = blockPriors.map { entry in
-                    var merged = hotSeeds[entry.block] ?? []
-                    let existing = Set(merged)
-                    merged.append(contentsOf: entry.rankedExperts.filter { !existing.contains($0) })
-                    return (entry.block, merged)
-                }
-            }
+            // Load persisted decayed hotness for slot sizing only; never displace router priors
+            // with a static historical list (that starved prompt/topic priors in earlier builds).
+            _ = TTDDExpertHotness.shared.activateSeeds()
             let allowMTPL2Prewarm = (ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_MTP_L2"] ?? "0") != "0"
             try? self.experts.prewarmFromRouterPriors(
                 blockPriors: blockPriors,
@@ -1065,21 +1067,22 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// Used by both single-stream `prefill()` and continuous-four prefill scheduler to split chunks
     /// exactly at `2,048` and `TTDD_NANO_EXTENDED_PREFIX_MILESTONE` (`8,576` default) so the pinned
     /// snapshots can be captured at the exact token boundary on the first request after boot.
+    /// Deterministic block-checkpoint boundary for lockstep chunk scheduling.
+    public static func nextBlockCheckpointBoundary(after cursor: Int, limit: Int) -> Int? {
+        NanoPrefixCachePersistence.nextBlockCheckpointBoundary(after: cursor, limit: limit)
+    }
+
+    /// Returns the next deterministic pinned milestone (`> cursor`) for `promptTokens`.
+    /// Deliberately does **not** inspect node-local SSD/RAM snapshot contents: every rank must
+    /// derive identical collective chunk boundaries in single-stream prefill. Duplicate capture is
+    /// prevented inside `capturePrefixSnapshot`, not by skipping the boundary.
     public func nextUncapturedPinnedPrefixMilestone(
         cursor: Int, promptTokens: [Int]
     ) -> Int? {
         guard isPrefixCacheEnabled, promptTokens.count > 16 else { return nil }
         for milestone in Self.pinnedPrefixMilestones
         where milestone > cursor && promptTokens.count > milestone {
-            let prefix = Array(promptTokens.prefix(milestone))
-            let alreadyCaptured =
-                prefixSnapshots.contains { snap in
-                    snap.isPinned && snap.tokenIDs.count == milestone
-                        && snap.tokenIDs.elementsEqual(prefix)
-                }
-                || NanoPrefixCachePersistence.containsSnapshot(
-                    tokenIDs: prefix, isPinned: true)
-            if !alreadyCaptured { return milestone }
+            return milestone
         }
         return nil
     }
@@ -1089,7 +1092,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     ) -> Bool {
         let len = snap.tokenIDs.count
         guard len > 0, len <= maxRestorable,
-            Array(promptTokens.prefix(len)) == snap.tokenIDs
+            Array(promptTokens.prefix(len)) == snap.tokenIDs,
+            validateSnapshotShape(snap, includeSelfContained: snap.selfContainedSparse != nil)
         else { return false }
         let canRewindInPlace =
             len <= processedTokenHistory.count
@@ -1097,6 +1101,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let canRestoreSelfContained =
             snap.selfContainedSparse != nil
             && (mtpDraftEngine == nil || snap.selfContainedMTP != nil)
+        if let mtp = mtpDraftEngine {
+            if canRewindInPlace, let cur = snap.mtpCursor,
+                cur.nextPosition <= mtp.nextPosition, cur.nextPosition == len - 1
+            {
+                return true
+            }
+            return snap.selfContainedMTP != nil
+        }
         return canRewindInPlace || canRestoreSelfContained
     }
 
@@ -1109,17 +1121,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         {
             return staged
         }
-        guard let persistent = NanoPrefixCachePersistence.loadLongest(
+        guard let loaded = NanoPrefixCachePersistence.loadLongestEntry(
             promptTokens: promptTokens, minTokenCount: tokenCount, maxTokenCount: tokenCount),
-            persistent.tokenIDs.count == tokenCount
+            loaded.snapshot.tokenIDs.count == tokenCount
         else { return nil }
-        stagedExactPrefixSnapshot = persistent
-        return persistent
+        stagedExactPrefixSnapshot = loaded.snapshot
+        stagedExactPrefixKind = loaded.kind
+        return loaded.snapshot
     }
 
     /// Local proposal for a fail-closed cross-rank prefix restore agreement.
     public func proposeLongestPrefixRestoreLength(promptTokens: [Int]) -> Int {
         stagedExactPrefixSnapshot = nil
+        stagedExactPrefixKind = nil
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
         let maxRestorable = promptTokens.count - 1
         var best = 0
@@ -1129,13 +1143,22 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             else { continue }
             best = max(best, snap.tokenIDs.count)
         }
-        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: promptTokens),
-            isRestorablePrefixSnapshot(persistent, promptTokens: promptTokens, maxRestorable: maxRestorable)
-        {
-            if persistent.tokenIDs.count >= best {
-                stagedExactPrefixSnapshot = persistent
+        if let loaded = NanoPrefixCachePersistence.loadLongestEntry(promptTokens: promptTokens) {
+            guard validateSnapshotShape(
+                loaded.snapshot, includeSelfContained: loaded.snapshot.selfContainedSparse != nil)
+            else {
+                NanoPrefixCachePersistence.discardInvalidEntry(kind: loaded.kind, key: loaded.key)
+                return best
             }
-            best = max(best, persistent.tokenIDs.count)
+            if isRestorablePrefixSnapshot(
+                loaded.snapshot, promptTokens: promptTokens, maxRestorable: maxRestorable)
+            {
+                if loaded.snapshot.tokenIDs.count >= best {
+                    stagedExactPrefixSnapshot = loaded.snapshot
+                    stagedExactPrefixKind = loaded.kind
+                }
+                best = max(best, loaded.snapshot.tokenIDs.count)
+            }
         }
         return best
     }
@@ -1154,8 +1177,110 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard let persistent = stagedOrLoadExactPrefixSnapshot(
             promptTokens: promptTokens, tokenCount: tokenCount)
         else { return false }
+        guard validateSnapshotShape(
+            persistent, includeSelfContained: persistent.selfContainedSparse != nil)
+        else {
+            NanoPrefixCachePersistence.discardInvalidEntry(
+                kind: stagedExactPrefixKind ?? .prefixSnapshot,
+                key: TTDDCacheKey.prefixHash(tokenIDs: persistent.tokenIDs))
+            return false
+        }
         return isRestorablePrefixSnapshot(
             persistent, promptTokens: promptTokens, maxRestorable: maxRestorable)
+    }
+
+    /// Validates the full geometry/shape of a snapshot before any engine state is mutated.
+    /// Prevents malformed or partially corrupted blobs from reaching unchecked indexing or memcpy.
+    internal func validateSnapshotShape(
+        _ snap: NanoPrefixCacheSnapshot,
+        includeSelfContained: Bool
+    ) -> Bool {
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        guard snap.finalWideStreamsBF16.count == 3 * hidden else { return false }
+        let expectedGDP = geometry.blocks.filter { if case .gdp = $0.mixer { return true }; return false }.count
+        let sparseBlocks = geometry.blocks.filter { if case .sparseMQA = $0.mixer { return true }; return false }
+        guard snap.gdpSnapshots.count == expectedGDP,
+            snap.sparseOwnedCounts.count == sparseBlocks.count,
+            snap.sparseReplicatedCounts.count == sparseBlocks.count
+        else { return false }
+        var gdpCursor = 0
+        var sparseCursor = 0
+        for block in geometry.blocks {
+            switch block.mixer {
+            case .gdp:
+                guard let q = state.gdpQConvStates[block.block],
+                    let k = state.gdpKConvStates[block.block],
+                    let v = state.gdpVConvStates[block.block],
+                    let r = state.gdpRecurrentStates[block.block]
+                else { return false }
+                let g = snap.gdpSnapshots[gdpCursor]
+                gdpCursor += 1
+                guard g.qConv.count == q.length / 4,
+                    g.kConv.count == k.length / 4,
+                    g.vConv.count == v.length / 4,
+                    g.recurrent.count == r.length / 4
+                else { return false }
+            case .sparseMQA:
+                guard let kv = state.sparseKVStores[block.block],
+                    let idx = state.sparseIndexerKeys[block.block]
+                else { return false }
+                let own = snap.sparseOwnedCounts[sparseCursor]
+                let rep = snap.sparseReplicatedCounts[sparseCursor]
+                guard own >= 0, own <= kv.maximumOwnedRows,
+                    rep >= 0, rep <= NanoSparseKVStore.allVisibleLimit
+                else { return false }
+                if includeSelfContained, let sc = snap.selfContainedSparse {
+                    guard sparseCursor < sc.count else { return false }
+                    let s = sc[sparseCursor]
+                    let halfWords = kv.compressionMode.encodedHalfRowBytes / 2
+                    let native = s.replicatedK.count == rep * halfWords
+                        && s.replicatedV.count == rep * halfWords
+                        && s.ownedK.count == own * halfWords
+                        && s.ownedV.count == own * halfWords
+                    let legacy = kv.compressionMode != .bf16
+                        && s.replicatedK.count == rep * NanoSparseKVStore.headDim
+                        && s.replicatedV.count == rep * NanoSparseKVStore.headDim
+                        && s.ownedK.count == own * NanoSparseKVStore.headDim
+                        && s.ownedV.count == own * NanoSparseKVStore.headDim
+                    guard native || legacy, s.indexerKeys.count == own * 128 else { return false }
+                }
+                _ = idx
+                sparseCursor += 1
+            }
+        }
+        if includeSelfContained {
+            if snap.selfContainedSparse != nil,
+                snap.selfContainedSparse?.count != sparseBlocks.count { return false }
+            if let mtpSnap = snap.selfContainedMTP {
+                let cursor = mtpSnap.cursor
+                guard cursor.nextPosition >= 0, cursor.ownedKVRows >= 0,
+                    cursor.replicatedKVRows >= 0, cursor.indexerRows >= 0
+                else { return false }
+                let halfWords = state.kvCompressionMode.encodedHalfRowBytes / 2
+                let s = mtpSnap.sparse
+                guard s.replicatedK.count == cursor.replicatedKVRows * halfWords,
+                    s.replicatedV.count == cursor.replicatedKVRows * halfWords,
+                    s.ownedK.count == cursor.ownedKVRows * halfWords,
+                    s.ownedV.count == cursor.ownedKVRows * halfWords,
+                    s.indexerKeys.count == cursor.indexerRows * 128,
+                    mtpSnap.finalTargetHidden.count == hidden
+                else { return false }
+            } else if let mtp = mtpDraftEngine, snap.tokenIDs.count == 1 {
+                _ = mtp
+            }
+        }
+        if let cursor = snap.mtpCursor {
+            guard cursor.nextPosition >= 0, cursor.ownedKVRows >= 0,
+                cursor.replicatedKVRows >= 0, cursor.indexerRows >= 0
+            else { return false }
+        }
+        return true
+    }
+
+    internal func resetSequenceAfterFailedRestore() {
+        stagedExactPrefixSnapshot = nil
+        stagedExactPrefixKind = nil
+        forceResetSequenceState()
     }
 
     /// Restores the longest valid prefix snapshot matching `promptTokens` (leaving at least 1 token
@@ -1168,17 +1293,27 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
         if let agreedTokenCount, agreedTokenCount <= 0 {
             stagedExactPrefixSnapshot = nil
+            stagedExactPrefixKind = nil
             NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
             forceResetSequenceState()
             return 0
         }
         var loadedPersistentIDs: [Int]?
+        var loadedPersistentKind: TTDDCacheKind?
+        var loadedPersistentKey: String?
         defer {
+            // Drop loaded self-contained SSD blobs from RAM after restore; keep bounded RAM metadata
+            // snapshots (they are the fast in-place rewind/repeat-prompt path).
             prefixSnapshots.removeAll { snap in
-                if let loadedPersistentIDs, snap.tokenIDs == loadedPersistentIDs { return true }
-                return !snap.isPinned
-                    && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
+                if let loadedPersistentIDs, snap.tokenIDs == loadedPersistentIDs,
+                    snap.selfContainedSparse != nil
+                {
+                    return true
+                }
+                return false
             }
+            stagedExactPrefixSnapshot = nil
+            stagedExactPrefixKind = nil
         }
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
@@ -1188,9 +1323,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 promptTokens: promptTokens, tokenCount: agreedTokenCount)
             {
                 loadedPersistentIDs = persistent.tokenIDs
+                loadedPersistentKind = stagedExactPrefixKind
+                loadedPersistentKey = TTDDCacheKey.prefixHash(tokenIDs: persistent.tokenIDs)
                 insertPrefixSnapshot(persistent, persist: false)
             }
-            stagedExactPrefixSnapshot = nil
         } else {
             let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
                 let len = snap.tokenIDs.count
@@ -1200,11 +1336,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 best = len
             }
             if inMemoryBest < maxRestorable,
-                let persistent = NanoPrefixCachePersistence.loadLongest(
+                let loaded = NanoPrefixCachePersistence.loadLongestEntry(
                     promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
             {
-                loadedPersistentIDs = persistent.tokenIDs
-                insertPrefixSnapshot(persistent, persist: false)
+                loadedPersistentIDs = loaded.snapshot.tokenIDs
+                loadedPersistentKind = loaded.kind
+                loadedPersistentKey = loaded.key
+                insertPrefixSnapshot(loaded.snapshot, persist: false)
             }
         }
         var bestIdx: Int?
@@ -1214,9 +1352,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             if let agreedTokenCount, len != agreedTokenCount { continue }
             guard len > bestLen, len <= maxRestorable else { continue }
             guard Array(promptTokens.prefix(len)) == snap.tokenIDs else { continue }
-            // A snapshot can be restored either:
-            // 1) via O(1) cursor rewind when `snap.tokenIDs` is still a prefix of the active KV/indexer files, OR
-            // 2) via self-contained `< 2 ms` RAM restore when `snap.selfContainedSparse != nil` (pinned system prefix)!
+            guard validateSnapshotShape(snap, includeSelfContained: snap.selfContainedSparse != nil)
+            else { continue }
             let canRewindInPlace =
                 len <= processedTokenHistory.count
                 && Array(processedTokenHistory.prefix(len)) == snap.tokenIDs
@@ -1224,37 +1361,48 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 snap.selfContainedSparse != nil
                 && (mtpDraftEngine == nil || snap.selfContainedMTP != nil)
             guard canRewindInPlace || canRestoreSelfContained else { continue }
+            if let mtp = mtpDraftEngine {
+                let mtpRewindOK = canRewindInPlace && snap.mtpCursor != nil
+                    && (snap.mtpCursor?.nextPosition ?? -1) <= mtp.nextPosition
+                    && snap.mtpCursor?.nextPosition == len - 1
+                guard mtpRewindOK || snap.selfContainedMTP != nil else { continue }
+            }
             bestLen = len
             bestIdx = idx
         }
         guard let matchIdx = bestIdx else {
+            if let key = loadedPersistentKey, let kind = loadedPersistentKind {
+                NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
+            }
             NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
-            forceResetSequenceState()
+            resetSequenceAfterFailedRestore()
             return 0
         }
 
         let snap = prefixSnapshots[matchIdx]
-        NanoPrefixCachePersistence.recordRestoreMetric(for: snap)
+        let snapKind: TTDDCacheKind =
+            (loadedPersistentIDs == snap.tokenIDs ? loadedPersistentKind : nil)
+            ?? (snap.isPinned ? .prefixSnapshot : .prefixTrie)
         let useInPlaceRewind =
             snap.tokenIDs.count <= processedTokenHistory.count
             && Array(processedTokenHistory.prefix(snap.tokenIDs.count)) == snap.tokenIDs
-        // Refresh TTL on hit.
-        prefixSnapshots[matchIdx] = NanoPrefixCacheSnapshot(
-            tokenIDs: snap.tokenIDs,
-            createdAt: now,
-            ttlSeconds: snap.ttlSeconds,
-            isPinned: snap.isPinned,
-            finalWideStreamsBF16: snap.finalWideStreamsBF16,
-            gdpSnapshots: snap.gdpSnapshots,
-            sparseOwnedCounts: snap.sparseOwnedCounts,
-            sparseReplicatedCounts: snap.sparseReplicatedCounts,
-            mtpCursor: snap.mtpCursor,
-            selfContainedSparse: snap.selfContainedSparse,
-            selfContainedMTP: snap.selfContainedMTP
-        )
+        // Refresh TTL on hit only for RAM-retained snapshots.
+        if snap.selfContainedSparse == nil || !TTDDCacheStore.shared.enabled {
+            prefixSnapshots[matchIdx] = NanoPrefixCacheSnapshot(
+                tokenIDs: snap.tokenIDs,
+                createdAt: now,
+                ttlSeconds: snap.ttlSeconds,
+                isPinned: snap.isPinned,
+                finalWideStreamsBF16: snap.finalWideStreamsBF16,
+                gdpSnapshots: snap.gdpSnapshots,
+                sparseOwnedCounts: snap.sparseOwnedCounts,
+                sparseReplicatedCounts: snap.sparseReplicatedCounts,
+                mtpCursor: snap.mtpCursor,
+                selfContainedSparse: snap.selfContainedSparse,
+                selfContainedMTP: snap.selfContainedMTP
+            )
+        }
 
-        // Parallelize multi-block GDP snapshot restore (`32` blocks x `~212 KiB` = `6.8 MiB`) + sparse KV/indexer rewind
-        // across P-cores (`Phase 1A Milestone S3.4` -> `< 1.5 ms` restore time!):
         struct RestoreItem: Sendable {
             let blockNumber: Int
             let isGDP: Bool
@@ -1276,30 +1424,34 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         let restoreItems = items
         let localState = self.state
-        nonisolated(unsafe) let errCount = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-        defer { errCount.deallocate() }
-        errCount.pointee = 0
+        nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, restoreItems.count))
+        defer { okFlags.deallocate() }
+        for i in 0..<max(1, restoreItems.count) { okFlags[i] = 1 }
         DispatchQueue.concurrentPerform(iterations: restoreItems.count) { idx in
             let item = restoreItems[idx]
             if item.isGDP {
                 let g = snap.gdpSnapshots[item.cursor]
-                if let q = localState.gdpQConvStates[item.blockNumber],
+                guard let q = localState.gdpQConvStates[item.blockNumber],
                     let k = localState.gdpKConvStates[item.blockNumber],
                     let v = localState.gdpVConvStates[item.blockNumber],
-                    let r = localState.gdpRecurrentStates[item.blockNumber]
-                {
-                    g.qConv.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress { memcpy(q.contents(), base, q.length) }
-                    }
-                    g.kConv.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress { memcpy(k.contents(), base, k.length) }
-                    }
-                    g.vConv.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress { memcpy(v.contents(), base, v.length) }
-                    }
-                    g.recurrent.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress { memcpy(r.contents(), base, r.length) }
-                    }
+                    let r = localState.gdpRecurrentStates[item.blockNumber],
+                    g.qConv.count * 4 == q.length, g.kConv.count * 4 == k.length,
+                    g.vConv.count * 4 == v.length, g.recurrent.count * 4 == r.length
+                else {
+                    okFlags[idx] = 0
+                    return
+                }
+                g.qConv.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { memcpy(q.contents(), base, q.length) }
+                }
+                g.kConv.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { memcpy(k.contents(), base, k.length) }
+                }
+                g.vConv.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { memcpy(v.contents(), base, v.length) }
+                }
+                g.recurrent.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { memcpy(r.contents(), base, r.length) }
                 }
             } else {
                 let owned = snap.sparseOwnedCounts[item.cursor]
@@ -1330,38 +1482,51 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             try idxStore.restoreFirstRows(sc.indexerKeys, rowCount: owned)
                         }
                     } else {
-                        errCount.pointee = 1
+                        okFlags[idx] = 0
                     }
                 } catch {
-                    errCount.pointee = 1
+                    okFlags[idx] = 0
                 }
             }
         }
-        if errCount.pointee != 0 {
-            throw Mistral5NanoMetalError.invalidBuffer("parallel prefix-cache restore failed")
+        var anyFailed = false
+        for i in 0..<restoreItems.count where okFlags[i] == 0 {
+            anyFailed = true
+            break
         }
-        snap.finalWideStreamsBF16.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            memcpy(state.wideStreamsBuf.contents(), base, snap.finalWideStreamsBF16.count * 2)
+        if anyFailed {
+            if let key = loadedPersistentKey, let kind = loadedPersistentKind {
+                NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
+            }
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+            resetSequenceAfterFailedRestore()
+            return 0
         }
-        deferredFinalTail = nil
-        processedTokens = snap.tokenIDs.count
-        processedTokenHistory = snap.tokenIDs
-        mtpPendingEagleTokens.removeAll(keepingCapacity: true)
-        mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
-        if let mtp = mtpDraftEngine {
-            if useInPlaceRewind, let mtpCur = snap.mtpCursor, mtpCur.nextPosition <= mtp.nextPosition {
-                try mtp.rewind(to: mtpCur)
-                // Notice `snap.tokenIDs` has `N` tokens (`0..<N`), while `mtp.nextPosition` after rewinding to `mtpCur`
-                // can be either:
-                // - `N - 1` (normal prefill snapshot where `tokens[0..<(N-1)]` advanced MTP during `0..<N-1` and `tokens[N-1]`
-                //   has NOT yet paired with `h_{N-1}`!), in which case `mtpPendingEagleHiddens` MUST contain `[h_{N-1}]` (`3072` floats)
-                //   ONLY when `mtpCur.nextPosition == snap.tokenIDs.count`! When `mtpCur.nextPosition == snap.tokenIDs.count - 1`,
-                //   `tokens[N-1]` was ALREADY paired with `h_{N-2}` during chunk `0..<N` (`advancePrefillChunk` pairs `t` with `h_{t-1}`
-                //   inside `computeLocalLogitsPointer` / `advanceSingleToken`)? Let's check exact invariant:
-                //   At `processedTokens == N` (`snap.tokenIDs.count == N`), `advancePrefillChunk` or `advanceSingleToken` left
-                //   `mtp.nextPosition == N - 1` and `mtpPendingEagleHiddens` holding `[h_{N-1}]` (`3072` floats) ready to pair with `token[N]`!
-                if mtp.nextPosition == snap.tokenIDs.count - 1 {
+        do {
+            guard snap.finalWideStreamsBF16.count * 2 == state.wideStreamsBuf.length else {
+                if let key = loadedPersistentKey, let kind = loadedPersistentKind {
+                    NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
+                }
+                NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+                resetSequenceAfterFailedRestore()
+                return 0
+            }
+            snap.finalWideStreamsBF16.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(state.wideStreamsBuf.contents(), base, snap.finalWideStreamsBF16.count * 2)
+                }
+            }
+            deferredFinalTail = nil
+            processedTokens = snap.tokenIDs.count
+            processedTokenHistory = snap.tokenIDs
+            mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+            mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+            if let mtp = mtpDraftEngine {
+                if useInPlaceRewind, let mtpCur = snap.mtpCursor,
+                    mtpCur.nextPosition <= mtp.nextPosition,
+                    mtpCur.nextPosition == snap.tokenIDs.count - 1
+                {
+                    try mtp.rewind(to: mtpCur)
                     let hidden = Mistral5NanoModelGeometry.hiddenSize
                     if let cb = try? makeCommandBuffer(),
                         let enc = context.makeDecodeComputeEncoder(cb)
@@ -1379,49 +1544,42 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
                         mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
                     }
+                } else if let scMTP = snap.selfContainedMTP {
+                    try mtp.restoreShortContextSnapshot(
+                        cursor: scMTP.cursor,
+                        replicatedK: scMTP.sparse.replicatedK,
+                        replicatedV: scMTP.sparse.replicatedV,
+                        ownedK: scMTP.sparse.ownedK,
+                        ownedV: scMTP.sparse.ownedV,
+                        indexerKeysData: scMTP.sparse.indexerKeys
+                    )
+                    mtpPendingEagleHiddens = scMTP.finalTargetHidden
                 } else {
-                    // `mtpCur.nextPosition` does not match `N - 1` (e.g. `inPlaceSnapshotCount` captured before `mtp.forwardBatch` ran!):
-                    // reset and fall back to self-contained or full prefill so MTP KV never drifts by 1 position!
-                    if let scMTP = snap.selfContainedMTP {
-                        try mtp.restoreShortContextSnapshot(
-                            cursor: scMTP.cursor,
-                            replicatedK: scMTP.sparse.replicatedK,
-                            replicatedV: scMTP.sparse.replicatedV,
-                            ownedK: scMTP.sparse.ownedK,
-                            ownedV: scMTP.sparse.ownedV,
-                            indexerKeysData: scMTP.sparse.indexerKeys
-                        )
-                        mtpPendingEagleHiddens = scMTP.finalTargetHidden
-                    } else {
-                        forceResetSequenceState()
-                        return 0
-                    }
+                    resetSequenceAfterFailedRestore()
+                    NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+                    return 0
                 }
-            } else if let scMTP = snap.selfContainedMTP {
-                try mtp.restoreShortContextSnapshot(
-                    cursor: scMTP.cursor,
-                    replicatedK: scMTP.sparse.replicatedK,
-                    replicatedV: scMTP.sparse.replicatedV,
-                    ownedK: scMTP.sparse.ownedK,
-                    ownedV: scMTP.sparse.ownedV,
-                    indexerKeysData: scMTP.sparse.indexerKeys
-                )
-                mtpPendingEagleHiddens = scMTP.finalTargetHidden
-            } else {
-                // Snapshot lacked MTP cursor: reset and fall back to full prefill so MTP KV stays 100% consistent!
-                forceResetSequenceState()
-                return 0
             }
+        } catch {
+            if let key = loadedPersistentKey, let kind = loadedPersistentKind {
+                NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
+            }
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+            resetSequenceAfterFailedRestore()
+            return 0
         }
+        NanoPrefixCachePersistence.recordRestoreMetric(for: snap, kind: snapKind)
         NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
         return snap.tokenIDs.count
     }
 
     internal func insertPrefixSnapshot(_ snap: NanoPrefixCacheSnapshot, persist: Bool = true) {
+        let cache = TTDDCacheStore.shared
+        let storeAvailable = cache.enabled && cache.operational
         let isBlockCheckpoint = !snap.isPinned
             && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
         if persist, snap.selfContainedSparse != nil,
-            snap.isPinned || isBlockCheckpoint
+            snap.isPinned || isBlockCheckpoint, storeAvailable
         {
             var warmByBlock: [Int: [Int]] = [:]
             for key in experts.l1Cache.residentKeys() where key.layer < 64 {
@@ -1432,11 +1590,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             NanoPrefixCachePersistence.store(snap, expertWarmByBlock: warmByBlock)
         }
-        // Persisted snapshots are reloaded on demand from SQLite; retaining multiple
-        // self-contained or metadata snapshots in RAM pushed the 8 GB nodes into
-        // swapout during concurrent 3–4 stream prefills.
-        if persist && TTDDCacheStore.shared.enabled { return }
-        if persist && isBlockCheckpoint { return }
+        // Self-contained KV blobs live on SSD when the store is operational (reloaded on demand)
+        // so multiple ~20-60 MiB copies never push the 8 GB nodes into swap. Bounded metadata-only
+        // snapshots (GDP/wide/cursors, ~7.56 MiB each) stay in RAM for fast O(1) in-place rewind and
+        // repeated-prompt/turn reuse even while the SQLite store is enabled.
+        if persist, snap.selfContainedSparse != nil, storeAvailable { return }
         prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
         prefixSnapshots.append(snap)
         while prefixSnapshots.count > Self.maxPrefixSnapshots {
@@ -1454,24 +1612,31 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         allowExtendedSelfContained: Bool = false
     ) {
         guard isPrefixCacheEnabled, processedTokens >= 15 else { return }
-        if TTDDCacheStore.shared.enabled && !isPinned && !allowExtendedSelfContained {
+        let cache = TTDDCacheStore.shared
+        let storeAvailable = cache.enabled && cache.operational
+        let wantsSelfContained = isPinned || allowExtendedSelfContained
+        if wantsSelfContained && !isPinned && !storeAvailable { return }
+        let selfContainedLimit = isPinned
+            ? Self.maxSelfContainedPinnedTokens
+            : (allowExtendedSelfContained ? Self.maxSelfContainedSnapshotTokens : 2_048)
+        if wantsSelfContained && storeAvailable && processedTokens > selfContainedLimit {
             return
         }
+        if wantsSelfContained && storeAvailable {
+            let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
+            let kind: TTDDCacheKind = isPinned ? .prefixSnapshot : .prefixTrie
+            if cache.contains(kind, key: key) { return }
+        }
+        if prefixSnapshots.contains(where: {
+            $0.tokenIDs == processedTokenHistory && $0.isPinned == isPinned
+                && (($0.selfContainedSparse != nil) == wantsSelfContained)
+        }) { return }
         try? flushDeferredFinalTailIfNeeded()
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = []
         var sparseOwned: [Int] = []
         var sparseRep: [Int] = []
-        let selfContainedLimit = isPinned
-            ? Self.maxSelfContainedPinnedTokens
-            : (allowExtendedSelfContained ? Self.maxSelfContainedSnapshotTokens : 2_048)
-        if TTDDCacheStore.shared.enabled, (isPinned || allowExtendedSelfContained),
-            processedTokens > selfContainedLimit
-        {
-            return
-        }
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? =
-            ((isPinned || allowExtendedSelfContained)
-                && processedTokens <= selfContainedLimit) ? [] : nil
+            (wantsSelfContained && processedTokens <= selfContainedLimit) ? [] : nil
         for block in geometry.blocks {
             switch block.mixer {
             case .gdp:
@@ -1656,6 +1821,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             .filter { $0.position > 0 && $0.position < tokens.count }
             .sorted { $0.position < $1.position }
         var capturedExtraMilestones: Set<Int> = []
+        let cacheScheduleEnabled = TTDDCacheStore.shared.enabled
+        let cacheAvailable = cacheScheduleEnabled && TTDDCacheStore.shared.operational
         var cursor = restored
         while cursor < tokens.count {
             // Stop cleanly at the next uncaptured pinned prefix milestone (`2,048` universal Three-Role
@@ -1673,8 +1840,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 : nil
             let pendingPinnedMilestone: Int? =
                 [staticMilestone, extraMilestone].compactMap { $0 }.min()
+            let blockCheckpointBoundary: Int? =
+                (prefixCacheAllowed && isPrefixCacheEnabled && cacheScheduleEnabled)
+                ? NanoPrefixCachePersistence.nextBlockCheckpointBoundary(
+                    after: cursor, limit: tokens.count)
+                : nil
+            let pendingStop: Int? = [
+                pendingPinnedMilestone, blockCheckpointBoundary,
+            ].compactMap { $0 }.filter { $0 > cursor }.min()
             let nextStop: Int = {
-                if let milestone = pendingPinnedMilestone, cursor < milestone {
+                if let milestone = pendingStop, cursor < milestone {
                     return milestone
                 }
                 if snapshotBoundary > cursor && (snapshotBoundary - cursor) >= state.maxChunkTokens * 2 {
@@ -1748,7 +1923,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     capturePrefixSnapshot(isPinned: true)
                 }
             }
-            if prefixCacheAllowed, isPrefixCacheEnabled,
+            if prefixCacheAllowed, isPrefixCacheEnabled, cacheAvailable, cursor > 0,
                 NanoPrefixCachePersistence.isBlockCheckpointTokenCount(cursor)
             {
                 let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
@@ -2184,9 +2359,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             guard rank == 0, let source = tokenMaskSource else { return }
             let words = source.nextTokenMask()
             guard words.count == wordCount else { return }
-            for index in 0..<wordCount {
-                base.storeBytes(
-                    of: words[index], toByteOffset: index * 4, as: UInt32.self)
+            words.withUnsafeBufferPointer { src in
+                if let srcBase = src.baseAddress {
+                    memcpy(base, srcBase, maskBytes)
+                }
             }
         }
         try tokenMaskLocalBuf.withUnsafeBytes { source in
@@ -2201,9 +2377,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         tokenMaskRecvBuf.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
-            for index in 0..<wordCount {
-                tokenMaskWords[index] = base.loadUnaligned(
-                    fromByteOffset: index * 4, as: UInt32.self)
+            tokenMaskWords.withUnsafeMutableBytes { dst in
+                if let dstBase = dst.baseAddress {
+                    memcpy(dstBase, base, maskBytes)
+                }
             }
         }
         return tokenMaskWords

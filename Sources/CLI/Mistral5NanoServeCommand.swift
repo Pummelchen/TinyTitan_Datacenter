@@ -37,6 +37,35 @@ private struct MistralCachedResponse: Codable {
     let cacheWriteTokens: Int
 }
 
+/// Coalesces concurrent identical exact-response cache misses: one request computes while
+/// duplicates wait and then replay the stored response instead of occupying extra slots.
+private final class MistralResponseCacheFlight: @unchecked Sendable {
+    static let shared = MistralResponseCacheFlight()
+    private let condition = NSCondition()
+    private var inFlight = Set<String>()
+
+    func claim(_ key: String) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        if inFlight.contains(key) {
+            while inFlight.contains(key) {
+                condition.wait()
+            }
+            // The owner finished; caller must re-check the cache before computing again.
+            return false
+        }
+        inFlight.insert(key)
+        return true
+    }
+
+    func finish(_ key: String) {
+        condition.lock()
+        inFlight.remove(key)
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
 private enum MistralServeSamplingTLS {
     private static let key = "MistralServeSampling"
     static func set(_ value: SamplingConfiguration) {
@@ -682,16 +711,25 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 backend.captureSlotPinnedSnapshotIfAvailable(
                     slotID: slotID, ttlSeconds: ttlSeconds)
             case let .restorePrefix(slotID, fullPromptTokens, proposedTokenCount):
-                let available = proposedTokenCount > 0
-                    ? backend.canRestoreSlotPrefixExact(
+                let available: Bool
+                if proposedTokenCount > 0 {
+                    available = backend.canRestoreSlotPrefixExact(
                         slotID: slotID, fullPromptTokens: fullPromptTokens,
                         tokenCount: proposedTokenCount)
-                    : false
+                } else {
+                    available = false
+                }
                 let allAvailable = try control.allTrue(available)
-                _ = try backend.restoreSlotPrefixIfAvailable(
-                    slotID: slotID, fullPromptTokens: fullPromptTokens,
-                    agreedTokenCount: (proposedTokenCount > 0 && allAvailable)
-                        ? proposedTokenCount : 0)
+                do {
+                    _ = try backend.restoreSlotPrefixIfAvailable(
+                        slotID: slotID, fullPromptTokens: fullPromptTokens,
+                        agreedTokenCount: (proposedTokenCount > 0 && allAvailable)
+                            ? proposedTokenCount : 0)
+                } catch {
+                    // Never throw out of the lockstep worker loop on cache restore errors; reset
+                    // cleanly and continue consuming the broadcast stream with peers.
+                    backend.recoverSlotAfterCacheRestoreFailure(slotID: slotID)
+                }
             case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU):
                 try backend.prefillSlotChunk(
                     slotID: slotID,
@@ -1002,9 +1040,14 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                                 && !st.capturedExtraMilestones.contains($0.position)
                         }
                         : nil
+                    let cacheUsable = TTDDCacheStore.shared.enabled
+                    let blockBoundary: Int? = (st.job.allowPrefixCache && cacheUsable)
+                        ? NanoDistributedBackend.nextBlockCheckpointBoundary(
+                            after: cursor, limit: total)
+                        : nil
                     let pendingMilestone: Int? = [
-                        staticPendingMilestone, extraPendingMilestone?.position,
-                    ].compactMap { $0 }.min()
+                        staticPendingMilestone, extraPendingMilestone?.position, blockBoundary,
+                    ].compactMap { $0 }.filter { $0 > cursor }.min()
                     let snapshotBoundary = st.job.allowPrefixCache && total > 16 ? (total - 1) : -1
                     let nextBoundary: Int
                     if let milestone = pendingMilestone, cursor < milestone, total > milestone {
@@ -1651,27 +1694,51 @@ public enum Mistral5NanoServeCommand {
                             + "\(promptIDs.map(String.init).joined(separator: ","))|"
                             + "max=\(limit)|t=\(serviceSampling.temperature)|"
                             + "k=\(serviceSampling.topK ?? -1)|p=\(serviceSampling.topP)|"
-                            + "m=\(serviceSampling.minP)|s=\(responseCacheSeed)|"
-                            + "pc=\(allowPrefixCache)")
+                            + "m=\(serviceSampling.minP)|s=\(responseCacheSeed)")
                     : nil
-                if let responseCacheKey,
-                    let data = responseCache.lookupData(.exactResponse, key: responseCacheKey),
-                    let cached = try? PropertyListDecoder().decode(
-                        MistralCachedResponse.self, from: data)
-                {
-                    let finalText = try decodeGeneratedForRouter(
-                        ids: cached.tokens, tokenizer: tokenizer, final: true)
-                    if !finalText.isEmpty {
-                        try emit(OpenAIGeneratedDelta(text: finalText))
+                var ownsResponseCacheFlight = false
+                defer {
+                    if ownsResponseCacheFlight, let key = responseCacheKey {
+                        MistralResponseCacheFlight.shared.finish(key)
                     }
-                    return OpenAIGenerationResult(
-                        text: finalText,
-                        promptTokens: promptIDs.count,
-                        completionTokens: cached.tokens.count,
-                        finishReason: cached.stopped ? .stop : .length,
-                        tokenLogprobs: nil,
-                        cacheReadTokens: cached.cacheReadTokens,
-                        cacheWriteTokens: cached.cacheWriteTokens)
+                }
+                if let responseCacheKey {
+                    while true {
+                        if let data = responseCache.fetchData(.exactResponse, key: responseCacheKey) {
+                            if let cached = try? PropertyListDecoder().decode(
+                                MistralCachedResponse.self, from: data)
+                            {
+                                responseCache.recordHit(.exactResponse)
+                                let finalText = try decodeGeneratedForRouter(
+                                    ids: cached.tokens, tokenizer: tokenizer, final: true)
+                                if !finalText.isEmpty {
+                                    try emit(OpenAIGeneratedDelta(text: finalText))
+                                }
+                                // Exact-response replay performs no KV prefill: never replay historical
+                                // cache-write/cache-read counters into API usage or the billing ledger.
+                                return OpenAIGenerationResult(
+                                    text: finalText,
+                                    promptTokens: promptIDs.count,
+                                    completionTokens: cached.tokens.count,
+                                    finishReason: cached.stopped ? .stop : .length,
+                                    tokenLogprobs: nil,
+                                    cacheReadTokens: 0,
+                                    cacheWriteTokens: 0)
+                            }
+                            responseCache.discard(.exactResponse, key: responseCacheKey)
+                            responseCache.recordMiss(.exactResponse)
+                        } else {
+                            responseCache.recordMiss(.exactResponse)
+                        }
+                        // Single-flight identical misses: wait for the owner; after it finishes
+                        // loop re-checks the cache (hit) or claims ownership to compute.
+                        if MistralResponseCacheFlight.shared.claim(responseCacheKey) {
+                            ownsResponseCacheFlight = true
+                            break
+                        }
+                        // Owner completed while we waited; loop re-checks the stored response. If
+                        // the owner failed to store, the next iteration claims ownership and computes.
+                    }
                 }
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
@@ -1828,7 +1895,7 @@ public enum Mistral5NanoServeCommand {
                 if let responseCacheKey {
                     let cached = MistralCachedResponse(
                         tokens: output.tokens, stopped: output.stopped,
-                        cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens)
+                        cacheReadTokens: 0, cacheWriteTokens: 0)
                     let encoder = PropertyListEncoder()
                     encoder.outputFormat = .binary
                     if let data = try? encoder.encode(cached) {
@@ -2075,11 +2142,15 @@ public enum Mistral5NanoServeCommand {
             cacheKey = TTDDCacheKey.sha256Hex(
                 "toolrender-v1|\(TTDDCacheKey.fingerprint())|"
                     + canonical.base64EncodedString())
-            if let cacheKey,
-                let data = cache.lookupData(.toolCatalog, key: cacheKey),
-                let cached = String(data: data, encoding: .utf8)
-            {
-                return cached
+            if let cacheKey, let data = cache.fetchData(.toolCatalog, key: cacheKey) {
+                if let cached = String(data: data, encoding: .utf8) {
+                    cache.recordHit(.toolCatalog)
+                    return cached
+                }
+                cache.discard(.toolCatalog, key: cacheKey)
+                cache.recordMiss(.toolCatalog)
+            } else if cacheKey != nil {
+                cache.recordMiss(.toolCatalog)
             }
         }
         let serializedTools = tools.compactMap { tool -> String? in
@@ -2155,11 +2226,15 @@ public enum Mistral5NanoServeCommand {
     ) throws -> String {
         let cache = TTDDCacheStore.shared
         let cacheKey = cache.enabled ? chatWireCacheKey(messages: messages, options: options) : nil
-        if let cacheKey,
-            let data = cache.lookupData(.tokenization, key: cacheKey),
-            let cached = String(data: data, encoding: .utf8)
-        {
-            return cached
+        if let cacheKey, let data = cache.fetchData(.tokenization, key: cacheKey) {
+            if let cached = String(data: data, encoding: .utf8) {
+                cache.recordHit(.tokenization)
+                return cached
+            }
+            cache.discard(.tokenization, key: cacheKey)
+            cache.recordMiss(.tokenization)
+        } else if cacheKey != nil {
+            cache.recordMiss(.tokenization)
         }
         var wire: [MistralServeChatMessage] = []
         let toolSystemBlock = renderToolInstructions(options.tools)
@@ -2454,10 +2529,15 @@ public enum Mistral5NanoServeCommand {
         guard cache.enabled else { return tokenizer.encode(text) }
         let key = TTDDCacheKey.sha256Hex(
             "tokseg-v1|\(TTDDCacheKey.fingerprint())|\(text)")
-        if let data = cache.lookupData(.tokenization, key: key),
-            let cached = decodeCacheTokenIDs(data)
-        {
-            return cached
+        if let data = cache.fetchData(.tokenization, key: key) {
+            if let cached = decodeCacheTokenIDs(data) {
+                cache.recordHit(.tokenization)
+                return cached
+            }
+            cache.discard(.tokenization, key: key)
+            cache.recordMiss(.tokenization)
+        } else {
+            cache.recordMiss(.tokenization)
         }
         let ids = tokenizer.encode(text)
         if let encoded = encodeCacheTokenIDs(ids) {
@@ -2491,10 +2571,15 @@ public enum Mistral5NanoServeCommand {
         }
         let key = TTDDCacheKey.sha256Hex(
             "tok-v2|\(TTDDCacheKey.fingerprint())|\(mediaKey)|\(prompt)")
-        if let data = cache.lookupData(.tokenization, key: key),
-            let cached = decodeCacheTokenization(data)
-        {
-            return (tokens: cached.tokens, milestones: cached.milestones)
+        if let data = cache.fetchData(.tokenization, key: key) {
+            if let cached = decodeCacheTokenization(data) {
+                cache.recordHit(.tokenization)
+                return (tokens: cached.tokens, milestones: cached.milestones)
+            }
+            cache.discard(.tokenization, key: key)
+            cache.recordMiss(.tokenization)
+        } else {
+            cache.recordMiss(.tokenization)
         }
         let result = try tokenizePromptUncachedDetailed(
             prompt, tokenizer: tokenizer, mediaExpansions: mediaExpansions,

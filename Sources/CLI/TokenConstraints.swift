@@ -368,8 +368,20 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             stopTokenIDs: self.stopTokenIDs,
             addPrefixSpace: false)
         self.tokenizerInfo = tokenizerInfo
-        self.vocabularyKey = TTDDCacheKey.sha256Hex(
-            "xg-vocab|\(vocabularySize)|\(self.stopTokenIDs)|\(encodedVocab.joined(separator: "\u{1f}"))")
+        // Length-prefixed UTF-8 encoding is injective even when tokens contain delimiter bytes.
+        var vocabData = Data()
+        vocabData.append(contentsOf: "xg-vocab-v2|\(vocabularySize)|".utf8)
+        for stop in self.stopTokenIDs {
+            var v = Int32(stop).littleEndian
+            withUnsafeBytes(of: &v) { vocabData.append(contentsOf: $0) }
+        }
+        for token in encodedVocab {
+            let bytes = Array(token.utf8)
+            var len = UInt32(bytes.count).littleEndian
+            withUnsafeBytes(of: &len) { vocabData.append(contentsOf: $0) }
+            vocabData.append(contentsOf: bytes)
+        }
+        self.vocabularyKey = TTDDCacheKey.sha256Hex(vocabData)
         self.compiler = Grammar.Compiler(
             tokenizerInfo: tokenizerInfo,
             maximumThreadCount: 4,
@@ -380,14 +392,20 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
     func prepare(_ constraint: GenerationConstraint) throws -> PreparedTokenConstraint {
         let cache = TTDDCacheStore.shared
         let cacheKey = constraintCacheKey(constraint)
-        if let data = cache.lookupData(.grammar, key: cacheKey),
-            let wire = try? PropertyListDecoder().decode(PreparedConstraintWire.self, from: data),
-            let compiled = try? Grammar.Compiled(
-                jsonData: wire.compiledJSON, tokenizerInfo: tokenizerInfo)
-        {
-            return PreparedTokenConstraint(
-                compiled: compiled, prefill: wire.prefill,
-                stopTokenIDs: wire.stopTokenIDs, vocabularySize: wire.vocabularySize)
+        if let cacheKey, let data = cache.fetchData(.grammar, key: cacheKey) {
+            if let wire = try? PropertyListDecoder().decode(PreparedConstraintWire.self, from: data),
+                let compiled = try? Grammar.Compiled(
+                    jsonData: wire.compiledJSON, tokenizerInfo: tokenizerInfo)
+            {
+                cache.recordHit(.grammar)
+                return PreparedTokenConstraint(
+                    compiled: compiled, prefill: wire.prefill,
+                    stopTokenIDs: wire.stopTokenIDs, vocabularySize: wire.vocabularySize)
+            }
+            cache.discard(.grammar, key: cacheKey)
+            cache.recordMiss(.grammar)
+        } else if cacheKey != nil {
+            cache.recordMiss(.grammar)
         }
         let grammar: Grammar
         let prefill: String
@@ -418,7 +436,7 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        if let data = try? encoder.encode(wire) {
+        if let cacheKey, let data = try? encoder.encode(wire) {
             cache.putData(
                 .grammar, key: cacheKey, data: data, ttlSeconds: 30 * 24 * 3600,
                 recordEntryMetrics: true)
@@ -428,30 +446,36 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
     }
 
-    private func constraintCacheKey(_ constraint: GenerationConstraint) -> String {
-        func jsonText(_ value: SendableJSON) -> String {
-            if let data = try? JSONSerialization.data(
+    private func constraintCacheKey(_ constraint: GenerationConstraint) -> String? {
+        func jsonText(_ value: SendableJSON) -> String? {
+            guard let data = try? JSONSerialization.data(
                 withJSONObject: value.anyValue, options: [.sortedKeys]),
                 let text = String(data: data, encoding: .utf8)
-            {
-                return text
-            }
-            return String(describing: value)
+            else { return nil }
+            return text
         }
-        func callsText(_ calls: [GenerationToolCall]) -> String {
-            calls.map { "\($0.name):\(jsonText($0.parameters))" }.joined(separator: "|")
+        func callsText(_ calls: [GenerationToolCall]) -> String? {
+            var parts: [String] = []
+            for call in calls {
+                guard let text = jsonText(call.parameters) else { return nil }
+                parts.append("\(call.name):\(text)")
+            }
+            return parts.joined(separator: "|")
         }
         let body: String
         switch constraint {
         case .structuredOutput(let output):
             body = "so|\(output.grammarSchemaText)|strict=\(output.grammarStrictMode)"
         case .structuredOrToolCalls(let output, let calls, let maxCalls):
-            body = "sotc|\(output.grammarSchemaText)|strict=\(output.grammarStrictMode)|max=\(maxCalls)|\(callsText(calls))"
+            guard let callsBody = callsText(calls) else { return nil }
+            body = "sotc|\(output.grammarSchemaText)|strict=\(output.grammarStrictMode)|max=\(maxCalls)|\(callsBody)"
         case .toolCalls(let calls, let prefill, let maxCalls):
-            body = "tc|max=\(maxCalls)|prefill=\(prefill)|\(callsText(calls))"
+            guard let callsBody = callsText(calls) else { return nil }
+            body = "tc|max=\(maxCalls)|prefill=\(prefill)|\(callsBody)"
         }
+        // Version both grammar-builder literals and the compiled JSON wire format.
         return TTDDCacheKey.sha256Hex(
-            "xg-v2|\(TTDDCacheKey.fingerprint())|\(vocabularyKey)|fmt=\(toolCallFormat)|\(body)")
+            "xg-v3|builder=4|wire=1|\(TTDDCacheKey.fingerprint())|\(vocabularyKey)|fmt=\(toolCallFormat)|\(body)")
     }
 
     private func compileSync(_ grammar: Grammar) throws -> Grammar.Compiled {

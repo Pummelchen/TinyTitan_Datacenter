@@ -7,31 +7,55 @@ import Foundation
 /// plus per-prefix expert warm-preload metadata (idea #3).
 enum NanoPrefixCachePersistence {
     private static let magic: [UInt8] = Array("TTDDPX03".utf8)
-    private static let formatVersion: UInt32 = 2
+    /// v3: explicit little-endian arrays, persisted `createdAt`, unchanged header framing.
+    private static let formatVersion: UInt32 = 3
     private static let fileAlignment = 16_384
     private static let headerBytes = 20 // magic(8) + version(4) + payloadLength(8)
     private static let digestBytes = 32
     private static let loadLock = NSLock()
     private static let storeLock = NSLock()
 
+    struct LoadedSnapshot {
+        let snapshot: NanoPrefixCacheSnapshot
+        let kind: TTDDCacheKind
+        let key: String
+    }
+
     private final class SnapshotWriter {
         let handle: FileHandle
         var hasher = SHA256()
         var payloadBytes: UInt64 = 0
+        private var buffer = Data()
+        private let flushThreshold = 1_048_576
 
         init(handle: FileHandle) {
             self.handle = handle
+            buffer.reserveCapacity(flushThreshold + 65_536)
         }
 
         func write(_ data: Data) throws {
             guard !data.isEmpty else { return }
             hasher.update(data: data)
             payloadBytes += UInt64(data.count)
-            try handle.write(contentsOf: data)
+            buffer.append(data)
+            if buffer.count >= flushThreshold {
+                try flush()
+            }
         }
 
-        func finalDigest() -> Data {
-            Data(hasher.finalize())
+        func appendByte(_ value: UInt8) throws {
+            try withUnsafeBytes(of: value) { try write(Data($0)) }
+        }
+
+        func flush() throws {
+            guard !buffer.isEmpty else { return }
+            try handle.write(contentsOf: buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        func finalDigest() throws -> Data {
+            try flush()
+            return Data(hasher.finalize())
         }
     }
 
@@ -57,26 +81,49 @@ enum NanoPrefixCachePersistence {
 
     static func isBlockCheckpointTokenCount(_ count: Int) -> Bool {
         guard count > 0 else { return false }
-        if NanoDistributedBackend.pinnedPrefixMilestones.contains(count) { return false }
-        if count % blockTokens == 0 { return true }
-        if let dense = denseBlockTokens, count <= denseBlockLimitTokens,
-            count % dense == 0
-        {
-            return true
+        if !NanoDistributedBackend.pinnedPrefixMilestones.contains(count) {
+            if count % blockTokens == 0 { return true }
+            if let dense = denseBlockTokens, count <= denseBlockLimitTokens,
+                count % dense == 0
+            {
+                return true
+            }
         }
         return false
+    }
+
+    /// Next deterministic checkpoint boundary strictly after `cursor` (identical on every rank).
+    static func nextBlockCheckpointBoundary(after cursor: Int, limit: Int) -> Int? {
+        let stride = blockTokens
+        let nextRegular = ((cursor / stride) + 1) * stride
+        var best: Int?
+        if !NanoDistributedBackend.pinnedPrefixMilestones.contains(nextRegular) {
+            best = nextRegular
+        }
+        if let dense = denseBlockTokens {
+            let nextDense = ((cursor / dense) + 1) * dense
+            if nextDense <= denseBlockLimitTokens,
+                nextDense <= limit - 1,
+                !NanoDistributedBackend.pinnedPrefixMilestones.contains(nextDense)
+            {
+                best = best.map { min($0, nextDense) } ?? nextDense
+            }
+        }
+        guard let best, best > cursor, best <= limit - 1,
+            best <= NanoDistributedBackend.maxSelfContainedSnapshotTokens
+        else { return nil }
+        return best
     }
 
     // MARK: - Streaming binary codec
 
     private static func writeU8(_ value: UInt8, to writer: SnapshotWriter) throws {
-        var v = value
-        try writer.write(Data(bytes: &v, count: 1))
+        try writer.appendByte(value)
     }
 
     private static func writeU32(_ value: UInt32, to writer: SnapshotWriter) throws {
         var v = value.littleEndian
-        try writer.write(Data(bytes: &v, count: 4))
+        try withUnsafeBytes(of: &v) { try writer.write(Data($0)) }
     }
 
     private static func writeI32(_ value: Int, to writer: SnapshotWriter) throws {
@@ -85,32 +132,61 @@ enum NanoPrefixCachePersistence {
 
     private static func writeF64(_ value: Double, to writer: SnapshotWriter) throws {
         var bits = value.bitPattern.littleEndian
-        try writer.write(Data(bytes: &bits, count: 8))
+        try withUnsafeBytes(of: &bits) { try writer.write(Data($0)) }
     }
 
     private static func writeU16Array(_ values: [UInt16], to writer: SnapshotWriter) throws {
         try writeU32(UInt32(values.count), to: writer)
         guard !values.isEmpty else { return }
-        try values.withUnsafeBufferPointer { buf in
-            try writer.write(Data(buffer: buf))
+        var data = Data(count: values.count * MemoryLayout<UInt16>.size)
+        data.withUnsafeMutableBytes { dst in
+            guard let base = dst.baseAddress else { return }
+            for idx in 0..<values.count {
+                let v = values[idx].littleEndian
+                withUnsafeBytes(of: v) { raw in
+                    if let rawBase = raw.baseAddress {
+                        memcpy(base.advanced(by: idx * 2), rawBase, 2)
+                    }
+                }
+            }
         }
+        try writer.write(data)
     }
 
     private static func writeFloatArray(_ values: [Float], to writer: SnapshotWriter) throws {
         try writeU32(UInt32(values.count), to: writer)
         guard !values.isEmpty else { return }
-        try values.withUnsafeBufferPointer { buf in
-            try writer.write(Data(buffer: buf))
+        var data = Data(count: values.count * MemoryLayout<Float>.size)
+        data.withUnsafeMutableBytes { dst in
+            guard let base = dst.baseAddress else { return }
+            for idx in 0..<values.count {
+                let v = values[idx].bitPattern.littleEndian
+                withUnsafeBytes(of: v) { raw in
+                    if let rawBase = raw.baseAddress {
+                        memcpy(base.advanced(by: idx * 4), rawBase, 4)
+                    }
+                }
+            }
         }
+        try writer.write(data)
     }
 
     private static func writeIntArray(_ values: [Int], to writer: SnapshotWriter) throws {
-        let converted = values.map { Int32(clamping: $0) }
-        try writeU32(UInt32(converted.count), to: writer)
-        guard !converted.isEmpty else { return }
-        try converted.withUnsafeBufferPointer { buf in
-            try writer.write(Data(buffer: buf))
+        try writeU32(UInt32(values.count), to: writer)
+        guard !values.isEmpty else { return }
+        var data = Data(count: values.count * MemoryLayout<Int32>.size)
+        data.withUnsafeMutableBytes { dst in
+            guard let base = dst.baseAddress else { return }
+            for idx in 0..<values.count {
+                var v = Int32(clamping: values[idx]).littleEndian
+                withUnsafeBytes(of: &v) { raw in
+                    if let rawBase = raw.baseAddress {
+                        memcpy(base.advanced(by: idx * 4), rawBase, 4)
+                    }
+                }
+            }
         }
+        try writer.write(data)
     }
 
     private static func writeCursor(
@@ -136,6 +212,7 @@ enum NanoPrefixCachePersistence {
     private static func writeSnapshot(_ snap: NanoPrefixCacheSnapshot, to writer: SnapshotWriter) throws {
         try writeIntArray(snap.tokenIDs, to: writer)
         try writeF64(snap.ttlSeconds, to: writer)
+        try writeF64(snap.createdAt.timeIntervalSince1970, to: writer)
         try writeU8(snap.isPinned ? 1 : 0, to: writer)
         try writeU16Array(snap.finalWideStreamsBF16, to: writer)
 
@@ -173,8 +250,8 @@ enum NanoPrefixCachePersistence {
             try writeU8(1, to: writer)
             try writeCursor(
                 nextPosition: mtp.cursor.nextPosition, ownedKVRows: mtp.cursor.ownedKVRows,
-                replicatedKVRows: mtp.cursor.replicatedKVRows,
-                indexerRows: mtp.cursor.indexerRows, to: writer)
+                replicatedKVRows: mtp.cursor.replicatedKVRows, indexerRows: mtp.cursor.indexerRows,
+                to: writer)
             try writeSparse(mtp.sparse, to: writer)
             try writeFloatArray(mtp.finalTargetHidden, to: writer)
         } else {
@@ -234,10 +311,9 @@ enum NanoPrefixCachePersistence {
                 let source = take(elementCount * MemoryLayout<UInt16>.size)
             else { return nil }
             var out = [UInt16](repeating: 0, count: elementCount)
-            if elementCount > 0 {
-                out.withUnsafeMutableBytes { dst in
-                    if let base = dst.baseAddress { memcpy(base, source, dst.count) }
-                }
+            for idx in 0..<elementCount {
+                let value = source.loadUnaligned(fromByteOffset: idx * 2, as: UInt16.self)
+                out[idx] = UInt16(littleEndian: value)
             }
             return out
         }
@@ -249,10 +325,9 @@ enum NanoPrefixCachePersistence {
                 let source = take(elementCount * MemoryLayout<Float>.size)
             else { return nil }
             var out = [Float](repeating: 0, count: elementCount)
-            if elementCount > 0 {
-                out.withUnsafeMutableBytes { dst in
-                    if let base = dst.baseAddress { memcpy(base, source, dst.count) }
-                }
+            for idx in 0..<elementCount {
+                let bits = source.loadUnaligned(fromByteOffset: idx * 4, as: UInt32.self)
+                out[idx] = Float(bitPattern: UInt32(littleEndian: bits))
             }
             return out
         }
@@ -275,6 +350,8 @@ enum NanoPrefixCachePersistence {
         mutating func cursor() -> NanoMTPDraftEngine.CursorSnapshot? {
             guard let nextPosition = i32(), let ownedKVRows = i32(),
                 let replicatedKVRows = i32(), let indexerRows = i32()
+            else { return nil }
+            guard nextPosition >= 0, ownedKVRows >= 0, replicatedKVRows >= 0, indexerRows >= 0
             else { return nil }
             return NanoMTPDraftEngine.CursorSnapshot(
                 nextPosition: nextPosition, ownedKVRows: ownedKVRows,
@@ -323,14 +400,16 @@ enum NanoPrefixCachePersistence {
                 guard tail.allSatisfy({ $0 == 0 }) else { return nil }
             }
             var reader = Reader(base: payloadPointer, count: payloadLength)
-            guard let tokenIDs = reader.intArray(),
-                let ttlSeconds = reader.f64(),
+            guard let tokenIDs = reader.intArray(), tokenIDs.count <= 1_000_000,
+                let ttlSeconds = reader.f64(), ttlSeconds.isFinite, ttlSeconds > 0,
+                let createdAtRaw = reader.f64(), createdAtRaw.isFinite, createdAtRaw > 0,
                 let pinnedFlag = reader.u8(),
                 let finalWideStreamsBF16 = reader.u16Array(),
                 let gdpCountRaw = reader.u32()
             else { return nil }
             let gdpCount = Int(gdpCountRaw)
-            guard gdpCount <= (payloadLength - reader.offset) / 16 else { return nil }
+            // Each GDP block needs four array length headers (16 bytes) minimum.
+            guard gdpCount <= 64, gdpCount <= (payloadLength - reader.offset) / 16 else { return nil }
             var gdpSnapshots: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = []
             gdpSnapshots.reserveCapacity(gdpCount)
             for _ in 0..<gdpCount {
@@ -341,7 +420,7 @@ enum NanoPrefixCachePersistence {
             }
             guard let sparseOwnedCounts = reader.intArray(),
                 let sparseReplicatedCounts = reader.intArray(),
-                let hasMTPCursor = reader.u8()
+                let hasMTPCursor = reader.u8(), hasMTPCursor <= 1
             else { return nil }
             let mtpCursor: NanoMTPDraftEngine.CursorSnapshot?
             if hasMTPCursor != 0 {
@@ -350,11 +429,13 @@ enum NanoPrefixCachePersistence {
             } else {
                 mtpCursor = nil
             }
-            guard let hasSparse = reader.u8() else { return nil }
+            guard let hasSparse = reader.u8(), hasSparse <= 1 else { return nil }
             let selfContainedSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]?
             if hasSparse != 0 {
-                guard let sparseCountRaw = reader.u32(), sparseCountRaw <= UInt32(Int32.max)
-                else { return nil }
+                guard let sparseCountRaw = reader.u32(), sparseCountRaw <= 64 else { return nil }
+                // Five array headers (5 x 4 bytes) are required per sparse block; validate before reserving.
+                let remaining = payloadLength - reader.offset
+                guard Int(sparseCountRaw) <= remaining / 20 else { return nil }
                 var sparseList: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot] = []
                 sparseList.reserveCapacity(Int(sparseCountRaw))
                 for _ in 0..<Int(sparseCountRaw) {
@@ -365,7 +446,7 @@ enum NanoPrefixCachePersistence {
             } else {
                 selfContainedSparse = nil
             }
-            guard let hasMTP = reader.u8() else { return nil }
+            guard let hasMTP = reader.u8(), hasMTP <= 1 else { return nil }
             let selfContainedMTP: NanoPrefixCacheSnapshot.ShortContextMTPSnapshot?
             if hasMTP != 0 {
                 guard let cursor = reader.cursor(),
@@ -380,7 +461,7 @@ enum NanoPrefixCachePersistence {
             guard reader.offset == payloadLength else { return nil }
             return NanoPrefixCacheSnapshot(
                 tokenIDs: tokenIDs,
-                createdAt: Date(),
+                createdAt: Date(timeIntervalSince1970: createdAtRaw),
                 ttlSeconds: ttlSeconds,
                 isPinned: pinnedFlag != 0,
                 finalWideStreamsBF16: finalWideStreamsBF16,
@@ -402,13 +483,17 @@ enum NanoPrefixCachePersistence {
         expertWarmByBlock: [Int: [Int]]? = nil,
         cache: TTDDCacheStore = .shared
     ) {
-        guard snap.selfContainedSparse != nil, cache.enabled else { return }
+        guard snap.selfContainedSparse != nil, cache.enabled, cache.operational else { return }
         storeLock.lock()
         defer { storeLock.unlock() }
         let kind: TTDDCacheKind = snap.isPinned ? .prefixSnapshot : .prefixTrie
         let key = key(tokenIDs: snap.tokenIDs)
-        if cache.contains(kind, key: key) { return }
         let ttl = max(1, snap.ttlSeconds)
+        if cache.contains(kind, key: key) {
+            storeWarmMetadata(
+                expertWarmByBlock: expertWarmByBlock, key: key, ttl: ttl, cache: cache)
+            return
+        }
         let tmpURL = cache.temporaryBlobURL()
         let stored: Bool
         do {
@@ -416,6 +501,10 @@ enum NanoPrefixCachePersistence {
                 return
             }
             let handle = try FileHandle(forWritingTo: tmpURL)
+            var handleClosed = false
+            defer {
+                if !handleClosed { try? handle.close() }
+            }
             _ = Darwin.fcntl(handle.fileDescriptor, F_NOCACHE, 1)
             var header = Data()
             header.append(contentsOf: magic)
@@ -438,6 +527,7 @@ enum NanoPrefixCachePersistence {
             try handle.write(contentsOf: lengthData)
             try handle.synchronize()
             try handle.close()
+            handleClosed = true
             let attributes = try FileManager.default.attributesOfItem(atPath: tmpURL.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             stored = cache.registerFile(
@@ -451,19 +541,52 @@ enum NanoPrefixCachePersistence {
             try? FileManager.default.removeItem(at: tmpURL)
             return
         }
-        if let warm = expertWarmByBlock, !warm.isEmpty,
+        storeWarmMetadata(expertWarmByBlock: expertWarmByBlock, key: key, ttl: ttl, cache: cache)
+    }
+
+    private static func storeWarmMetadata(
+        expertWarmByBlock: [Int: [Int]]?,
+        key: String,
+        ttl: Double,
+        cache: TTDDCacheStore
+    ) {
+        guard let warm = expertWarmByBlock, !warm.isEmpty,
             let warmData = try? JSONEncoder().encode(warm)
-        {
-            cache.putData(
-                .expertWarm, key: key, data: warmData,
-                ttlSeconds: snap.isPinned ? max(ttl, 30 * 24 * 3600) : ttl,
-                tokenIDs: snap.tokenIDs, recordEntryMetrics: true)
-        }
+        else { return }
+        // Expert-warm metadata shares the snapshot TTL and lifetime; no duplicate token_ids blob.
+        cache.putData(
+            .expertWarm, key: key, data: warmData,
+            ttlSeconds: ttl, tokenIDs: nil, recordEntryMetrics: true)
     }
 
     static func containsSnapshot(tokenIDs: [Int], isPinned: Bool, cache: TTDDCacheStore = .shared) -> Bool {
         let kind: TTDDCacheKind = isPinned ? .prefixSnapshot : .prefixTrie
         return cache.contains(kind, key: key(tokenIDs: tokenIDs))
+    }
+
+    static func loadLongestEntry(
+        promptTokens: [Int],
+        minTokenCount: Int = 0,
+        maxTokenCount: Int? = nil,
+        cache: TTDDCacheStore = .shared
+    ) -> LoadedSnapshot? {
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        let floor = max(1, minTokenCount)
+        let cap = maxTokenCount ?? Int.max
+        guard cap >= floor else { return nil }
+        while true {
+            guard let match = cache.longestPrefixMatch(
+                kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
+                minTokenCount: minTokenCount, maxTokenCount: cap)
+            else { return nil }
+            if let snapshot = decode(match.data) {
+                return LoadedSnapshot(snapshot: snapshot, kind: match.kind, key: match.key)
+            }
+            // Corrupt/incompatible candidate: discard it and continue with the next-best snapshot
+            // (same length first, then shorter) instead of failing the whole restore.
+            cache.discard(match.kind, key: match.key)
+        }
     }
 
     static func loadLongest(
@@ -472,36 +595,31 @@ enum NanoPrefixCachePersistence {
         maxTokenCount: Int? = nil,
         cache: TTDDCacheStore = .shared
     ) -> NanoPrefixCacheSnapshot? {
-        loadLock.lock()
-        defer { loadLock.unlock() }
-        guard let match = cache.longestPrefixMatch(
-            kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
-            minTokenCount: minTokenCount, maxTokenCount: maxTokenCount)
-        else { return nil }
-        guard let snapshot = decode(match.data) else {
-            cache.discard(match.kind, key: match.key)
-            return nil
-        }
-        return snapshot
+        loadLongestEntry(
+            promptTokens: promptTokens, minTokenCount: minTokenCount,
+            maxTokenCount: maxTokenCount, cache: cache)?.snapshot
+    }
+
+    static func discardInvalidEntry(
+        kind: TTDDCacheKind,
+        key: String,
+        cache: TTDDCacheStore = .shared
+    ) {
+        cache.discard(kind, key: key)
     }
 
     static func recordRestoreMetric(
-        for snap: NanoPrefixCacheSnapshot?, cache: TTDDCacheStore = .shared
+        for snap: NanoPrefixCacheSnapshot?,
+        kind: TTDDCacheKind? = nil,
+        cache: TTDDCacheStore = .shared
     ) {
         guard let snap else {
+            // One logical failed restore attempt records one miss (never two correlated misses).
             cache.recordMiss(.prefixSnapshot)
-            cache.recordMiss(.prefixTrie)
             return
         }
-        if snap.isPinned {
-            cache.recordHit(.prefixSnapshot)
-        } else if snap.selfContainedSparse != nil,
-            isBlockCheckpointTokenCount(snap.tokenIDs.count)
-        {
-            cache.recordHit(.prefixTrie)
-        } else {
-            cache.recordMiss(.prefixTrie)
-        }
+        let resolvedKind = kind ?? (snap.isPinned ? .prefixSnapshot : .prefixTrie)
+        cache.recordHit(resolvedKind)
     }
 
     static func restoreWarmExperts(
@@ -510,23 +628,34 @@ enum NanoPrefixCachePersistence {
         cache: TTDDCacheStore = .shared
     ) {
         let key = key(tokenIDs: snap.tokenIDs)
-        guard let data = cache.lookupData(.expertWarm, key: key),
-            let warm = try? JSONDecoder().decode([String: [Int]].self, from: data)
-        else {
+        guard let data = cache.fetchData(.expertWarm, key: key) else {
+            cache.recordMiss(.expertWarm)
+            return
+        }
+        guard let warm = try? JSONDecoder().decode([String: [Int]].self, from: data) else {
+            cache.discard(.expertWarm, key: key)
+            cache.recordMiss(.expertWarm)
             return
         }
         var remainingBudget = 32
-        for (blockString, ids) in warm.sorted(by: { $0.key < $1.key }) {
-            guard remainingBudget > 0, let block = Int(blockString) else { continue }
-            let take = min(ids.count, 4, remainingBudget)
-            guard take > 0 else { continue }
-            experts.enqueueLookaheadPrefetch(
+        var staged = 0
+        let numericBlocks = warm.keys.compactMap { Int($0) }.sorted()
+        for block in numericBlocks {
+            guard remainingBudget > 0, let ids = warm[String(block)], !ids.isEmpty else { continue }
+            let budgetForBlock = min(remainingBudget, 8)
+            let added = experts.enqueueLookaheadPrefetch(
                 targetBlock: block,
-                predictedIDs: Array(ids.prefix(take)),
-                maxCount: take,
-                maxL2StageCount: 0,
-                maxInFlightCap: 16)
-            remainingBudget -= take
+                predictedIDs: Array(ids.prefix(64)),
+                maxCount: budgetForBlock,
+                maxL2StageCount: budgetForBlock,
+                maxInFlightCap: budgetForBlock)
+            staged += added
+            remainingBudget -= added
+        }
+        if staged > 0 {
+            cache.recordHit(.expertWarm)
+        } else {
+            cache.recordMiss(.expertWarm)
         }
     }
 }

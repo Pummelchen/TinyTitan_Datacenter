@@ -321,13 +321,32 @@ enum MonitorRenderer {
         options: MonitorRenderOptions, margin: Int
     ) -> [String] {
         let online = nodes.filter { $0.cache != nil || $0.hardware != nil || $0.metrics != nil }.count
+        enum CacheNodeStatus: String {
+            case live = "LIVE"
+            case disabled = "DISABLED"
+            case stale = "STALE"
+            case absent = "--"
+        }
+        let now = Date().timeIntervalSince1970
+        func cacheStatus(_ cache: TTDDCacheMetricsFile?) -> CacheNodeStatus {
+            guard let cache else { return .absent }
+            if cache.enabled == false || cache.operational == false { return .disabled }
+            guard let updated = cache.updatedAt, now - updated <= 15 else { return .stale }
+            return .live
+        }
+        let statuses = (0..<4).map { rank in
+            cacheStatus(nodes.indices.contains(rank) ? nodes[rank].cache : nil)
+        }
+        let allLive = statuses.allSatisfy { $0 == .live }
+        let anyDisabled = statuses.contains(.disabled)
         let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
             + " · " + MonitorANSI.paint("CACHE HIT RATES", MonitorPalette.green)
-        let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
-        let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
-            + " " + MonitorANSI.paint("LIVE", MonitorPalette.green, bold: true)
-            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", statusColor, bold: true)
+        let statusColor = allLive ? MonitorPalette.green : MonitorPalette.amber
+        let liveWord = allLive ? "LIVE" : (anyDisabled ? "DISABLED" : "STALE")
+        let titleRight = MonitorANSI.paint("●", statusColor)
+            + " " + MonitorANSI.paint(liveWord, statusColor, bold: true)
+            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", online == 4 ? MonitorPalette.green : MonitorPalette.amber, bold: true)
         let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
         let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
         let labelWidth = max(22, min(34, width / 4))
@@ -343,7 +362,10 @@ enum MonitorRenderer {
             var line = fit(idea.label, width: labelWidth)
             for rank in 0..<4 {
                 let node = nodes.indices.contains(rank) ? nodes[rank] : nil
-                if let stat = node?.cache?.stat(for: idea.kindId, fallbackID: idea.id) {
+                let status = statuses[rank]
+                if status == .live,
+                    let stat = node?.cache?.stat(for: idea.kindId, fallbackID: idea.id)
+                {
                     if let rate = stat.hitRate {
                         let text = String(
                             format: "%5.1f%% %llu/%llu", rate * 100, stat.hits, stat.misses)
@@ -352,19 +374,24 @@ enum MonitorRenderer {
                     } else {
                         line += fit(MonitorANSI.paint("-- 0/0", MonitorPalette.muted), width: nodeWidth)
                     }
-                } else {
+                } else if status == .live {
                     line += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
+                } else {
+                    line += fit(
+                        MonitorANSI.paint(status.rawValue, MonitorPalette.amber), width: nodeWidth)
                 }
             }
-            lines.append(line)
+            lines.append(fit(line, width: width))
         }
         lines.append("")
         if nodes.contains(where: { $0.cache != nil }) {
             var diskCells: [String] = []
             var entryCells: [String] = []
             for rank in 0..<4 {
-                if nodes.indices.contains(rank), let cache = nodes[rank].cache {
-                    let usedGiB = Double(cache.usedBytes ?? 0) / 1_073_741_824.0
+                if nodes.indices.contains(rank), let cache = nodes[rank].cache,
+                    statuses[rank] == .live
+                {
+                    let usedGiB = Double(cache.actualBytes ?? cache.usedBytes ?? 0) / 1_073_741_824.0
                     let quotaGiB = Double(cache.quotaBytes ?? 0) / 1_073_741_824.0
                     diskCells.append(
                         String(format: "n%d %.1f/%.1fG", rank + 1, usedGiB, quotaGiB))
@@ -380,8 +407,8 @@ enum MonitorRenderer {
             let diskLine = "CACHE DISK  " + diskCells.joined(separator: "  ")
             let entryLine = "CACHE ENTRIES  " + entryCells.joined(separator: "  ")
                 + "   (cell = hit rate, hits/misses)"
-            lines.append(MonitorANSI.paint(diskLine, MonitorPalette.secondary))
-            lines.append(MonitorANSI.paint(entryLine, MonitorPalette.secondary))
+            lines.append(fit(MonitorANSI.paint(diskLine, MonitorPalette.secondary), width: width))
+            lines.append(fit(MonitorANSI.paint(entryLine, MonitorPalette.secondary), width: width))
         }
         let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)

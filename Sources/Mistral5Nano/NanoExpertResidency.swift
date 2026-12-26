@@ -573,7 +573,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
             throw Mistral5NanoMetalError.invalidBuffer("invalid routing count \(topK)")
         }
         if block != Self.mtpBlockLayer {
-            TTDDExpertHotness.shared.record(block: block, expertIDs: routing.expertIDs)
+            let l1ResidentHits = routing.expertIDs.reduce(into: 0) { count, eid in
+                if l1Cache.contains(ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))) {
+                    count += 1
+                }
+            }
+            TTDDExpertHotness.shared.record(
+                block: block, expertIDs: routing.expertIDs, weight: 1.0,
+                l1Hits: l1ResidentHits)
             if let residentOffsets = residentRoutedOffsets(block: block, expertIDs: routing.expertIDs) {
                 var descs: [NanoMXFP4SliceDescriptor] = []
                 descs.reserveCapacity(topK)
@@ -1198,7 +1205,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
     ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
         if uniqueSortedExperts.isEmpty { return ([:], nil) }
         if block != Self.mtpBlockLayer {
-            TTDDExpertHotness.shared.record(block: block, expertIDs: uniqueSortedExperts)
+            let l1ResidentHits = uniqueSortedExperts.reduce(into: 0) { count, eid in
+                if l1Cache.contains(ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))) {
+                    count += 1
+                }
+            }
+            TTDDExpertHotness.shared.record(
+                block: block, expertIDs: uniqueSortedExperts, weight: 0.25,
+                l1Hits: l1ResidentHits)
             if let residentOffsets = residentRoutedOffsets(
                 block: block, expertIDs: uniqueSortedExperts)
             {
@@ -1503,14 +1517,15 @@ public final class NanoExpertResidency: @unchecked Sendable {
     /// Enqueues asynchronous `PrefetchStagingPool` `F_NOCACHE` reads for top `maxCount` missing `predictedIDs`
     /// on `targetBlock` immediately on the caller thread (`< 12 us`, before `moeAllReduce` starts!),
     /// keeping `l2VictimCache` hits undisturbed in L2 so zero background RAM `memcpy` thrash occurs.
+    @discardableResult
     public func enqueueLookaheadPrefetch(
         targetBlock: Int,
         predictedIDs: [Int],
         maxCount: Int = 6,
         maxL2StageCount: Int = 0,
         maxInFlightCap: Int? = nil
-    ) {
-        guard !predictedIDs.isEmpty, !residentPrewarmComplete else { return }
+    ) -> Int {
+        guard !predictedIDs.isEmpty, !residentPrewarmComplete else { return 0 }
         let activeReader = sliceReader(forBlock: targetBlock)
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         var l2Staged = 0
@@ -1532,12 +1547,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 requests.append((key: key, reader: activeReader, fileOffset: fOff, byteCount: Self.recordBytes))
             }
         }
+        var queued = 0
         if !requests.isEmpty {
-            prefetchPool.enqueue(
+            queued = prefetchPool.enqueue(
                 requests: requests,
                 maxInFlight: min(Self.prefetchExtraSlots, maxInFlightCap ?? max(maxCount, 12))
             )
         }
+        return l2Staged + queued
     }
 
     /// Enqueues multi-block (`L+1 .. L+2`) predicted cold misses (and zero-NVMe L2-to-PrefetchPool RAM restages!)

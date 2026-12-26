@@ -62,8 +62,10 @@ public struct TTDDCacheStat: Codable, Sendable {
 public struct TTDDCacheMetricsFile: Codable, Sendable {
     public let rank: Int
     public let enabled: Bool
+    public let operational: Bool?
     public let quotaBytes: Int64
     public let usedBytes: Int64
+    public let actualBytes: Int64?
     public let updatedAt: Double
     public let caches: [String: TTDDCacheStat]
 }
@@ -126,17 +128,19 @@ public enum TTDDCacheKey {
         var binaryTag = "unknown"
         var tokenizerTag = "default"
         var templateTag = "default"
+        var engineProfileTag = "default"
     }
 
     private static let runtimeIdentity = RuntimeIdentity()
 
-    /// Registers runtime-verified model/binary/tokenizer/template identity components
-    /// before the first cache store is opened. Environment overrides take precedence.
+    /// Registers runtime-verified model/binary/tokenizer/template/engine-profile identity components
+    /// before cache keys are computed. Environment overrides take precedence.
     public static func configureRuntimeIdentity(
         modelManifestHash: String? = nil,
         binaryTag: String? = nil,
         tokenizerTag: String? = nil,
-        templateTag: String? = nil
+        templateTag: String? = nil,
+        engineProfileTag: String? = nil
     ) {
         runtimeIdentity.lock.lock()
         defer { runtimeIdentity.lock.unlock() }
@@ -152,9 +156,18 @@ public enum TTDDCacheKey {
         if let templateTag, !templateTag.isEmpty {
             runtimeIdentity.templateTag = templateTag
         }
+        if let engineProfileTag, !engineProfileTag.isEmpty {
+            runtimeIdentity.engineProfileTag = engineProfileTag
+        }
     }
 
     /// Stable engine/model fingerprint. Override with `TTDD_CACHE_FINGERPRINT` if needed.
+    ///
+    /// `engineProfileTag` is the canonical resolved execution profile (all model-math and KV/MTP
+    /// settings after environment resolution, shard flags, model package identity, tokenizer,
+    /// template and binary tag) configured by the backend before any cache operation. It replaces
+    /// raw environment-string hashing so semantically identical settings share a fingerprint while
+    /// any effective model configuration change separates keys.
     public static func fingerprint() -> String {
         let env = ProcessInfo.processInfo.environment
         if let override = env["TTDD_CACHE_FINGERPRINT"], !override.isEmpty {
@@ -165,11 +178,8 @@ public enum TTDDCacheKey {
         let runtimeBinary = runtimeIdentity.binaryTag
         let runtimeTokenizer = runtimeIdentity.tokenizerTag
         let runtimeTemplate = runtimeIdentity.templateTag
+        let runtimeEngineProfile = runtimeIdentity.engineProfileTag
         runtimeIdentity.lock.unlock()
-        let loss = env["TTDD_NANO_QUALITY_LOSS_PCT"] ?? "0"
-        let kv = env["TTDD_NANO_KV_BITS"] ?? "8"
-        let mtp = env["TTDD_NANO_MTP"] ?? "auto"
-        let mtpK = env["TTDD_NANO_MTP_K"] ?? "auto"
         let model = env["TTDD_CACHE_MODEL_TAG"] ?? "mistral5nano"
         let rank = env["TTDD_CACHE_RANK"] ?? "0"
         let world = env["TTDD_CACHE_WORLD_SIZE"] ?? "4"
@@ -177,17 +187,19 @@ public enum TTDDCacheKey {
         let binary = env["TTDD_CACHE_BINARY_TAG"] ?? runtimeBinary
         let tokenizer = env["TTDD_CACHE_TOKENIZER_TAG"] ?? runtimeTokenizer
         let template = env["TTDD_CACHE_TEMPLATE_TAG"] ?? runtimeTemplate
-        return "ttdd-cache-v2|\(model)|manifest=\(manifest)|binary=\(binary)"
-            + "|tok=\(tokenizer)|tpl=\(template)|loss=\(loss)|kv=\(kv)"
-            + "|mtp=\(mtp)|mtpK=\(mtpK)|rank=\(rank)|world=\(world)"
+        let engine = env["TTDD_CACHE_ENGINE_PROFILE"] ?? runtimeEngineProfile
+        return "ttdd-cache-v3|\(model)|manifest=\(manifest)|binary=\(binary)"
+            + "|tok=\(tokenizer)|tpl=\(template)|engine=\(engine)"
+            + "|rank=\(rank)|world=\(world)"
     }
 }
 
 /// SQLite-indexed, node-local cache store shared by all nine TTDD cache layers.
-/// Enforces one combined per-node quota (default 16 GiB) across SQLite values and blob files.
+/// Enforces one combined per-node quota (default 16 GiB) across SQLite values/token IDs and blob files.
 public final class TTDDCacheStore: @unchecked Sendable {
     public static let defaultQuotaBytes: Int64 = 16 * 1024 * 1024 * 1024
     private static let blobThreshold = 128 * 1024
+    private static let schemaVersion: Int32 = 2
 
     public let directory: URL
     public let blobDirectory: URL
@@ -195,6 +207,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
     public let quotaBytes: Int64
     public let rank: Int
     public let enabled: Bool
+    public private(set) var operational: Bool = false
+    public private(set) var lastError: String?
 
     private let lock = NSLock()
     private var db: OpaquePointer?
@@ -219,10 +233,10 @@ public final class TTDDCacheStore: @unchecked Sendable {
         } else {
             metrics = dir.deletingLastPathComponent().appending(path: "ttdd-cache.metrics.json")
         }
-        let quota = Int64(env["TTDD_CACHE_QUOTA_BYTES"] ?? "") ?? defaultQuotaBytes
+        let rawQuota = Int64(env["TTDD_CACHE_QUOTA_BYTES"] ?? "") ?? defaultQuotaBytes
         let rank = Int(env["TTDD_CACHE_RANK"] ?? "") ?? 0
         return TTDDCacheStore(
-            directory: dir, metricsPath: metrics, quotaBytes: max(1, quota),
+            directory: dir, metricsPath: metrics, quotaBytes: rawQuota,
             rank: rank, enabled: !disabled)
     }()
 
@@ -237,18 +251,28 @@ public final class TTDDCacheStore: @unchecked Sendable {
         self.blobDirectory = directory.appending(path: "blobs", directoryHint: .isDirectory)
         self.metricsPath = metricsPath ?? directory.deletingLastPathComponent()
             .appending(path: "ttdd-cache.metrics.json")
-        self.quotaBytes = quotaBytes
+        // A non-positive quota is invalid for a bounded cache: fail closed (disabled) instead of
+        // clamping to 1 byte and churning every insert through immediate self-eviction.
+        let quotaValid = quotaBytes > 0
+        self.quotaBytes = quotaValid ? quotaBytes : 0
         self.rank = rank
-        self.enabled = enabled
+        self.enabled = enabled && quotaValid
         self.fingerprint = TTDDCacheKey.fingerprint()
-        guard enabled else { return }
+        guard self.enabled else { return }
         do {
             try FileManager.default.createDirectory(
                 at: blobDirectory, withIntermediateDirectories: true)
         } catch {
+            self.lastError = "createDirectory: \(error)"
             return
         }
-        openDatabase()
+        let opened = openDatabase()
+        self.operational = opened
+        if opened {
+            lock.lock()
+            maybeWriteMetricsLocked(force: true)
+            lock.unlock()
+        }
     }
 
     deinit {
@@ -268,7 +292,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     public func recordHits(_ kind: TTDDCacheKind, count: UInt64) {
-        guard enabled, count > 0 else { return }
+        guard enabled, operational, count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
         guard let stmt = prepareLocked(
@@ -282,7 +306,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     public func recordMisses(_ kind: TTDDCacheKind, count: UInt64) {
-        guard enabled, count > 0 else { return }
+        guard enabled, operational, count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
         guard let stmt = prepareLocked(
@@ -296,16 +320,18 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     public func contains(_ kind: TTDDCacheKind, key: String) -> Bool {
-        guard enabled else { return false }
+        guard enabled, operational else { return false }
         lock.lock()
         defer { lock.unlock() }
         purgeExpiredLocked()
-        return entryExistsLocked(kind: kind, key: key)
+        guard entryExistsLocked(kind: kind, key: key) else { return false }
+        touchEntryLocked(kind: kind, key: key)
+        return true
     }
 
     /// Records hit/miss and returns stored data.
     public func lookupData(_ kind: TTDDCacheKind, key: String) -> Data? {
-        guard enabled else { return nil }
+        guard enabled, operational else { return nil }
         lock.lock()
         defer { lock.unlock() }
         if let data = loadEntryLocked(kind: kind, key: key) {
@@ -319,12 +345,14 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return nil
     }
 
-    /// Fetch without changing hit/miss counters.
+    /// Fetch without changing hit/miss counters (callers record hit only after decoding/validating).
     public func fetchData(_ kind: TTDDCacheKind, key: String) -> Data? {
-        guard enabled else { return nil }
+        guard enabled, operational else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return loadEntryLocked(kind: kind, key: key)
+        let data = loadEntryLocked(kind: kind, key: key)
+        if data != nil { touchEntryLocked(kind: kind, key: key) }
+        return data
     }
 
     public func putData(
@@ -335,7 +363,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         tokenIDs: [Int]? = nil,
         recordEntryMetrics: Bool = true
     ) {
-        guard enabled else { return }
+        guard enabled, operational else { return }
         lock.lock()
         defer { lock.unlock() }
         guard sqlite3_open_state_locked() else { return }
@@ -352,54 +380,78 @@ public final class TTDDCacheStore: @unchecked Sendable {
             valueBlob = nil
         }
         let tokenBlob = tokenIDs.map { TTDDCacheKey.encodeTokenIDs($0) }
-        let before = entryBytesLocked(kind: kind, key: key)
-        let existed = before != nil
         let previousPath = entryFilePathRawLocked(kind: kind, key: key)
-        writeEntryLocked(
+        let before = entryStatBytesLocked(kind: kind, key: key)
+        let existed = before != nil
+        let newStatBytes = Int64(data.count) + Int64(tokenBlob?.count ?? 0)
+        guard execLocked("BEGIN IMMEDIATE;") else {
+            if let filePath { try? FileManager.default.removeItem(atPath: filePath) }
+            return
+        }
+        let wrote = writeEntryLocked(
             kind: kind, key: key, tokenCount: tokenIDs?.count ?? 0,
             tokenIDs: tokenBlob, value: valueBlob, filePath: filePath,
             bytes: Int64(data.count), createdAt: now, expiresAt: expires)
-        if let previousPath, previousPath != filePath {
-            try? FileManager.default.removeItem(atPath: previousPath)
-        }
-
-        if recordEntryMetrics {
+        if wrote, recordEntryMetrics {
             updateEntryStatsLocked(
                 kind: kind, entriesDelta: existed ? 0 : 1,
-                bytesDelta: Int64(data.count) - (before ?? 0))
+                bytesDelta: newStatBytes - (before ?? 0))
         }
+        if wrote, execLocked("COMMIT;") {
+            if let previousPath, previousPath != filePath {
+                try? FileManager.default.removeItem(atPath: previousPath)
+            }
+        } else {
+            _ = execLocked("ROLLBACK;")
+            if let filePath { try? FileManager.default.removeItem(atPath: filePath) }
+            return
+        }
+        purgeExpiredLocked()
         enforceQuotaLocked()
-        maybeWriteMetricsLocked(force: true)
+        maybeWriteMetricsLocked(force: false)
     }
 
     public func discard(_ kind: TTDDCacheKind, key: String) {
-        guard enabled else { return }
+        guard enabled, operational else { return }
         lock.lock()
         defer { lock.unlock() }
         deleteEntryLocked(kind: kind, key: key)
-        maybeWriteMetricsLocked(force: true)
+        maybeWriteMetricsLocked(force: false)
     }
 
     /// Returns a cache file URL and records hit/miss.
     public func lookupFile(_ kind: TTDDCacheKind, key: String) -> URL? {
-        guard enabled else { return nil }
+        guard enabled, operational else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        if let path = entryFilePathLocked(kind: kind, key: key),
-            FileManager.default.fileExists(atPath: path)
-        {
-            touchEntryLocked(kind: kind, key: key)
+        if let url = fetchFileLocked(kind: kind, key: key) {
             bumpStatLocked(kind: kind, hit: true, miss: false)
             maybeWriteMetricsLocked(force: false)
-            return URL(fileURLWithPath: path)
+            return url
         }
         bumpStatLocked(kind: kind, hit: false, miss: true)
         maybeWriteMetricsLocked(force: false)
         return nil
     }
 
+    /// Fetch a cache file URL without recording hit/miss (callers validate contents before counting).
+    public func fetchFile(_ kind: TTDDCacheKind, key: String) -> URL? {
+        guard enabled, operational else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return fetchFileLocked(kind: kind, key: key)
+    }
+
+    /// Records explicit hit/miss for a validated file-backed entry.
+    public func setOperationalFalseForTest(_ value: Bool) {
+        lock.lock()
+        operational = value
+        lock.unlock()
+    }
+
     /// Registers a completed file as a cache entry (moves it into the blob directory when
-    /// it is not already inside).
+    /// it is not already inside). Returns true only when the row survived quota enforcement and
+    /// still references an existing file.
     @discardableResult
     public func registerFile(
         _ kind: TTDDCacheKind,
@@ -409,7 +461,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         ttlSeconds: Double = 30 * 24 * 3600,
         tokenIDs: [Int]? = nil
     ) -> Bool {
-        guard enabled else { return false }
+        guard enabled, operational else { return false }
         lock.lock()
         defer { lock.unlock() }
         guard sqlite3_open_state_locked() else { return false }
@@ -428,22 +480,50 @@ public final class TTDDCacheStore: @unchecked Sendable {
                 return false
             }
         }
-        let before = entryBytesLocked(kind: kind, key: key)
-        let existed = before != nil
         let previousPath = entryFilePathRawLocked(kind: kind, key: key)
+        let before = entryStatBytesLocked(kind: kind, key: key)
+        let existed = before != nil
         let tokenBlob = tokenIDs.map { TTDDCacheKey.encodeTokenIDs($0) }
-        writeEntryLocked(
+        let newStatBytes = bytes + Int64(tokenBlob?.count ?? 0)
+        guard execLocked("BEGIN IMMEDIATE;") else {
+            if finalURL.path.hasPrefix(blobDirectory.path) {
+                try? FileManager.default.removeItem(at: finalURL)
+            }
+            return false
+        }
+        let wrote = writeEntryLocked(
             kind: kind, key: key, tokenCount: tokenIDs?.count ?? 0,
             tokenIDs: tokenBlob, value: nil, filePath: finalURL.path,
             bytes: bytes, createdAt: now, expiresAt: exp)
-        if let previousPath, previousPath != Optional(finalURL.path) {
-            try? FileManager.default.removeItem(atPath: previousPath)
+        if wrote {
+            updateEntryStatsLocked(
+                kind: kind, entriesDelta: existed ? 0 : 1,
+                bytesDelta: newStatBytes - (before ?? 0))
         }
-        updateEntryStatsLocked(
-            kind: kind, entriesDelta: existed ? 0 : 1,
-            bytesDelta: bytes - (before ?? 0))
+        if wrote, execLocked("COMMIT;") {
+            if let previousPath, previousPath != finalURL.path {
+                try? FileManager.default.removeItem(atPath: previousPath)
+            }
+        } else {
+            _ = execLocked("ROLLBACK;")
+            if finalURL.standardizedFileURL.path == fileURL.standardizedFileURL.path
+                || finalURL.path.hasPrefix(blobDirectory.path)
+            {
+                // The file is ours (temporary or moved into blobs/); never leave an unindexed blob.
+                try? FileManager.default.removeItem(at: finalURL)
+            }
+            return false
+        }
+        purgeExpiredLocked()
         enforceQuotaLocked()
-        maybeWriteMetricsLocked(force: true)
+        // If quota enforcement (or immediate eviction) removed our row, report failure so callers
+        // do not write dependent metadata for a snapshot that no longer exists.
+        guard entryExistsLocked(kind: kind, key: key) else { return false }
+        guard let registeredPath = entryFilePathRawLocked(kind: kind, key: key),
+            URL(fileURLWithPath: registeredPath).standardizedFileURL.path
+                == finalURL.standardizedFileURL.path
+        else { return false }
+        maybeWriteMetricsLocked(force: false)
         return true
     }
 
@@ -453,62 +533,78 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     /// Finds the longest cached prefix snapshot matching `promptTokens` across the requested kinds.
     /// Does not modify hit/miss counters; the caller records hit/miss for the selected kind.
+    /// Uses candidate token lengths + hash point lookups instead of scanning every token_ids/value BLOB.
     public func longestPrefixMatch(
         kinds: [TTDDCacheKind],
         promptTokens: [Int],
         minTokenCount: Int = 0,
         maxTokenCount: Int? = nil
     ) -> (kind: TTDDCacheKind, key: String, tokenCount: Int, data: Data)? {
-        guard enabled, promptTokens.count > 1 else { return nil }
+        guard enabled, operational, promptTokens.count > 1 else { return nil }
         lock.lock()
         defer { lock.unlock() }
         purgeExpiredLocked()
         let maxLen = min(promptTokens.count - 1, maxTokenCount ?? Int.max)
-        guard maxLen >= max(0, minTokenCount) else { return nil }
-        var candidates: [(kind: TTDDCacheKind, key: String, len: Int, path: String?, value: Data?, tokenIDs: Data?)] = []
+        let minLen = max(0, minTokenCount)
+        guard maxLen >= minLen else { return nil }
+        let now = Date().timeIntervalSince1970
+        var lengths = Set<Int>()
         for kind in kinds {
             guard let stmt = prepareLocked(
-                "SELECT key, token_count, file_path, value, token_ids FROM cache_entries WHERE kind = ? AND token_count >= ? AND token_count > 0 AND token_count <= ? AND expires_at > ? ORDER BY token_count DESC")
+                "SELECT DISTINCT token_count FROM cache_entries WHERE kind = ? AND token_count >= ? AND token_count > 0 AND token_count <= ? AND expires_at > ? ORDER BY token_count DESC")
             else { continue }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
-            sqlite3_bind_int(stmt, 2, Int32(max(0, minTokenCount)))
-            sqlite3_bind_int(stmt, 3, Int32(maxLen))
-            sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 2, Int32(minLen))
+            sqlite3_bind_int(stmt, 3, Int32(min(maxLen, Int(Int32.max))))
+            sqlite3_bind_double(stmt, 4, now)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let key = columnString(stmt, 0) else { continue }
-                let len = Int(sqlite3_column_int(stmt, 1))
-                let path = columnString(stmt, 2)
-                let value = columnData(stmt, 3)
-                let tokenIDs = columnData(stmt, 4)
-                candidates.append((kind, key, len, path, value, tokenIDs))
+                let len = Int(sqlite3_column_int(stmt, 0))
+                if len > 0 && len <= maxLen { lengths.insert(len) }
             }
         }
-        candidates.sort { $0.len > $1.len }
-        var hashCache: [Int: String] = [:]
-        for cand in candidates {
-            guard let tokensBlob = cand.tokenIDs,
-                let storedTokens = TTDDCacheKey.decodeTokenIDs(tokensBlob),
-                storedTokens.count == cand.len
-            else { continue }
-            guard Array(promptTokens.prefix(cand.len)) == storedTokens else { continue }
-            let hash: String
-            if let cached = hashCache[cand.len] {
-                hash = cached
-            } else {
-                hash = TTDDCacheKey.prefixHash(tokenIDs: promptTokens.prefix(cand.len))
-                hashCache[cand.len] = hash
+        for len in lengths.sorted(by: >) {
+            let hash = TTDDCacheKey.prefixHash(tokenIDs: promptTokens.prefix(len))
+            for kind in kinds {
+                guard let stmt = prepareLocked(
+                    "SELECT file_path, value, token_ids FROM cache_entries WHERE kind = ? AND key = ? AND token_count = ? AND expires_at > ?")
+                else { continue }
+                sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
+                bindString(stmt, 2, hash)
+                sqlite3_bind_int(stmt, 3, Int32(len))
+                sqlite3_bind_double(stmt, 4, now)
+                var matched = false
+                var path: String?
+                var value: Data?
+                var tokensBlob: Data?
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    path = columnString(stmt, 0)
+                    value = columnData(stmt, 1)
+                    tokensBlob = columnData(stmt, 2)
+                    matched = true
+                }
+                sqlite3_finalize(stmt)
+                guard matched else { continue }
+                guard let tokensBlob,
+                    let storedTokens = TTDDCacheKey.decodeTokenIDs(tokensBlob),
+                    storedTokens.count == len,
+                    Array(promptTokens.prefix(len)) == storedTokens
+                else { continue }
+                let data: Data?
+                if let path {
+                    data = Self.readFileNoCache(path)
+                    if data == nil {
+                        // Phantom/stale file-backed row: prune immediately and keep searching.
+                        deleteEntryLocked(kind: kind, key: hash)
+                    }
+                } else {
+                    data = value
+                }
+                guard let data else { continue }
+                touchEntryLocked(kind: kind, key: hash)
+                maybeWriteMetricsLocked(force: false)
+                return (kind, hash, len, data)
             }
-            guard hash == cand.key else { continue }
-            let data: Data?
-            if let path = cand.path {
-                data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
-            } else {
-                data = cand.value
-            }
-            guard let data else { continue }
-            touchEntryLocked(kind: cand.kind, key: cand.key)
-            return (cand.kind, cand.key, cand.len, data)
         }
         return nil
     }
@@ -530,7 +626,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     /// Runs a passive WAL checkpoint; call between requests/idle (autocheckpoint is disabled).
     public func checkpoint() {
-        guard enabled else { return }
+        guard enabled, operational else { return }
         lock.lock()
         defer { lock.unlock() }
         _ = execLocked("PRAGMA wal_checkpoint(PASSIVE);")
@@ -538,27 +634,60 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     // MARK: - SQLite internals
 
-    private func openDatabase() {
+    private func openDatabase() -> Bool {
         let dbURL = directory.appending(path: "cache.sqlite")
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(dbURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
             if let handle { sqlite3_close(handle) }
-            return
+            lastError = "sqlite open failed"
+            return false
         }
         db = handle
-        _ = execLocked("PRAGMA journal_mode=WAL;")
-        _ = execLocked("PRAGMA synchronous=NORMAL;")
-        _ = execLocked("PRAGMA busy_timeout=5000;")
-        _ = execLocked("PRAGMA wal_autocheckpoint=0;")
-        _ = execLocked(
-            "CREATE TABLE IF NOT EXISTS cache_entries(kind INTEGER NOT NULL, key TEXT NOT NULL, token_count INTEGER NOT NULL DEFAULT 0, token_ids BLOB, value BLOB, file_path TEXT, bytes INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, last_used REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(kind, key));")
-        _ = execLocked(
-            "CREATE INDEX IF NOT EXISTS idx_cache_entries_lru ON cache_entries(last_used);")
-        _ = execLocked(
-            "CREATE INDEX IF NOT EXISTS idx_cache_entries_prefix ON cache_entries(kind, token_count DESC);")
-        _ = execLocked(
-            "CREATE TABLE IF NOT EXISTS cache_stats(kind INTEGER PRIMARY KEY, hits INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, entries INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0);")
+        guard execLocked("PRAGMA journal_mode=WAL;") else {
+            lastError = "PRAGMA journal_mode=WAL failed"
+            sqlite3_close(handle)
+            db = nil
+            return false
+        }
+        guard execLocked("PRAGMA synchronous=NORMAL;"),
+            execLocked("PRAGMA busy_timeout=5000;"),
+            execLocked("PRAGMA wal_autocheckpoint=0;")
+        else {
+            lastError = "PRAGMA setup failed"
+            sqlite3_close(handle)
+            db = nil
+            return false
+        }
+        // Cache tables are disposable; migrate incompatible schema generations by rebuilding tables.
+        var currentVersion: Int32 = 0
+        if let stmt = prepareLocked("PRAGMA user_version;") {
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                currentVersion = sqlite3_column_int(stmt, 0)
+            }
+            sqlite3_finalize(stmt)
+        }
+        if currentVersion != Self.schemaVersion {
+            _ = execLocked("DROP TABLE IF EXISTS cache_entries;")
+            _ = execLocked("DROP TABLE IF EXISTS cache_stats;")
+        }
+        guard execLocked(
+            "CREATE TABLE IF NOT EXISTS cache_entries(kind INTEGER NOT NULL, key TEXT NOT NULL, token_count INTEGER NOT NULL DEFAULT 0, token_ids BLOB, value BLOB, file_path TEXT, bytes INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, last_used REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(kind, key));"),
+            execLocked(
+                "CREATE INDEX IF NOT EXISTS idx_cache_entries_lru ON cache_entries(last_used);"),
+            execLocked(
+                "CREATE INDEX IF NOT EXISTS idx_cache_entries_prefix ON cache_entries(kind, token_count DESC);"),
+            execLocked(
+                "CREATE INDEX IF NOT EXISTS idx_cache_entries_expiry ON cache_entries(expires_at);"),
+            execLocked(
+                "CREATE TABLE IF NOT EXISTS cache_stats(kind INTEGER PRIMARY KEY, hits INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, entries INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0);"),
+            execLocked("PRAGMA user_version = \(Self.schemaVersion);")
+        else {
+            lastError = "schema setup failed"
+            sqlite3_close(handle)
+            db = nil
+            return false
+        }
         for kind in TTDDCacheKind.allCases {
             _ = execLocked(
                 "INSERT OR IGNORE INTO cache_stats(kind, hits, misses, entries, bytes) VALUES (\(kind.rawValue), 0, 0, 0, 0);")
@@ -566,7 +695,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         cleanupOrphanBlobsLocked()
         purgeExpiredLocked()
         recomputeEntryStatsLocked()
-        maybeWriteMetricsLocked(force: true)
+        return true
     }
 
     private func cleanupOrphanBlobsLocked() {
@@ -638,33 +767,60 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return ok
     }
 
+    static func readFileNoCache(_ path: String) -> Data? {
+        let fd = Darwin.open(path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, st.st_size >= 0,
+            Int64(st.st_size) <= Int64(Int32.max)
+        else { return nil }
+        let size = Int(st.st_size)
+        if size == 0 { return Data() }
+        var data = Data(count: size)
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var readBytes = 0
+            while readBytes < size {
+                let n = Darwin.read(fd, base.advanced(by: readBytes), size - readBytes)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                readBytes += n
+            }
+            return true
+        }
+        return ok ? data : nil
+    }
+
     private func sqlite3_open_state_locked() -> Bool {
         db != nil
     }
 
     private func maybeWriteMetricsLocked(force: Bool) {
         let now = Date().timeIntervalSince1970
-        if !force, now - lastMetricsWrite < 0.1 { return }
+        if !force, now - lastMetricsWrite < 0.5 { return }
         if metricsWritePending, !force { return }
         metricsWritePending = true
         lastMetricsWrite = now
         let metrics = buildMetricsLocked()
-        let encoder = JSONEncoder()
-        encoder.keyEncodingStrategy = .convertToSnakeCase
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(metrics) else {
-            metricsWritePending = false
-            return
-        }
         let path = metricsPath
         metricsQueue.async { [weak self] in
-            let temp = path.appendingPathExtension("tmp-\(UUID().uuidString)")
-            do {
-                try data.write(to: temp, options: [.atomic])
-                _ = try FileManager.default.replaceItemAt(path, withItemAt: temp)
-            } catch {
-                try? data.write(to: path, options: [.atomic])
-                try? FileManager.default.removeItem(at: temp)
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(metrics) {
+                let temp = path.appendingPathExtension("tmp-\(UUID().uuidString)")
+                do {
+                    try data.write(to: temp, options: [.atomic])
+                    _ = try FileManager.default.replaceItemAt(path, withItemAt: temp)
+                } catch {
+                    try? data.write(to: path, options: [.atomic])
+                    try? FileManager.default.removeItem(at: temp)
+                }
             }
             guard let self else { return }
             self.lock.lock()
@@ -684,8 +840,31 @@ public final class TTDDCacheStore: @unchecked Sendable {
                 hits: row.hits, misses: row.misses, entries: row.entries, bytes: row.bytes)
         }
         return TTDDCacheMetricsFile(
-            rank: rank, enabled: enabled, quotaBytes: quotaBytes, usedBytes: used,
+            rank: rank, enabled: enabled, operational: operational,
+            quotaBytes: quotaBytes, usedBytes: used,
+            actualBytes: enabled ? directoryDiskBytesLocked() : 0,
             updatedAt: Date().timeIntervalSince1970, caches: stats)
+    }
+
+    private func directoryDiskBytesLocked() -> Int64 {
+        var total: Int64 = 0
+        let fm = FileManager.default
+        func add(_ url: URL) {
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                let size = (attrs[.size] as? NSNumber)?.int64Value
+            {
+                total += size
+            }
+        }
+        if let names = try? fm.contentsOfDirectory(atPath: blobDirectory.path) {
+            for name in names where name.hasSuffix(".bin") || name.hasSuffix(".tmp-") {
+                add(blobDirectory.appending(path: name))
+            }
+        }
+        for suffix in ["cache.sqlite", "cache.sqlite-wal", "cache.sqlite-shm"] {
+            add(directory.appending(path: suffix))
+        }
+        return total
     }
 
     private func statRowLocked(kind: TTDDCacheKind) -> (hits: UInt64, misses: UInt64, entries: Int, bytes: Int64) {
@@ -729,7 +908,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
     private func recomputeEntryStatsLocked() {
         for kind in TTDDCacheKind.allCases {
             guard let stmt = prepareLocked(
-                "UPDATE cache_stats SET entries = (SELECT COUNT(*) FROM cache_entries WHERE kind = ?), bytes = (SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE kind = ?) WHERE kind = ?")
+                "UPDATE cache_stats SET entries = (SELECT COUNT(*) FROM cache_entries WHERE kind = ?), bytes = (SELECT COALESCE(SUM(bytes + COALESCE(length(token_ids), 0)), 0) FROM cache_entries WHERE kind = ?) WHERE kind = ?")
             else { continue }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
@@ -739,9 +918,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
         }
     }
 
-    private func entryBytesLocked(kind: TTDDCacheKind, key: String) -> Int64? {
+    private func entryStatBytesLocked(kind: TTDDCacheKind, key: String) -> Int64? {
         guard let stmt = prepareLocked(
-            "SELECT bytes FROM cache_entries WHERE kind = ? AND key = ?")
+            "SELECT bytes + COALESCE(length(token_ids), 0) FROM cache_entries WHERE kind = ? AND key = ?")
         else { return nil }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
@@ -752,13 +931,24 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     private func entryExistsLocked(kind: TTDDCacheKind, key: String) -> Bool {
         guard let stmt = prepareLocked(
-            "SELECT 1 FROM cache_entries WHERE kind = ? AND key = ? AND expires_at > ?")
+            "SELECT file_path FROM cache_entries WHERE kind = ? AND key = ? AND expires_at > ?")
         else { return false }
-        defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
         sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
-        return sqlite3_step(stmt) == SQLITE_ROW
+        let row = sqlite3_step(stmt) == SQLITE_ROW
+        let path = row ? columnString(stmt, 0) : nil
+        sqlite3_finalize(stmt)
+        guard row else { return false }
+        if let path {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0
+            else {
+                deleteEntryLocked(kind: kind, key: key)
+                return false
+            }
+        }
+        return true
     }
 
     private func entryFilePathRawLocked(kind: TTDDCacheKind, key: String) -> String? {
@@ -772,54 +962,65 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return columnString(stmt, 0)
     }
 
-    private func entryFilePathLocked(kind: TTDDCacheKind, key: String) -> String? {
-        guard let stmt = prepareLocked(
-            "SELECT file_path FROM cache_entries WHERE kind = ? AND key = ? AND expires_at > ?")
-        else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
-        bindString(stmt, 2, key)
-        sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return columnString(stmt, 0)
+    private func fetchFileLocked(kind: TTDDCacheKind, key: String) -> URL? {
+        guard let path = entryFilePathRawLocked(kind: kind, key: key) else { return nil }
+        var st = stat()
+        guard path.withCString({ lstat($0, &st) }) == 0, st.st_size > 0 else {
+            deleteEntryLocked(kind: kind, key: key)
+            return nil
+        }
+        touchEntryLocked(kind: kind, key: key)
+        return URL(fileURLWithPath: path)
     }
 
     private func loadEntryLocked(kind: TTDDCacheKind, key: String) -> Data? {
         guard let stmt = prepareLocked(
             "SELECT value, file_path, expires_at FROM cache_entries WHERE kind = ? AND key = ?")
         else { return nil }
-        defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        let expires = sqlite3_column_double(stmt, 2)
-        if expires <= Date().timeIntervalSince1970 {
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            sqlite3_finalize(stmt)
             return nil
         }
-        if let path = columnString(stmt, 1) {
-            return try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
+        let expires = sqlite3_column_double(stmt, 2)
+        let path = columnString(stmt, 1)
+        let value = columnData(stmt, 0)
+        sqlite3_finalize(stmt)
+        if expires <= Date().timeIntervalSince1970 {
+            deleteEntryLocked(kind: kind, key: key)
+            return nil
         }
-        return columnData(stmt, 0)
+        if let path {
+            if let data = Self.readFileNoCache(path) { return data }
+            deleteEntryLocked(kind: kind, key: key)
+            return nil
+        }
+        return value
     }
 
     private func touchEntryLocked(kind: TTDDCacheKind, key: String) {
+        // Sliding TTL: extend expiry by the elapsed wall time since the previous touch/access.
         guard let stmt = prepareLocked(
-            "UPDATE cache_entries SET last_used = ? WHERE kind = ? AND key = ?")
+            "UPDATE cache_entries SET last_used = ?, expires_at = CASE WHEN expires_at > last_used THEN expires_at + (? - last_used) ELSE expires_at END WHERE kind = ? AND key = ?")
         else { return }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970)
-        sqlite3_bind_int(stmt, 2, Int32(kind.rawValue))
-        bindString(stmt, 3, key)
+        let now = Date().timeIntervalSince1970
+        sqlite3_bind_double(stmt, 1, now)
+        sqlite3_bind_double(stmt, 2, now)
+        sqlite3_bind_int(stmt, 3, Int32(kind.rawValue))
+        bindString(stmt, 4, key)
         _ = sqlite3_step(stmt)
     }
 
+    @discardableResult
     private func writeEntryLocked(
         kind: TTDDCacheKind, key: String, tokenCount: Int, tokenIDs: Data?,
         value: Data?, filePath: String?, bytes: Int64, createdAt: Double, expiresAt: Double
-    ) {
+    ) -> Bool {
         guard let stmt = prepareLocked(
             "INSERT OR REPLACE INTO cache_entries(kind, key, token_count, token_ids, value, file_path, bytes, created_at, last_used, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        else { return }
+        else { return false }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
@@ -835,12 +1036,12 @@ public final class TTDDCacheStore: @unchecked Sendable {
         sqlite3_bind_double(stmt, 8, createdAt)
         sqlite3_bind_double(stmt, 9, createdAt)
         sqlite3_bind_double(stmt, 10, expiresAt)
-        _ = sqlite3_step(stmt)
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     private func deleteEntryLocked(kind: TTDDCacheKind, key: String) {
         guard let stmt = prepareLocked(
-            "SELECT file_path, bytes FROM cache_entries WHERE kind = ? AND key = ?")
+            "SELECT file_path, bytes + COALESCE(length(token_ids), 0) FROM cache_entries WHERE kind = ? AND key = ?")
         else { return }
         var path: String?
         var bytes: Int64 = 0
@@ -857,12 +1058,17 @@ public final class TTDDCacheStore: @unchecked Sendable {
         guard let del = prepareLocked(
             "DELETE FROM cache_entries WHERE kind = ? AND key = ?")
         else { return }
-        defer { sqlite3_finalize(del) }
         sqlite3_bind_int(del, 1, Int32(kind.rawValue))
         bindString(del, 2, key)
-        if sqlite3_step(del) == SQLITE_DONE {
+        let removed = sqlite3_step(del) == SQLITE_DONE
+        sqlite3_finalize(del)
+        if removed {
             if let path { try? FileManager.default.removeItem(atPath: path) }
             updateEntryStatsLocked(kind: kind, entriesDelta: -1, bytesDelta: -bytes)
+            if kind == .prefixSnapshot || kind == .prefixTrie {
+                // Expert-warm metadata is tied to the snapshot lifetime; never leave orphan rows.
+                deleteEntryLocked(kind: .expertWarm, key: key)
+            }
         }
     }
 
@@ -889,24 +1095,29 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     private func enforceQuotaLocked() {
+        purgeExpiredLocked()
         var total: Int64 = 0
-        if let stmt = prepareLocked("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries"),
-            sqlite3_step(stmt) == SQLITE_ROW
+        if let stmt = prepareLocked(
+            "SELECT COALESCE(SUM(bytes + COALESCE(length(token_ids), 0)), 0) FROM cache_entries")
         {
-            total = sqlite3_column_int64(stmt, 0)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                total = sqlite3_column_int64(stmt, 0)
+            }
             sqlite3_finalize(stmt)
         }
         guard total > quotaBytes else { return }
+        // Evict chatty/transient metadata first; protect pinned snapshots (kind 0) and the large
+        // quantized trunk slab (kind 6) from small-row churn until only protected rows remain.
         var victims: [(TTDDCacheKind, String)] = []
         if let stmt = prepareLocked(
-            "SELECT kind, key FROM cache_entries ORDER BY last_used ASC")
+            "SELECT kind, key, bytes + COALESCE(length(token_ids), 0) FROM cache_entries ORDER BY CASE WHEN kind IN (0, 6) THEN 1 ELSE 0 END ASC, last_used ASC")
         {
             defer { sqlite3_finalize(stmt) }
             while sqlite3_step(stmt) == SQLITE_ROW, total > quotaBytes {
                 guard let kind = TTDDCacheKind(rawValue: Int(sqlite3_column_int(stmt, 0))),
                     let key = columnString(stmt, 1)
                 else { continue }
-                let bytes = entryBytesLocked(kind: kind, key: key) ?? 0
+                let bytes = sqlite3_column_int64(stmt, 2)
                 victims.append((kind, key))
                 total -= bytes
             }
@@ -954,9 +1165,10 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     private func columnData(_ stmt: OpaquePointer?, _ index: Int32) -> Data? {
+        if sqlite3_column_type(stmt, index) == SQLITE_NULL { return nil }
         let count = Int(sqlite3_column_bytes(stmt, index))
         guard count > 0, let ptr = sqlite3_column_blob(stmt, index) else {
-            return count == 0 ? Data() : nil
+            return Data()
         }
         return Data(bytes: ptr, count: count)
     }

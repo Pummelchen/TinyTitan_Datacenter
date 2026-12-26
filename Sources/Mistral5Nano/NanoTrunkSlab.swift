@@ -1,4 +1,5 @@
 import Core
+import CryptoKit
 import Darwin
 import Foundation
 import Metal
@@ -746,7 +747,8 @@ public final class NanoTrunkSlab: @unchecked Sendable {
 
         // Load every scheduled trunk slice via F_NOCACHE pread sorted by physical file offset.
         let basePtr = slab.contents()
-        var keyBuilder = "trunk-v1|\(TTDDCacheKey.fingerprint())|q8=\(q8TrunkScope.rawValue)"
+        var keyBuilder = "trunk-v2|\(TTDDCacheKey.fingerprint())|q8=\(q8TrunkScope.rawValue)"
+            + "|q8layout=\(NanoInlineQ8Quantizer.layoutVersion)"
             + "|shardD=\(shardRoutedDownProj)|shardU=\(shardRoutedUpProj)"
             + "|mtp=\(loadMTP)|bytes=\(alignedTotal)|ops=\(copyOps.count)"
         for op in copyOps.sorted(by: {
@@ -755,6 +757,15 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             return $0.fileOffset < $1.fileOffset
         }) {
             keyBuilder += "|\(op.fileURL.path):\(op.fileOffset):\(op.dstOffset):\(op.length):\(op.q8Rows)x\(op.q8Cols)"
+        }
+        // Repacked/overwritten weight files at the same path must invalidate the key even when
+        // bias fixups are unchanged: include source file size + mtime identity.
+        let sourcePaths = Set(copyOps.map { $0.fileURL.path }).sorted()
+        for path in sourcePaths {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -1
+            keyBuilder += "|src:\(path):\(size):\(mtime)"
         }
         for fix in biasFixups {
             let valueHash = fix.values.withUnsafeBytes { raw -> String in
@@ -766,12 +777,16 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         let trunkCacheKey = TTDDCacheKey.sha256Hex(keyBuilder)
         let trunkCache = TTDDCacheStore.shared
         var loadedTrunkFromCache = false
-        if let cachedURL = trunkCache.lookupFile(.quantizedWeights, key: trunkCacheKey) {
+        if let cachedURL = trunkCache.fetchFile(.quantizedWeights, key: trunkCacheKey) {
             if Self.readFileIntoPointer(url: cachedURL, destination: basePtr, byteCount: alignedTotal) {
+                trunkCache.recordHit(.quantizedWeights)
                 loadedTrunkFromCache = true
             } else {
                 trunkCache.discard(.quantizedWeights, key: trunkCacheKey)
+                trunkCache.recordMiss(.quantizedWeights)
             }
+        } else {
+            trunkCache.recordMiss(.quantizedWeights)
         }
         if !loadedTrunkFromCache {
             var fdsByPath: [String: Int32] = [:]
@@ -835,14 +850,15 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                     memcpy(basePtr.advanced(by: fix.dstOffset), src, raw.count)
                 }
             }
-            if trunkCache.enabled {
+            if trunkCache.enabled, trunkCache.operational {
                 let tmpURL = trunkCache.temporaryBlobURL()
+                let headerBytes = Self.trunkHeaderBytes
                 if Self.writePointerToFile(
                     source: basePtr, byteCount: alignedTotal, url: tmpURL)
                 {
                     let registered = trunkCache.registerFile(
                         .quantizedWeights, key: trunkCacheKey, fileURL: tmpURL,
-                        bytes: Int64(alignedTotal), ttlSeconds: 30 * 24 * 3600)
+                        bytes: Int64(headerBytes + alignedTotal), ttlSeconds: 30 * 24 * 3600)
                     if !registered {
                         try? FileManager.default.removeItem(at: tmpURL)
                     }
@@ -874,6 +890,9 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         }
     }
 
+    private static let trunkHeaderBytes = 48
+    private static let trunkMagic: [UInt8] = Array("TTDDTRK1".utf8)
+
     private static func readFileIntoPointer(
         url: URL, destination: UnsafeMutableRawPointer, byteCount: Int
     ) -> Bool {
@@ -881,6 +900,36 @@ public final class NanoTrunkSlab: @unchecked Sendable {
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
         _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+            Int64(st.st_size) == Int64(trunkHeaderBytes + byteCount)
+        else { return false }
+        var header = [UInt8](repeating: 0, count: trunkHeaderBytes)
+        var headerRead = 0
+        while headerRead < trunkHeaderBytes {
+            let n = header.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.pread(
+                    fd, base.advanced(by: headerRead), trunkHeaderBytes - headerRead,
+                    off_t(headerRead))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            headerRead += n
+        }
+        guard Array(header.prefix(8)) == trunkMagic else { return false }
+        var declaredLength: UInt64 = 0
+        for i in 0..<8 {
+            declaredLength |= UInt64(header[8 + i]) << UInt64(8 * i)
+        }
+        guard declaredLength == UInt64(byteCount) else { return false }
+        let expectedDigest = Data(header[16..<48])
+        guard Darwin.lseek(fd, off_t(trunkHeaderBytes), SEEK_SET) == off_t(trunkHeaderBytes)
+        else { return false }
+        var hasher = SHA256()
         var completed = 0
         let chunk = 8 * 1024 * 1024
         while completed < byteCount {
@@ -892,19 +941,47 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 return false
             }
             if n == 0 { return false }
+            hasher.update(
+                data: Data(
+                    bytesNoCopy: destination.advanced(by: completed),
+                    count: n, deallocator: .none))
             completed += n
         }
-        return true
+        return Data(hasher.finalize()) == expectedDigest
     }
 
     private static func writePointerToFile(
         source: UnsafeRawPointer, byteCount: Int, url: URL
     ) -> Bool {
         let fd = Darwin.open(
-            url.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+            url.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
+        var ok = true
+        defer {
+            Darwin.close(fd)
+            if !ok { _ = Darwin.unlink(url.path) }
+        }
         _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        var placeholder = [UInt8](repeating: 0, count: trunkHeaderBytes)
+        var headerWritten = 0
+        while headerWritten < trunkHeaderBytes {
+            let n = placeholder.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(
+                    fd, base.advanced(by: headerWritten), trunkHeaderBytes - headerWritten)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                ok = false
+                return false
+            }
+            if n == 0 {
+                ok = false
+                return false
+            }
+            headerWritten += n
+        }
+        var hasher = SHA256()
         var written = 0
         let chunk = 8 * 1024 * 1024
         while written < byteCount {
@@ -913,12 +990,50 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 fd, source.advanced(by: written), request)
             if n < 0 {
                 if errno == EINTR { continue }
+                ok = false
                 return false
             }
-            if n == 0 { return false }
+            if n == 0 {
+                ok = false
+                return false
+            }
+            hasher.update(
+                data: Data(
+                    bytesNoCopy: UnsafeMutableRawPointer(mutating: source.advanced(by: written)),
+                    count: n, deallocator: .none))
             written += n
         }
-        return Darwin.fsync(fd) == 0
+        let digest = Data(hasher.finalize())
+        placeholder.replaceSubrange(0..<8, with: trunkMagic)
+        var lengthLE = UInt64(byteCount).littleEndian
+        withUnsafeBytes(of: &lengthLE) { raw in
+            for i in 0..<8 { placeholder[8 + i] = raw[i] }
+        }
+        for i in 0..<32 { placeholder[16 + i] = digest[i] }
+        guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else {
+            ok = false
+            return false
+        }
+        var rewritten = 0
+        while rewritten < trunkHeaderBytes {
+            let n = placeholder.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(
+                    fd, base.advanced(by: rewritten), trunkHeaderBytes - rewritten)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                ok = false
+                return false
+            }
+            if n == 0 {
+                ok = false
+                return false
+            }
+            rewritten += n
+        }
+        ok = Darwin.fsync(fd) == 0
+        return ok
     }
 
     fileprivate static func preadExact(

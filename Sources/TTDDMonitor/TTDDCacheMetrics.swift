@@ -21,8 +21,10 @@ struct TTDDCacheStatFile: Codable, Sendable {
 struct TTDDCacheMetricsFile: Codable, Sendable {
     let rank: Int?
     let enabled: Bool?
+    let operational: Bool?
     let quotaBytes: Int64?
     let usedBytes: Int64?
+    let actualBytes: Int64?
     let updatedAt: Double?
     let caches: [String: TTDDCacheStatFile]
 
@@ -39,14 +41,21 @@ final class TTDDCacheMetricsReader {
     private let searchDirectories: [URL]
 
     init(explicitPath: String?) {
+        let env = ProcessInfo.processInfo.environment
         if let explicitPath, !explicitPath.isEmpty {
             self.explicitPath = URL(fileURLWithPath: explicitPath)
+        } else if let metricsPath = env["TTDD_CACHE_METRICS_PATH"], !metricsPath.isEmpty {
+            self.explicitPath = URL(fileURLWithPath: metricsPath)
+        } else if let cacheDir = env["TTDD_CACHE_DIR"], !cacheDir.isEmpty {
+            self.explicitPath = URL(fileURLWithPath: cacheDir, isDirectory: true)
+                .deletingLastPathComponent()
+                .appending(path: "ttdd-cache.metrics.json")
         } else {
             self.explicitPath = nil
         }
         var directories: [URL] = []
-        if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"], !env.isEmpty {
-            directories.append(URL(fileURLWithPath: env, isDirectory: true))
+        if let metricsDir = env["TTDD_METRICS_DIR"], !metricsDir.isEmpty {
+            directories.append(URL(fileURLWithPath: metricsDir, isDirectory: true))
         }
         directories.append(
             FileManager.default.homeDirectoryForCurrentUser

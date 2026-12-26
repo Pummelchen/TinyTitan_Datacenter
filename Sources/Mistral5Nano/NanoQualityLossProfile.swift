@@ -397,6 +397,36 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         )
     }
 
+    /// Canonical, sorted, human-auditable execution-profile tag used in every model-derived cache
+    /// fingerprint. Includes every resolved profile field (including env overrides that change model
+    /// math or KV/GDP/MTP state) plus shard and resolved MTP flags.
+    public func canonicalCacheTag(
+        shardRoutedDownProj: Bool,
+        shardRoutedUpProj: Bool,
+        enableMTP: Bool
+    ) -> String {
+        let skipped = skippedMoEBlockNumbers.sorted().map(String.init).joined(separator: ",")
+        return [
+            "loss=\(tierPercent)",
+            "q8=\(q8TrunkScope.rawValue)",
+            "topk=\(decodeActiveExperts)",
+            "pftopk=\(prefillActiveExperts)",
+            "pfmaxu=\(prefillMaxUniqueExpertsPerBlock)",
+            "pfchunk=\(prefillChunkTokens)",
+            String(format: "mass=%.6f", Double(routerCumulativeMassCap)),
+            "kv=\(kvMode.rawValue)",
+            "dsa=\(dsaWindowTokens)",
+            String(format: "mtprelax=%.6f", Double(mtpRelaxLogitTolerance)),
+            String(format: "mtpprob=%.6f", Double(mtpMinProbRatio)),
+            "mtpk=\(mtpMaxDrafts)",
+            "mtptopk=\(mtpDraftActiveExperts)",
+            "skip=[\(skipped)]",
+            "shardd=\(shardRoutedDownProj ? 1 : 0)",
+            "shardu=\(shardRoutedUpProj ? 1 : 0)",
+            "mtp=\(enableMTP ? 1 : 0)",
+        ].joined(separator: "|")
+    }
+
     /// Extra `expertSlab` `L1` slots unlocked at `0` swap when `q8TrunkScope` shrinks `NanoTrunkSlab`!
     public var bonusL1SlotsFromQ8Trunk: Int {
         switch q8TrunkScope {
@@ -432,6 +462,9 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
 /// (`64 x UInt8` quantized values + `UInt16` BF16 `scale` + `UInt16` BF16 `bias` per 64 columns; consumed directly by
 /// `MetalContext.gemvQ8Inline*` and `MetalOps.encodeInlineQ8GEMM`!).
 public enum NanoInlineQ8Quantizer {
+    /// Bump whenever the inline Q8 tile layout or rounding changes (part of the trunk cache key).
+    public static let layoutVersion = "q8tile-g64-68b-v1"
+
     public static func encodedByteCount(rows: Int, cols: Int) -> Int {
         precondition(cols > 0 && cols % 64 == 0)
         return rows * (cols / 64) * 68

@@ -345,12 +345,13 @@ public final class PrefetchStagingPool: @unchecked Sendable {
 
     /// Enqueues non-duplicate slice reads in exact router-probability priority order (never sorting by
     /// `fileOffset` before `maxInFlight` truncation or worker launch, so top-1/top-2 misses always start DMA first!).
+    @discardableResult
     public func enqueue(
         requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)],
         maxInFlight: Int = 6
-    ) {
-        guard !requests.isEmpty else { return }
-        enqueueItems(
+    ) -> Int {
+        guard !requests.isEmpty else { return 0 }
+        return enqueueItems(
             requests.map {
                 PrefetchEnqueueItem(
                     key: $0.key,
@@ -363,11 +364,12 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         )
     }
 
+    @discardableResult
     public func enqueueItems(
         _ requests: [PrefetchEnqueueItem],
         maxInFlight: Int = 6
-    ) {
-        guard !requests.isEmpty else { return }
+    ) -> Int {
+        guard !requests.isEmpty else { return 0 }
         var toLaunch:
             [(
                 poolSlot: Int,
@@ -491,6 +493,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         for item in toLaunch {
             item.reader.beginPrefetchSlicePreEnteredAsync(item.req, into: item.handle)
         }
+        return toLaunch.count
     }
 
     /// Stages a predicted L2 victim-cache hit directly into a `PrefetchStagingPool` physical slot off the

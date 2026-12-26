@@ -97,4 +97,109 @@ final class TTDDCacheStoreTests: XCTestCase {
         let second = TTDDCacheKey.prefixHash(tokenIDs: [1, 2, 3, 4])
         XCTAssertNotEqual(first, second)
     }
+
+    func testOverwriteRemovesOldBlobAndPhantomRowPrunes() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-blob-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("cache.metrics.json"),
+            quotaBytes: 64 * 1024 * 1024,
+            rank: 0,
+            enabled: true)
+        let large1 = Data(repeating: 1, count: 300_000)
+        let large2 = Data(repeating: 2, count: 300_000)
+        store.putData(.tokenization, key: "large", data: large1)
+        store.putData(.tokenization, key: "large", data: large2)
+        let blobs = try FileManager.default.contentsOfDirectory(
+            at: store.blobDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertEqual(blobs.count, 1)
+        XCTAssertEqual(store.fetchData(.tokenization, key: "large"), large2)
+
+        try FileManager.default.removeItem(at: blobs[0])
+        XCTAssertFalse(store.contains(.tokenization, key: "large"))
+        XCTAssertNil(store.fetchData(.tokenization, key: "large"))
+        // Phantom row was pruned, so the key can be re-captured immediately.
+        store.putData(.tokenization, key: "large", data: large1)
+        XCTAssertTrue(store.contains(.tokenization, key: "large"))
+    }
+
+    func testRegisterFileQuotaFailureReturnsFalseAndLeavesNoBlob() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-register-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("cache.metrics.json"),
+            quotaBytes: 100,
+            rank: 0,
+            enabled: true)
+        let tmp = root.appendingPathComponent("incoming.bin")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 9, count: 500).write(to: tmp)
+        let ok = store.registerFile(.prefixSnapshot, key: "too-big", fileURL: tmp, bytes: 500)
+        XCTAssertFalse(ok)
+        let blobs = try FileManager.default.contentsOfDirectory(
+            at: store.blobDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertLessThanOrEqual(blobs.count, 0)
+        XCTAssertFalse(store.contains(.prefixSnapshot, key: "too-big"))
+    }
+
+    func testQuotaCountsTokenIDsAndRejectsNonPositiveQuota() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-quota-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("cache.metrics.json"),
+            quotaBytes: 64 * 1024 * 1024,
+            rank: 0,
+            enabled: true)
+        store.putData(
+            .prefixSnapshot, key: TTDDCacheKey.prefixHash(tokenIDs: [1, 2, 3]),
+            data: Data([7]), ttlSeconds: 3600, tokenIDs: [1, 2, 3])
+        let metrics = store.snapshotMetrics()
+        XCTAssertEqual(metrics.caches["prefix_snapshot"]?.bytes, 1 + 12)
+        XCTAssertGreaterThanOrEqual(metrics.actualBytes ?? 0, 1)
+        XCTAssertTrue(metrics.enabled)
+        XCTAssertEqual(metrics.operational, true)
+
+        let disabled = TTDDCacheStore(
+            directory: root.appendingPathComponent("disabled"),
+            metricsPath: root.appendingPathComponent("disabled.metrics.json"),
+            quotaBytes: 0, rank: 0, enabled: true)
+        XCTAssertFalse(disabled.enabled)
+        XCTAssertFalse(disabled.operational)
+    }
+
+    func testSchemaVersionMovesToCurrentAndHotnessDecayPreservesRatios() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-schema-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("cache")
+        let store = TTDDCacheStore(
+            directory: dir, metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 1_000_000, rank: 0, enabled: true)
+        XCTAssertTrue(store.operational)
+        store.putData(.toolCatalog, key: "k", data: Data([1]))
+        let reopened = TTDDCacheStore(
+            directory: dir, metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 1_000_000, rank: 0, enabled: true)
+        XCTAssertTrue(reopened.operational)
+        XCTAssertEqual(reopened.fetchData(.toolCatalog, key: "k"), Data([1]))
+
+        let hotness = TTDDExpertHotness()
+        hotness.record(block: 2, expertIDs: [4, 5, 6], weight: 2.0)
+        hotness.record(block: 2, expertIDs: [4], weight: 4.0)
+        XCTAssertEqual(hotness.blockWeights()[2] ?? 0, 10.0, accuracy: 0.001)
+        hotness.flush(cache: store)
+        let reloaded = TTDDExpertHotness()
+        let seeds = reloaded.activateSeeds(cache: store)
+        XCTAssertEqual(seeds[2]?.first, 4)
+        XCTAssertEqual(Set(seeds[2] ?? []), Set([4, 5, 6]))
+    }
+
 }

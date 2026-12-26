@@ -49,12 +49,22 @@ struct OpenAICustomToolGrammar: Codable, Sendable, Equatable {
     let syntax: String
     let definition: String
 
+    nonisolated(unsafe) private static let regexCache = NSCache<NSString, NSRegularExpression>()
+
+    private static func compiledRegex(for pattern: String) -> NSRegularExpression? {
+        let key = pattern as NSString
+        if let cached = regexCache.object(forKey: key) { return cached }
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
+        regexCache.setObject(expression, forKey: key)
+        return expression
+    }
+
     /// Returns nil for a grammar syntax this build cannot validate. The
     /// definition is still included in the tool prompt.
     func matches(_ input: String) -> Bool? {
         guard syntax.lowercased() == "regex" else { return nil }
         let pattern = "^(?:" + definition + ")$"
-        guard let expression = try? NSRegularExpression(pattern: pattern) else {
+        guard let expression = Self.compiledRegex(for: pattern) else {
             return false
         }
         let range = NSRange(input.startIndex..., in: input)
@@ -92,15 +102,25 @@ enum OpenAIToolCatalogBuilder {
     ) throws -> OpenAIToolCatalog? {
         guard let tools else { return nil }
         let cache = TTDDCacheStore.shared
-        let canonicalTools = (try? JSONSerialization.data(
-            withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])) ?? Data()
-        let cacheKey = TTDDCacheKey.sha256Hex(
-            "toolcat-v1|\(TTDDCacheKey.fingerprint())|ns=\(allowNamespaces)|"
-                + canonicalTools.base64EncodedString())
-        if let data = cache.lookupData(.toolCatalog, key: cacheKey),
-            let cached = try? JSONDecoder().decode(OpenAIToolCatalog.self, from: data)
+        // Fail closed on serialization failure: never fall back to a shared empty Data() key
+        // that would make distinct invalid tool sets collide.
+        let cacheKey: String? = (try? JSONSerialization.data(
+            withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])).map { canonicalTools in
+            TTDDCacheKey.sha256Hex(
+                "toolcat-v2|\(TTDDCacheKey.fingerprint())|ns=\(allowNamespaces)|"
+                    + canonicalTools.base64EncodedString())
+        }
+        if let cacheKey,
+            let data = cache.fetchData(.toolCatalog, key: cacheKey)
         {
-            return cached
+            if let cached = try? JSONDecoder().decode(OpenAIToolCatalog.self, from: data) {
+                cache.recordHit(.toolCatalog)
+                return cached
+            }
+            cache.discard(.toolCatalog, key: cacheKey)
+            cache.recordMiss(.toolCatalog)
+        } else if cacheKey != nil {
+            cache.recordMiss(.toolCatalog)
         }
         var modelTools: [SendableJSON] = []
         var customNames: Set<String> = []
@@ -272,7 +292,7 @@ enum OpenAIToolCatalogBuilder {
             modelTools: modelTools.isEmpty ? nil : modelTools, customNames: customNames,
             originalNames: originalNames, namespaces: namespaces, toolSearch: toolSearch,
             customGrammars: customGrammars)
-        if let data = try? JSONEncoder().encode(catalog) {
+        if let cacheKey, let data = try? JSONEncoder().encode(catalog) {
             cache.putData(
                 .toolCatalog, key: cacheKey, data: data, ttlSeconds: 7 * 24 * 3600,
                 recordEntryMetrics: true)
