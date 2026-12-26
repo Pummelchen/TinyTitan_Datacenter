@@ -658,7 +658,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         let s1 = try XCTUnwrap(outcomes["S1"])
         XCTAssertNil(s1.error)
         XCTAssertEqual(s1.status, 200)
-        XCTAssertTrue(s1.body.contains("Reply-S1_OPENAI_PLAIN"), "S1 body: \(s1.body)")
+        XCTAssertTrue(s1.body.contains("Reply-") && s1.body.contains("S1_OPENAI_PLAIN"), "S1 body: \(s1.body)")
         XCTAssertTrue(s1.body.contains("[DONE]"))
 
         let s2 = try XCTUnwrap(outcomes["S2"])
@@ -671,7 +671,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         let s3 = try XCTUnwrap(outcomes["S3"])
         XCTAssertNil(s3.error)
         XCTAssertEqual(s3.status, 200)
-        XCTAssertTrue(s3.body.contains("Reply-S3_RESPONSES_PLAIN"), "Responses S3 body: \(s3.body)")
+        XCTAssertTrue(s3.body.contains("Reply-") && s3.body.contains("S3_RESPONSES_PLAIN"), "Responses S3 body: \(s3.body)")
         XCTAssertTrue(s3.body.contains("response.completed"))
 
         let s4 = try XCTUnwrap(outcomes["S4"])

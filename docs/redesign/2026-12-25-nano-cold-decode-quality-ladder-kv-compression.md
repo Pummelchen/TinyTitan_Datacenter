@@ -84,17 +84,38 @@ Tested at `2,113` prompt tokens (`TTDDSystemPrompt.defaultPrompt` + canonical us
 
 ---
 
+### 2.4 Multi-Stream Reality Check (`8`-Bit KV Default, `0%..5%` × `1..4` Staggered Streams, `15 s` Arrival Delay)
+
+Executed via `tools/bench_nano_multistream_reality_check.sh` on `node1`–`node4` in `continuous-four` (`TTDD_NANO_KV_BITS=8`, `2,048`-token pinned Three-Role Agent Architecture system snapshot + `>2K` DCP context across all 4 slots, `448` generated tokens/stream, `15.0 s` stagger between streams with distinct language pairs: Stream 1 `Swift vs C++` at `0 s`, Stream 2 `Rust vs C99` at `+15 s`, Stream 3 `Python vs C#` at `+30 s`, Stream 4 `Go vs Java` at `+45 s`). All 24/24 runs completed with **`0` swapouts (`2685890,1591778,1835435,1696464`) across all 4 nodes** and zero repetition loops or degeneracies (plus a full unlimited-token `0%` solo run completing all **10 chapters in `5,518` tokens to natural `EOS` `stop` at `11.22 tok/s` across `>7.6K` context with `0` swapouts**):
+
+| Loss Tier | Streams (`15 s` delay) | New Stream TTFT | Per-User Speed | Full-Wave Aggregate | Peak Concurrent Overlap (`D = N`) | Degenerate / Loop | Swapouts (`r0..r3`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **`0%`** | `1 / 2 / 3 / 4` | `2.79 / 3.44 / 3.82 / 3.18 s` | `11.79 / 7.73 / 6.16 / 5.06 tok/s` | `11.82 / 11.93 / 12.92 / 13.44 tok/s` | `11.82 / 13.39 / 15.05 / 15.08 tok/s` | No | **`0, 0, 0, 0`** |
+| **`1%`** | `1 / 2 / 3 / 4` | `2.29 / 2.72 / 2.72 / 2.66 s` | `13.16 / 9.34 / 7.49 / 6.53 tok/s` | `13.19 / 13.91 / 14.98 / 15.75 tok/s` | `13.07 / 15.49 / 17.33 / 19.06 tok/s` | No | **`0, 0, 0, 0`** |
+| **`2%`** | `1 / 2 / 3 / 4` | `2.01 / 2.50 / 2.36 / 2.41 s` | `14.46 / 10.24 / 8.55 / 7.75 tok/s` | `14.49 / 15.16 / 16.43 / 17.67 tok/s` | `14.40 / 17.04 / 20.13 / 22.07 tok/s` | No | **`0, 0, 0, 0`** |
+| **`3%`** | `1 / 2 / 3 / 4` | `1.97 / 2.12 / 2.29 / 2.26 s` | `15.27 / 11.02 / 9.29 / 8.36 tok/s` | `15.31 / 15.96 / 17.22 / 18.29 tok/s` | `15.17 / 17.77 / 20.91 tok/s` *(S1 drained `<47 s`)* | No | **`0, 0, 0, 0`** |
+| **`4%`** | `1 / 2 / 3 / 4` | `1.85 / 2.07 / 2.10 / 2.26 s` | `15.28 / 11.20 / 9.32 / 8.77 tok/s` | `15.31 / 16.15 / 17.29 / 18.67 tok/s` | `15.31 / 18.08 / 21.93 tok/s` *(S1 drained `<47 s`)* | No | **`0, 0, 0, 0`** |
+| **`5%`** | `1 / 2 / 3 / 4` | `1.74 / 1.71 / 1.96 / 1.84 s` | `14.94 / 12.18 / 10.36 / 9.53 tok/s` | `14.97 / 17.06 / 18.25 / 19.37 tok/s` | `14.84 / 19.31 / 23.78 tok/s` *(S1 drained `<46 s`)* | No | **`0, 0, 0, 0`** |
+
+### 2.5 OpenAI & Anthropic URL API 4-Parallel-Session Hardening
+
+- **`ProtocolAdapters.generate(...)` `serializeGeneration` parity (`Sources/CLI/ProtocolAdapters.swift`):** Honors `let lockHeld = serializeGeneration` identically to `/v1/chat/completions`, unlocking true 4-way concurrent batching for Anthropic `/v1/messages` and OpenAI `/v1/responses` (`0 ms` serialization stall, immediate SSE headers + protocol-native `event: ping` / `: ttdd-keepalive` heartbeats).
+- **Per-HTTP-thread `MistralServeConstraintTLS` (`Sources/CLI/Mistral5NanoServeCommand.swift`):** Replaces the shared `MistralServeConstraintBox` with `Thread.current.threadDictionary` thread-local storage (matching `MistralServeSamplingTLS` and `MistralServePromptCacheTLS`), eliminating cross-session XGrammar `tool_choice` / `json_schema` constraint races across 4 concurrent HTTP threads, while raising `MistralContinuousFourScheduler.maxQueuedWaiting` to `32` and `OpenAIHTTPServer` TCP `listen()` backlog to `128`.
+- **Automated & Live Verification:** Covered by `OpenAIURLServiceParityTests.testFourParallelMixedOpenAIAndAnthropicSessionsRunConcurrentlyWithoutSerializationOrConstraintRaces` and `tools/test_url_api_4parallel.py`.
+
+---
+
 ## 3. Reproducing the Suite
 
 - **Unit tests (on `node1`):**
   ```bash
   swift test --filter NanoDistributedBackendTests
+  swift test --filter OpenAIURLServiceParityTests
   ```
-- **4-node physical cluster benchmark (on `node1`, while production watchdog is paused):**
+- **4-node physical cluster benchmarks & 4-parallel URL API suite:**
   ```bash
-  bash tools/bench_nano_quality_and_kv.sh all      # runs lossless + 1..5% ladder + 16/8/4-bit KV
-  bash tools/bench_nano_quality_and_kv.sh lossless # 0% lossless only
-  bash tools/bench_nano_quality_and_kv.sh ladder   # 1..5% quality-loss ladder only
-  bash tools/bench_nano_quality_and_kv.sh kv       # 16/8/4-bit >2K DCP KV compression only
+  bash tools/bench_nano_quality_and_kv.sh all
+  bash tools/bench_nano_multistream_reality_check.sh
+  python3 tools/test_url_api_4parallel.py http://100.121.201.101:8089
   ```
 - **Production default:** Unset `TTDD_NANO_QUALITY_LOSS_PCT` (`0%` BF16 trunk + exact top-10 MXFP4) and default **`8`-bit (`q8Group64`) Sparse MQA KV cache** (`TTDD_NANO_KV_BITS=8`; override with `TTDD_NANO_KV_BITS=16` for raw BF16 KV or `TTDD_NANO_KV_BITS=4` for INT4 KV).
