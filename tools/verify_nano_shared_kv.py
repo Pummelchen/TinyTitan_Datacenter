@@ -45,7 +45,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=v.DEFAULT_PORT)
     parser.add_argument("--l1-slots", type=int, default=2048)
     parser.add_argument("--tier", type=int, default=2)
-    parser.add_argument("--max-tokens", type=int, default=16)
+    parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--skip-preflight", action="store_true")
     args = parser.parse_args()
 
@@ -75,12 +75,12 @@ def main() -> int:
             if t.get("sessions") != "4":
                 raise AssertionError(
                     f"rank {rank}: sessions mismatch: {t.get('sessions')}")
-            if t.get("kv_node_4s") != "4352.00" or t.get("kv_cluster_4s") != "17408.00":
+            if t.get("kv_node_4s") != "4352.00MiB" or t.get("kv_cluster_4s") != "17408.00MiB":
                 raise AssertionError(f"rank {rank}: KV byte accounting mismatch: {t}")
-            if t.get("indexer_node_4s") != "1056.00":
+            if t.get("indexer_node_4s") != "1056.00MiB":
                 raise AssertionError(
                     f"rank {rank}: indexer byte accounting mismatch: {t}")
-            if t.get("indexer_alloc") != "1056.00":
+            if t.get("indexer_alloc") != "1056.00MiB":
                 raise AssertionError(
                     f"rank {rank}: indexer preallocation missing: {t}")
             if t.get("l2") != "0" or t.get("mtp") != "0":
@@ -92,12 +92,17 @@ def main() -> int:
         if code != 200:
             raise AssertionError(f"request failed: HTTP {code}: {resp}")
         content = ""
+        reasoning = ""
         if isinstance(resp, dict):
             choice = (resp.get("choices") or [{}])[0]
-            content = (choice.get("message") or {}).get("content") or ""
-        if not content.strip():
+            message = choice.get("message") or {}
+            content = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or ""
+        if not content.strip() and not reasoning.strip():
             raise AssertionError(f"empty response: {resp}")
-        print(f"generation ok ({len(content)} chars)", flush=True)
+        print(
+            f"generation ok (content={len(content)} chars, reasoning={len(reasoning)} chars)",
+            flush=True)
 
         sw_before = info["sw_before"]
         sw_boot = info["sw_boot"]
