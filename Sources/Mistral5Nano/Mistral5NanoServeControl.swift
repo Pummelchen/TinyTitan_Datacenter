@@ -176,7 +176,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     header[88 + index * Self.maxPrefixMilestonesPerSequence + slot] =
                         Float(bitPattern: UInt32(truncatingIfNeeded: milestone.position))
                     header[120 + index * Self.maxPrefixMilestonesPerSequence + slot] =
-                        Float(milestone.ttlSeconds ?? 0)
+                        milestone.ttlSeconds.map { $0 > 0 ? Float($0) : -1.0 } ?? -1.0
                 }
             }
         }
@@ -361,7 +361,9 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             tokens: [Int],
             isFirstChunk: Bool,
             captureSnapshotBeforeLastToken: Bool,
-            promoteToDecodeLRU: Bool
+            promoteToDecodeLRU: Bool,
+            hasMedia: Bool,
+            mediaStartIndex: Int
         )
         /// Capture a pinned prefix snapshot at the current slot cursor (exact end-of-tools / client breakpoint).
         case capturePinnedSnapshot(slotID: Int, ttlSeconds: Double?)
@@ -413,16 +415,19 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             case .releaseSlot(let slotID):
                 hdr[0] = 2
                 hdr[1] = UInt32(clamping: slotID)
-            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshot, promoteToDecodeLRU):
+            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshot, promoteToDecodeLRU, hasMedia, mediaStartIndex):
                 hdr[0] = 3
                 hdr[1] = UInt32(clamping: slotID)
                 hdr[2] = UInt32(tokens.count)
-                hdr[3] = (isFirstChunk ? 1 : 0) | (captureSnapshot ? 2 : 0) | (promoteToDecodeLRU ? 4 : 0)
+                hdr[3] = (isFirstChunk ? 1 : 0) | (captureSnapshot ? 2 : 0)
+                    | (promoteToDecodeLRU ? 4 : 0) | (hasMedia ? 8 : 0)
+                hdr[4] = UInt32(clamping: mediaStartIndex)
                 variableTokens = tokens.map { Int32(truncatingIfNeeded: $0) }
             case let .capturePinnedSnapshot(slotID, ttlSeconds):
                 hdr[0] = 7
                 hdr[1] = UInt32(clamping: slotID)
-                let bits = ttlSeconds?.bitPattern ?? 0
+                // Explicit nil sentinel (low/high 32-bit sentinel) instead of colliding with 0.0.
+                let bits: UInt64 = ttlSeconds.map { $0 > 0 ? $0.bitPattern : 1.0.bitPattern } ?? 0xFFFF_FFFF
                 hdr[2] = UInt32(truncatingIfNeeded: bits)
                 hdr[3] = UInt32(truncatingIfNeeded: bits >> 32)
             case let .restorePrefix(slotID, fullPromptTokens, proposedTokenCount):
@@ -529,7 +534,9 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     tokens: decodedTokens,
                     isFirstChunk: (flags & 1) != 0,
                     captureSnapshotBeforeLastToken: (flags & 2) != 0,
-                    promoteToDecodeLRU: (flags & 4) != 0
+                    promoteToDecodeLRU: (flags & 4) != 0,
+                    hasMedia: (flags & 8) != 0,
+                    mediaStartIndex: op == 3 ? Int(gatheredHdr[4]) : 0
                 )
             } else {
                 return .restorePrefix(
@@ -568,7 +575,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             let bits = (UInt64(gatheredHdr[3]) << 32) | UInt64(gatheredHdr[2])
             return .capturePinnedSnapshot(
                 slotID: Int(gatheredHdr[1]),
-                ttlSeconds: bits == 0 ? nil : Double(bitPattern: bits)
+                ttlSeconds: bits == 0xFFFF_FFFF ? nil : Double(bitPattern: bits)
             )
         default:
             throw Mistral5NanoMetalError.invalidBuffer("unknown continuous control op \(op)")

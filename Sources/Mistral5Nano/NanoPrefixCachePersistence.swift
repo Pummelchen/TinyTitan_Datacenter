@@ -209,9 +209,11 @@ enum NanoPrefixCachePersistence {
         try writeU16Array(sparse.indexerKeys, to: writer)
     }
 
-    private static func writeSnapshot(_ snap: NanoPrefixCacheSnapshot, to writer: SnapshotWriter) throws {
+    private static func writeSnapshot(
+        _ snap: NanoPrefixCacheSnapshot, ttlSeconds: Double, to writer: SnapshotWriter
+    ) throws {
         try writeIntArray(snap.tokenIDs, to: writer)
-        try writeF64(snap.ttlSeconds, to: writer)
+        try writeF64(ttlSeconds, to: writer)
         try writeF64(snap.createdAt.timeIntervalSince1970, to: writer)
         try writeU8(snap.isPinned ? 1 : 0, to: writer)
         try writeU16Array(snap.finalWideStreamsBF16, to: writer)
@@ -514,7 +516,7 @@ enum NanoPrefixCachePersistence {
             withUnsafeBytes(of: &zeroLength) { header.append(contentsOf: $0) }
             try handle.write(contentsOf: header)
             let writer = SnapshotWriter(handle: handle)
-            try writeSnapshot(snap, to: writer)
+            try writeSnapshot(snap, ttlSeconds: ttl, to: writer)
             try handle.write(contentsOf: writer.finalDigest())
             let unpadded = headerBytes + Int(writer.payloadBytes) + digestBytes
             let padding = (fileAlignment - (unpadded % fileAlignment)) % fileAlignment

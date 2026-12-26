@@ -1545,6 +1545,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             structuredOutput: structuredOutput,
             constraint: generationConstraint,
             storedChatInput: (req.store ?? true) ? req.messages : nil,
+            chatMessagesForCache: promptMessages,
+            chatTemplateOptionsForCache: templateOptions,
             promptCache: Self.openAIPromptCachePolicy(body: body),
             promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
             promptCacheBreakpoints:
@@ -1576,6 +1578,8 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         structuredOutput: StructuredOutputSpec? = nil,
         constraint: GenerationConstraint? = nil,
         storedChatInput: [OpenAIChatMessage]? = nil,
+        chatMessagesForCache: [OpenAIChatMessage]? = nil,
+        chatTemplateOptionsForCache: ChatTemplateOptions? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
         promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
@@ -1600,7 +1604,9 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         defer { applyPromptCacheBreakpointTTLs?(nil) }
         if !promptCacheBreakpoints.isEmpty, let tokenizePrompt {
             let placements = Self.promptCacheBreakpointPlacements(
-                prompt: prompt, messages: [], templateOptions: ChatTemplateOptions(),
+                prompt: prompt,
+                messages: chatMessagesForCache ?? [],
+                templateOptions: chatTemplateOptionsForCache ?? ChatTemplateOptions(),
                 specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
                 formatter: chatPromptFormatter, tokenize: tokenizePrompt)
             let positions = placements.map(\.position)

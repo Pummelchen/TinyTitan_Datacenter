@@ -129,6 +129,7 @@ public enum TTDDCacheKey {
         var tokenizerTag = "default"
         var templateTag = "default"
         var engineProfileTag = "default"
+        var cachedFingerprint: String?
     }
 
     private static let runtimeIdentity = RuntimeIdentity()
@@ -159,6 +160,7 @@ public enum TTDDCacheKey {
         if let engineProfileTag, !engineProfileTag.isEmpty {
             runtimeIdentity.engineProfileTag = engineProfileTag
         }
+        runtimeIdentity.cachedFingerprint = nil
     }
 
     /// Stable engine/model fingerprint. Override with `TTDD_CACHE_FINGERPRINT` if needed.
@@ -168,29 +170,34 @@ public enum TTDDCacheKey {
     /// template and binary tag) configured by the backend before any cache operation. It replaces
     /// raw environment-string hashing so semantically identical settings share a fingerprint while
     /// any effective model configuration change separates keys.
+    private static func envString(_ name: String) -> String? {
+        guard let raw = getenv(name) else { return nil }
+        let value = String(cString: raw)
+        return value.isEmpty ? nil : value
+    }
+
     public static func fingerprint() -> String {
-        let env = ProcessInfo.processInfo.environment
-        if let override = env["TTDD_CACHE_FINGERPRINT"], !override.isEmpty {
+        if let override = envString("TTDD_CACHE_FINGERPRINT") {
             return override
         }
         runtimeIdentity.lock.lock()
-        let runtimeModelManifest = runtimeIdentity.modelManifestHash
-        let runtimeBinary = runtimeIdentity.binaryTag
-        let runtimeTokenizer = runtimeIdentity.tokenizerTag
-        let runtimeTemplate = runtimeIdentity.templateTag
-        let runtimeEngineProfile = runtimeIdentity.engineProfileTag
-        runtimeIdentity.lock.unlock()
-        let model = env["TTDD_CACHE_MODEL_TAG"] ?? "mistral5nano"
-        let rank = env["TTDD_CACHE_RANK"] ?? "0"
-        let world = env["TTDD_CACHE_WORLD_SIZE"] ?? "4"
-        let manifest = env["TTDD_CACHE_MODEL_MANIFEST_HASH"] ?? runtimeModelManifest
-        let binary = env["TTDD_CACHE_BINARY_TAG"] ?? runtimeBinary
-        let tokenizer = env["TTDD_CACHE_TOKENIZER_TAG"] ?? runtimeTokenizer
-        let template = env["TTDD_CACHE_TEMPLATE_TAG"] ?? runtimeTemplate
-        let engine = env["TTDD_CACHE_ENGINE_PROFILE"] ?? runtimeEngineProfile
-        return "ttdd-cache-v3|\(model)|manifest=\(manifest)|binary=\(binary)"
+        defer { runtimeIdentity.lock.unlock() }
+        if let cached = runtimeIdentity.cachedFingerprint {
+            return cached
+        }
+        let model = envString("TTDD_CACHE_MODEL_TAG") ?? "mistral5nano"
+        let rank = envString("TTDD_CACHE_RANK") ?? "0"
+        let world = envString("TTDD_CACHE_WORLD_SIZE") ?? "4"
+        let manifest = envString("TTDD_CACHE_MODEL_MANIFEST_HASH") ?? runtimeIdentity.modelManifestHash
+        let binary = envString("TTDD_CACHE_BINARY_TAG") ?? runtimeIdentity.binaryTag
+        let tokenizer = envString("TTDD_CACHE_TOKENIZER_TAG") ?? runtimeIdentity.tokenizerTag
+        let template = envString("TTDD_CACHE_TEMPLATE_TAG") ?? runtimeIdentity.templateTag
+        let engine = envString("TTDD_CACHE_ENGINE_PROFILE") ?? runtimeIdentity.engineProfileTag
+        let result = "ttdd-cache-v3|\(model)|manifest=\(manifest)|binary=\(binary)"
             + "|tok=\(tokenizer)|tpl=\(template)|engine=\(engine)"
             + "|rank=\(rank)|world=\(world)"
+        runtimeIdentity.cachedFingerprint = result
+        return result
     }
 }
 

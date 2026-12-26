@@ -878,7 +878,7 @@ extension NanoDistributedBackend {
             }
         }
 
-        let resolvedTTL = ttlSecondsOverride ?? (isPinned ? 86_400 * 365 : 7 * 24 * 3600)
+        let resolvedTTL = isPinned ? Self.pinnedSnapshotTTL : (ttlSecondsOverride ?? 7 * 24 * 3600)
         let snap = NanoPrefixCacheSnapshot(
             tokenIDs: snapTokens,
             createdAt: Date(),
@@ -905,8 +905,10 @@ extension NanoDistributedBackend {
         captureSnapshotBeforeLastToken: Bool = false,
         promoteToDecodeLRU: Bool = false,
         mediaRows: [Float]? = nil,
-        mediaStartIndex: Int = 0
+        mediaStartIndex: Int = 0,
+        hasMedia: Bool? = nil
     ) throws {
+        let mediaActive = hasMedia ?? (mediaRows != nil)
         let N = tokens.count
         if N > state.maxChunkTokens {
             try prefillSlotSuperChunk(
@@ -915,7 +917,8 @@ extension NanoDistributedBackend {
                 isFirstChunk: isFirstChunk,
                 promoteToDecodeLRU: promoteToDecodeLRU,
                 mediaRows: mediaRows,
-                mediaStartIndex: mediaStartIndex
+                mediaStartIndex: mediaStartIndex,
+                hasMedia: mediaActive
             )
             return
         }
@@ -942,7 +945,7 @@ extension NanoDistributedBackend {
                 "slot \(slotID) prefill (\(slot.processedTokens + N)) exceeds context limit (\(state.contextLimit))")
         }
 
-        if N == 1 && mediaRows == nil {
+        if N == 1 && !mediaActive {
             if slotID == 0 {
                 if captureSnapshotBeforeLastToken && slot.processedTokens >= 15 {
                     captureSlotPrefixSnapshot(slot: slot)
@@ -977,6 +980,7 @@ extension NanoDistributedBackend {
                         mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
                     }
                 }
+                captureSlotMilestonesIfNeeded(slot: slot)
                 return
             }
         }
@@ -1393,8 +1397,7 @@ extension NanoDistributedBackend {
         // Advance `mtpDraftEngine` on Slot `0` when solo (`promoteToDecodeLRU`) and MTP is synchronized (`mtp.nextPosition == max(0, startPosition - 1)`):
         var inPlaceSlotMTPCursor: NanoMTPDraftEngine.CursorSnapshot?
         if slotID == 0,
-            promoteToDecodeLRU,
-            mediaRows == nil,
+            !mediaActive,
             let mtp = mtpDraftEngine,
             (startPosition == 0 && mtp.nextPosition == 0)
                 || (startPosition > 0
@@ -1451,6 +1454,9 @@ extension NanoDistributedBackend {
                 contentsOf: UnsafeBufferPointer(start: hiddensPtr.advanced(by: (N - 1) * hidden), count: hidden)
             )
         } else if slotID == 0 {
+            if mtpDraftEngine != nil {
+                mtpDesyncFallbackCount &+= 1
+            }
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
         }
@@ -1488,17 +1494,24 @@ extension NanoDistributedBackend {
 
         // Capture immortal cross-slot pinned system-prefix snapshot(s) at every configured milestone
         // (`2,048` universal Three-Role prompt + `8,576` extended OpenCode system+tools prefix)!
-        if slot.allowPrefixCache, isPrefixCacheEnabled {
-            for milestone in Self.pinnedPrefixMilestones
-            where slot.processedTokens == milestone
-            {
-                captureSlotPrefixSnapshot(slot: slot, isPinned: true)
-            }
-            if TTDDCacheStore.shared.enabled, TTDDCacheStore.shared.operational,
-                NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens)
-            {
-                captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
-            }
+        captureSlotMilestonesIfNeeded(slot: slot)
+    }
+
+    /// Shared deterministic milestone/block-checkpoint capture called on every prefill exit
+    /// (including the `N == 1` slot-0 fast path). Only stops for milestones within the
+    /// self-contained capture limit so no prefill split is spent on an uncapturable snapshot.
+    private func captureSlotMilestonesIfNeeded(slot: NanoSessionSlot) {
+        guard slot.allowPrefixCache, isPrefixCacheEnabled else { return }
+        let limit = Self.maxSelfContainedSnapshotTokens
+        for milestone in Self.pinnedPrefixMilestones
+        where slot.processedTokens == milestone && milestone <= limit {
+            captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+        }
+        if TTDDCacheStore.shared.enabled, TTDDCacheStore.shared.operational,
+            NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens),
+            slot.processedTokens <= limit
+        {
+            captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
         }
     }
 
@@ -1511,7 +1524,8 @@ extension NanoDistributedBackend {
         isFirstChunk: Bool,
         promoteToDecodeLRU: Bool,
         mediaRows: [Float]?,
-        mediaStartIndex: Int
+        mediaStartIndex: Int,
+        hasMedia: Bool
     ) throws {
         let M = tokens.count
         let B = state.maxChunkTokens
@@ -1986,8 +2000,7 @@ extension NanoDistributedBackend {
         // 3. Advance `mtpDraftEngine` across all `M` tokens on Slot `0` when solo (`promoteToDecodeLRU`),
         //    then persist final token `(M - 1)`'s wide residual into `slot.wideStreamsBuf`:
         if slotID == 0,
-            promoteToDecodeLRU,
-            mediaRows == nil,
+            !hasMedia,
             let mtp = mtpDraftEngine,
             (basePosition == 0 && mtp.nextPosition == 0)
                 || (basePosition > 0
@@ -2040,6 +2053,9 @@ extension NanoDistributedBackend {
                 mtpPendingEagleHiddens.removeFirst(drainCount * hidden)
             }
         } else if slotID == 0 {
+            if mtpDraftEngine != nil {
+                mtpDesyncFallbackCount &+= 1
+            }
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
         }
@@ -2058,18 +2074,7 @@ extension NanoDistributedBackend {
             processedTokenHistory = slot.processedTokenHistory
         }
 
-        if slot.allowPrefixCache, isPrefixCacheEnabled {
-            for milestone in Self.pinnedPrefixMilestones
-            where slot.processedTokens == milestone
-            {
-                captureSlotPrefixSnapshot(slot: slot, isPinned: true)
-            }
-            if TTDDCacheStore.shared.enabled, TTDDCacheStore.shared.operational,
-                NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens)
-            {
-                captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
-            }
-        }
+        captureSlotMilestonesIfNeeded(slot: slot)
     }
 
     /// Samples the initial post-prefill token on `slotID` (`stepIndex == 0`).
@@ -2814,6 +2819,7 @@ extension NanoDistributedBackend {
 
         // 4. Save updated `[3 x 3072]` BF16 wide residuals + token history back into each active `NanoSessionSlot`:
         for (lane, slot) in slots.enumerated() {
+            let oldProcessed = slot.processedTokens
             memcpy(
                 slot.wideStreamsBuf.contents(),
                 state.wideStreamsBuf.contents().advanced(by: lane * wideBytes),
@@ -2826,10 +2832,17 @@ extension NanoDistributedBackend {
                 deferredFinalTail = nil
                 processedTokens = slot.processedTokens
                 processedTokenHistory = slot.processedTokenHistory
-                // Slot 0 advanced 1 token inside a `D >= 2` multi-slot batch without advancing `mtpDraftEngine`:
-                // clear `mtpPendingEagle*` so if Slot 0 later becomes solo (`D == 1`), `stepSpeculativeMTP` cleanly falls back to `K = 0`!
-                mtpPendingEagleTokens.removeAll(keepingCapacity: true)
-                mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+                if mtpDraftEngine != nil {
+                    let hiddenBase = state.verifyFinalHiddenBuf.contents()
+                        .advanced(by: lane * hidden * 4)
+                        .assumingMemoryBound(to: Float.self)
+                    let laneHidden = Array(
+                        UnsafeBufferPointer(start: hiddenBase, count: hidden))
+                    try advanceSlot0MTPAfterMultiSessionStep(
+                        inputToken: inputTokens[lane],
+                        hidden: laneHidden,
+                        previousProcessedTokens: oldProcessed)
+                }
             }
         }
 

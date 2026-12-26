@@ -511,13 +511,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         return 16_384
     }
-    public static var maxSelfContainedPinnedTokens: Int {
-        max(pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone, configuredSelfContainedLimit)
-    }
+    public static var maxSelfContainedPinnedTokens: Int { configuredSelfContainedLimit }
     /// Maximum token count for self-contained block checkpoints (extends beyond the
     /// 8,576-token OpenCode milestone so large first-user-prompt templates can checkpoint).
-    public static var maxSelfContainedSnapshotTokens: Int {
-        max(pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone, configuredSelfContainedLimit)
+    public static var maxSelfContainedSnapshotTokens: Int { configuredSelfContainedLimit }
+    /// Pinned system/client milestone snapshots deliberately ignore short ephemeral client
+    /// prompt-cache TTLs; default 365 days, override with `TTDD_NANO_PINNED_SNAPSHOT_TTL`.
+    public static var pinnedSnapshotTTL: Double {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_PINNED_SNAPSHOT_TTL"],
+            let value = Double(raw), value > 0
+        {
+            return value
+        }
+        return 86_400 * 365
     }
     private static let maxPrefixSnapshots = 8
 
@@ -573,6 +579,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public private(set) var mtpAcceptedDraftCount: UInt64 = 0
     public private(set) var mtpProposedDraftCount: UInt64 = 0
     public private(set) var mtpVerifySteps: UInt64 = 0
+    /// Number of times MTP had to fall back to K=0 because its draft cursor was out of sync.
+    public internal(set) var mtpDesyncFallbackCount: UInt64 = 0
     internal let nextMoEBlockIndex: [Int: Int]
     internal let secondMoEBlockIndex: [Int: Int]
     internal let orderedMoEBlockIndices: [Int]
@@ -1080,8 +1088,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         cursor: Int, promptTokens: [Int]
     ) -> Int? {
         guard isPrefixCacheEnabled, promptTokens.count > 16 else { return nil }
+        let limit = Self.maxSelfContainedPinnedTokens
         for milestone in Self.pinnedPrefixMilestones
-        where milestone > cursor && promptTokens.count > milestone {
+        where milestone > cursor && promptTokens.count > milestone && milestone <= limit {
             return milestone
         }
         return nil
@@ -1275,6 +1284,39 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             else { return false }
         }
         return true
+    }
+
+    /// Keeps slot-0 MTP synchronized across a `D >= 2` multi-slot decode step by draining any
+    /// pending accepted-draft pairs plus the just-processed slot-0 token through the draft model,
+    /// then leaving the new target hidden queued for the next token. All ranks execute this with
+    /// identical inputs because the active slot set and input tokens are broadcast.
+    internal func advanceSlot0MTPAfterMultiSessionStep(
+        inputToken: Int,
+        hidden: [Float],
+        previousProcessedTokens: Int
+    ) throws {
+        guard let mtp = mtpDraftEngine else { return }
+        let hiddenSize = Mistral5NanoModelGeometry.hiddenSize
+        guard hidden.count == hiddenSize,
+            mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hiddenSize,
+            mtp.nextPosition + mtpPendingEagleTokens.count == max(0, previousProcessedTokens - 1)
+        else {
+            mtpDesyncFallbackCount &+= 1
+            mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+            mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+            return
+        }
+        var catchupTokens = mtpPendingEagleTokens
+        catchupTokens.append(inputToken)
+        try mtpPendingEagleHiddens.withUnsafeBufferPointer { hBuf in
+            guard let hBase = hBuf.baseAddress else {
+                throw Mistral5NanoMetalError.invalidBuffer("empty MTP catch-up hidden buffer")
+            }
+            _ = try mtp.forwardBatch(tokens: catchupTokens, targetHiddensPtr: hBase)
+        }
+        mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+        mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+        mtpPendingEagleHiddens.append(contentsOf: hidden)
     }
 
     internal func resetSequenceAfterFailedRestore() {
@@ -1742,7 +1784,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let wideCount = 3 * Mistral5NanoModelGeometry.hiddenSize
         let widePtr = state.wideStreamsBuf.contents().bindMemory(to: UInt16.self, capacity: wideCount)
         let wideCopy = Array(UnsafeBufferPointer(start: widePtr, count: wideCount))
-        let resolvedTTL = ttlSeconds ?? (isPinned ? 86_400 * 365 : 7 * 24 * 3600)
+        let resolvedTTL = isPinned ? Self.pinnedSnapshotTTL : (ttlSeconds ?? 7 * 24 * 3600)
         let snap = NanoPrefixCacheSnapshot(
             tokenIDs: processedTokenHistory,
             createdAt: Date(),
@@ -1818,7 +1860,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
         let extraMilestoneSpecs = extraMilestones
-            .filter { $0.position > 0 && $0.position < tokens.count }
+            .filter {
+                $0.position > 0 && $0.position < tokens.count
+                    && $0.position <= Self.maxSelfContainedSnapshotTokens
+            }
             .sorted { $0.position < $1.position }
         var capturedExtraMilestones: Set<Int> = []
         let cacheScheduleEnabled = TTDDCacheStore.shared.enabled
@@ -10144,6 +10189,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden,
             mtp.nextPosition + mtpPendingEagleTokens.count == max(0, processedTokens - 1)
         else {
+            mtpDesyncFallbackCount &+= 1
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
             try advanceSingleToken(token: currentBonusToken)
@@ -10208,7 +10254,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let shortlistFallbackMargin = Float(
             ProcessInfo.processInfo.environment["TTDD_NANO_MTP_FALLBACK_MARGIN"] ?? "0.50"
         ) ?? 0.50
-        let allowC1FullFallback = ProcessInfo.processInfo.environment["TTDD_NANO_MTP_FULL_FALLBACK"] == "1"
+        let allowC1FullFallback = ProcessInfo.processInfo.environment["TTDD_NANO_MTP_FULL_FALLBACK"] != "0"
 
         let c1 = try mtp.sampleDraftToken(
             fromHiddenSlot: lastSlot,

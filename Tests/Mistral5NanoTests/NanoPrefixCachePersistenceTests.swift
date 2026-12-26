@@ -140,4 +140,38 @@ final class NanoPrefixCachePersistenceTests: XCTestCase {
                 shardRoutedDownProj: true, shardRoutedUpProj: false, enableMTP: false))
     }
 
+
+    func testStoreClampsHeaderTTLToDatabaseExpiry() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-prefix-ttl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("metrics.json"),
+            quotaBytes: 8 * 1024 * 1024, rank: 0, enabled: true)
+        let tokens = Array(1...32)
+        let sparse = NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot(
+            replicatedK: [], replicatedV: [], ownedK: [], ownedV: [], indexerKeys: [])
+        let created = Date(timeIntervalSince1970: 1_700_000_100)
+        let snapshot = NanoPrefixCacheSnapshot(
+            tokenIDs: tokens,
+            createdAt: created,
+            ttlSeconds: 0.25,
+            isPinned: false,
+            finalWideStreamsBF16: [1, 2, 3],
+            gdpSnapshots: [(qConv: [1], kConv: [2], vConv: [3], recurrent: [4])],
+            sparseOwnedCounts: [0],
+            sparseReplicatedCounts: [0],
+            mtpCursor: nil,
+            selfContainedSparse: [sparse],
+            selfContainedMTP: nil)
+        NanoPrefixCachePersistence.store(snapshot, cache: cache)
+        let loaded = NanoPrefixCachePersistence.loadLongest(
+            promptTokens: tokens + [999], cache: cache)
+        XCTAssertEqual(loaded?.ttlSeconds ?? 0, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(
+            loaded?.createdAt.timeIntervalSince1970 ?? 0,
+            created.timeIntervalSince1970, accuracy: 0.001)
+    }
+
 }

@@ -385,30 +385,37 @@ enum MonitorRenderer {
         }
         lines.append("")
         if nodes.contains(where: { $0.cache != nil }) {
-            var diskCells: [String] = []
-            var entryCells: [String] = []
+            var diskLine = fit(
+                MonitorANSI.paint("CACHE DISK", MonitorPalette.headerLabel), width: labelWidth)
+            var entryLine = fit(
+                MonitorANSI.paint("CACHE ENTRIES", MonitorPalette.headerLabel), width: labelWidth)
             for rank in 0..<4 {
+                let diskText: String
+                let entryText: String
+                let cellColor: MonitorRGB
                 if nodes.indices.contains(rank), let cache = nodes[rank].cache,
                     statuses[rank] == .live
                 {
                     let usedGiB = Double(cache.actualBytes ?? cache.usedBytes ?? 0) / 1_073_741_824.0
                     let quotaGiB = Double(cache.quotaBytes ?? 0) / 1_073_741_824.0
-                    diskCells.append(
-                        String(format: "n%d %.1f/%.1fG", rank + 1, usedGiB, quotaGiB))
+                    diskText = String(format: "%.1f/%.1fG", usedGiB, quotaGiB)
                     let entries = cacheIdeas.compactMap {
                         cache.stat(for: $0.kindId, fallbackID: $0.id)
                     }.reduce(0) { $0 + ($1.entries ?? 0) }
-                    entryCells.append("n\(rank + 1) \(entries)")
+                    entryText = "\(entries)"
+                    cellColor = MonitorPalette.secondary
                 } else {
-                    diskCells.append("n\(rank + 1) --")
-                    entryCells.append("n\(rank + 1) --")
+                    diskText = "--"
+                    entryText = "--"
+                    cellColor = MonitorPalette.amber
                 }
+                diskLine += fit(
+                    MonitorANSI.paint(diskText, cellColor), width: nodeWidth)
+                entryLine += fit(
+                    MonitorANSI.paint(entryText, cellColor), width: nodeWidth)
             }
-            let diskLine = "CACHE DISK  " + diskCells.joined(separator: "  ")
-            let entryLine = "CACHE ENTRIES  " + entryCells.joined(separator: "  ")
-                + "   (cell = hit rate, hits/misses)"
-            lines.append(fit(MonitorANSI.paint(diskLine, MonitorPalette.secondary), width: width))
-            lines.append(fit(MonitorANSI.paint(entryLine, MonitorPalette.secondary), width: width))
+            lines.append(fit(diskLine, width: width))
+            lines.append(fit(entryLine, width: width))
         }
         let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)

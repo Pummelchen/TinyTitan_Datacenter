@@ -1100,6 +1100,39 @@ extension OpenAIClusterRouter {
         var searchStart = prompt.startIndex
         var tokenSearchStart = 0
         for spec in textSpecs {
+            // Structured message prefix path: works when the prompt wire is encoded/opaque
+            // (e.g. Mistral base64 chat wire) and avoids string-range/bos mismatches.
+            if !messages.isEmpty,
+                let messageIndex = messages.firstIndex(where: { $0.content.contains(spec.text) }),
+                let contentRange = messages[messageIndex].content.range(of: spec.text)
+            {
+                var prefixMessages = Array(messages.prefix(messageIndex + 1))
+                let original = prefixMessages[messageIndex]
+                let truncated = String(original.content[..<contentRange.upperBound])
+                prefixMessages[messageIndex] = OpenAIChatMessage(
+                    role: original.role, content: truncated,
+                    attachments: original.attachments,
+                    reasoningContent: original.reasoningContent,
+                    toolCalls: original.toolCalls,
+                    toolCallID: original.toolCallID, name: original.name,
+                    functionCall: original.functionCall)
+                if let prefixPrompt = try? formatter(prefixMessages, templateOptions) {
+                    let prefixTokens = tokenize(prefixPrompt)
+                    var common = 0
+                    while common < prefixTokens.count, common < fullTokens.count,
+                        prefixTokens[common] == fullTokens[common]
+                    {
+                        common += 1
+                    }
+                    if common > 0, common < fullTokens.count {
+                        placements.append(
+                            PromptCacheBreakpointPlacement(
+                                position: common, ttlSeconds: spec.ttl))
+                        tokenSearchStart = max(tokenSearchStart, common)
+                        continue
+                    }
+                }
+            }
             if let range = prompt.range(
                 of: spec.text, options: [], range: searchStart..<prompt.endIndex)
             {
@@ -1120,10 +1153,21 @@ extension OpenAIClusterRouter {
                 }
             }
             let needle = tokenize(spec.text)
-            guard !needle.isEmpty,
-                let start = subsequenceStart(needle, in: fullTokens, from: tokenSearchStart)
-            else { continue }
-            let end = start + needle.count
+            guard !needle.isEmpty else { continue }
+            var start = subsequenceStart(needle, in: fullTokens, from: tokenSearchStart)
+            var needleCount = needle.count
+            if start == nil, needle.first == fullTokens.first, needle.count > 1 {
+                // Raw text tokenizers prepend BOS to the standalone needle; retry without it.
+                let bare = Array(needle.dropFirst())
+                if let bareStart = subsequenceStart(
+                    bare, in: fullTokens, from: tokenSearchStart)
+                {
+                    start = bareStart
+                    needleCount = bare.count
+                }
+            }
+            guard let start else { continue }
+            let end = start + needleCount
             placements.append(
                 PromptCacheBreakpointPlacement(position: end, ttlSeconds: spec.ttl))
             tokenSearchStart = end

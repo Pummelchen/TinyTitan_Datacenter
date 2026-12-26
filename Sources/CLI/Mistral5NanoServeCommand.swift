@@ -66,6 +66,112 @@ private final class MistralResponseCacheFlight: @unchecked Sendable {
     }
 }
 
+/// Process-local bounded RAM caches for hot prompt/tokenization artifacts. These sit ahead of
+/// SQLite so repeated chat segments, rendered chat wires and exact prompt tokenizations avoid
+/// SSD lookups, plist/base64/decode work and cache-metrics churn on the TTFT path.
+private final class MistralPromptRAMCache: @unchecked Sendable {
+    struct PromptResult {
+        let tokens: [Int]
+        let milestones: [Int]
+    }
+
+    static let shared = MistralPromptRAMCache()
+    private let lock = NSLock()
+    private var strings: [String: String] = [:]
+    private var stringOrder: [String] = []
+    private var tokenArrays: [String: [Int]] = [:]
+    private var tokenOrder: [String] = []
+    private var tokenCount = 0
+    private var promptResults: [String: PromptResult] = [:]
+    private var promptOrder: [String] = []
+    private var promptTokenCount = 0
+    private let maxEntries = 512
+    private let maxTokenBudget = 2_000_000
+
+    private func trimStringOrder(_ order: inout [String], limit: Int) {
+        while order.count > limit {
+            let evicted = order.removeFirst()
+            strings.removeValue(forKey: evicted)
+        }
+    }
+
+    func string(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return strings[key]
+    }
+
+    func setString(_ value: String, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if strings[key] == nil {
+            stringOrder.append(key)
+        }
+        strings[key] = value
+        trimStringOrder(&stringOrder, limit: maxEntries)
+    }
+
+    func tokens(forKey key: String) -> [Int]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokenArrays[key]
+    }
+
+    func setTokens(_ tokens: [Int], forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = tokenArrays[key] {
+            tokenCount -= old.count
+        } else {
+            tokenOrder.append(key)
+        }
+        tokenArrays[key] = tokens
+        tokenCount += tokens.count
+        while tokenCount > maxTokenBudget, !tokenOrder.isEmpty {
+            let evicted = tokenOrder.removeFirst()
+            if let removed = tokenArrays.removeValue(forKey: evicted) {
+                tokenCount -= removed.count
+            }
+        }
+        while tokenOrder.count > maxEntries {
+            let evicted = tokenOrder.removeFirst()
+            if let removed = tokenArrays.removeValue(forKey: evicted) {
+                tokenCount -= removed.count
+            }
+        }
+    }
+
+    func prompt(forKey key: String) -> PromptResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        return promptResults[key]
+    }
+
+    func setPrompt(_ result: PromptResult, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = promptResults[key] {
+            promptTokenCount -= old.tokens.count
+        } else {
+            promptOrder.append(key)
+        }
+        promptResults[key] = result
+        promptTokenCount += result.tokens.count
+        while promptTokenCount > maxTokenBudget, !promptOrder.isEmpty {
+            let evicted = promptOrder.removeFirst()
+            if let removed = promptResults.removeValue(forKey: evicted) {
+                promptTokenCount -= removed.tokens.count
+            }
+        }
+        while promptOrder.count > maxEntries {
+            let evicted = promptOrder.removeFirst()
+            if let removed = promptResults.removeValue(forKey: evicted) {
+                promptTokenCount -= removed.tokens.count
+            }
+        }
+    }
+}
+
 private enum MistralServeSamplingTLS {
     private static let key = "MistralServeSampling"
     static func set(_ value: SamplingConfiguration) {
@@ -120,7 +226,10 @@ private enum MistralServePromptCacheBreakpointsTLS {
     }
     static func setTTLs(_ values: [TimeInterval?]?) {
         if let values {
-            Thread.current.threadDictionary[ttlsKey] = values.map { $0 ?? -1.0 }
+            Thread.current.threadDictionary[ttlsKey] = values.map { value in
+                guard let value, value.isFinite, value > 0 else { return -1.0 }
+                return value
+            }
         } else {
             Thread.current.threadDictionary.removeObject(forKey: ttlsKey)
         }
@@ -129,7 +238,7 @@ private enum MistralServePromptCacheBreakpointsTLS {
         guard let raw = Thread.current.threadDictionary[ttlsKey] as? [Double] else {
             return nil
         }
-        return raw.map { $0 < 0 ? nil : $0 }
+        return raw.map { $0 > 0 ? $0 : nil }
     }
 }
 
@@ -678,6 +787,10 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
         var cumulativePrefill = 0
         var cumulativeDecode = 0
         var activeSlotsCount = 0
+        func logWorkerError(_ action: String, _ error: Error) {
+            FileHandle.standardError.write(Data(
+                "MISTRAL_SERVE_WORKER_ERROR action=\(action) rank=\(backend.rank) error=\(error)\n".utf8))
+        }
 
         while true {
             let action = try control.broadcastContinuousStep(nil)
@@ -692,17 +805,25 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     liveMetrics.beginAttempt(promptTokens: 262_144, maxTokens: 262_144, attempt: 1, maxAttempts: 1)
                 }
                 activeSlotsCount += 1
-                try backend.acquireSessionSlot(
-                    slotID: slotID,
-                    requestID: requestID,
-                    eosID: eosID,
-                    allowPrefixCache: allowPrefixCache,
-                    constraintActive: constraintActive,
-                    maskSource: nil,
-                    sampling: sampling
-                )
+                do {
+                    try backend.acquireSessionSlot(
+                        slotID: slotID,
+                        requestID: requestID,
+                        eosID: eosID,
+                        allowPrefixCache: allowPrefixCache,
+                        constraintActive: constraintActive,
+                        maskSource: nil,
+                        sampling: sampling
+                    )
+                } catch {
+                    logWorkerError("acquireSlot", error)
+                }
             case .releaseSlot(let slotID):
-                try backend.releaseSessionSlot(slotID: slotID)
+                do {
+                    try backend.releaseSessionSlot(slotID: slotID)
+                } catch {
+                    logWorkerError("releaseSlot", error)
+                }
                 activeSlotsCount = max(0, activeSlotsCount - 1)
                 if activeSlotsCount == 0 {
                     liveMetrics.finish(error: nil)
@@ -730,17 +851,24 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     // cleanly and continue consuming the broadcast stream with peers.
                     backend.recoverSlotAfterCacheRestoreFailure(slotID: slotID)
                 }
-            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU):
-                try backend.prefillSlotChunk(
-                    slotID: slotID,
-                    tokens: tokens,
-                    isFirstChunk: isFirstChunk,
-                    captureSnapshotBeforeLastToken: captureSnapshotBeforeLastToken,
-                    promoteToDecodeLRU: promoteToDecodeLRU
-                )
-                cumulativePrefill += tokens.count
-                if cumulativeDecode == 0 {
-                    liveMetrics.prefillProgress(completed: cumulativePrefill)
+            case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU, hasMedia, mediaStartIndex):
+                do {
+                    try backend.prefillSlotChunk(
+                        slotID: slotID,
+                        tokens: tokens,
+                        isFirstChunk: isFirstChunk,
+                        captureSnapshotBeforeLastToken: captureSnapshotBeforeLastToken,
+                        promoteToDecodeLRU: promoteToDecodeLRU,
+                        mediaRows: nil,
+                        mediaStartIndex: mediaStartIndex,
+                        hasMedia: hasMedia
+                    )
+                    cumulativePrefill += tokens.count
+                    if cumulativeDecode == 0 {
+                        liveMetrics.prefillProgress(completed: cumulativePrefill)
+                    }
+                } catch {
+                    logWorkerError("prefillChunk", error)
                 }
             case let .sampleInitial(slotID, stepIndex, cancelSlot):
                 if cumulativeDecode == 0 && cumulativePrefill > 0 {
@@ -750,39 +878,47 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         backend.resetProfile()
                     }
                 }
-                let tok = try backend.sampleSlotInitialToken(
-                    slotID: slotID,
-                    stepIndex: stepIndex,
-                    cancelSlot: cancelSlot
-                )
-                if tok != nil {
-                    cumulativeDecode += 1
-                    liveMetrics.decodeProgress(generated: cumulativeDecode)
+                do {
+                    let tok = try backend.sampleSlotInitialToken(
+                        slotID: slotID,
+                        stepIndex: stepIndex,
+                        cancelSlot: cancelSlot
+                    )
+                    if tok != nil {
+                        cumulativeDecode += 1
+                        liveMetrics.decodeProgress(generated: cumulativeDecode)
+                    }
+                } catch {
+                    logWorkerError("sampleInitial", error)
                 }
             case let .decodeStep(activeSlots, inputTokens, stepIndices, cancelMask, mtpMaxDrafts):
-                if mtpMaxDrafts > 0 && activeSlots.count == 1 && activeSlots[0] == 0 {
-                    if let specRes = try backend.stepSlot0SpeculativeMTP(
-                        currentBonusToken: inputTokens[0],
-                        stepIndex: stepIndices[0],
-                        maxDrafts: mtpMaxDrafts,
-                        cancelSlot0: (cancelMask & 1) != 0
-                    ) {
-                        let validEmitted = specRes.acceptedDrafts.count + 1
-                        cumulativeDecode += validEmitted
-                        liveMetrics.decodeProgress(generated: cumulativeDecode)
+                do {
+                    if mtpMaxDrafts > 0 && activeSlots.count == 1 && activeSlots[0] == 0 {
+                        if let specRes = try backend.stepSlot0SpeculativeMTP(
+                            currentBonusToken: inputTokens[0],
+                            stepIndex: stepIndices[0],
+                            maxDrafts: mtpMaxDrafts,
+                            cancelSlot0: (cancelMask & 1) != 0
+                        ) {
+                            let validEmitted = specRes.acceptedDrafts.count + 1
+                            cumulativeDecode += validEmitted
+                            liveMetrics.decodeProgress(generated: cumulativeDecode)
+                        }
+                    } else {
+                        let sampled = try backend.stepMultiSessionDecode(
+                            activeSlots: activeSlots,
+                            inputTokens: inputTokens,
+                            stepIndices: stepIndices,
+                            cancelMask: cancelMask
+                        )
+                        let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+                        if validEmitted > 0 {
+                            cumulativeDecode += validEmitted
+                            liveMetrics.decodeProgress(generated: cumulativeDecode)
+                        }
                     }
-                } else {
-                    let sampled = try backend.stepMultiSessionDecode(
-                        activeSlots: activeSlots,
-                        inputTokens: inputTokens,
-                        stepIndices: stepIndices,
-                        cancelMask: cancelMask
-                    )
-                    let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
-                    if validEmitted > 0 {
-                        cumulativeDecode += validEmitted
-                        liveMetrics.decodeProgress(generated: cumulativeDecode)
-                    }
+                } catch {
+                    logWorkerError("decodeStep", error)
                 }
             }
         }
@@ -1037,6 +1173,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     let extraPendingMilestone = st.job.allowPrefixCache
                         ? st.job.prefixMilestones.first {
                             $0.position > cursor && $0.position < total
+                                && $0.position <= NanoDistributedBackend.maxSelfContainedSnapshotTokens
                                 && !st.capturedExtraMilestones.contains($0.position)
                         }
                         : nil
@@ -1082,7 +1219,9 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                             tokens: chunk,
                             isFirstChunk: isFirst,
                             captureSnapshotBeforeLastToken: captureLast,
-                            promoteToDecodeLRU: soloPrefill
+                            promoteToDecodeLRU: soloPrefill,
+                            hasMedia: st.job.mediaRows != nil,
+                            mediaStartIndex: st.mediaCursor
                         )
                     )
                     try backend.prefillSlotChunk(
@@ -1323,15 +1462,6 @@ public enum Mistral5NanoServeCommand {
         // identical runtime-measured TTDD system-prompt token milestone before serving.
         let tokenizer: Mistral5NanoTokenizer = try autoreleasepool {
             try Mistral5NanoTokenizer(reader: reader)
-        }
-        if let ttddPrompt = TTDDSystemPrompt.activeSystemPrompt,
-            let ttddIDs = try? tokenizer.encodeChat(
-                messages: [Mistral5NanoChatMessage(role: .system, content: ttddPrompt)])
-        {
-            let boundary = ttddIDs.count - 1
-            if boundary >= 64 {
-                NanoDistributedBackend.registerDynamicPinnedMilestones([boundary])
-            }
         }
         setenv("TTDD_CACHE_RANK", "\(options.rank.rawValue)", 1)
         setenv("TTDD_CACHE_WORLD_SIZE", "4", 1)
@@ -1652,30 +1782,42 @@ public enum Mistral5NanoServeCommand {
                     var specs: [MistralServePrefixMilestone] = []
                     var seenPositions = Set<Int>()
                     let defaultTTL = MistralServePromptCacheTTLTLS.current()
+                    let milestoneLimit = NanoDistributedBackend.maxSelfContainedSnapshotTokens
+                    var staticSpecs: [MistralServePrefixMilestone] = []
                     for position in promptMilestones
                     where position > 0 && position < promptIDs.count
+                        && position <= milestoneLimit
                         && seenPositions.insert(position).inserted
                     {
-                        specs.append(
+                        staticSpecs.append(
                             MistralServePrefixMilestone(
                                 position: position, ttlSeconds: defaultTTL))
                     }
+                    var breakpointSpecs: [MistralServePrefixMilestone] = []
                     let breakpointPositions = MistralServePromptCacheBreakpointsTLS.currentPositions()
                     let breakpointTTLs = MistralServePromptCacheBreakpointsTLS.currentTTLs()
                     for (index, position) in breakpointPositions.enumerated()
-                    where position > 0 && position < promptIDs.count {
+                    where position > 0 && position < promptIDs.count
+                        && position <= milestoneLimit {
                         let ttl: Double?
                         if let breakpointTTLs, index < breakpointTTLs.count {
                             ttl = breakpointTTLs[index] ?? defaultTTL
                         } else {
                             ttl = defaultTTL
                         }
-                        specs.removeAll { $0.position == position }
-                        specs.append(
+                        staticSpecs.removeAll { $0.position == position }
+                        breakpointSpecs.removeAll { $0.position == position }
+                        breakpointSpecs.append(
                             MistralServePrefixMilestone(position: position, ttlSeconds: ttl))
                     }
-                    promptMilestoneSpecs = Array(
-                        specs.sorted { $0.position < $1.position }.prefix(4))
+                    // Prefer later client breakpoints (largest saved prefill) while retaining the
+                    // static system/tools milestone; cap at the 4-slot control header limit.
+                    let latestBreakpoints = breakpointSpecs
+                        .sorted { $0.position > $1.position }
+                        .prefix(max(0, 4 - min(staticSpecs.count, 1)))
+                    specs = staticSpecs + Array(latestBreakpoints)
+                    specs.sort { $0.position < $1.position }
+                    promptMilestoneSpecs = Array(specs.prefix(4))
                 }
                 let responseCache = TTDDCacheStore.shared
                 let responseCacheStochastic = ProcessInfo.processInfo.environment[
@@ -2140,11 +2282,16 @@ public enum Mistral5NanoServeCommand {
                 withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])
         {
             cacheKey = TTDDCacheKey.sha256Hex(
-                "toolrender-v1|\(TTDDCacheKey.fingerprint())|"
+                "toolrender-v2|\(TTDDCacheKey.fingerprint())|"
                     + canonical.base64EncodedString())
+            if let cacheKey, let cached = MistralPromptRAMCache.shared.string(forKey: cacheKey) {
+                cache.recordHit(.toolCatalog)
+                return cached
+            }
             if let cacheKey, let data = cache.fetchData(.toolCatalog, key: cacheKey) {
                 if let cached = String(data: data, encoding: .utf8) {
                     cache.recordHit(.toolCatalog)
+                    MistralPromptRAMCache.shared.setString(cached, forKey: cacheKey)
                     return cached
                 }
                 cache.discard(.toolCatalog, key: cacheKey)
@@ -2177,6 +2324,7 @@ public enum Mistral5NanoServeCommand {
         </tool_call>
         """
         if let cacheKey {
+            MistralPromptRAMCache.shared.setString(rendered, forKey: cacheKey)
             cache.putData(
                 .toolCatalog, key: cacheKey, data: Data(rendered.utf8),
                 ttlSeconds: 7 * 24 * 3600, recordEntryMetrics: true)
@@ -2184,40 +2332,63 @@ public enum Mistral5NanoServeCommand {
         return rendered
     }
 
+    private static func appendWireBytes(_ bytes: [UInt8]?, to data: inout Data) {
+        if let bytes {
+            var length = UInt32(bytes.count).littleEndian
+            withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+            data.append(contentsOf: bytes)
+        } else {
+            // Explicit nil sentinel distinct from an empty string/array.
+            var sentinel = UInt32.max.littleEndian
+            withUnsafeBytes(of: &sentinel) { data.append(contentsOf: $0) }
+        }
+    }
+
+    private static func appendWireString(_ value: String?, to data: inout Data) {
+        appendWireBytes(value.map { Array($0.utf8) }, to: &data)
+    }
+
     private static func chatWireCacheKey(
         messages: [OpenAIChatMessage], options: ChatTemplateOptions
     ) -> String? {
         guard messages.allSatisfy({ $0.attachments.isEmpty }) else { return nil }
-        var parts: [String] = [
-            TTDDCacheKey.fingerprint(),
-            mapReasoningEffort(options),
-            options.toolCallPrefill ?? "",
-        ]
+        var payload = Data()
+        payload.append(contentsOf: "chatwire-v2|".utf8)
+        appendWireString(TTDDCacheKey.fingerprint(), to: &payload)
+        appendWireString(mapReasoningEffort(options), to: &payload)
+        appendWireString(options.toolCallPrefill, to: &payload)
         if let tools = options.tools {
             guard let data = try? JSONSerialization.data(
                 withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])
             else { return nil }
-            parts.append(data.base64EncodedString())
+            appendWireBytes(Array(data), to: &payload)
+        } else {
+            appendWireBytes(nil, to: &payload)
         }
+        var count = UInt32(messages.count).littleEndian
+        withUnsafeBytes(of: &count) { payload.append(contentsOf: $0) }
         for message in messages {
-            parts.append(message.role)
-            parts.append(message.content)
+            appendWireString(message.role, to: &payload)
+            appendWireString(message.content, to: &payload)
             if let toolCalls = message.toolCalls {
                 guard let data = try? JSONSerialization.data(
                     withJSONObject: toolCalls.map { $0.anyValue }, options: [.sortedKeys])
                 else { return nil }
-                parts.append(data.base64EncodedString())
+                appendWireBytes(Array(data), to: &payload)
+            } else {
+                appendWireBytes(nil, to: &payload)
             }
             if let functionCall = message.functionCall {
                 guard let data = try? JSONSerialization.data(
                     withJSONObject: functionCall.anyValue, options: [.sortedKeys])
                 else { return nil }
-                parts.append(data.base64EncodedString())
+                appendWireBytes(Array(data), to: &payload)
+            } else {
+                appendWireBytes(nil, to: &payload)
             }
-            parts.append(message.toolCallID ?? "")
-            parts.append(message.name ?? "")
+            appendWireString(message.toolCallID, to: &payload)
         }
-        return TTDDCacheKey.sha256Hex("chatwire-v1|" + parts.joined(separator: "\u{1F}"))
+        return TTDDCacheKey.sha256Hex(payload)
     }
 
     internal static func encodeChatPrompt(
@@ -2225,16 +2396,24 @@ public enum Mistral5NanoServeCommand {
         options: ChatTemplateOptions = ChatTemplateOptions()
     ) throws -> String {
         let cache = TTDDCacheStore.shared
+        let ram = MistralPromptRAMCache.shared
         let cacheKey = cache.enabled ? chatWireCacheKey(messages: messages, options: options) : nil
-        if let cacheKey, let data = cache.fetchData(.tokenization, key: cacheKey) {
-            if let cached = String(data: data, encoding: .utf8) {
+        if let cacheKey {
+            if let cached = ram.string(forKey: cacheKey) {
                 cache.recordHit(.tokenization)
                 return cached
             }
-            cache.discard(.tokenization, key: cacheKey)
-            cache.recordMiss(.tokenization)
-        } else if cacheKey != nil {
-            cache.recordMiss(.tokenization)
+            if let data = cache.fetchData(.tokenization, key: cacheKey) {
+                if let cached = String(data: data, encoding: .utf8) {
+                    cache.recordHit(.tokenization)
+                    ram.setString(cached, forKey: cacheKey)
+                    return cached
+                }
+                cache.discard(.tokenization, key: cacheKey)
+                cache.recordMiss(.tokenization)
+            } else {
+                cache.recordMiss(.tokenization)
+            }
         }
         var wire: [MistralServeChatMessage] = []
         let toolSystemBlock = renderToolInstructions(options.tools)
@@ -2349,6 +2528,7 @@ public enum Mistral5NanoServeCommand {
         let data = try JSONEncoder().encode(payload)
         let rendered = chatPrefix + data.base64EncodedString()
         if let cacheKey {
+            ram.setString(rendered, forKey: cacheKey)
             cache.putData(
                 .tokenization, key: cacheKey, data: Data(rendered.utf8),
                 ttlSeconds: 7 * 24 * 3600, recordEntryMetrics: true)
@@ -2529,9 +2709,15 @@ public enum Mistral5NanoServeCommand {
         guard cache.enabled else { return tokenizer.encode(text) }
         let key = TTDDCacheKey.sha256Hex(
             "tokseg-v1|\(TTDDCacheKey.fingerprint())|\(text)")
+        let ram = MistralPromptRAMCache.shared
+        if let cached = ram.tokens(forKey: key) {
+            cache.recordHit(.tokenization)
+            return cached
+        }
         if let data = cache.fetchData(.tokenization, key: key) {
             if let cached = decodeCacheTokenIDs(data) {
                 cache.recordHit(.tokenization)
+                ram.setTokens(cached, forKey: key)
                 return cached
             }
             cache.discard(.tokenization, key: key)
@@ -2540,6 +2726,7 @@ public enum Mistral5NanoServeCommand {
             cache.recordMiss(.tokenization)
         }
         let ids = tokenizer.encode(text)
+        ram.setTokens(ids, forKey: key)
         if let encoded = encodeCacheTokenIDs(ids) {
             cache.putData(
                 .tokenization, key: key, data: encoded,
@@ -2570,10 +2757,22 @@ public enum Mistral5NanoServeCommand {
             mediaKey = ""
         }
         let key = TTDDCacheKey.sha256Hex(
-            "tok-v2|\(TTDDCacheKey.fingerprint())|\(mediaKey)|\(prompt)")
-        if let data = cache.fetchData(.tokenization, key: key) {
+            "tok-v3|\(TTDDCacheKey.fingerprint())|\(mediaKey)|\(prompt)")
+        let ram = MistralPromptRAMCache.shared
+        let isChatWire = prompt.hasPrefix(chatPrefix)
+        if let cached = ram.prompt(forKey: key) {
+            cache.recordHit(.tokenization)
+            return (tokens: cached.tokens, milestones: cached.milestones)
+        }
+        // Full chat prompts grow every turn (zero SSD hit rate, large plist rows); keep only
+        // the bounded RAM cache for them and use SQLite tokseg segments for cross-turn reuse.
+        if !isChatWire, let data = cache.fetchData(.tokenization, key: key) {
             if let cached = decodeCacheTokenization(data) {
                 cache.recordHit(.tokenization)
+                ram.setPrompt(
+                    MistralPromptRAMCache.PromptResult(
+                        tokens: cached.tokens, milestones: cached.milestones),
+                    forKey: key)
                 return (tokens: cached.tokens, milestones: cached.milestones)
             }
             cache.discard(.tokenization, key: key)
@@ -2584,7 +2783,11 @@ public enum Mistral5NanoServeCommand {
         let result = try tokenizePromptUncachedDetailed(
             prompt, tokenizer: tokenizer, mediaExpansions: mediaExpansions,
             cache: cache)
-        if let encoded = encodeCacheTokenization(
+        ram.setPrompt(
+            MistralPromptRAMCache.PromptResult(
+                tokens: result.tokens, milestones: result.milestones),
+            forKey: key)
+        if !isChatWire, let encoded = encodeCacheTokenization(
             CachedPromptTokenization(
                 tokens: result.tokens, milestones: result.milestones))
         {
