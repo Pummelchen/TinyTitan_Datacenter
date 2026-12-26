@@ -1,13 +1,39 @@
 import Core
+import CryptoKit
 import Darwin
 import Foundation
 
 /// Streaming binary codec and SQLite persistence for `NanoPrefixCacheSnapshot` (ideas #1/#2)
 /// plus per-prefix expert warm-preload metadata (idea #3).
 enum NanoPrefixCachePersistence {
-    private static let magic: [UInt8] = Array("TTDDPX02".utf8)
+    private static let magic: [UInt8] = Array("TTDDPX03".utf8)
+    private static let formatVersion: UInt32 = 2
+    private static let fileAlignment = 16_384
+    private static let headerBytes = 20 // magic(8) + version(4) + payloadLength(8)
+    private static let digestBytes = 32
     private static let loadLock = NSLock()
     private static let storeLock = NSLock()
+
+    private final class SnapshotWriter {
+        let handle: FileHandle
+        var hasher = SHA256()
+        var payloadBytes: UInt64 = 0
+
+        init(handle: FileHandle) {
+            self.handle = handle
+        }
+
+        func write(_ data: Data) throws {
+            guard !data.isEmpty else { return }
+            hasher.update(data: data)
+            payloadBytes += UInt64(data.count)
+            try handle.write(contentsOf: data)
+        }
+
+        func finalDigest() -> Data {
+            Data(hasher.finalize())
+        }
+    }
 
     static var blockTokens: Int {
         let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_BLOCK_TOKENS"] ?? "2048"
@@ -43,120 +69,116 @@ enum NanoPrefixCachePersistence {
 
     // MARK: - Streaming binary codec
 
-    private static func writeU8(_ value: UInt8, to handle: FileHandle) throws {
+    private static func writeU8(_ value: UInt8, to writer: SnapshotWriter) throws {
         var v = value
-        try handle.write(contentsOf: Data(bytes: &v, count: 1))
+        try writer.write(Data(bytes: &v, count: 1))
     }
 
-    private static func writeU32(_ value: UInt32, to handle: FileHandle) throws {
+    private static func writeU32(_ value: UInt32, to writer: SnapshotWriter) throws {
         var v = value.littleEndian
-        try handle.write(contentsOf: Data(bytes: &v, count: 4))
+        try writer.write(Data(bytes: &v, count: 4))
     }
 
-    private static func writeI32(_ value: Int, to handle: FileHandle) throws {
-        try writeU32(UInt32(bitPattern: Int32(clamping: value)), to: handle)
+    private static func writeI32(_ value: Int, to writer: SnapshotWriter) throws {
+        try writeU32(UInt32(bitPattern: Int32(clamping: value)), to: writer)
     }
 
-    private static func writeF64(_ value: Double, to handle: FileHandle) throws {
+    private static func writeF64(_ value: Double, to writer: SnapshotWriter) throws {
         var bits = value.bitPattern.littleEndian
-        try handle.write(contentsOf: Data(bytes: &bits, count: 8))
+        try writer.write(Data(bytes: &bits, count: 8))
     }
 
-    private static func writeU16Array(_ values: [UInt16], to handle: FileHandle) throws {
-        try writeU32(UInt32(values.count), to: handle)
+    private static func writeU16Array(_ values: [UInt16], to writer: SnapshotWriter) throws {
+        try writeU32(UInt32(values.count), to: writer)
         guard !values.isEmpty else { return }
         try values.withUnsafeBufferPointer { buf in
-            try handle.write(contentsOf: Data(buffer: buf))
+            try writer.write(Data(buffer: buf))
         }
     }
 
-    private static func writeFloatArray(_ values: [Float], to handle: FileHandle) throws {
-        try writeU32(UInt32(values.count), to: handle)
+    private static func writeFloatArray(_ values: [Float], to writer: SnapshotWriter) throws {
+        try writeU32(UInt32(values.count), to: writer)
         guard !values.isEmpty else { return }
         try values.withUnsafeBufferPointer { buf in
-            try handle.write(contentsOf: Data(buffer: buf))
+            try writer.write(Data(buffer: buf))
         }
     }
 
-    private static func writeIntArray(_ values: [Int], to handle: FileHandle) throws {
+    private static func writeIntArray(_ values: [Int], to writer: SnapshotWriter) throws {
         let converted = values.map { Int32(clamping: $0) }
-        try writeU32(UInt32(converted.count), to: handle)
+        try writeU32(UInt32(converted.count), to: writer)
         guard !converted.isEmpty else { return }
         try converted.withUnsafeBufferPointer { buf in
-            try handle.write(contentsOf: Data(buffer: buf))
+            try writer.write(Data(buffer: buf))
         }
     }
 
     private static func writeCursor(
         nextPosition: Int, ownedKVRows: Int, replicatedKVRows: Int, indexerRows: Int,
-        to handle: FileHandle
+        to writer: SnapshotWriter
     ) throws {
-        try writeI32(nextPosition, to: handle)
-        try writeI32(ownedKVRows, to: handle)
-        try writeI32(replicatedKVRows, to: handle)
-        try writeI32(indexerRows, to: handle)
+        try writeI32(nextPosition, to: writer)
+        try writeI32(ownedKVRows, to: writer)
+        try writeI32(replicatedKVRows, to: writer)
+        try writeI32(indexerRows, to: writer)
     }
 
     private static func writeSparse(
-        _ sparse: NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot, to handle: FileHandle
+        _ sparse: NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot, to writer: SnapshotWriter
     ) throws {
-        try writeU16Array(sparse.replicatedK, to: handle)
-        try writeU16Array(sparse.replicatedV, to: handle)
-        try writeU16Array(sparse.ownedK, to: handle)
-        try writeU16Array(sparse.ownedV, to: handle)
-        try writeU16Array(sparse.indexerKeys, to: handle)
+        try writeU16Array(sparse.replicatedK, to: writer)
+        try writeU16Array(sparse.replicatedV, to: writer)
+        try writeU16Array(sparse.ownedK, to: writer)
+        try writeU16Array(sparse.ownedV, to: writer)
+        try writeU16Array(sparse.indexerKeys, to: writer)
     }
 
-    private static func writeSnapshot(_ snap: NanoPrefixCacheSnapshot, to handle: FileHandle) throws {
-        for byte in magic {
-            try writeU8(byte, to: handle)
-        }
-        try writeU32(1, to: handle)
-        try writeIntArray(snap.tokenIDs, to: handle)
-        try writeF64(snap.ttlSeconds, to: handle)
-        try writeU8(snap.isPinned ? 1 : 0, to: handle)
-        try writeU16Array(snap.finalWideStreamsBF16, to: handle)
+    private static func writeSnapshot(_ snap: NanoPrefixCacheSnapshot, to writer: SnapshotWriter) throws {
+        try writeIntArray(snap.tokenIDs, to: writer)
+        try writeF64(snap.ttlSeconds, to: writer)
+        try writeU8(snap.isPinned ? 1 : 0, to: writer)
+        try writeU16Array(snap.finalWideStreamsBF16, to: writer)
 
-        try writeU32(UInt32(snap.gdpSnapshots.count), to: handle)
+        try writeU32(UInt32(snap.gdpSnapshots.count), to: writer)
         for gdp in snap.gdpSnapshots {
-            try writeFloatArray(gdp.qConv, to: handle)
-            try writeFloatArray(gdp.kConv, to: handle)
-            try writeFloatArray(gdp.vConv, to: handle)
-            try writeFloatArray(gdp.recurrent, to: handle)
+            try writeFloatArray(gdp.qConv, to: writer)
+            try writeFloatArray(gdp.kConv, to: writer)
+            try writeFloatArray(gdp.vConv, to: writer)
+            try writeFloatArray(gdp.recurrent, to: writer)
         }
-        try writeIntArray(snap.sparseOwnedCounts, to: handle)
-        try writeIntArray(snap.sparseReplicatedCounts, to: handle)
+        try writeIntArray(snap.sparseOwnedCounts, to: writer)
+        try writeIntArray(snap.sparseReplicatedCounts, to: writer)
 
         if let cursor = snap.mtpCursor {
-            try writeU8(1, to: handle)
+            try writeU8(1, to: writer)
             try writeCursor(
                 nextPosition: cursor.nextPosition, ownedKVRows: cursor.ownedKVRows,
                 replicatedKVRows: cursor.replicatedKVRows, indexerRows: cursor.indexerRows,
-                to: handle)
+                to: writer)
         } else {
-            try writeU8(0, to: handle)
+            try writeU8(0, to: writer)
         }
 
         if let sparseList = snap.selfContainedSparse {
-            try writeU8(1, to: handle)
-            try writeU32(UInt32(sparseList.count), to: handle)
+            try writeU8(1, to: writer)
+            try writeU32(UInt32(sparseList.count), to: writer)
             for sparse in sparseList {
-                try writeSparse(sparse, to: handle)
+                try writeSparse(sparse, to: writer)
             }
         } else {
-            try writeU8(0, to: handle)
+            try writeU8(0, to: writer)
         }
 
         if let mtp = snap.selfContainedMTP {
-            try writeU8(1, to: handle)
+            try writeU8(1, to: writer)
             try writeCursor(
                 nextPosition: mtp.cursor.nextPosition, ownedKVRows: mtp.cursor.ownedKVRows,
                 replicatedKVRows: mtp.cursor.replicatedKVRows,
-                indexerRows: mtp.cursor.indexerRows, to: handle)
-            try writeSparse(mtp.sparse, to: handle)
-            try writeFloatArray(mtp.finalTargetHidden, to: handle)
+                indexerRows: mtp.cursor.indexerRows, to: writer)
+            try writeSparse(mtp.sparse, to: writer)
+            try writeFloatArray(mtp.finalTargetHidden, to: writer)
         } else {
-            try writeU8(0, to: handle)
+            try writeU8(0, to: writer)
         }
     }
 
@@ -177,6 +199,13 @@ enum NanoPrefixCachePersistence {
             let value = base.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
             offset += 4
             return UInt32(littleEndian: value)
+        }
+
+        mutating func u64() -> UInt64? {
+            guard offset + 8 <= count else { return nil }
+            let value = base.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            offset += 8
+            return UInt64(littleEndian: value)
         }
 
         mutating func i32() -> Int? {
@@ -265,20 +294,43 @@ enum NanoPrefixCachePersistence {
 
     static func decode(_ data: Data) -> NanoPrefixCacheSnapshot? {
         data.withUnsafeBytes { raw -> NanoPrefixCacheSnapshot? in
-            guard let base = raw.baseAddress else { return nil }
-            var reader = Reader(base: base, count: raw.count)
-            for byte in magic where reader.u8() != byte {
+            guard let base = raw.baseAddress, raw.count >= headerBytes + digestBytes else {
                 return nil
             }
-            guard let version = reader.u32(), version == 1,
-                let tokenIDs = reader.intArray(),
+            var header = Reader(base: base, count: raw.count)
+            for byte in magic where header.u8() != byte {
+                return nil
+            }
+            guard let version = header.u32(), version == formatVersion,
+                let payloadLengthRaw = header.u64(), payloadLengthRaw <= UInt64(Int32.max)
+            else { return nil }
+            let payloadLength = Int(payloadLengthRaw)
+            let digestOffset = headerBytes + payloadLength
+            guard digestOffset >= headerBytes,
+                digestOffset + digestBytes <= raw.count
+            else { return nil }
+            let storedDigest = Data(
+                bytes: base.advanced(by: digestOffset), count: digestBytes)
+            let payloadPointer = base.advanced(by: headerBytes)
+            let payloadData = Data(
+                bytesNoCopy: UnsafeMutableRawPointer(mutating: payloadPointer),
+                count: payloadLength, deallocator: .none)
+            guard Data(SHA256.hash(data: payloadData)) == storedDigest else { return nil }
+            if raw.count > digestOffset + digestBytes {
+                let tail = UnsafeRawBufferPointer(
+                    start: base.advanced(by: digestOffset + digestBytes),
+                    count: raw.count - digestOffset - digestBytes)
+                guard tail.allSatisfy({ $0 == 0 }) else { return nil }
+            }
+            var reader = Reader(base: payloadPointer, count: payloadLength)
+            guard let tokenIDs = reader.intArray(),
                 let ttlSeconds = reader.f64(),
                 let pinnedFlag = reader.u8(),
                 let finalWideStreamsBF16 = reader.u16Array(),
                 let gdpCountRaw = reader.u32()
             else { return nil }
             let gdpCount = Int(gdpCountRaw)
-            guard gdpCount <= (raw.count - reader.offset) / 16 else { return nil }
+            guard gdpCount <= (payloadLength - reader.offset) / 16 else { return nil }
             var gdpSnapshots: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = []
             gdpSnapshots.reserveCapacity(gdpCount)
             for _ in 0..<gdpCount {
@@ -325,7 +377,7 @@ enum NanoPrefixCachePersistence {
             } else {
                 selfContainedMTP = nil
             }
-            guard reader.offset == raw.count else { return nil }
+            guard reader.offset == payloadLength else { return nil }
             return NanoPrefixCacheSnapshot(
                 tokenIDs: tokenIDs,
                 createdAt: Date(),
@@ -365,7 +417,26 @@ enum NanoPrefixCachePersistence {
             }
             let handle = try FileHandle(forWritingTo: tmpURL)
             _ = Darwin.fcntl(handle.fileDescriptor, F_NOCACHE, 1)
-            try writeSnapshot(snap, to: handle)
+            var header = Data()
+            header.append(contentsOf: magic)
+            var version = formatVersion.littleEndian
+            withUnsafeBytes(of: &version) { header.append(contentsOf: $0) }
+            var zeroLength: UInt64 = 0
+            withUnsafeBytes(of: &zeroLength) { header.append(contentsOf: $0) }
+            try handle.write(contentsOf: header)
+            let writer = SnapshotWriter(handle: handle)
+            try writeSnapshot(snap, to: writer)
+            try handle.write(contentsOf: writer.finalDigest())
+            let unpadded = headerBytes + Int(writer.payloadBytes) + digestBytes
+            let padding = (fileAlignment - (unpadded % fileAlignment)) % fileAlignment
+            if padding > 0 {
+                try handle.write(contentsOf: Data(count: padding))
+            }
+            var payloadLength = writer.payloadBytes.littleEndian
+            let lengthData = Data(bytes: &payloadLength, count: 8)
+            try handle.seek(toOffset: UInt64(headerBytes - 8))
+            try handle.write(contentsOf: lengthData)
+            try handle.synchronize()
             try handle.close()
             let attributes = try FileManager.default.attributesOfItem(atPath: tmpURL.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
@@ -398,13 +469,14 @@ enum NanoPrefixCachePersistence {
     static func loadLongest(
         promptTokens: [Int],
         minTokenCount: Int = 0,
+        maxTokenCount: Int? = nil,
         cache: TTDDCacheStore = .shared
     ) -> NanoPrefixCacheSnapshot? {
         loadLock.lock()
         defer { loadLock.unlock() }
         guard let match = cache.longestPrefixMatch(
             kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
-            minTokenCount: minTokenCount)
+            minTokenCount: minTokenCount, maxTokenCount: maxTokenCount)
         else { return nil }
         guard let snapshot = decode(match.data) else {
             cache.discard(match.kind, key: match.key)

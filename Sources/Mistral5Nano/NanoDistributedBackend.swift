@@ -486,11 +486,28 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         dynamicMilestoneRegistry.lock.unlock()
         return Array(Set(milestones)).sorted()
     }
+    private static func availableUnifiedMemoryBytes() -> UInt64 {
+        var vmInfo = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
+        let kr = withUnsafeMutablePointer(to: &vmInfo) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        var pageSize: vm_size_t = 0
+        host_page_size(hostPort, &pageSize)
+        return (UInt64(vmInfo.free_count) + UInt64(vmInfo.inactive_count)) * UInt64(pageSize)
+    }
+
     private static var configuredSelfContainedLimit: Int {
         if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_MAX_SELF_CONTAINED_TOKENS"],
             let parsed = Int(raw)
         {
-            return max(64, min(32_768, parsed))
+            return max(64, min(131_072, parsed))
         }
         return 16_384
     }
@@ -560,6 +577,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     internal let secondMoEBlockIndex: [Int: Int]
     internal let orderedMoEBlockIndices: [Int]
     internal let moeOrdinalByBlockIndex: [Int: Int]
+    public let residentExpertMode: Bool
     internal let useSpecRouterLookahead: Bool
     internal let useSpecL2Lookahead: Bool
     internal let specRouterScanCount: Int
@@ -588,6 +606,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public internal(set) var processedTokens: Int = 0
     internal var processedTokenHistory: [Int] = []
     internal var prefixSnapshots: [NanoPrefixCacheSnapshot] = []
+    /// Short-lived single-entry cache for the cross-rank restore agreement handshake
+    /// (proposal -> exact availability check -> restore) to avoid decoding the same
+    /// 20–30 MiB snapshot three times per request. Cleared after restore.
+    internal var stagedExactPrefixSnapshot: NanoPrefixCacheSnapshot?
     public internal(set) var tokenMaskActive = false
     public var tokenMaskSource: (any DistributedTokenMaskSource)?
     public internal(set) var lastTokenLogprob: Double?
@@ -670,8 +692,43 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let defaultL2ForMode = enableMultiSessionSlots
             ? 416
             : Self.defaultL2Slots
-        let resolvedL1 = l1Slots ?? envL1 ?? defaultL1ForMode
-        let resolvedL2 = l2Slots ?? envL2 ?? defaultL2ForMode
+        let localRoutedExperts = reader.node.expertBlocks.reduce(0) { $0 + $1.recordCount }
+        let localMTPExperts = reader.node.mtpExpertBlocks.reduce(0) { $0 + $1.recordCount }
+        let residentMTPTotal = enableMTP ? localMTPExperts : 0
+        let residentNeededBytes = Int64(
+            localRoutedExperts + residentMTPTotal + NanoExpertResidency.prefetchExtraSlots
+        ) * Int64(NanoExpertResidency.recordBytes)
+        let physicalMemory = Int64(ProcessInfo.processInfo.physicalMemory)
+        let availableMemory = Int64(Self.availableUnifiedMemoryBytes())
+        let metalBufferLimit = Int64(resolvedContext.device.maxBufferLength)
+        let residentRequest = (ProcessInfo.processInfo.environment[
+            "TTDD_NANO_RESIDENT_EXPERTS"] ?? "auto").lowercased()
+        let residentMode: Bool
+        switch residentRequest {
+        case "0", "false", "off":
+            residentMode = false
+        case "1", "true", "on":
+            residentMode = metalBufferLimit >= residentNeededBytes
+                && physicalMemory > residentNeededBytes + 1_073_741_824
+        default:
+            residentMode = metalBufferLimit >= residentNeededBytes
+                && physicalMemory > residentNeededBytes + 6 * 1_073_741_824
+                && availableMemory > residentNeededBytes + 3 * 1_073_741_824
+                && l1Slots == nil && envL1 == nil
+        }
+        let resolvedL1: Int
+        let resolvedL2: Int
+        let resolvedMTPSlots: Int?
+        if residentMode {
+            resolvedL1 = localRoutedExperts + residentMTPTotal
+            resolvedL2 = 0
+            resolvedMTPSlots = residentMTPTotal
+        } else {
+            resolvedL1 = l1Slots ?? envL1 ?? defaultL1ForMode
+            resolvedL2 = l2Slots ?? envL2 ?? defaultL2ForMode
+            resolvedMTPSlots = isolatedMTPSlotsForMode
+        }
+        self.residentExpertMode = residentMode
         let resolvedChunk = max(
             8,
             ((prefillChunkTokens ?? envChunk ?? resolvedQualityProfile.prefillChunkTokens) / 8) * 8
@@ -708,7 +765,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             l1Slots: resolvedL1,
             l2Slots: resolvedL2,
             nvmeWorkers: 6,
-            mtpDedicatedSlots: isolatedMTPSlotsForMode
+            mtpDedicatedSlots: resolvedMTPSlots,
+            residentPinned: residentMode
         )
         let clampedCtxLimit = min(Mistral5NanoModelGeometry.contextLength, max(2_048, contextLimit))
         self.state = try NanoSessionState(
@@ -895,7 +953,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             try? self.experts.prewarmFromRouterPriors(
                 blockPriors: blockPriors,
                 prewarmL2: allowL2Prewarm,
-                prewarmMTPL2: allowMTPL2Prewarm
+                prewarmMTPL2: allowMTPL2Prewarm,
+                blockSlotWeights: TTDDExpertHotness.shared.blockWeights()
             )
         }
 
@@ -1025,10 +1084,94 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         return nil
     }
 
+    private func isRestorablePrefixSnapshot(
+        _ snap: NanoPrefixCacheSnapshot, promptTokens: [Int], maxRestorable: Int
+    ) -> Bool {
+        let len = snap.tokenIDs.count
+        guard len > 0, len <= maxRestorable,
+            Array(promptTokens.prefix(len)) == snap.tokenIDs
+        else { return false }
+        let canRewindInPlace =
+            len <= processedTokenHistory.count
+            && Array(processedTokenHistory.prefix(len)) == snap.tokenIDs
+        let canRestoreSelfContained =
+            snap.selfContainedSparse != nil
+            && (mtpDraftEngine == nil || snap.selfContainedMTP != nil)
+        return canRewindInPlace || canRestoreSelfContained
+    }
+
+    internal func stagedOrLoadExactPrefixSnapshot(
+        promptTokens: [Int], tokenCount: Int
+    ) -> NanoPrefixCacheSnapshot? {
+        if let staged = stagedExactPrefixSnapshot,
+            staged.tokenIDs.count == tokenCount,
+            Array(promptTokens.prefix(tokenCount)) == staged.tokenIDs
+        {
+            return staged
+        }
+        guard let persistent = NanoPrefixCachePersistence.loadLongest(
+            promptTokens: promptTokens, minTokenCount: tokenCount, maxTokenCount: tokenCount),
+            persistent.tokenIDs.count == tokenCount
+        else { return nil }
+        stagedExactPrefixSnapshot = persistent
+        return persistent
+    }
+
+    /// Local proposal for a fail-closed cross-rank prefix restore agreement.
+    public func proposeLongestPrefixRestoreLength(promptTokens: [Int]) -> Int {
+        stagedExactPrefixSnapshot = nil
+        guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
+        let maxRestorable = promptTokens.count - 1
+        var best = 0
+        let now = Date()
+        for snap in prefixSnapshots where snap.isPinned || now.timeIntervalSince(snap.createdAt) <= snap.ttlSeconds {
+            guard isRestorablePrefixSnapshot(snap, promptTokens: promptTokens, maxRestorable: maxRestorable)
+            else { continue }
+            best = max(best, snap.tokenIDs.count)
+        }
+        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: promptTokens),
+            isRestorablePrefixSnapshot(persistent, promptTokens: promptTokens, maxRestorable: maxRestorable)
+        {
+            if persistent.tokenIDs.count >= best {
+                stagedExactPrefixSnapshot = persistent
+            }
+            best = max(best, persistent.tokenIDs.count)
+        }
+        return best
+    }
+
+    /// Verifies this rank can restore exactly `tokenCount` tokens for the prompt.
+    public func canRestoreLongestPrefixExact(promptTokens: [Int], tokenCount: Int) -> Bool {
+        guard isPrefixCacheEnabled, promptTokens.count >= 16, tokenCount > 0,
+            tokenCount <= promptTokens.count - 1
+        else { return false }
+        let maxRestorable = promptTokens.count - 1
+        for snap in prefixSnapshots where snap.tokenIDs.count == tokenCount {
+            if isRestorablePrefixSnapshot(snap, promptTokens: promptTokens, maxRestorable: maxRestorable) {
+                return true
+            }
+        }
+        guard let persistent = stagedOrLoadExactPrefixSnapshot(
+            promptTokens: promptTokens, tokenCount: tokenCount)
+        else { return false }
+        return isRestorablePrefixSnapshot(
+            persistent, promptTokens: promptTokens, maxRestorable: maxRestorable)
+    }
+
     /// Restores the longest valid prefix snapshot matching `promptTokens` (leaving at least 1 token
     /// to prefill so final logits are computed cleanly) and returns the number of restored tokens.
-    public func restoreLongestPrefixIfAvailable(promptTokens: [Int]) throws -> Int {
+    /// When `agreedTokenCount` is supplied by the rank-0 cross-rank agreement protocol, every rank
+    /// restores exactly that length (0 = fail-closed no restore).
+    public func restoreLongestPrefixIfAvailable(
+        promptTokens: [Int], agreedTokenCount: Int? = nil
+    ) throws -> Int {
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
+        if let agreedTokenCount, agreedTokenCount <= 0 {
+            stagedExactPrefixSnapshot = nil
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+            forceResetSequenceState()
+            return 0
+        }
         var loadedPersistentIDs: [Int]?
         defer {
             prefixSnapshots.removeAll { snap in
@@ -1040,24 +1183,35 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
         let maxRestorable = promptTokens.count - 1
-        let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
-            let len = snap.tokenIDs.count
-            guard len > best, len <= maxRestorable,
-                Array(promptTokens.prefix(len)) == snap.tokenIDs
-            else { return }
-            best = len
-        }
-        if inMemoryBest < maxRestorable,
-            let persistent = NanoPrefixCachePersistence.loadLongest(
-                promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
-        {
-            loadedPersistentIDs = persistent.tokenIDs
-            insertPrefixSnapshot(persistent, persist: false)
+        if let agreedTokenCount {
+            if let persistent = stagedOrLoadExactPrefixSnapshot(
+                promptTokens: promptTokens, tokenCount: agreedTokenCount)
+            {
+                loadedPersistentIDs = persistent.tokenIDs
+                insertPrefixSnapshot(persistent, persist: false)
+            }
+            stagedExactPrefixSnapshot = nil
+        } else {
+            let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
+                let len = snap.tokenIDs.count
+                guard len > best, len <= maxRestorable,
+                    Array(promptTokens.prefix(len)) == snap.tokenIDs
+                else { return }
+                best = len
+            }
+            if inMemoryBest < maxRestorable,
+                let persistent = NanoPrefixCachePersistence.loadLongest(
+                    promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
+            {
+                loadedPersistentIDs = persistent.tokenIDs
+                insertPrefixSnapshot(persistent, persist: false)
+            }
         }
         var bestIdx: Int?
         var bestLen = 0
         for (idx, snap) in prefixSnapshots.enumerated() {
             let len = snap.tokenIDs.count
+            if let agreedTokenCount, len != agreedTokenCount { continue }
             guard len > bestLen, len <= maxRestorable else { continue }
             guard Array(promptTokens.prefix(len)) == snap.tokenIDs else { continue }
             // A snapshot can be restored either:
@@ -1451,6 +1605,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         allowPrefixCache: Bool = true,
         mediaRows: [Float]? = nil,
         extraMilestones: [MistralServePrefixMilestone] = [],
+        agreedRestoreTokenCount: Int? = nil,
         shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Int) -> Void)? = nil
     ) throws -> Int {
@@ -1468,7 +1623,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let prefixCacheAllowed = allowPrefixCache && mediaTokenCount == 0
         let restored: Int
         if prefixCacheAllowed {
-            restored = try restoreLongestPrefixIfAvailable(promptTokens: tokens)
+            restored = try restoreLongestPrefixIfAvailable(
+                promptTokens: tokens, agreedTokenCount: agreedRestoreTokenCount)
         } else {
             forceResetSequenceState()
             restored = 0

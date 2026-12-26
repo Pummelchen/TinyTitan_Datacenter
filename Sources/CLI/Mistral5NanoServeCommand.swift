@@ -681,8 +681,17 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
             case let .capturePinnedSnapshot(slotID, ttlSeconds):
                 backend.captureSlotPinnedSnapshotIfAvailable(
                     slotID: slotID, ttlSeconds: ttlSeconds)
-            case let .restorePrefix(slotID, fullPromptTokens):
-                _ = try backend.restoreSlotPrefixIfAvailable(slotID: slotID, fullPromptTokens: fullPromptTokens)
+            case let .restorePrefix(slotID, fullPromptTokens, proposedTokenCount):
+                let available = proposedTokenCount > 0
+                    ? backend.canRestoreSlotPrefixExact(
+                        slotID: slotID, fullPromptTokens: fullPromptTokens,
+                        tokenCount: proposedTokenCount)
+                    : false
+                let allAvailable = try control.allTrue(available)
+                _ = try backend.restoreSlotPrefixIfAvailable(
+                    slotID: slotID, fullPromptTokens: fullPromptTokens,
+                    agreedTokenCount: (proposedTokenCount > 0 && allAvailable)
+                        ? proposedTokenCount : 0)
             case let .prefillChunk(slotID, tokens, isFirstChunk, captureSnapshotBeforeLastToken, promoteToDecodeLRU):
                 try backend.prefillSlotChunk(
                     slotID: slotID,
@@ -956,12 +965,24 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 do {
                     if st.needsPrefixRestore {
                         st.needsPrefixRestore = false
+                        let proposed = backend.proposeSlotPrefixRestoreLength(
+                            slotID: pfSID, fullPromptTokens: st.job.prompt)
                         _ = try control.broadcastContinuousStep(
-                            .restorePrefix(slotID: pfSID, fullPromptTokens: st.job.prompt)
+                            .restorePrefix(
+                                slotID: pfSID, fullPromptTokens: st.job.prompt,
+                                proposedTokenCount: proposed)
                         )
+                        let available = proposed > 0
+                            ? backend.canRestoreSlotPrefixExact(
+                                slotID: pfSID, fullPromptTokens: st.job.prompt,
+                                tokenCount: proposed)
+                            : false
+                        let allAvailable = try control.allTrue(available)
                         let restored = try backend.restoreSlotPrefixIfAvailable(
                             slotID: pfSID,
-                            fullPromptTokens: st.job.prompt
+                            fullPromptTokens: st.job.prompt,
+                            agreedTokenCount: (proposed > 0 && allAvailable)
+                                ? proposed : 0
                         )
                         st.restoredTokens = restored
                         st.prefillCursor = restored
@@ -1269,6 +1290,19 @@ public enum Mistral5NanoServeCommand {
                 NanoDistributedBackend.registerDynamicPinnedMilestones([boundary])
             }
         }
+        setenv("TTDD_CACHE_RANK", "\(options.rank.rawValue)", 1)
+        setenv("TTDD_CACHE_WORLD_SIZE", "4", 1)
+        let executablePath = ProcessInfo.processInfo.arguments.first ?? ""
+        let executableAttributes = try? FileManager.default.attributesOfItem(atPath: executablePath)
+        let executableSize = (executableAttributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let executableMTime = (executableAttributes?[.modificationDate] as? Date)
+            .map { Int($0.timeIntervalSince1970) } ?? 0
+        TTDDCacheKey.configureRuntimeIdentity(
+            modelManifestHash: reader.manifestDigest,
+            binaryTag: "\(executableSize)-\(executableMTime)",
+            tokenizerTag: "tekken-\(tokenizer.vocabularySize)-\(tokenizer.specialTokenCount)-"
+                + String(tokenizer.tokenizerDigest.prefix(16)),
+            templateTag: "mistral-chat-wire-v1")
 
         // Default single-stream serving uses ONE persistent `NanoDistributedBackend` (Qwen residency:
         // single trunkSlab + SynchronizedGlobalExpertCache + POSIXExpertVictimCache + F_NOCACHE NVMeSliceReader
@@ -1355,6 +1389,7 @@ public enum Mistral5NanoServeCommand {
                             _ = try generateUnifiedSingle(
                                 request: request,
                                 backend: backend,
+                                control: control,
                                 liveMetrics: liveMetrics
                             )
                         } else if servingPath == .parallelEight, let bModel = batchModel, let lCache = cache {
@@ -1704,6 +1739,7 @@ public enum Mistral5NanoServeCommand {
                                 let unifiedOut = try generateUnifiedSingle(
                                     request: request,
                                     backend: backend,
+                                    control: control,
                                     liveMetrics: liveMetrics,
                                     preparedConstraint: preparedConstraint,
                                     mediaRows: mediaRowsOrNil,
@@ -2643,6 +2679,7 @@ public enum Mistral5NanoServeCommand {
     static func generateUnifiedSingle(
         request: Mistral5NanoServeRequest,
         backend: NanoDistributedBackend,
+        control: Mistral5NanoServeControl? = nil,
         liveMetrics: TTDDLiveMetrics,
         preparedConstraint: PreparedTokenConstraint? = nil,
         mediaRows: [Float]? = nil,
@@ -2680,6 +2717,25 @@ public enum Mistral5NanoServeCommand {
         let allowPrefixCache = request.allowPrefixCache
             && ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
             && mediaRows == nil
+        var agreedRestoreTokenCount: Int? = nil
+        if allowPrefixCache, let control {
+            let localProposal = backend.proposeLongestPrefixRestoreLength(promptTokens: prompt)
+            let proposals = try control.allGatherUInt32(UInt32(clamping: localProposal))
+            let candidate: Int
+            if let first = proposals.first, first > 0,
+                proposals.allSatisfy({ $0 == first })
+            {
+                candidate = Int(first)
+            } else {
+                candidate = 0
+            }
+            let available = candidate > 0
+                ? backend.canRestoreLongestPrefixExact(
+                    promptTokens: prompt, tokenCount: candidate)
+                : false
+            let allAvailable = try control.allTrue(available)
+            agreedRestoreTokenCount = (candidate > 0 && allAvailable) ? candidate : 0
+        }
         let restored: Int
         do {
             restored = try backend.prefill(
@@ -2687,6 +2743,7 @@ public enum Mistral5NanoServeCommand {
                 allowPrefixCache: allowPrefixCache,
                 mediaRows: mediaRows,
                 extraMilestones: request.prefixMilestones.first ?? [],
+                agreedRestoreTokenCount: agreedRestoreTokenCount,
                 shouldCancel: shouldCancel
             ) { completed in
                 if !startedMetrics {

@@ -311,6 +311,31 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             prefixMilestones: prefixMilestones)
     }
 
+    // MARK: - Cross-rank fail-closed prefix agreement
+
+    /// All-gathers one `UInt32` per rank (ordered rank 0...worldSize-1).
+    public func allGatherUInt32(_ value: UInt32) throws -> [UInt32] {
+        var local = value
+        var gathered = [UInt32](repeating: 0, count: worldSize)
+        try withUnsafeBytes(of: &local) { src in
+            try gathered.withUnsafeMutableBytes { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else {
+                    throw Mistral5NanoMetalError.invalidBuffer("allGatherUInt32 buffer is nil")
+                }
+                try transport.allGather(
+                    local: s, output: d, chunkBytes: MemoryLayout<UInt32>.size,
+                    layer: 0xFE)
+            }
+        }
+        return gathered
+    }
+
+    /// All-gathers a boolean and returns true only if every rank supplied true.
+    public func allTrue(_ local: Bool) throws -> Bool {
+        let values = try allGatherUInt32(local ? 1 : 0)
+        return values.allSatisfy { $0 != 0 }
+    }
+
     // MARK: - Phase 2 (`Milestone M4.1`) 4-Slot Continuous Batching Lockstep Control Frame
 
     public static let maxContinuousSlots = 4
@@ -340,8 +365,8 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         )
         /// Capture a pinned prefix snapshot at the current slot cursor (exact end-of-tools / client breakpoint).
         case capturePinnedSnapshot(slotID: Int, ttlSeconds: Double?)
-        /// Attempt cross-slot prefix restore for `slotID` against `fullPromptTokens` (`returns restored token count` identically on all 4 ranks!).
-        case restorePrefix(slotID: Int, fullPromptTokens: [Int])
+        /// Agree on a single cross-rank prefix restore length for `slotID` against `fullPromptTokens`.
+        case restorePrefix(slotID: Int, fullPromptTokens: [Int], proposedTokenCount: Int)
         /// Sample the initial post-prefill token on `slotID` (`stepIndex == 0`).
         case sampleInitial(slotID: Int, stepIndex: Int, cancelSlot: Bool)
         /// Advance one `D`-slot (`activeSlots.count in 1..4`) lockstep batched decode + sampling step!
@@ -400,10 +425,11 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 let bits = ttlSeconds?.bitPattern ?? 0
                 hdr[2] = UInt32(truncatingIfNeeded: bits)
                 hdr[3] = UInt32(truncatingIfNeeded: bits >> 32)
-            case let .restorePrefix(slotID, fullPromptTokens):
+            case let .restorePrefix(slotID, fullPromptTokens, proposedTokenCount):
                 hdr[0] = 4
                 hdr[1] = UInt32(clamping: slotID)
                 hdr[2] = UInt32(fullPromptTokens.count)
+                hdr[3] = UInt32(clamping: proposedTokenCount)
                 variableTokens = fullPromptTokens.map { Int32(truncatingIfNeeded: $0) }
             case let .sampleInitial(slotID, stepIndex, cancelSlot):
                 hdr[0] = 5
@@ -506,7 +532,9 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     promoteToDecodeLRU: (flags & 4) != 0
                 )
             } else {
-                return .restorePrefix(slotID: slotID, fullPromptTokens: decodedTokens)
+                return .restorePrefix(
+                    slotID: slotID, fullPromptTokens: decodedTokens,
+                    proposedTokenCount: Int(gatheredHdr[3]))
             }
         case 5:
             return .sampleInitial(

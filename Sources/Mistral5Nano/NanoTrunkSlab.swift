@@ -840,9 +840,14 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 if Self.writePointerToFile(
                     source: basePtr, byteCount: alignedTotal, url: tmpURL)
                 {
-                    _ = trunkCache.registerFile(
+                    let registered = trunkCache.registerFile(
                         .quantizedWeights, key: trunkCacheKey, fileURL: tmpURL,
                         bytes: Int64(alignedTotal), ttlSeconds: 30 * 24 * 3600)
+                    if !registered {
+                        try? FileManager.default.removeItem(at: tmpURL)
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: tmpURL)
                 }
             }
         }
@@ -913,7 +918,7 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             if n == 0 { return false }
             written += n
         }
-        return true
+        return Darwin.fsync(fd) == 0
     }
 
     fileprivate static func preadExact(

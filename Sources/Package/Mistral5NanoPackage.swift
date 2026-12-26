@@ -1,3 +1,4 @@
+import Core
 import Darwin
 import Foundation
 
@@ -367,6 +368,8 @@ public struct Mistral5NanoPackageReader: Sendable {
     public let nodeName: String
     public let fileSizes: [String: UInt64]
     public let tensorShards: [String: Mistral5NanoTensorShard]
+    /// Stable SHA-256 identity of the cluster + node manifests this reader validated.
+    public let manifestDigest: String
 
     private let fileURLs: [String: URL]
     private let expertFileReader: Mistral5NanoExpertFileReader
@@ -507,6 +510,11 @@ public struct Mistral5NanoPackageReader: Sendable {
         self.nodeName = nodeName
         self.fileSizes = fileSizes
         self.tensorShards = tensorShards
+        var manifestBytes = clusterData
+        manifestBytes.append(nodeData)
+        self.manifestDigest = Digest.sha256(
+            domain: "TTDD.mistral5nano.node-manifest.v1", content: manifestBytes
+        ).hex
         self.fileURLs = fileURLs
         self.expertFileReader = Mistral5NanoExpertFileReader()
     }

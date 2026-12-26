@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Package
 
@@ -87,6 +88,7 @@ public final class Mistral5NanoTokenizer {
     public let specialTokenCount: Int
     public let bosID: Int
     public let eosID: Int
+    public let tokenizerDigest: String
 
     private let pattern: NSRegularExpression
     private let innerVocabCount: Int
@@ -251,6 +253,8 @@ public final class Mistral5NanoTokenizer {
         self.vocabularySize = parsedVocabSize
         self.bosID = bosVal
         self.eosID = eosVal
+        self.tokenizerDigest = SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     public func specialTokenID(_ token: String) -> Int? {

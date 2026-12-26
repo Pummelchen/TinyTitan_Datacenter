@@ -55,5 +55,20 @@ final class NanoPrefixCachePersistenceTests: XCTestCase {
         NanoPrefixCachePersistence.recordRestoreMetric(for: loaded, cache: cache)
         metrics = cache.snapshotMetrics()
         XCTAssertEqual(metrics.caches["prefix_snapshot"]?.hits, 1)
+
+        let blobs = try FileManager.default.contentsOfDirectory(
+            at: cache.blobDirectory, includingPropertiesForKeys: nil)
+        let snapshotFiles = blobs.filter { $0.pathExtension == "bin" }
+        XCTAssertEqual(snapshotFiles.count, 1)
+        let snapshotURL = try XCTUnwrap(snapshotFiles.first)
+        let attributes = try FileManager.default.attributesOfItem(atPath: snapshotURL.path)
+        let fileSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(fileSize % 16_384, 0)
+        var raw = try Data(contentsOf: snapshotURL)
+        XCTAssertEqual(String(decoding: raw.prefix(8), as: UTF8.self), "TTDDPX03")
+        XCTAssertNotNil(NanoPrefixCachePersistence.decode(raw))
+        let corruptIndex = raw.count / 2
+        raw[corruptIndex] ^= 0xFF
+        XCTAssertNil(NanoPrefixCachePersistence.decode(raw))
     }
 }

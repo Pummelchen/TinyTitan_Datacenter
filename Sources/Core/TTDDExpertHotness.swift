@@ -13,6 +13,8 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     private var pendingMisses: UInt64 = 0
     private var lastFlush = Date()
     private var activated = false
+    private var flushQueued = false
+    private let flushQueue = DispatchQueue(label: "ttdd.expertHotness.flush", qos: .utility)
     private let maxExpertsPerBlock = 64
 
     init() {}
@@ -69,7 +71,7 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         pendingHits &+= hits
         pendingMisses &+= misses
         if Date().timeIntervalSince(lastFlush) >= 2.0 {
-            flushLocked(cache: .shared)
+            scheduleAsyncFlushLocked(cache: .shared)
         }
         lock.unlock()
     }
@@ -78,6 +80,20 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         flushLocked(cache: cache)
+    }
+
+    /// Per-block aggregate hotness counts used to bias startup expert-cache slot allocation
+    /// toward skewed/skewed MoE layers.
+    public func blockWeights() -> [Int: Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        var result: [Int: Double] = [:]
+        for (block, map) in counts where !map.isEmpty {
+            var total = 0.0
+            for value in map.values { total += Double(value) }
+            result[block] = total
+        }
+        return result
     }
 
     private func topSeedsLocked() -> [Int: [Int]] {
@@ -90,6 +106,36 @@ public final class TTDDExpertHotness: @unchecked Sendable {
             result[block] = ordered.prefix(maxExpertsPerBlock).map(\.key)
         }
         return result
+    }
+
+    private func scheduleAsyncFlushLocked(cache: TTDDCacheStore) {
+        guard !flushQueued else { return }
+        flushQueued = true
+        lastFlush = Date()
+        let hits = pendingHits
+        let misses = pendingMisses
+        pendingHits = 0
+        pendingMisses = 0
+        var wire: [String: [Int]] = [:]
+        for (block, ids) in topSeedsLocked() {
+            wire[String(block)] = ids
+        }
+        let encoded = try? JSONEncoder().encode(wire)
+        let key = cacheKey
+        flushQueue.async { [weak self] in
+            if hits > 0 { cache.recordHits(.expertHotness, count: hits) }
+            if misses > 0 { cache.recordMisses(.expertHotness, count: misses) }
+            if let encoded {
+                cache.putData(
+                    .expertHotness, key: key, data: encoded,
+                    ttlSeconds: 30 * 24 * 3600, recordEntryMetrics: true)
+            }
+            cache.checkpoint()
+            guard let self else { return }
+            self.lock.lock()
+            self.flushQueued = false
+            self.lock.unlock()
+        }
     }
 
     private func flushLocked(cache: TTDDCacheStore) {

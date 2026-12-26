@@ -79,6 +79,7 @@ final class TTDDCacheStoreTests: XCTestCase {
         XCTAssertEqual(metrics.caches["expert_hotness"]?.entries, 1)
         let seeds = TTDDExpertHotness().activateSeeds(cache: store)
         XCTAssertEqual(seeds[3]?.count, 4)
+        XCTAssertEqual(hotness.blockWeights()[3], 4)
     }
 
     func testPrefixHashBindsEngineFingerprint() {

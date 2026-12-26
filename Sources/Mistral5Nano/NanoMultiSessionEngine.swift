@@ -338,10 +338,88 @@ extension NanoDistributedBackend {
     /// 2) any self-contained short-context (`<= 2,048` tokens) snapshot in `prefixSnapshots` (including the
     ///    pinned universal Three-Role Agent Architecture `2,048`-token system-prefix snapshot captured by any slot!)
     ///    in `< 2 ms` from unified RAM!
+    private func isRestorableSlotPrefixSnapshot(
+        _ snap: NanoPrefixCacheSnapshot, slot: NanoSessionSlot, slotID: Int,
+        fullPromptTokens: [Int], maxRestorable: Int
+    ) -> Bool {
+        let len = snap.tokenIDs.count
+        guard len > 0, len <= maxRestorable,
+            Array(fullPromptTokens.prefix(len)) == snap.tokenIDs
+        else { return false }
+        let canRewindSlot =
+            len <= slot.processedTokenHistory.count
+            && Array(slot.processedTokenHistory.prefix(len)) == snap.tokenIDs
+        let canSelfContained = snap.selfContainedSparse != nil
+        if slotID == 0, let mtp = mtpDraftEngine {
+            let mtpCanRewind = canRewindSlot
+                && (snap.mtpCursor != nil && (snap.mtpCursor?.nextPosition ?? Int.max) <= mtp.nextPosition)
+            let mtpCanSC = snap.selfContainedMTP != nil
+            guard mtpCanRewind || mtpCanSC else { return false }
+        }
+        return canRewindSlot || canSelfContained
+    }
+
+    /// Local proposal for a fail-closed cross-rank prefix restore agreement.
+    public func proposeSlotPrefixRestoreLength(
+        slotID: Int, fullPromptTokens: [Int]
+    ) -> Int {
+        stagedExactPrefixSnapshot = nil
+        guard let slot = try? sessionSlot(slotID), slot.allowPrefixCache,
+            isPrefixCacheEnabled, fullPromptTokens.count >= 16
+        else { return 0 }
+        let maxRestorable = fullPromptTokens.count - 1
+        let now = Date()
+        var best = 0
+        for snap in prefixSnapshots where snap.isPinned || now.timeIntervalSince(snap.createdAt) <= snap.ttlSeconds {
+            guard isRestorableSlotPrefixSnapshot(
+                snap, slot: slot, slotID: slotID,
+                fullPromptTokens: fullPromptTokens, maxRestorable: maxRestorable)
+            else { continue }
+            best = max(best, snap.tokenIDs.count)
+        }
+        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: fullPromptTokens),
+            isRestorableSlotPrefixSnapshot(
+                persistent, slot: slot, slotID: slotID,
+                fullPromptTokens: fullPromptTokens, maxRestorable: maxRestorable)
+        {
+            if persistent.tokenIDs.count >= best {
+                stagedExactPrefixSnapshot = persistent
+            }
+            best = max(best, persistent.tokenIDs.count)
+        }
+        return best
+    }
+
+    /// Verifies this rank can restore exactly `tokenCount` tokens for the slot/prompt.
+    public func canRestoreSlotPrefixExact(
+        slotID: Int, fullPromptTokens: [Int], tokenCount: Int
+    ) -> Bool {
+        guard let slot = try? sessionSlot(slotID), slot.allowPrefixCache,
+            isPrefixCacheEnabled, fullPromptTokens.count >= 16,
+            tokenCount > 0, tokenCount <= fullPromptTokens.count - 1
+        else { return false }
+        let maxRestorable = fullPromptTokens.count - 1
+        for snap in prefixSnapshots where snap.tokenIDs.count == tokenCount {
+            if isRestorableSlotPrefixSnapshot(
+                snap, slot: slot, slotID: slotID,
+                fullPromptTokens: fullPromptTokens, maxRestorable: maxRestorable)
+            {
+                return true
+            }
+        }
+        guard let persistent = stagedOrLoadExactPrefixSnapshot(
+            promptTokens: fullPromptTokens, tokenCount: tokenCount)
+        else { return false }
+        return isRestorableSlotPrefixSnapshot(
+            persistent, slot: slot, slotID: slotID,
+            fullPromptTokens: fullPromptTokens, maxRestorable: maxRestorable)
+    }
+
     @discardableResult
     public func restoreSlotPrefixIfAvailable(
         slotID: Int,
-        fullPromptTokens: [Int]
+        fullPromptTokens: [Int],
+        agreedTokenCount: Int? = nil
     ) throws -> Int {
         let slot = try sessionSlot(slotID)
         if slotID == 0 {
@@ -368,27 +446,52 @@ extension NanoDistributedBackend {
                     && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
             }
         }
+        if let agreedTokenCount, agreedTokenCount <= 0 {
+            stagedExactPrefixSnapshot = nil
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
+            slot.needsFreshResetIfNoRestore = false
+            try slot.resetAndTrimStates()
+            if slotID == 0 {
+                processedTokens = 0
+                processedTokenHistory.removeAll(keepingCapacity: true)
+                mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+                mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+                mtpDraftEngine?.reset()
+            }
+            return 0
+        }
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
         let maxRestorable = fullPromptTokens.count - 1
-        let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
-            let len = snap.tokenIDs.count
-            guard len > best, len <= maxRestorable,
-                Array(fullPromptTokens.prefix(len)) == snap.tokenIDs
-            else { return }
-            best = len
-        }
-        if inMemoryBest < maxRestorable,
-            let persistent = NanoPrefixCachePersistence.loadLongest(
-                promptTokens: fullPromptTokens, minTokenCount: inMemoryBest + 1)
-        {
-            loadedPersistentIDs = persistent.tokenIDs
-            insertPrefixSnapshot(persistent, persist: false)
+        if let agreedTokenCount {
+            if let persistent = stagedOrLoadExactPrefixSnapshot(
+                promptTokens: fullPromptTokens, tokenCount: agreedTokenCount)
+            {
+                loadedPersistentIDs = persistent.tokenIDs
+                insertPrefixSnapshot(persistent, persist: false)
+            }
+            stagedExactPrefixSnapshot = nil
+        } else {
+            let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
+                let len = snap.tokenIDs.count
+                guard len > best, len <= maxRestorable,
+                    Array(fullPromptTokens.prefix(len)) == snap.tokenIDs
+                else { return }
+                best = len
+            }
+            if inMemoryBest < maxRestorable,
+                let persistent = NanoPrefixCachePersistence.loadLongest(
+                    promptTokens: fullPromptTokens, minTokenCount: inMemoryBest + 1)
+            {
+                loadedPersistentIDs = persistent.tokenIDs
+                insertPrefixSnapshot(persistent, persist: false)
+            }
         }
         var bestIdx: Int?
         var bestLen = 0
         for (idx, snap) in prefixSnapshots.enumerated() {
             let len = snap.tokenIDs.count
+            if let agreedTokenCount, len != agreedTokenCount { continue }
             guard len > bestLen, len <= maxRestorable else { continue }
             guard Array(fullPromptTokens.prefix(len)) == snap.tokenIDs else { continue }
             let canRewindSlot =

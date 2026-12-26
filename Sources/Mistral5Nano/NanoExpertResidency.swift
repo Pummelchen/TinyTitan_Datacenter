@@ -78,6 +78,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
     public let l1Capacity: Int
     public let mtpCapacity: Int
     public let l2Capacity: Int
+    public let residentPinned: Bool
     public let expertSlab: MTLBuffer
     public let l1Cache: SynchronizedGlobalExpertCache
     public let mtpCache: SynchronizedGlobalExpertCache?
@@ -124,8 +125,10 @@ public final class NanoExpertResidency: @unchecked Sendable {
         l1Slots: Int = 1_856,
         l2Slots: Int = 0,
         nvmeWorkers: Int = 6,
-        mtpDedicatedSlots: Int? = nil
+        mtpDedicatedSlots: Int? = nil,
+        residentPinned: Bool = false
     ) throws {
+        self.residentPinned = residentPinned
         let clampedTotalL1 = max(64, l1Slots)
         let clampedL2 = max(0, l2Slots)
         let hasMTPPackage = !(packageReader.cluster.skipped?.mtp ?? false)
@@ -1465,7 +1468,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
     public func prewarmFromRouterPriors(
         blockPriors: [(block: Int, rankedExperts: [Int])],
         prewarmL2: Bool = false,
-        prewarmMTPL2: Bool = true
+        prewarmMTPL2: Bool = true,
+        blockSlotWeights: [Int: Double] = [:]
     ) throws {
         guard !blockPriors.isEmpty, l1Capacity > 0 else { return }
         let targetPriors = blockPriors.filter {
@@ -1476,7 +1480,20 @@ public final class NanoExpertResidency: @unchecked Sendable {
             : nil
         let blockCount = max(1, targetPriors.count)
         let baseL1PerBlock = min(512, l1Capacity / blockCount)
-        let extraL1Blocks = l1Capacity - baseL1PerBlock * blockCount
+        let extraL1Blocks = min(blockCount, l1Capacity - baseL1PerBlock * blockCount)
+        // Skew-aware extra-slot allocation: blocks with higher persisted hotness
+        // receive the remainder slots first (the global L1 pool remains fully shared
+        // and LRU/Clock-LFU adaptive at runtime, so there is no hard per-layer cap).
+        let extraBlockSet: Set<Int> = {
+            guard extraL1Blocks > 0 else { return [] }
+            let ordered = targetPriors.enumerated().sorted { lhs, rhs in
+                let lw = blockSlotWeights[lhs.element.block] ?? 0
+                let rw = blockSlotWeights[rhs.element.block] ?? 0
+                if lw != rw { return lw > rw }
+                return lhs.offset < rhs.offset
+            }
+            return Set(ordered.prefix(extraL1Blocks).map { $0.element.block })
+        }()
         let mtpL2Reserve: Int = {
             guard prewarmMTPL2, let mtpEntry = mtpDedicatedPrior, l2VictimCache != nil, mtpReader != nil else {
                 return 0
@@ -1529,8 +1546,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
             }
         }
         if let l2 = l2VictimCache, l2PerBlock > 0 {
-            for (bIdx, entry) in targetPriors.enumerated() {
-                let l1ForThisBlock = min(512, baseL1PerBlock + (bIdx < extraL1Blocks ? 1 : 0))
+            for entry in targetPriors {
+                let l1ForThisBlock = min(512, baseL1PerBlock + (extraBlockSet.contains(entry.block) ? 1 : 0))
                 let tail = entry.rankedExperts.dropFirst(l1ForThisBlock).prefix(l2PerBlock).sorted()
                 if tail.isEmpty { continue }
                 var batch: [SliceReadRequest] = []
@@ -1573,8 +1590,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
         var routedL1Reads: [SliceReadRequest] = []
         var mtpL1Reads: [SliceReadRequest] = []
         routedL1Reads.reserveCapacity(l1Capacity)
-        for (bIdx, entry) in targetPriors.enumerated() {
-            let l1ForThisBlock = min(512, baseL1PerBlock + (bIdx < extraL1Blocks ? 1 : 0))
+        for entry in targetPriors {
+            let l1ForThisBlock = min(512, baseL1PerBlock + (extraBlockSet.contains(entry.block) ? 1 : 0))
             let topExperts = Array(entry.rankedExperts.prefix(l1ForThisBlock)).sorted()
             if topExperts.isEmpty { continue }
             let layerByte = UInt8(clamping: entry.block)
