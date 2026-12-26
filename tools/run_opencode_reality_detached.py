@@ -309,16 +309,16 @@ def stop_cluster_ranks() -> None:
     for r in range(4):
         run_rank(
             r,
-            'pkill -TERM -f "mistral-run/ttdd(-test)? serve" 2>/dev/null || '
-            'pkill -TERM -f "bin/ttdd(-test)? serve" 2>/dev/null || true',
+            'pkill -TERM -f "mistral-run/ttdd.* serve" 2>/dev/null || true; '
+            'pkill -TERM -f "bin/ttdd.* serve" 2>/dev/null || true',
             check=False,
         )
     time.sleep(2.0)
     for r in range(4):
         run_rank(
             r,
-            'pkill -KILL -f "mistral-run/ttdd(-test)? serve" 2>/dev/null || '
-            'pkill -KILL -f "bin/ttdd(-test)? serve" 2>/dev/null || true',
+            'pkill -KILL -f "mistral-run/ttdd.* serve" 2>/dev/null || true; '
+            'pkill -KILL -f "bin/ttdd.* serve" 2>/dev/null || true',
             check=False,
         )
     time.sleep(1.0)
@@ -711,7 +711,13 @@ def restore_default_production_cluster() -> None:
         log(f"WARNING: Failed to auto-boot default 0% production cluster in finally block: {exc}")
 
 
-def run_suite(out_dir: Path, tiers: list[int], stream_counts: list[int], stagger_sec: float) -> None:
+def run_suite(
+    out_dir: Path,
+    tiers: list[int],
+    stream_counts: list[int],
+    stagger_sec: float,
+    test_binary_rel: str = "./mistral-run/ttdd-test",
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     pid_file = out_dir / "runner.pid"
     try:
@@ -780,7 +786,7 @@ def run_suite(out_dir: Path, tiers: list[int], stream_counts: list[int], stagger
 
             write_summary_files(out_dir, all_cells, f"Booting Tier `{pct}%` on 4 nodes...")
             cluster_touched = True
-            sw_boot_before, sw_boot_after, eng_line = boot_cluster_tier(pct, binary_rel="./mistral-run/ttdd-test")
+            sw_boot_before, sw_boot_after, eng_line = boot_cluster_tier(pct, binary_rel=test_binary_rel)
             prime_s = prime_opencode_prefix(pct)
 
             for n_streams in pending_n:
@@ -894,6 +900,8 @@ def spawn_detached(args: argparse.Namespace) -> int:
         args.streams,
         "--stagger-sec",
         str(args.stagger_sec),
+        "--test-binary",
+        args.test_binary,
     ]
     with open(log_file, "a", encoding="utf-8") as lf:
         lf.write(f"\n=== Launching detached OpenCode Reality Check at {utc_now()} ===\n")
@@ -978,6 +986,8 @@ def spawn_launchd(args: argparse.Namespace) -> int:
         args.streams,
         "--stagger-sec",
         str(args.stagger_sec),
+        "--test-binary",
+        args.test_binary,
         "--launchd-label",
         label,
         "--launchd-plist",
@@ -1043,6 +1053,11 @@ def main() -> int:
     parser.add_argument("--tiers", default="0,1,2,3,4,5", help="Comma-separated quality-loss tiers")
     parser.add_argument("--streams", default="1,2,3,4", help="Comma-separated stream counts")
     parser.add_argument("--stagger-sec", type=float, default=15.0, help="Stagger delay in seconds between streams")
+    parser.add_argument(
+        "--test-binary",
+        default="./mistral-run/ttdd-test",
+        help="Cluster test binary path (relative to ~/Downloads/TTDD on each node)",
+    )
     args = parser.parse_args()
 
     if args.launchd and not args.worker:
@@ -1053,7 +1068,13 @@ def main() -> int:
     tiers = [int(x.strip()) for x in args.tiers.split(",") if x.strip()]
     stream_counts = [int(x.strip()) for x in args.streams.split(",") if x.strip()]
     try:
-        run_suite(Path(args.out_dir).resolve(), tiers=tiers, stream_counts=stream_counts, stagger_sec=args.stagger_sec)
+        run_suite(
+            Path(args.out_dir).resolve(),
+            tiers=tiers,
+            stream_counts=stream_counts,
+            stagger_sec=args.stagger_sec,
+            test_binary_rel=args.test_binary,
+        )
     finally:
         if args.worker and args.launchd_label:
             cleanup_launchd_job(args.launchd_plist)
