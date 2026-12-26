@@ -84,9 +84,23 @@ retained and extended where the audit found residual gaps.
 
 ## Verification
 
-- [ ] Unit tests: store overwrite/leak/quota/phantom blob/schema/migration, codec truncation/corruption
+- [x] Unit tests: store overwrite/leak/quota/phantom blob/schema/migration, codec truncation/corruption
       /oversized lengths, TTL/createdAt/endianness, fingerprint profile collisions, warm order/L2/
       accounting, exact-response usage, tool catalog/grammar key, monitor staleness.
-- [ ] Build + tests on node1 (never run binaries on the MacBook); audit diff; commit/push `main`;
+- [x] Build + tests on node1 (never run binaries on the MacBook); audit diff; commit/push `main`;
       sync wiki; rebuild candidate (`ttdd-opt`) and `ttdd-monitor` via `tools/build_ttdd_monitor.sh`
       (version bump). Leave production `ttdd` and emergency `ttdd-test` untouched.
+
+## Verification record (2026-12-26)
+
+- Node1 release tests: `TTDDCacheStoreTests` 7/7, `NanoPrefixCachePersistenceTests` 3/3,
+  `Mistral5NanoCacheMicroTests` 1/1, `Mistral5NanoExpertCacheTests` 1/1, `Mistral5NanoKVCacheTests`
+  2/2, `Mistral5NanoLinearWeightCacheTests` 2/2 — all passed.
+- SwiftLint strict: 0 violations in all 17 changed files.
+- Release `ttdd` SHA-256 `afde0e91843e24949702e16986b010e089fd84dcdb747b30339ff0f1b2b49106`
+  copied to `mistral-run/ttdd-opt` on node1–node4 (identical hash verified).
+- `ttdd-monitor` v79 built with `tools/build_ttdd_monitor.sh` (version auto-incremented), SHA-256
+  `8312944c05c5ec7c0f488e3c70fea764f0d859bf93c59bcddbd726c95ccab252`, deployed to
+  `bin/ttdd-monitor` node1–node4, all report `TTDD Monitor v79`.
+- Production `mistral-run/ttdd` and `ttdd-test` untouched; cluster remained stopped.
+- Commits: main `2550a4a3`; wiki `9c8d064`.
