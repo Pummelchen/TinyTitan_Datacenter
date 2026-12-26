@@ -988,14 +988,24 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 !$0.isPinned && NanoPrefixCachePersistence.isBlockCheckpointTokenCount($0.tokenIDs.count)
             }
         }
-        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: promptTokens) {
-            insertPrefixSnapshot(persistent, persist: false)
-        }
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
+        let maxRestorable = promptTokens.count - 1
+        let inMemoryBest = prefixSnapshots.reduce(into: 0) { best, snap in
+            let len = snap.tokenIDs.count
+            guard len > best, len <= maxRestorable,
+                Array(promptTokens.prefix(len)) == snap.tokenIDs
+            else { return }
+            best = len
+        }
+        if inMemoryBest < maxRestorable,
+            let persistent = NanoPrefixCachePersistence.loadLongest(
+                promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
+        {
+            insertPrefixSnapshot(persistent, persist: false)
+        }
         var bestIdx: Int?
         var bestLen = 0
-        let maxRestorable = promptTokens.count - 1
         for (idx, snap) in prefixSnapshots.enumerated() {
             let len = snap.tokenIDs.count
             guard len > bestLen, len <= maxRestorable else { continue }

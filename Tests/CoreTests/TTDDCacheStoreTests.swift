@@ -33,6 +33,13 @@ final class TTDDCacheStoreTests: XCTestCase {
         let match = store.longestPrefixMatch(kinds: [.prefixSnapshot], promptTokens: longer)
         XCTAssertEqual(match?.tokenCount, 128)
         XCTAssertEqual(match?.data, prefixData)
+        XCTAssertEqual(
+            store.longestPrefixMatch(
+                kinds: [.prefixSnapshot], promptTokens: longer, minTokenCount: 127)?.tokenCount,
+            128)
+        XCTAssertNil(
+            store.longestPrefixMatch(
+                kinds: [.prefixSnapshot], promptTokens: longer, minTokenCount: 129))
         let shorter = Array(tokens.prefix(64))
         XCTAssertNil(store.longestPrefixMatch(kinds: [.prefixSnapshot], promptTokens: shorter))
 

@@ -68,9 +68,9 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         counts[block] = map
         pendingHits &+= hits
         pendingMisses &+= misses
-        let shouldFlush = Date().timeIntervalSince(lastFlush) >= 2.0
-            || (pendingHits + pendingMisses) >= 512
-        if shouldFlush {
+        if Date().timeIntervalSince(lastFlush) >= 2.0 {
+            flushLocked(cache: .shared)
+        }
             flushLocked(cache: .shared)
         }
         lock.unlock()

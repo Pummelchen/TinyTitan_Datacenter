@@ -395,7 +395,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
     /// Does not modify hit/miss counters; the caller records hit/miss for the selected kind.
     public func longestPrefixMatch(
         kinds: [TTDDCacheKind],
-        promptTokens: [Int]
+        promptTokens: [Int],
+        minTokenCount: Int = 0
     ) -> (kind: TTDDCacheKind, key: String, tokenCount: Int, data: Data)? {
         guard enabled, promptTokens.count > 1 else { return nil }
         lock.lock()
@@ -405,12 +406,13 @@ public final class TTDDCacheStore: @unchecked Sendable {
         var candidates: [(kind: TTDDCacheKind, key: String, len: Int, path: String?, value: Data?, tokenIDs: Data?)] = []
         for kind in kinds {
             guard let stmt = prepareLocked(
-                "SELECT key, token_count, file_path, value, token_ids FROM cache_entries WHERE kind = ? AND token_count > 0 AND token_count <= ? AND expires_at > ? ORDER BY token_count DESC")
+                "SELECT key, token_count, file_path, value, token_ids FROM cache_entries WHERE kind = ? AND token_count >= ? AND token_count > 0 AND token_count <= ? AND expires_at > ? ORDER BY token_count DESC")
             else { continue }
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
-            sqlite3_bind_int(stmt, 2, Int32(maxLen))
-            sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 2, Int32(max(0, minTokenCount)))
+            sqlite3_bind_int(stmt, 3, Int32(maxLen))
+            sqlite3_bind_double(stmt, 4, Date().timeIntervalSince1970)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let key = columnString(stmt, 0) else { continue }
                 let len = Int(sqlite3_column_int(stmt, 1))

@@ -171,10 +171,13 @@ enum NanoPrefixCachePersistence {
     }
 
     static func loadLongest(
-        promptTokens: [Int], cache: TTDDCacheStore = .shared
+        promptTokens: [Int],
+        minTokenCount: Int = 0,
+        cache: TTDDCacheStore = .shared
     ) -> NanoPrefixCacheSnapshot? {
         guard let match = cache.longestPrefixMatch(
-            kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens)
+            kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
+            minTokenCount: minTokenCount)
         else { return nil }
         return decode(match.data)
     }
