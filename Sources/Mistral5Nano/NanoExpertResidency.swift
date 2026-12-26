@@ -79,6 +79,12 @@ public final class NanoExpertResidency: @unchecked Sendable {
     public let mtpCapacity: Int
     public let l2Capacity: Int
     public let residentPinned: Bool
+    public private(set) var residentPrewarmComplete: Bool = false
+    private let expertsPerBlock: Int
+    private let blockOrdinalByBlock: [Int: Int]
+    private let expertTelemetryLock = NSLock()
+    private var blockMissCounts: [Int: UInt64] = [:]
+    private var blockMissLatencyNs: [Int: UInt64] = [:]
     public let expertSlab: MTLBuffer
     public let l1Cache: SynchronizedGlobalExpertCache
     public let mtpCache: SynchronizedGlobalExpertCache?
@@ -247,6 +253,12 @@ public final class NanoExpertResidency: @unchecked Sendable {
         self.l1Capacity = clampedTargetL1
         self.mtpCapacity = isolatedMTP != nil ? resolvedMTPSlots : 0
         self.l2Capacity = l2 != nil ? clampedL2 : 0
+        self.expertsPerBlock = max(1, packageReader.cluster.expertLayout.expertsPerBlock)
+        var ordinalMap: [Int: Int] = [:]
+        for (ord, block) in moeOrder.enumerated() {
+            ordinalMap[block] = ord
+        }
+        self.blockOrdinalByBlock = ordinalMap
         self.expertSlab = slab
         self.l1Cache = l1
         self.mtpCache = isolatedMTP
@@ -460,6 +472,75 @@ public final class NanoExpertResidency: @unchecked Sendable {
         physicalSlot * Self.recordBytes
     }
 
+    /// Deterministic fixed physical slot for resident-pinned routed experts.
+    @inline(__always)
+    private func residentPhysicalSlotUnchecked(block: Int, expert: Int) -> Int? {
+        guard residentPinned, block != Self.mtpBlockLayer,
+            let ordinal = blockOrdinalByBlock[block],
+            expert >= 0, expert < expertsPerBlock
+        else { return nil }
+        let slot = ordinal * expertsPerBlock + expert
+        return slot < l1Capacity ? slot : nil
+    }
+
+    @inline(__always)
+    private func residentPhysicalSlot(block: Int, expert: Int) -> Int? {
+        guard residentPinned, residentPrewarmComplete else { return nil }
+        return residentPhysicalSlotUnchecked(block: block, expert: expert)
+    }
+
+    private func residentRoutedOffsets(
+        block: Int, expertIDs: [Int]
+    ) -> [Int: UInt64]? {
+        guard residentPinned, residentPrewarmComplete,
+            block != Self.mtpBlockLayer,
+            blockOrdinalByBlock[block] != nil
+        else { return nil }
+        var offsets: [Int: UInt64] = [:]
+        offsets.reserveCapacity(expertIDs.count)
+        for expert in expertIDs {
+            guard let slot = residentPhysicalSlot(block: block, expert: expert) else {
+                return nil
+            }
+            offsets[expert] = UInt64(physicalOffset(slot))
+        }
+        return offsets
+    }
+
+
+
+    /// Per-block observed demand-NVMe wait latency snapshot (misses, total wait ns).
+    public func missLatencySnapshot() -> [Int: (misses: UInt64, waitNs: UInt64)] {
+        expertTelemetryLock.lock()
+        defer { expertTelemetryLock.unlock() }
+        var out: [Int: (misses: UInt64, waitNs: UInt64)] = [:]
+        for (block, misses) in blockMissCounts {
+            out[block] = (misses, blockMissLatencyNs[block] ?? 0)
+        }
+        return out
+    }
+
+    /// Adaptive prefetch budget weighted by observed per-block miss wait latency.
+    public func adaptivePrefetchBudget(forBlock block: Int, base: Int) -> Int {
+        guard base > 0 else { return base }
+        expertTelemetryLock.lock()
+        let misses = blockMissCounts[block] ?? 0
+        let wait = blockMissLatencyNs[block] ?? 0
+        var totalAvg = 0.0
+        var sampleCount = 0
+        for (b, m) in blockMissCounts where m > 0 {
+            totalAvg += Double(blockMissLatencyNs[b] ?? 0) / Double(m)
+            sampleCount += 1
+        }
+        expertTelemetryLock.unlock()
+        guard misses > 0, sampleCount > 0, wait > 0 else { return base }
+        let thisAvg = Double(wait) / Double(misses)
+        let meanAvg = totalAvg / Double(sampleCount)
+        guard meanAvg > 0 else { return base }
+        let ratio = min(2.0, max(0.5, thisAvg / meanAvg))
+        return min(24, max(2, Int((Double(base) * ratio).rounded())))
+    }
+
     @inline(__always)
     private func sliceReader(forBlock block: Int) -> NVMeSliceReader {
         if block == Self.mtpBlockLayer, let mtpReader {
@@ -493,6 +574,31 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
         if block != Self.mtpBlockLayer {
             TTDDExpertHotness.shared.record(block: block, expertIDs: routing.expertIDs)
+            if let residentOffsets = residentRoutedOffsets(block: block, expertIDs: routing.expertIDs) {
+                var descs: [NanoMXFP4SliceDescriptor] = []
+                descs.reserveCapacity(topK)
+                for idx in 0..<topK {
+                    let eid = routing.expertIDs[idx]
+                    guard let off = residentOffsets[eid] else { continue }
+                    descs.append(
+                        NanoMXFP4SliceDescriptor(
+                            slabByteOffset: off,
+                            routingWeight: routing.weights[idx],
+                            hiddenSlot: UInt32(idx)))
+                }
+                l1HitCount &+= UInt64(descs.count)
+                return NanoPreparedMoEBatch(
+                    descriptors: descs,
+                    readyW1Descriptors: descs,
+                    pendingW1Descriptors: [],
+                    demandHandle: nil,
+                    claimedPoolSlots: [],
+                    l1Hits: descs.count,
+                    l2Hits: 0,
+                    prefetchHits: 0,
+                    nvmeMisses: 0
+                )
+            }
         }
         if block == Self.mtpBlockLayer, mtpCache != nil {
             let uniqueSorted = Array(Set(routing.expertIDs)).sorted()
@@ -813,6 +919,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
 
     /// Completes any pending NVMe demand or claimed prefetch reads before the MXFP4 expert kernel runs.
     public func waitReady(_ batch: NanoPreparedMoEBatch, block: Int) throws {
+        let start = DispatchTime.now().uptimeNanoseconds
         for poolSlot in batch.claimedPoolSlots {
             if !prefetchPool.waitClaimed(slot: poolSlot) {
                 throw Mistral5NanoMetalError.commandFailed(
@@ -821,6 +928,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
         if let handle = batch.demandHandle {
             try handle.wait()
+        }
+        let waitNs = DispatchTime.now().uptimeNanoseconds &- start
+        let misses = UInt64(batch.nvmeMisses + batch.claimedPoolSlots.count)
+        if misses > 0 {
+            expertTelemetryLock.lock()
+            blockMissCounts[block, default: 0] &+= misses
+            blockMissLatencyNs[block, default: 0] &+= waitNs
+            expertTelemetryLock.unlock()
         }
     }
 
@@ -853,6 +968,13 @@ public final class NanoExpertResidency: @unchecked Sendable {
     ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?, claimedPoolSlots: [Int]) {
         let allUnique = Array(Set(guaranteedSortedExperts).union(speculativeOnlySortedExperts)).sorted()
         if allUnique.isEmpty { return ([:], nil, []) }
+        if block != Self.mtpBlockLayer,
+            let residentOffsets = residentRoutedOffsets(block: block, expertIDs: allUnique)
+        {
+            lastUnionPendingExpertIDs.removeAll(keepingCapacity: true)
+            l1HitCount &+= UInt64(allUnique.count)
+            return (residentOffsets, nil, [])
+        }
         guard allUnique.count <= l1Capacity else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "verify union (\(allUnique.count)) exceeds L1 capacity (\(l1Capacity))")
@@ -1075,12 +1197,19 @@ public final class NanoExpertResidency: @unchecked Sendable {
         shieldedExpertIDs: [Int]? = nil
     ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
         if uniqueSortedExperts.isEmpty { return ([:], nil) }
+        if block != Self.mtpBlockLayer {
+            TTDDExpertHotness.shared.record(block: block, expertIDs: uniqueSortedExperts)
+            if let residentOffsets = residentRoutedOffsets(
+                block: block, expertIDs: uniqueSortedExperts)
+            {
+                lastUnionPendingExpertIDs.removeAll(keepingCapacity: true)
+                l1HitCount &+= UInt64(uniqueSortedExperts.count)
+                return (residentOffsets, nil)
+            }
+        }
         guard uniqueSortedExperts.count <= l1Capacity else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "prefill union (\(uniqueSortedExperts.count)) exceeds L1 capacity (\(l1Capacity))")
-        }
-        if block != Self.mtpBlockLayer {
-            TTDDExpertHotness.shared.record(block: block, expertIDs: uniqueSortedExperts)
         }
 
         let lookups: [CacheLookupResult]
@@ -1381,7 +1510,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
         maxL2StageCount: Int = 0,
         maxInFlightCap: Int? = nil
     ) {
-        guard !predictedIDs.isEmpty else { return }
+        guard !predictedIDs.isEmpty, !residentPrewarmComplete else { return }
         let activeReader = sliceReader(forBlock: targetBlock)
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         var l2Staged = 0
@@ -1419,7 +1548,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
         maxInFlightCap: Int = 16,
         maxL2StagePerBlock: Int = 8
     ) {
-        guard !blockPredictions.isEmpty else { return }
+        guard !blockPredictions.isEmpty, !residentPrewarmComplete else { return }
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         requests.reserveCapacity(min(maxTotalEnqueue, 32))
         for entry in blockPredictions {
@@ -1589,6 +1718,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
 
         var routedL1Reads: [SliceReadRequest] = []
         var mtpL1Reads: [SliceReadRequest] = []
+        var residentRoutedPlanned = 0
         routedL1Reads.reserveCapacity(l1Capacity)
         for entry in targetPriors {
             let l1ForThisBlock = min(512, baseL1PerBlock + (extraBlockSet.contains(entry.block) ? 1 : 0))
@@ -1604,9 +1734,18 @@ public final class NanoExpertResidency: @unchecked Sendable {
                 lookupsOpt = reservation.isAdmitted ? reservation.lookups : nil
             }
             guard let lookups = lookupsOpt, lookups.count == topExperts.count else { continue }
+            if residentPinned, lookups.count == expertsPerBlock {
+                residentRoutedPlanned += lookups.count
+            }
             for (i, eid) in topExperts.enumerated() where !lookups[i].isHit {
                 let logicalSlot = lookups[i].slotIndex
-                let phys = logicalToPhysicalSlot[logicalSlot]
+                let phys: Int
+                if let fixed = residentPhysicalSlotUnchecked(block: entry.block, expert: eid) {
+                    logicalToPhysicalSlot[logicalSlot] = fixed
+                    phys = fixed
+                } else {
+                    phys = logicalToPhysicalSlot[logicalSlot]
+                }
                 let key = ExpertKey(layer: layerByte, expert: UInt16(eid))
                 expertSlotKeys[logicalSlot] = key
                 let fOff = try fileOffset(block: entry.block, expert: eid)
@@ -1664,12 +1803,17 @@ public final class NanoExpertResidency: @unchecked Sendable {
         }
         if let h = routedHandle { try h.wait() }
         if let h = mtpHandle { try h.wait() }
+        if residentPinned, residentRoutedPlanned == orderedMoEBlocks.count * expertsPerBlock {
+            residentPrewarmComplete = true
+        }
         resetTelemetry()
     }
 
     private func enqueueTemporalPrefetch(currentBlock: Int, nextMoEBlock: Int, currentIDs: [Int]) {
         lastRoutedByBlock[currentBlock] = currentIDs
+        guard !residentPrewarmComplete else { return }
         guard let predicted = lastRoutedByBlock[nextMoEBlock], !predicted.isEmpty else { return }
-        enqueueLookaheadPrefetch(targetBlock: nextMoEBlock, predictedIDs: predicted, maxCount: 10)
+        let budget = adaptivePrefetchBudget(forBlock: nextMoEBlock, base: 10)
+        enqueueLookaheadPrefetch(targetBlock: nextMoEBlock, predictedIDs: predicted, maxCount: budget)
     }
 }

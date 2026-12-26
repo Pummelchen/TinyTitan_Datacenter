@@ -3026,7 +3026,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     gateWeightOffset: nextMoEH.gateOffset,
                     biases: nextMoEH.routerBiasesCPU,
                     scanCount: specRouterScanCount,
-                    maxPrefetch: specRouterMaxPrefetch
+                    maxPrefetch: experts.adaptivePrefetchBudget(
+                        forBlock: geometry.blocks[nextIdx].block, base: specRouterMaxPrefetch)
                 )
                 var secondarySpec: NanoAMXSpeculativeRouter.ProbeSpec?
                 if useSpecL2Lookahead,
@@ -3041,7 +3042,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         gateWeightOffset: secMoEH.gateOffset,
                         biases: secMoEH.routerBiasesCPU,
                         scanCount: 12,
-                        maxPrefetch: 3,
+                        maxPrefetch: experts.adaptivePrefetchBudget(
+                            forBlock: geometry.blocks[secIdx].block, base: 3),
                         maxInFlightCap: 10
                     )
                 }
@@ -3067,7 +3069,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             gateWeightOffset: secMoEH.gateOffset,
                             biases: secMoEH.routerBiasesCPU,
                             scanCount: 12,
-                            maxPrefetch: 3,
+                            maxPrefetch: experts.adaptivePrefetchBudget(
+                                forBlock: geometry.blocks[secIdx].block, base: 3),
                             maxInFlightCap: 10
                         )
                     )
