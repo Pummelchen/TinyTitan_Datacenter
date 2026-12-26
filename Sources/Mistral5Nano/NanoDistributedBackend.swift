@@ -1234,11 +1234,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 warmByBlock[block] = Array(ids.prefix(64))
             }
             NanoPrefixCachePersistence.store(snap, expertWarmByBlock: warmByBlock)
-            // Large self-contained snapshots (pinned 2K/8.5K and block checkpoints) are
-            // reloaded on demand from SQLite; retaining several 40–58 MiB copies in RAM
-            // pushed the 8 GB nodes into swapout during concurrent cold prefills.
-            if TTDDCacheStore.shared.enabled { return }
         }
+        // Persisted snapshots are reloaded on demand from SQLite; retaining multiple
+        // self-contained or metadata snapshots in RAM pushed the 8 GB nodes into
+        // swapout during concurrent 3–4 stream prefills.
+        if persist && TTDDCacheStore.shared.enabled { return }
         if persist && isBlockCheckpoint { return }
         prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
         prefixSnapshots.append(snap)

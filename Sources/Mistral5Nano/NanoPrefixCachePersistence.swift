@@ -6,6 +6,8 @@ import Foundation
 /// plus per-prefix expert warm-preload metadata (idea #3).
 enum NanoPrefixCachePersistence {
     private static let magic: [UInt8] = Array("TTDDPX02".utf8)
+    private static let loadLock = NSLock()
+    private static let storeLock = NSLock()
 
     static var blockTokens: Int {
         let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_BLOCK_TOKENS"] ?? "2048"
@@ -328,6 +330,8 @@ enum NanoPrefixCachePersistence {
         cache: TTDDCacheStore = .shared
     ) {
         guard snap.selfContainedSparse != nil, cache.enabled else { return }
+        storeLock.lock()
+        defer { storeLock.unlock() }
         let kind: TTDDCacheKind = snap.isPinned ? .prefixSnapshot : .prefixTrie
         let key = key(tokenIDs: snap.tokenIDs)
         if cache.contains(kind, key: key) { return }
@@ -374,6 +378,8 @@ enum NanoPrefixCachePersistence {
         minTokenCount: Int = 0,
         cache: TTDDCacheStore = .shared
     ) -> NanoPrefixCacheSnapshot? {
+        loadLock.lock()
+        defer { loadLock.unlock() }
         guard let match = cache.longestPrefixMatch(
             kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
             minTokenCount: minTokenCount)
