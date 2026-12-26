@@ -199,22 +199,32 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
     public let q8TrunkScope: Q8TrunkScope
     public let decodeActiveExperts: Int
     public let prefillActiveExperts: Int
+    public let prefillMaxUniqueExpertsPerBlock: Int
+    public let prefillChunkTokens: Int
     public let routerCumulativeMassCap: Float
     public let kvMode: NanoKVCompressionMode
     public let dsaWindowTokens: Int
     public let mtpRelaxLogitTolerance: Float
+    public let mtpMinProbRatio: Float
+    public let mtpMaxDrafts: Int
     public let mtpDraftActiveExperts: Int
+    public let skippedMoEBlockNumbers: Set<Int>
 
     public static let losslessDefault = NanoQualityLossProfile(
         tierPercent: 0,
         q8TrunkScope: .none,
         decodeActiveExperts: 10,
         prefillActiveExperts: 10,
+        prefillMaxUniqueExpertsPerBlock: 512,
+        prefillChunkTokens: 64,
         routerCumulativeMassCap: 1.0,
         kvMode: .bf16,
         dsaWindowTokens: 2_048,
         mtpRelaxLogitTolerance: 0.0,
-        mtpDraftActiveExperts: 10
+        mtpMinProbRatio: 1.0,
+        mtpMaxDrafts: 2,
+        mtpDraftActiveExperts: 10,
+        skippedMoEBlockNumbers: []
     )
 
     public static func forTier(_ tier: Int, kvOverride: NanoKVCompressionMode? = nil) -> NanoQualityLossProfile {
@@ -226,76 +236,111 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
                 q8TrunkScope: .none,
                 decodeActiveExperts: 10,
                 prefillActiveExperts: 10,
+                prefillMaxUniqueExpertsPerBlock: 512,
+                prefillChunkTokens: 64,
                 routerCumulativeMassCap: 1.0,
                 kvMode: kvOverride ?? .bf16,
                 dsaWindowTokens: 2_048,
                 mtpRelaxLogitTolerance: 0.0,
-                mtpDraftActiveExperts: 10
+                mtpMinProbRatio: 1.0,
+                mtpMaxDrafts: 2,
+                mtpDraftActiveExperts: 10,
+                skippedMoEBlockNumbers: []
             )
         case 1:
-            // <= 1% quality budget: Q8 on lm_head + dense/shared FFN (+570 L1 slots/node!), exact top-10 target decode, top-9 prefill, top-8 MTP draft
+            // <= 1% quality budget: Q8 on lm_head + dense/shared FFN (+576 L1 slots/node!), top-9 (96.5% mass) decode,
+            // top-8 prefill (max 384 unique experts/block, B=128 chunk), K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 1,
                 q8TrunkScope: .outputAndFFN,
-                decodeActiveExperts: 10,
-                prefillActiveExperts: 9,
-                routerCumulativeMassCap: 0.97,
+                decodeActiveExperts: 9,
+                prefillActiveExperts: 8,
+                prefillMaxUniqueExpertsPerBlock: 384,
+                prefillChunkTokens: 128,
+                routerCumulativeMassCap: 0.965,
                 kvMode: kvOverride ?? .bf16,
                 dsaWindowTokens: 2_048,
-                mtpRelaxLogitTolerance: 0.08,
-                mtpDraftActiveExperts: 8
+                mtpRelaxLogitTolerance: 0.65,
+                mtpMinProbRatio: 0.52,
+                mtpMaxDrafts: 3,
+                mtpDraftActiveExperts: 10,
+                skippedMoEBlockNumbers: []
             )
         case 2:
-            // ~2% quality budget: Q8 full bulk trunk (+1,190 L1 slots/node -> ~3,050 L1 slots!), dynamic top-8 (93% mass) decode & top-8 prefill, 8-bit KV
+            // ~2% quality budget: Q8 full bulk trunk (+1,184 L1 slots/node + 8-bit KV +32 L1 slots = 3,296 wired L1 slots!),
+            // top-8 (93% mass) decode, top-7 prefill (max 288 unique experts/block, B=128 chunk), 8-bit GPU KV, K=3 MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 2,
                 q8TrunkScope: .fullBulkMatrices,
                 decodeActiveExperts: 8,
-                prefillActiveExperts: 8,
+                prefillActiveExperts: 7,
+                prefillMaxUniqueExpertsPerBlock: 288,
+                prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.93,
                 kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 2_048,
-                mtpRelaxLogitTolerance: 0.20,
-                mtpDraftActiveExperts: 8
+                mtpRelaxLogitTolerance: 1.15,
+                mtpMinProbRatio: 0.32,
+                mtpMaxDrafts: 3,
+                mtpDraftActiveExperts: 9,
+                skippedMoEBlockNumbers: []
             )
         case 3:
-            // ~3% quality budget: Q8 full bulk trunk, top-7 (90% mass) decode & prefill, 8-bit KV + 1,024-token DSA window, 0.38 logit MTP tolerance
+            // ~3% quality budget: Q8 full bulk trunk, top-7 (90% mass) decode, top-6 prefill (max 224 unique experts/block, B=128 chunk),
+            // 8-bit GPU KV + 1,024-token DSA window, K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 3,
                 q8TrunkScope: .fullBulkMatrices,
                 decodeActiveExperts: 7,
-                prefillActiveExperts: 7,
+                prefillActiveExperts: 6,
+                prefillMaxUniqueExpertsPerBlock: 224,
+                prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.90,
                 kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 1_024,
-                mtpRelaxLogitTolerance: 0.38,
-                mtpDraftActiveExperts: 7
+                mtpRelaxLogitTolerance: 1.65,
+                mtpMinProbRatio: 0.19,
+                mtpMaxDrafts: 3,
+                mtpDraftActiveExperts: 9,
+                skippedMoEBlockNumbers: []
             )
         case 4:
-            // ~4% quality budget: Q8 full bulk trunk, top-6 (87% mass) decode & prefill, 8-bit KV + 1,024-token DSA window, 0.60 logit MTP tolerance
+            // ~4% quality budget: Q8 full bulk trunk, top-6 (87% mass) decode, top-5 prefill (max 176 unique experts/block, B=128 chunk),
+            // 8-bit GPU KV + 1,024-token DSA window, K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 4,
                 q8TrunkScope: .fullBulkMatrices,
                 decodeActiveExperts: 6,
-                prefillActiveExperts: 6,
+                prefillActiveExperts: 5,
+                prefillMaxUniqueExpertsPerBlock: 176,
+                prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.87,
                 kvMode: kvOverride ?? .q8Group64,
                 dsaWindowTokens: 1_024,
-                mtpRelaxLogitTolerance: 0.60,
-                mtpDraftActiveExperts: 6
+                mtpRelaxLogitTolerance: 2.15,
+                mtpMinProbRatio: 0.12,
+                mtpMaxDrafts: 3,
+                mtpDraftActiveExperts: 8,
+                skippedMoEBlockNumbers: []
             )
         default:
-            // ~5% quality budget: Q8 full bulk trunk, top-5 (83% mass) decode & prefill, 4-bit KV + 768-token DSA window, 0.85 logit MTP tolerance
+            // ~5% quality budget: Q8 full bulk trunk, top-5 (83% mass) decode, top-4 prefill (max 128 unique experts/block, B=128 chunk),
+            // 4-bit GPU KV (+48 extra L1 slots!) + 768-token DSA window, K=3 single-pass batch4_fast MTP v2 drafts
             return NanoQualityLossProfile(
                 tierPercent: 5,
                 q8TrunkScope: .fullBulkMatrices,
                 decodeActiveExperts: 5,
-                prefillActiveExperts: 5,
+                prefillActiveExperts: 4,
+                prefillMaxUniqueExpertsPerBlock: 128,
+                prefillChunkTokens: 128,
                 routerCumulativeMassCap: 0.83,
                 kvMode: kvOverride ?? .q4Group64,
                 dsaWindowTokens: 768,
-                mtpRelaxLogitTolerance: 0.85,
-                mtpDraftActiveExperts: 5
+                mtpRelaxLogitTolerance: 2.65,
+                mtpMinProbRatio: 0.07,
+                mtpMaxDrafts: 3,
+                mtpDraftActiveExperts: 8,
+                skippedMoEBlockNumbers: []
             )
         }
     }
@@ -316,20 +361,39 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         }
         let decK = min(10, max(1, Int(env["TTDD_NANO_TOP_K"] ?? "") ?? base.decodeActiveExperts))
         let pfK = min(10, max(1, Int(env["TTDD_NANO_PREFILL_TOP_K"] ?? "") ?? base.prefillActiveExperts))
+        let pfMaxU = min(512, max(32, Int(env["TTDD_NANO_PREFILL_MAX_UNIQUE"] ?? "") ?? base.prefillMaxUniqueExpertsPerBlock))
+        let pfChunk = min(256, max(16, ((Int(env["TTDD_NANO_PREFILL_CHUNK"] ?? "") ?? base.prefillChunkTokens) / 8) * 8))
         let mass = min(1.0, max(0.50, Float(env["TTDD_NANO_ROUTER_MASS"] ?? "") ?? base.routerCumulativeMassCap))
         let dsa = min(2_048, max(256, Int(env["TTDD_NANO_DSA_TOPK"] ?? "") ?? base.dsaWindowTokens))
         let relax = max(0.0, Float(env["TTDD_NANO_MTP_RELAX_LOGIT"] ?? "") ?? base.mtpRelaxLogitTolerance)
+        let probRatio = min(1.0, max(0.01, Float(env["TTDD_NANO_MTP_PROB_RATIO"] ?? "") ?? base.mtpMinProbRatio))
+        let maxDrafts = min(3, max(1, Int(env["TTDD_NANO_MTP_K"] ?? "") ?? base.mtpMaxDrafts))
         let mtpK = min(10, max(1, Int(env["TTDD_NANO_MTP_TOP_K"] ?? "") ?? base.mtpDraftActiveExperts))
+        let skippedBlocks: Set<Int>
+        if let rawSkip = env["TTDD_NANO_SKIP_MOE_BLOCKS"] {
+            let parsed = rawSkip
+                .split(separator: ",")
+                .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                .filter { $0 >= 0 && $0 < 40 }
+            skippedBlocks = Set(parsed)
+        } else {
+            skippedBlocks = base.skippedMoEBlockNumbers
+        }
         return NanoQualityLossProfile(
             tierPercent: max(0, min(5, tier)),
             q8TrunkScope: q8Scope,
             decodeActiveExperts: decK,
             prefillActiveExperts: pfK,
+            prefillMaxUniqueExpertsPerBlock: pfMaxU,
+            prefillChunkTokens: pfChunk,
             routerCumulativeMassCap: mass,
             kvMode: kvOverride ?? base.kvMode,
             dsaWindowTokens: dsa,
             mtpRelaxLogitTolerance: relax,
-            mtpDraftActiveExperts: mtpK
+            mtpMinProbRatio: probRatio,
+            mtpMaxDrafts: maxDrafts,
+            mtpDraftActiveExperts: mtpK,
+            skippedMoEBlockNumbers: skippedBlocks
         )
     }
 
@@ -337,8 +401,29 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
     public var bonusL1SlotsFromQ8Trunk: Int {
         switch q8TrunkScope {
         case .none: return 0
-        case .outputAndFFN: return 512      // ~418 MiB of freed trunkSlab converted into +512 wired L1 slots!
-        case .fullBulkMatrices: return 1_088 // ~888 MiB of freed trunkSlab converted into +1,088 wired L1 slots!
+        case .outputAndFFN: return 576      // ~458 MiB of freed trunkSlab converted into +576 wired L1 slots!
+        case .fullBulkMatrices: return 1_184 // ~987 MiB of freed trunkSlab converted into +1,184 wired L1 slots!
+        }
+    }
+
+    /// Extra `expertSlab` `L1` slots unlocked at `0` swap when `kvMode` (`8`-bit `q8Group64` or `4`-bit `q4Group64`)
+    /// compresses both GPU `MTLBuffer`s (`replicatedKV` + `sparseGatheredKV`) and CPU hot KV rings
+    /// (`-27.2 MiB` / `-41.7 MiB` per node in `single-stream`; `-60.9 MiB` / `-93.4 MiB` per node in `continuous-four`,
+    /// unless `expandHotWindow` trades the hot-ring RAM savings for `2x` / `4x` zero-SSD-spill hot KV capacity!):
+    public func bonusL1SlotsFromKVCompression(multiSession: Bool, expandHotWindow: Bool) -> Int {
+        switch kvMode {
+        case .bf16:
+            return 0
+        case .q8Group64:
+            if expandHotWindow {
+                return multiSession ? 40 : 16
+            }
+            return multiSession ? 72 : 32
+        case .q4Group64:
+            if expandHotWindow {
+                return multiSession ? 64 : 24
+            }
+            return multiSession ? 108 : 48
         }
     }
 }

@@ -992,10 +992,14 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 }
             }
 
-            let defaultKStr = backend.qualityProfile.mtpRelaxLogitTolerance > 0 ? "3" : "2"
+            let maxDraftCap = NanoSessionState.maxVerifyV - 1
             let defaultMTPK = min(
-                3,
-                max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? defaultKStr) ?? 2)
+                maxDraftCap,
+                max(
+                    1,
+                    Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? "")
+                        ?? backend.qualityProfile.mtpMaxDrafts
+                )
             )
             var soloMTPBudget = 0
             if decodingIDs.count == 1,
@@ -2376,10 +2380,14 @@ public enum Mistral5NanoServeCommand {
         var stopped = false
         var streamWriteCancelled = false
         let baseSampling = request.samplings[0]
-        let defaultKStr = backend.qualityProfile.mtpRelaxLogitTolerance > 0 ? "3" : "2"
+        let maxDraftCap = NanoSessionState.maxVerifyV - 1
         let mtpMaxDrafts = min(
-            3,
-            max(1, Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? defaultKStr) ?? 2)
+            maxDraftCap,
+            max(
+                1,
+                Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_K"] ?? "")
+                    ?? backend.qualityProfile.mtpMaxDrafts
+            )
         )
         let useSpeculativeMTP =
             (backend.mtpDraftEngine != nil)

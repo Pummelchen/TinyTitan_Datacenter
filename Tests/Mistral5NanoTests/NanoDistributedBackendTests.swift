@@ -2707,10 +2707,43 @@ final class NanoDistributedBackendTests: XCTestCase {
             XCTAssertEqual(tiers[idx].tierPercent, idx)
             XCTAssertLessThanOrEqual(tiers[idx].decodeActiveExperts, tiers[idx - 1].decodeActiveExperts)
             XCTAssertLessThanOrEqual(tiers[idx].prefillActiveExperts, tiers[idx - 1].prefillActiveExperts)
+            XCTAssertLessThanOrEqual(
+                tiers[idx].prefillMaxUniqueExpertsPerBlock,
+                tiers[idx - 1].prefillMaxUniqueExpertsPerBlock
+            )
+            XCTAssertGreaterThanOrEqual(tiers[idx].prefillChunkTokens, tiers[idx - 1].prefillChunkTokens)
             XCTAssertLessThanOrEqual(tiers[idx].routerCumulativeMassCap, tiers[idx - 1].routerCumulativeMassCap)
             XCTAssertLessThanOrEqual(tiers[idx].dsaWindowTokens, tiers[idx - 1].dsaWindowTokens)
             XCTAssertGreaterThanOrEqual(tiers[idx].mtpRelaxLogitTolerance, tiers[idx - 1].mtpRelaxLogitTolerance)
+            XCTAssertLessThanOrEqual(tiers[idx].mtpMinProbRatio, tiers[idx - 1].mtpMinProbRatio)
+            XCTAssertGreaterThanOrEqual(tiers[idx].mtpMaxDrafts, tiers[idx - 1].mtpMaxDrafts)
             XCTAssertGreaterThan(tiers[idx].bonusL1SlotsFromQ8Trunk, 0)
+        }
+
+        // Verify super-prefill block expert tail pruning renormalizes routing weights cleanly:
+        var uSet = Set(0..<8)
+        var freqs = [Int](repeating: 0, count: 512)
+        var wSums = [Float](repeating: 0, count: 512)
+        var sampleRoutings: [Mistral5NanoRouterResult] = []
+        for t in 0..<6 {
+            let ids = [0, 1, 2, 3 + (t % 5)]
+            let wts: [Float] = [1.40, 0.90, 0.60, 0.26]
+            sampleRoutings.append(Mistral5NanoRouterResult(expertIDs: ids, weights: wts))
+            for (k, eid) in ids.enumerated() {
+                freqs[eid] += 1
+                wSums[eid] += wts[k]
+            }
+        }
+        let pruned = NanoDistributedBackend.pruneSuperPrefillBlockExpertsIfNeeded(
+            routings: sampleRoutings,
+            uniqueSet: &uSet,
+            freqByExpert: &freqs,
+            weightByExpert: wSums,
+            maxUniqueExperts: 4
+        )
+        XCTAssertLessThanOrEqual(uSet.count, 4)
+        for r in pruned {
+            XCTAssertEqual(r.weights.reduce(0, +), Float(Mistral5NanoModelGeometry.routedScale), accuracy: 1e-4)
         }
 
         // 3. Verify `0.0`-ULP parity of lossless `nano_gemm_bf16_batch4_f32x_fast` vs `nano_gemm_bf16_batch4` on unrounded FP32 X,
@@ -2780,6 +2813,43 @@ final class NanoDistributedBackendTests: XCTestCase {
         enc.setBytes(&kU, length: 4, index: 4)
         enc.setBytes(&vU, length: 4, index: 5)
         enc.dispatchThreadgroups(MTLSize(width: (M + 7) / 8, height: (V + 3) / 4, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        let yQ8Batch4FastBuf = try context.makeSharedBuffer(byteCount: V * M * 4, pinResident: false, allowHeap: false)
+        enc.setComputePipelineState(pipelines.gemmQ8Batch4FastPSO)
+        enc.setBuffer(wQ8Buf, offset: 0, index: 0)
+        enc.setBuffer(xBuf, offset: 0, index: 1)
+        enc.setBuffer(yQ8Batch4FastBuf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&vU, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 31) / 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        let N19 = 19
+        let x19Buf = try context.makeSharedBuffer(byteCount: N19 * K * 4, pinResident: false, allowHeap: false)
+        let y19RefBuf = try context.makeSharedBuffer(byteCount: N19 * M * 4, pinResident: false, allowHeap: false)
+        let y19B16Buf = try context.makeSharedBuffer(byteCount: N19 * M * 4, pinResident: false, allowHeap: false)
+        let x19Ptr = x19Buf.contents().bindMemory(to: Float.self, capacity: N19 * K)
+        for i in 0..<(N19 * K) {
+            x19Ptr[i] = sin(Float(i * 11 + 5) * 0.019) * 0.87
+        }
+        var n19U = UInt32(N19)
+        enc.setComputePipelineState(context.gemmQ8InlineB16PSO)
+        enc.setBuffer(wQ8Buf, offset: 0, index: 0)
+        enc.setBuffer(x19Buf, offset: 0, index: 1)
+        enc.setBuffer(y19RefBuf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&n19U, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 3) / 4, height: (N19 + 7) / 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pipelines.gemmQ8B16FastPSO)
+        enc.setBuffer(wQ8Buf, offset: 0, index: 0)
+        enc.setBuffer(x19Buf, offset: 0, index: 1)
+        enc.setBuffer(y19B16Buf, offset: 0, index: 2)
+        enc.setBytes(&mU, length: 4, index: 3)
+        enc.setBytes(&kU, length: 4, index: 4)
+        enc.setBytes(&n19U, length: 4, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 3) / 4, height: (N19 + 15) / 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
@@ -2787,20 +2857,299 @@ final class NanoDistributedBackendTests: XCTestCase {
         let refY = yRefBuf.contents().bindMemory(to: Float.self, capacity: V * M)
         let fastY = yFastBuf.contents().bindMemory(to: Float.self, capacity: V * M)
         let q8Y = yQ8Buf.contents().bindMemory(to: Float.self, capacity: V * M)
+        let q8FastY = yQ8Batch4FastBuf.contents().bindMemory(to: Float.self, capacity: V * M)
         var maxFastDiff: Float = 0
+        var maxQ8Batch4Diff: Float = 0
         var dotQ8 = 0.0, nRef = 0.0, nQ8 = 0.0
         for i in 0..<(V * M) {
             maxFastDiff = max(maxFastDiff, abs(refY[i] - fastY[i]))
+            maxQ8Batch4Diff = max(maxQ8Batch4Diff, abs(q8Y[i] - q8FastY[i]))
             let r = Double(refY[i]), q = Double(q8Y[i])
             dotQ8 += r * q
             nRef += r * r
             nQ8 += q * q
         }
+        let y19Ref = y19RefBuf.contents().bindMemory(to: Float.self, capacity: N19 * M)
+        let y19B16 = y19B16Buf.contents().bindMemory(to: Float.self, capacity: N19 * M)
+        var maxQ8B16Diff: Float = 0
+        for i in 0..<(N19 * M) {
+            maxQ8B16Diff = max(maxQ8B16Diff, abs(y19Ref[i] - y19B16[i]))
+        }
         XCTAssertLessThanOrEqual(
             maxFastDiff, 1e-6,
             "nano_gemm_bf16_batch4_f32x_fast must match nano_gemm_bf16_batch4 to float rounding"
         )
+        XCTAssertLessThanOrEqual(
+            maxQ8Batch4Diff, 1e-5,
+            "nano_gemm_q8_g64_batch4_fast must match gemm_q8_g64_inline (got \(maxQ8Batch4Diff))"
+        )
+        XCTAssertLessThanOrEqual(
+            maxQ8B16Diff, 1e-5,
+            "nano_gemm_q8_g64_b16_fast must match gemm_q8_g64_inline_b8 (got \(maxQ8B16Diff))"
+        )
         let cosQ8 = dotQ8 / (nRef.squareRoot() * nQ8.squareRoot())
         XCTAssertGreaterThan(cosQ8, 0.9999, "Inline Group-64 Q8 GEMM cosine similarity must exceed 0.9999")
+
+        // 4. Verify `0.0`-ULP bit-for-bit parity of batched prefill GDP scan (`nano_gdp_conv_prep_batch` +
+        //    `nano_gdp_delta_prefill_batch`) against step-by-step `nano_gdp_conv_prep_fused` + `nano_gdp_rank3_delta_norm_sram12`:
+        let stepsGDP = 13
+        let fpBuf = try context.makeSharedBuffer(byteCount: stepsGDP * 4_632 * 4, pinResident: false, allowHeap: false)
+        let qWBuf = try context.makeSharedBuffer(byteCount: 768 * 4 * 2, pinResident: false, allowHeap: false)
+        let kWBuf = try context.makeSharedBuffer(byteCount: 2_304 * 4 * 2, pinResident: false, allowHeap: false)
+        let vWBuf = try context.makeSharedBuffer(byteCount: 1_152 * 4 * 2, pinResident: false, allowHeap: false)
+        let aLogBuf = try context.makeSharedBuffer(byteCount: 6 * 2, pinResident: false, allowHeap: false)
+        let dtBiasBuf = try context.makeSharedBuffer(byteCount: 6 * 2, pinResident: false, allowHeap: false)
+        let oNormBuf = try context.makeSharedBuffer(byteCount: 384 * 2, pinResident: false, allowHeap: false)
+
+        let fpPtr = fpBuf.contents().bindMemory(to: Float.self, capacity: stepsGDP * 4_632)
+        for i in 0..<(stepsGDP * 4_632) {
+            fpPtr[i] = sin(Float(i * 17 + 9) * 0.013) * 0.35
+        }
+        func fillBF16(_ buf: MTLBuffer, count: Int, scale: Float) {
+            let p = buf.contents().bindMemory(to: UInt16.self, capacity: count)
+            for i in 0..<count {
+                p[i] = BF16.fromFloat(cos(Float(i * 7 + 3) * 0.031) * scale)
+            }
+        }
+        fillBF16(qWBuf, count: 768 * 4, scale: 0.25)
+        fillBF16(kWBuf, count: 2_304 * 4, scale: 0.25)
+        fillBF16(vWBuf, count: 1_152 * 4, scale: 0.25)
+        fillBF16(aLogBuf, count: 6, scale: 0.20)
+        fillBF16(dtBiasBuf, count: 6, scale: 0.15)
+        fillBF16(oNormBuf, count: 384, scale: 1.0)
+
+        func makeGDPStates() throws -> (q: MTLBuffer, k: MTLBuffer, v: MTLBuffer, r: MTLBuffer, out: MTLBuffer) {
+            let q = try context.makeSharedBuffer(byteCount: 768 * 3 * 4, pinResident: false, allowHeap: false)
+            let k = try context.makeSharedBuffer(byteCount: 2_304 * 3 * 4, pinResident: false, allowHeap: false)
+            let v = try context.makeSharedBuffer(byteCount: 1_152 * 3 * 4, pinResident: false, allowHeap: false)
+            let r = try context.makeSharedBuffer(byteCount: 6 * 8_192 * 4, pinResident: false, allowHeap: false)
+            let out = try context.makeSharedBuffer(byteCount: stepsGDP * 384 * 4, pinResident: false, allowHeap: false)
+            memset(q.contents(), 0, q.length)
+            memset(k.contents(), 0, k.length)
+            memset(v.contents(), 0, v.length)
+            memset(r.contents(), 0, r.length)
+            memset(out.contents(), 0, out.length)
+            return (q, k, v, r, out)
+        }
+        let refGDP = try makeGDPStates()
+        let batGDP = try makeGDPStates()
+        let qPrep = try context.makeSharedBuffer(byteCount: stepsGDP * 768 * 4, pinResident: false, allowHeap: false)
+        let kPrep = try context.makeSharedBuffer(byteCount: stepsGDP * 2_304 * 4, pinResident: false, allowHeap: false)
+        let vPrep = try context.makeSharedBuffer(byteCount: stepsGDP * 1_152 * 4, pinResident: false, allowHeap: false)
+        let decPrep = try context.makeSharedBuffer(byteCount: stepsGDP * 18 * 4, pinResident: false, allowHeap: false)
+        let betPrep = try context.makeSharedBuffer(byteCount: stepsGDP * 18 * 4, pinResident: false, allowHeap: false)
+
+        guard let gdpCB = context.commandQueue.makeCommandBuffer(),
+            let gEnc = context.makeDecodeComputeEncoder(gdpCB)
+        else {
+            XCTFail("Failed to create GDP parity command buffer")
+            return
+        }
+        var epsGDP = Float(Mistral5NanoModelGeometry.rmsNormEps)
+        for t in 0..<stepsGDP {
+            gEnc.setComputePipelineState(pipelines.gdpConvPrepFusedPSO)
+            gEnc.setBuffer(fpBuf, offset: t * 4_632 * 4, index: 0)
+            gEnc.setBuffer(refGDP.q, offset: 0, index: 1)
+            gEnc.setBuffer(refGDP.k, offset: 0, index: 2)
+            gEnc.setBuffer(refGDP.v, offset: 0, index: 3)
+            gEnc.setBuffer(qWBuf, offset: 0, index: 4)
+            gEnc.setBuffer(kWBuf, offset: 0, index: 5)
+            gEnc.setBuffer(vWBuf, offset: 0, index: 6)
+            gEnc.setBuffer(aLogBuf, offset: 0, index: 7)
+            gEnc.setBuffer(dtBiasBuf, offset: 0, index: 8)
+            gEnc.setBuffer(qPrep, offset: 0, index: 9)
+            gEnc.setBuffer(kPrep, offset: 0, index: 10)
+            gEnc.setBuffer(vPrep, offset: 0, index: 11)
+            gEnc.setBuffer(decPrep, offset: 0, index: 12)
+            gEnc.setBuffer(betPrep, offset: 0, index: 13)
+            gEnc.dispatchThreadgroups(MTLSize(width: 42, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+            gEnc.setComputePipelineState(pipelines.gdpRank3DeltaNormSRAM12PSO)
+            gEnc.setBuffer(qPrep, offset: 0, index: 0)
+            gEnc.setBuffer(kPrep, offset: 0, index: 1)
+            gEnc.setBuffer(vPrep, offset: 0, index: 2)
+            gEnc.setBuffer(decPrep, offset: 0, index: 3)
+            gEnc.setBuffer(betPrep, offset: 0, index: 4)
+            gEnc.setBuffer(refGDP.r, offset: 0, index: 5)
+            gEnc.setBuffer(fpBuf, offset: (t * 4_632 + 4_224) * 4, index: 6)
+            gEnc.setBuffer(oNormBuf, offset: 0, index: 7)
+            gEnc.setBuffer(refGDP.out, offset: t * 384 * 4, index: 8)
+            gEnc.setBytes(&epsGDP, length: 4, index: 9)
+            gEnc.dispatchThreadgroups(MTLSize(width: 6, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+
+        var stepsU = UInt32(stepsGDP)
+        gEnc.setComputePipelineState(pipelines.gdpConvPrepBatchPSO)
+        gEnc.setBuffer(fpBuf, offset: 0, index: 0)
+        gEnc.setBuffer(batGDP.q, offset: 0, index: 1)
+        gEnc.setBuffer(batGDP.k, offset: 0, index: 2)
+        gEnc.setBuffer(batGDP.v, offset: 0, index: 3)
+        gEnc.setBuffer(qWBuf, offset: 0, index: 4)
+        gEnc.setBuffer(kWBuf, offset: 0, index: 5)
+        gEnc.setBuffer(vWBuf, offset: 0, index: 6)
+        gEnc.setBuffer(aLogBuf, offset: 0, index: 7)
+        gEnc.setBuffer(dtBiasBuf, offset: 0, index: 8)
+        gEnc.setBuffer(qPrep, offset: 0, index: 9)
+        gEnc.setBuffer(kPrep, offset: 0, index: 10)
+        gEnc.setBuffer(vPrep, offset: 0, index: 11)
+        gEnc.setBuffer(decPrep, offset: 0, index: 12)
+        gEnc.setBuffer(betPrep, offset: 0, index: 13)
+        gEnc.setBytes(&stepsU, length: 4, index: 14)
+        gEnc.dispatchThreadgroups(MTLSize(width: 42, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+        gEnc.setComputePipelineState(pipelines.gdpDeltaPrefillBatchPSO)
+        gEnc.setBuffer(qPrep, offset: 0, index: 0)
+        gEnc.setBuffer(kPrep, offset: 0, index: 1)
+        gEnc.setBuffer(vPrep, offset: 0, index: 2)
+        gEnc.setBuffer(decPrep, offset: 0, index: 3)
+        gEnc.setBuffer(betPrep, offset: 0, index: 4)
+        gEnc.setBuffer(batGDP.r, offset: 0, index: 5)
+        gEnc.setBuffer(fpBuf, offset: 0, index: 6)
+        gEnc.setBuffer(oNormBuf, offset: 0, index: 7)
+        gEnc.setBuffer(batGDP.out, offset: 0, index: 8)
+        gEnc.setBytes(&stepsU, length: 4, index: 9)
+        gEnc.setBytes(&epsGDP, length: 4, index: 10)
+        gEnc.dispatchThreadgroups(MTLSize(width: 6, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        gEnc.endEncoding()
+        gdpCB.commit()
+        gdpCB.waitUntilCompleted()
+
+        let refOutP = refGDP.out.contents().bindMemory(to: Float.self, capacity: stepsGDP * 384)
+        let batOutP = batGDP.out.contents().bindMemory(to: Float.self, capacity: stepsGDP * 384)
+        for i in 0..<(stepsGDP * 384) {
+            XCTAssertEqual(refOutP[i].bitPattern, batOutP[i].bitPattern, "0.0-ULP mismatch at GDP out[\(i)]")
+        }
+        let refRecP = refGDP.r.contents().bindMemory(to: Float.self, capacity: 6 * 8_192)
+        let batRecP = batGDP.r.contents().bindMemory(to: Float.self, capacity: 6 * 8_192)
+        for i in 0..<(6 * 8_192) {
+            XCTAssertEqual(refRecP[i].bitPattern, batRecP[i].bitPattern, "0.0-ULP mismatch at GDP rec[\(i)]")
+        }
+
+        // 5. Verify native GPU-compressed Group-64 INT8 (`272 B/half-row`, `-46.9%` `MTLBuffer` bytes) and
+        //    Group-64 INT4 (`144 B/half-row`, `-71.9%` `MTLBuffer` bytes) KV pack + coalesced MQA kernels
+        //    match CPU `unpackHalfRow` + BF16 `nano_sparse_scores_mqa_coalesced` / `nano_sparse_output_mqa_coalesced`
+        //    to `0.0`-ULP, AND actually shrink `replicatedKeysBuffer` / `residentMemoryBytes`!
+        let kvTmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nano-gpu-kv-comp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: kvTmpDir) }
+        let kvBF16 = try NanoSparseKVStore(
+            device: context.device, directory: kvTmpDir, blockIndex: 4, rank: 0,
+            maximumOwnedRows: 512, hotCapacity: 512, slotID: 0, compressionMode: .bf16, context: context
+        )
+        let kvQ8 = try NanoSparseKVStore(
+            device: context.device, directory: kvTmpDir, blockIndex: 4, rank: 0,
+            maximumOwnedRows: 512, hotCapacity: 512, slotID: 1, compressionMode: .q8Group64, context: context
+        )
+        let kvQ4 = try NanoSparseKVStore(
+            device: context.device, directory: kvTmpDir, blockIndex: 4, rank: 0,
+            maximumOwnedRows: 512, hotCapacity: 512, slotID: 2, compressionMode: .q4Group64, context: context
+        )
+        XCTAssertEqual(kvBF16.replicatedKeysBuffer.length, 2_048 * 512)
+        XCTAssertEqual(kvQ8.replicatedKeysBuffer.length, 2_048 * 272)
+        XCTAssertEqual(kvQ4.replicatedKeysBuffer.length, 2_048 * 144)
+        XCTAssertLessThan(kvQ8.residentMemoryBytes, kvBF16.residentMemoryBytes)
+        XCTAssertLessThan(kvQ4.residentMemoryBytes, kvQ8.residentMemoryBytes)
+
+        let kvPositions = 17
+        let headsTest = 16
+        let qTestBuf = try context.makeSharedBuffer(byteCount: headsTest * 256 * 4, pinResident: false, allowHeap: false)
+        let qTestPtr = qTestBuf.contents().bindMemory(to: Float.self, capacity: headsTest * 256)
+        for i in 0..<(headsTest * 256) {
+            qTestPtr[i] = BF16.toFloat(BF16.fromFloat(sin(Float(i * 11 + 5) * 0.023) * 0.5))
+        }
+        let fusedTestBuf = try context.makeSharedBuffer(byteCount: 1_668 * 4, pinResident: false, allowHeap: false)
+        let kvPackTestBuf = try context.makeSharedBuffer(byteCount: 512 * 2, pinResident: false, allowHeap: false)
+
+        for mode in [NanoKVCompressionMode.q8Group64, .q4Group64] {
+            let compStore = (mode == .q8Group64) ? kvQ8 : kvQ4
+            compStore.reset()
+            kvBF16.reset()
+            for pos in 0..<kvPositions {
+                let fp = fusedTestBuf.contents().bindMemory(to: Float.self, capacity: 1_668)
+                for c in 0..<1_668 {
+                    fp[c] = cos(Float(pos * 131 + c * 7) * 0.019) * 0.75
+                }
+                guard let packCB = context.commandQueue.makeCommandBuffer(),
+                    let pEnc = context.makeDecodeComputeEncoder(packCB)
+                else {
+                    XCTFail("Failed to allocate KV pack test CB")
+                    return
+                }
+                pipelines.encodeSparseRoundPackStoreKV(
+                    encoder: pEnc,
+                    fusedProjBuffer: fusedTestBuf,
+                    kvPackBF16Buffer: kvPackTestBuf,
+                    repKeysBuffer: compStore.replicatedKeysBuffer,
+                    repValuesBuffer: compStore.replicatedValuesBuffer,
+                    projRows: 1_664,
+                    repPosition: pos,
+                    compressionMode: mode
+                )
+                pEnc.endEncoding()
+                packCB.commit()
+                packCB.waitUntilCompleted()
+                try compStore.recordGPUAppendedReplicated(expectedGlobalPosition: pos)
+
+                // Unpack GPU-packed compressed row on CPU into `kvBF16` as reference for `0.0`-ULP MQA check:
+                var refK = [UInt16](repeating: 0, count: 256)
+                var refV = [UInt16](repeating: 0, count: 256)
+                let stride = mode.encodedHalfRowBytes
+                refK.withUnsafeMutableBufferPointer { kb in
+                    refV.withUnsafeMutableBufferPointer { vb in
+                        if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                            mode.unpackHalfRow(
+                                from: compStore.replicatedKeysBuffer.contents().advanced(by: pos * stride),
+                                intoBF16: kp
+                            )
+                            mode.unpackHalfRow(
+                                from: compStore.replicatedValuesBuffer.contents().advanced(by: pos * stride),
+                                intoBF16: vp
+                            )
+                        }
+                    }
+                }
+                try kvBF16.appendReplicatedIfWithinLimit(globalPosition: pos, keyBF16: refK, valueBF16: refV)
+            }
+
+            let scoresRef = try context.makeSharedBuffer(byteCount: headsTest * kvPositions * 4, pinResident: false, allowHeap: false)
+            let scoresComp = try context.makeSharedBuffer(byteCount: headsTest * kvPositions * 4, pinResident: false, allowHeap: false)
+            let lseRef = try context.makeSharedBuffer(byteCount: headsTest * 4, pinResident: false, allowHeap: false)
+            let lseComp = try context.makeSharedBuffer(byteCount: headsTest * 4, pinResident: false, allowHeap: false)
+            let outRef = try context.makeSharedBuffer(byteCount: headsTest * 256 * 4, pinResident: false, allowHeap: false)
+            let outComp = try context.makeSharedBuffer(byteCount: headsTest * 256 * 4, pinResident: false, allowHeap: false)
+
+            guard let mqaCB = context.commandQueue.makeCommandBuffer(),
+                let mEnc = context.makeDecodeComputeEncoder(mqaCB)
+            else {
+                XCTFail("Failed to allocate MQA test CB")
+                return
+            }
+            pipelines.encodeCoalescedSparseAttention(
+                encoder: mEnc, qBuffer: qTestBuf, qOffset: 0,
+                keysBuffer: kvBF16.replicatedKeysBuffer, valuesBuffer: kvBF16.replicatedValuesBuffer,
+                scoresBuffer: scoresRef, lseBuffer: lseRef, outBuffer: outRef, outOffset: 0,
+                count: kvPositions, heads: headsTest, compressionMode: .bf16
+            )
+            pipelines.encodeCoalescedSparseAttention(
+                encoder: mEnc, qBuffer: qTestBuf, qOffset: 0,
+                keysBuffer: compStore.replicatedKeysBuffer, valuesBuffer: compStore.replicatedValuesBuffer,
+                scoresBuffer: scoresComp, lseBuffer: lseComp, outBuffer: outComp, outOffset: 0,
+                count: kvPositions, heads: headsTest, compressionMode: mode
+            )
+            mEnc.endEncoding()
+            mqaCB.commit()
+            mqaCB.waitUntilCompleted()
+
+            let oRefP = outRef.contents().bindMemory(to: Float.self, capacity: headsTest * 256)
+            let oCompP = outComp.contents().bindMemory(to: Float.self, capacity: headsTest * 256)
+            var maxOutDiff: Float = 0
+            for i in 0..<(headsTest * 256) {
+                maxOutDiff = max(maxOutDiff, abs(oRefP[i] - oCompP[i]))
+            }
+            XCTAssertLessThanOrEqual(
+                maxOutDiff, 1e-6,
+                "Native GPU \(mode) MQA kernel must match CPU unpack + BF16 MQA (diff=\(maxOutDiff))"
+            )
+        }
     }
 }

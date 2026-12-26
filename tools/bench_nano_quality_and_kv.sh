@@ -238,11 +238,47 @@ if [[ "$MODE" == "ladder" || "$MODE" == "all" ]]; then
     done
 fi
 
+if [[ "$MODE" == "prefill2k" ]]; then
+    # Long-Prompt (2,113-token Three-Role Agent Architecture prompt) Cold Super-Prefill + >2K Decode Ladder (0% vs 1%..5%):
+    for pct in 0 1 2 3 4 5; do
+        run_cluster_case "pref2k_loss${pct}_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=${pct}" 128 1 0
+    done
+    python3 - "$OUT_DIR" <<'PY'
+import json, os, sys
+out_dir = sys.argv[1]
+print("\n==================== 2,113-TOKEN SUPER-PREFILL + >2K DECODE LADDER (0% .. 5%) ====================")
+base_ttft = None
+for pct in range(0, 6):
+    p = os.path.join(out_dir, f"pref2k_loss{pct}_ss_cold.json")
+    vp = os.path.join(out_dir, f"pref2k_loss{pct}_ss_vm.json")
+    if not os.path.exists(p): continue
+    c = json.load(open(p))
+    vm = json.load(open(vp)) if os.path.exists(vp) else {}
+    ttft = c["ttft_s"]
+    if base_ttft is None: base_ttft = ttft
+    pf_tps = max(1, c["prompt_tokens"]) / max(1e-3, ttft)
+    gain = ((base_ttft / ttft) - 1.0) * 100.0 if base_ttft and ttft > 0 else 0.0
+    sw_ok = vm.get("swap_before") == vm.get("swap_after")
+    print(f"Tier {pct}% | 2113-Tok TTFT={ttft:.3f}s (Prefill={pf_tps:.2f} tok/s, +{gain:.1f}% faster) | >2K Decode={c['decode_tok_s']:.2f} tok/s | zeroSwap={sw_ok} | sha={c['sha16']}")
+PY
+    exit 0
+fi
+
 if [[ "$MODE" == "kv" || "$MODE" == "all" ]]; then
-    # >2K (2,113-token Three-Role Agent Architecture prompt -> DCP Sparse MQA KV Store!) 16-bit vs 8-bit vs 4-bit KV Compression:
+    # 1) >2K (2,113-token Three-Role Agent Architecture prompt -> DCP Sparse MQA KV Store!) 16-bit vs 8-bit vs 4-bit KV Compression:
     run_cluster_case "kv16_dcp2k_ss" "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16 TTDD_NANO_MTP=0" 128 1 0
     run_cluster_case "kv8_dcp2k_ss"  "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=8  TTDD_NANO_MTP=0" 128 1 0
     run_cluster_case "kv4_dcp2k_ss"  "single-stream" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=4  TTDD_NANO_MTP=0" 128 1 0
+
+    # 2) 4-Session (`continuous-four`) Default-Window KV RAM & +L1 Slot Reclamation (`128.0 -> 68.0 -> 36.0 MiB/node` = `-92 MiB/node` / `-368 MiB` cluster + `+108` L1 slots/node!)
+    #    PLUS Cold-SSD-KV-Spill Stress (`hot=128` rows/rank = `512` global hot tokens on `2,113`-tok prompt -> `~1,600` cold KV rows spilled to SSD vs `TTDD_NANO_KV_EXPAND_HOT=1` `4x` zero-spill expansion!):
+    run_cluster_case "kv16_cont4_default" "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16" 128 1 0
+    run_cluster_case "kv8_cont4_default"  "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=8"  128 1 0
+    run_cluster_case "kv4_cont4_default"  "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=4"  128 1 0
+    run_cluster_case "kv16_cont4_spill"   "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=16 TTDD_NANO_KV_HOT_ROWS=128 TTDD_NANO_SLOT_KV_HOT=128" 128 1 0
+    run_cluster_case "kv8_cont4_save"     "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=8  TTDD_NANO_KV_HOT_ROWS=128 TTDD_NANO_SLOT_KV_HOT=128" 128 1 0
+    run_cluster_case "kv4_cont4_save"     "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=4  TTDD_NANO_KV_HOT_ROWS=128 TTDD_NANO_SLOT_KV_HOT=128" 128 1 0
+    run_cluster_case "kv4_cont4_expand"   "continuous-four" "TTDD_NANO_QUALITY_LOSS_PCT=0 TTDD_NANO_KV_BITS=4  TTDD_NANO_KV_EXPAND_HOT=1" 128 1 0
 fi
 
 # Print consolidated comparison summary with token/character similarity against 0% / 16-bit references:
@@ -295,5 +331,23 @@ for bits in (16, 8, 4):
             common += 1
     row_b = {16: 1024, 8: 544, 4: 288}[bits]
     sw_ok = (vm["swap_before"] == vm["swap_after"]) if vm else False
-    print(f"KV {bits:2d}-bit ({row_b:4d} B/row) | TTFT={c['ttft_s']:.3f}s | >2K Decode={c['decode_tok_s']:.2f} tok/s | SimVs16b={sim:.1f}% (exactPrefix={common} chars) | zeroSwap={sw_ok} | sha={c['sha16']}")
+    eng = vm.get("engine_line", "") if vm else ""
+    print(f"KV {bits:2d}-bit ({row_b:4d} B/row) | TTFT={c['ttft_s']:.3f}s | >2K Decode={c['decode_tok_s']:.2f} tok/s | SimVs16b={sim:.1f}% (exactPrefix={common} chars) | zeroSwap={sw_ok} | {eng}")
+
+ref_c4 = load_opt("kv16_cont4_default_cold.json") or load_opt("kv16_cont4_spill_cold.json")
+if ref_c4:
+    print("\n==================== 4-SESSION (continuous-four) KV RAM SAVING & COLD-SPILL ELIMINATION ====================")
+    for tag in (
+        "kv16_cont4_default", "kv8_cont4_default", "kv4_cont4_default",
+        "kv16_cont4_spill", "kv8_cont4_save", "kv4_cont4_save", "kv4_cont4_expand",
+    ):
+        c = load_opt(f"{tag}_cold.json")
+        vm = load_opt(f"{tag}_vm.json")
+        if not c:
+            continue
+        base = load_opt("kv16_cont4_default_cold.json") if "default" in tag else load_opt("kv16_cont4_spill_cold.json")
+        sim = 100.0 * difflib.SequenceMatcher(None, (base or ref_c4)["text"], c["text"]).ratio()
+        sw_ok = (vm["swap_before"] == vm["swap_after"]) if vm else False
+        eng = vm.get("engine_line", "") if vm else ""
+        print(f"{tag:18s} | TTFT={c['ttft_s']:.3f}s | >2K Decode={c['decode_tok_s']:.2f} tok/s | SimVs16b={sim:.1f}% | zeroSwap={sw_ok} | {eng}")
 PY

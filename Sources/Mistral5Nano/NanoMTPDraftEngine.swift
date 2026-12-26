@@ -56,10 +56,10 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
     private var eagleLinGatherHost: [Float]  // [4 * 4 * 768] Float
     private let residualBuf: MTLBuffer       // [4 * 3072] Float
     private let outHiddenBuf: MTLBuffer      // [4 * 3072] Float
-    /// Saved circular `replicatedKV` rows for `O(1)` rollback of speculative draft steps when `useSlidingDraftKV` wraps `>= 2,048`.
+    /// Saved circular `replicatedKV` rows (`encodedHalfRowBytes` per row) for `O(1)` rollback of speculative draft steps when `useSlidingDraftKV` wraps `>= 2,048`.
     private var slidingRollbackSlots: [Int] = []
-    private var slidingRollbackK: [UInt16] = []
-    private var slidingRollbackV: [UInt16] = []
+    private var slidingRollbackK: [UInt8] = []
+    private var slidingRollbackV: [UInt8] = []
     private let useSlidingDraftKV: Bool
 
     private unowned let context: MetalContext
@@ -249,18 +249,19 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 "invalid NanoMTPDraftEngine rewind \(snapshot.nextPosition) (current \(nextPosition))")
         }
         if !slidingRollbackSlots.isEmpty && snapshot.nextPosition < nextPosition {
+            let halfStride = kvStore.encodedHalfRowBytes
             let repKBase = kvStore.replicatedKeysBuffer.contents()
             let repVBase = kvStore.replicatedValuesBuffer.contents()
             for idx in stride(from: slidingRollbackSlots.count - 1, through: 0, by: -1) {
                 let slot = slidingRollbackSlots[idx]
-                slidingRollbackK.withUnsafeBufferPointer { kb in
-                    if let src = kb.baseAddress?.advanced(by: idx * 256) {
-                        memcpy(repKBase.advanced(by: slot * 512), src, 512)
+                slidingRollbackK.withUnsafeBytes { kb in
+                    if let src = kb.baseAddress?.advanced(by: idx * halfStride) {
+                        memcpy(repKBase.advanced(by: slot * halfStride), src, halfStride)
                     }
                 }
-                slidingRollbackV.withUnsafeBufferPointer { vb in
-                    if let src = vb.baseAddress?.advanced(by: idx * 256) {
-                        memcpy(repVBase.advanced(by: slot * 512), src, 512)
+                slidingRollbackV.withUnsafeBytes { vb in
+                    if let src = vb.baseAddress?.advanced(by: idx * halfStride) {
+                        memcpy(repVBase.advanced(by: slot * halfStride), src, halfStride)
                     }
                 }
             }
@@ -285,17 +286,18 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         let sink = Self.slidingSinkRows
         let windowSpan = max(1, limit - sink)
         let slot = (pos < limit) ? pos : (sink + ((pos - sink) % windowSpan))
-        let repKPtr = kvStore.replicatedKeysBuffer.contents().advanced(by: slot * 512)
-        let repVPtr = kvStore.replicatedValuesBuffer.contents().advanced(by: slot * 512)
+        let halfStride = kvStore.encodedHalfRowBytes
+        let repKPtr = kvStore.replicatedKeysBuffer.contents().advanced(by: slot * halfStride)
+        let repVPtr = kvStore.replicatedValuesBuffer.contents().advanced(by: slot * halfStride)
         if recordRollback && pos >= limit {
             slidingRollbackSlots.append(slot)
-            let oldK = repKPtr.assumingMemoryBound(to: UInt16.self)
-            let oldV = repVPtr.assumingMemoryBound(to: UInt16.self)
-            slidingRollbackK.append(contentsOf: UnsafeBufferPointer(start: oldK, count: 256))
-            slidingRollbackV.append(contentsOf: UnsafeBufferPointer(start: oldV, count: 256))
+            let oldK = repKPtr.assumingMemoryBound(to: UInt8.self)
+            let oldV = repVPtr.assumingMemoryBound(to: UInt8.self)
+            slidingRollbackK.append(contentsOf: UnsafeBufferPointer(start: oldK, count: halfStride))
+            slidingRollbackV.append(contentsOf: UnsafeBufferPointer(start: oldV, count: halfStride))
         }
-        memcpy(repKPtr, keyBF16, 512)
-        memcpy(repVPtr, valueBF16, 512)
+        kvStore.compressionMode.packHalfRow(fromBF16: keyBF16, into: repKPtr)
+        kvStore.compressionMode.packHalfRow(fromBF16: valueBF16, into: repVPtr)
     }
 
     /// Advances `count` (`1 <= count <= 4`) consecutive Eagle `(tokenIDs[t], targetHiddensPtr[t * 3072])` pairs
@@ -610,7 +612,8 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
             {
                 return min(10, max(0, parsed))
             }
-            return experts.mtpCapacity >= 512 ? 10 : 3
+            if experts.mtpCapacity >= 512 { return 10 }
+            return 3
         }()
         var coldAdmitted = Set<Int>()
         for t in 0..<N {
@@ -1166,18 +1169,19 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         while winBase < total {
             let W = min(windowCap, total - winBase)
 
-            // Pass A: Compute Eagle `residual` (`[W, 3072]`) + `gate` routings across `W` tokens in `<= 4`-token micro-batches
-            // (reusing preallocated `eagle*` buffers with `0` extra `MTLBuffer` allocations!):
+            // Pass A: Compute Eagle `residual` (`[W, 3072]`) across `W` tokens in `B <= 64`-token chunks
+            // using `state.embeddingBatchBuf` (`[B, 3072]`), `state.moeSharedOutBuf` (`[B, 3072]`), `state.superWideStreamsBuf`
+            // (`[B, 6144]` scratch), and `state.moeLatentPartialBuf` (`[B, 768]`) — cutting ring collectives and CB commits by `16x`!
             var rel = 0
             while rel < W {
-                let N = min(Self.maxBatchV, W - rel)
+                let N = min(B, W - rel)
                 let gIdx = winBase + rel
-                let embPtr = eagleEmbBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+                let embPtr = state.embeddingBatchBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
                 for t in 0..<N {
                     try embeddings.writeLocalEmbedding(token: tokens[gIdx + t], into: embPtr.advanced(by: t * hidden))
                 }
-                try allReduceInPlace(buffer: eagleEmbBuf, count: N * hidden, layer: 252, phase: .attention)
-                memcpy(eagleHidBuf.contents(), targetHiddensPtr.advanced(by: gIdx * hidden), N * hidden * 4)
+                try allReduceInPlace(buffer: state.embeddingBatchBuf, count: N * hidden, layer: 252, phase: .attention)
+                memcpy(state.moeSharedOutBuf.contents(), targetHiddensPtr.advanced(by: gIdx * hidden), N * hidden * 4)
 
                 let eagleCB = try makeCommandBuffer()
                 guard let eEnc = context.makeDecodeComputeEncoder(eagleCB) else {
@@ -1186,23 +1190,23 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 var tokU = UInt32(N)
                 var epsVal = eps
                 eEnc.setComputePipelineState(pipelines.eagleDualRMSNormConcatPSO)
-                eEnc.setBuffer(eagleEmbBuf, offset: 0, index: 0)
-                eEnc.setBuffer(eagleHidBuf, offset: 0, index: 1)
+                eEnc.setBuffer(state.embeddingBatchBuf, offset: 0, index: 0)
+                eEnc.setBuffer(state.moeSharedOutBuf, offset: 0, index: 1)
                 eEnc.setBuffer(trunk.buffer, offset: handles.normE.offset, index: 2)
                 eEnc.setBuffer(trunk.buffer, offset: handles.normH.offset, index: 3)
-                eEnc.setBuffer(eagleConcatBuf, offset: 0, index: 4)
+                eEnc.setBuffer(state.superWideStreamsBuf, offset: 0, index: 4)
                 eEnc.setBytes(&tokU, length: 4, index: 5)
                 eEnc.setBytes(&epsVal, length: 4, index: 6)
                 eEnc.dispatchThreadgroups(
                     MTLSize(width: 2, height: N, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
                 )
-                let linOutBuf = (linRows == hidden) ? residualBuf : eagleLinShardBuf
+                let linOutBuf = (linRows == hidden) ? state.blockUpdateBuf : state.moeLatentPartialBuf
                 dispatchBatchBF16Linear(
                     encoder: eEnc,
                     weightsBuf: trunk.buffer,
                     weightsOffset: handles.inputLinear.offset,
-                    x: eagleConcatBuf,
+                    x: state.superWideStreamsBuf,
                     xOffset: 0,
                     y: linOutBuf,
                     yOffset: 0,
@@ -1218,17 +1222,20 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                         throw Mistral5NanoMetalError.invalidBuffer("sharded mtp_linear requires Mistral5NanoRingCollectives")
                     }
                     let chunkFloats = N * linRows
-                    try eagleLinGatherHost.withUnsafeMutableBytes { recvRaw in
+                    if state.moeUpGatherHostBuf.count < worldSize * chunkFloats {
+                        state.moeUpGatherHostBuf = [Float](repeating: 0, count: worldSize * chunkFloats)
+                    }
+                    try state.moeUpGatherHostBuf.withUnsafeMutableBytes { recvRaw in
                         guard let rBase = recvRaw.baseAddress else { return }
                         try ringColl.allGatherRaw(
-                            local: eagleLinShardBuf.contents(),
+                            local: state.moeLatentPartialBuf.contents(),
                             output: rBase,
                             chunkBytes: chunkFloats * 4,
                             layer: 0xFD
                         )
                     }
-                    let resDst = residualBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
-                    eagleLinGatherHost.withUnsafeBufferPointer { gPtr in
+                    let resDst = state.blockUpdateBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+                    state.moeUpGatherHostBuf.withUnsafeBufferPointer { gPtr in
                         guard let gBase = gPtr.baseAddress else { return }
                         for r in 0..<worldSize {
                             let rSrc = gBase.advanced(by: r * chunkFloats)
@@ -1244,7 +1251,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 }
                 residualWindow.withUnsafeMutableBufferPointer { winBuf in
                     if let wBase = winBuf.baseAddress {
-                        memcpy(wBase.advanced(by: rel * hidden), residualBuf.contents(), N * hidden * 4)
+                        memcpy(wBase.advanced(by: rel * hidden), state.blockUpdateBuf.contents(), N * hidden * 4)
                     }
                 }
                 rel += N
@@ -1350,34 +1357,37 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                     eps: eps,
                     roundToBF16: false
                 )
+                // Project ONLY the `640` contiguous `[wk (256) | wv (256) | indexerWK (128)]` rows starting at
+                // `handles.attention.wkOffset` (`0.0`-ULP identical to rows `1024..<1664` of `fusedQKVIndexerKW`,
+                // eliminating `1,028` unused Q/weightsProj rows = `-61.6%` MTP KV prefill GEMM FLOPs and DRAM reads!):
                 dispatchBatchBF16Linear(
                     encoder: kEnc,
                     weightsBuf: trunk.buffer,
-                    weightsOffset: handles.attention.fusedQKVIndexerKW.offset,
+                    weightsOffset: handles.attention.wkOffset,
                     x: state.mixerNormedBuf,
                     xOffset: 0,
                     y: state.sparseFusedProjBuf,
                     yOffset: 0,
-                    rows: 1_668,
+                    rows: 640,
                     cols: hidden,
                     tokens: N
                 )
-                var qkvTotal = UInt32(N * 1_668)
+                var qkvTotal = UInt32(N * 640)
                 kEnc.setComputePipelineState(pipelines.bf16RoundInplacePSO)
                 kEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 0)
                 kEnc.setBytes(&qkvTotal, length: 4, index: 1)
                 kEnc.dispatchThreadgroups(
-                    MTLSize(width: (N * 1_668 + 63) / 64, height: 1, depth: 1),
+                    MTLSize(width: (N * 640 + 63) / 64, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                 )
                 var kvCols: UInt32 = 512
-                var stride1668: UInt32 = 1_668
+                var stride640: UInt32 = 640
                 kEnc.setComputePipelineState(pipelines.bf16PackRowsPSO)
-                kEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_024 * 4, index: 0)
+                kEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 0)
                 kEnc.setBuffer(state.sparseKVPackBF16Buf, offset: 0, index: 1)
                 kEnc.setBytes(&kvCols, length: 4, index: 2)
                 kEnc.setBytes(&tokU, length: 4, index: 3)
-                kEnc.setBytes(&stride1668, length: 4, index: 4)
+                kEnc.setBytes(&stride640, length: 4, index: 4)
                 kEnc.dispatchThreadgroups(
                     MTLSize(width: (N * 512 + 63) / 64, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -1385,14 +1395,14 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 var dim128: UInt32 = 128
                 var epsLN: Float = 1e-6
                 kEnc.setComputePipelineState(pipelines.layerNormBatchPSO)
-                kEnc.setBuffer(state.sparseFusedProjBuf, offset: 1_536 * 4, index: 0)
+                kEnc.setBuffer(state.sparseFusedProjBuf, offset: 512 * 4, index: 0)
                 kEnc.setBuffer(trunk.buffer, offset: handles.attention.kNormWeight.offset, index: 1)
                 kEnc.setBuffer(trunk.buffer, offset: handles.attention.kNormBias.offset, index: 2)
                 kEnc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 3)
                 kEnc.setBytes(&dim128, length: 4, index: 4)
                 kEnc.setBytes(&tokU, length: 4, index: 5)
                 kEnc.setBytes(&epsLN, length: 4, index: 6)
-                kEnc.setBytes(&stride1668, length: 4, index: 7)
+                kEnc.setBytes(&stride640, length: 4, index: 7)
                 kEnc.dispatchThreadgroups(
                     MTLSize(width: N, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
@@ -1660,7 +1670,8 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                     outBuffer: state.sparseAttnOutBuf,
                     outOffset: t * 1_024 * 4,
                     count: visCount,
-                    heads: 4
+                    heads: 4,
+                    compressionMode: kvStore.compressionMode
                 )
             }
             var outTotal = UInt32(N * 1_024)
@@ -1830,9 +1841,11 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                         }
                     }
                 } else {
-                    let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                    let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                    try kvStore.gatherRows(localIndices: state.dcpLocalIndices, keysDestination: kDst, valuesDestination: vDst)
+                    try kvStore.gatherEncodedRows(
+                        localIndices: state.dcpLocalIndices,
+                        keysRawDestination: state.sparseGatheredKBF16Buf.contents(),
+                        valuesRawDestination: state.sparseGatheredVBF16Buf.contents()
+                    )
 
                     let dCB = try makeCommandBuffer()
                     guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
@@ -1849,7 +1862,8 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                         outBuffer: state.ffnMidBuf,
                         outOffset: 0,
                         count: lCount,
-                        heads: 16
+                        heads: 16,
+                        compressionMode: kvStore.compressionMode
                     )
                     dEnc.endEncoding()
                     try commitAndWait(dCB, label: "nano.mtp.dcpBatch")
@@ -1994,9 +2008,11 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                         memcpy(state.sparseGatheredQBuf.contents(), base, 16 * 256 * 4)
                     }
                 }
-                let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                try kvStore.gatherRows(localIndices: localIndices, keysDestination: kDst, valuesDestination: vDst)
+                try kvStore.gatherEncodedRows(
+                    localIndices: localIndices,
+                    keysRawDestination: state.sparseGatheredKBF16Buf.contents(),
+                    valuesRawDestination: state.sparseGatheredVBF16Buf.contents()
+                )
 
                 let dCB = try makeCommandBuffer()
                 guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
@@ -2013,7 +2029,8 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                     outBuffer: state.ffnMidBuf,
                     outOffset: 0,
                     count: lCount,
-                    heads: 16
+                    heads: 16,
+                    compressionMode: kvStore.compressionMode
                 )
                 dEnc.endEncoding()
                 try commitAndWait(dCB, label: "nano.mtp.dcp")
@@ -2188,11 +2205,28 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
             } else {
                 var rows = UInt32(M)
                 var columns = UInt32(K)
+                let useFastQ8 = (K & 63) == 0 && (weightsOffset & 3) == 0 && (xOffset & 15) == 0
+                    && ProcessInfo.processInfo.environment["TTDD_NANO_Q8_FAST_KERNELS"] != "0"
+                if V > 8 && useFastQ8 {
+                    var tokU = UInt32(V)
+                    encoder.setComputePipelineState(pipelines.gemmQ8B16FastPSO)
+                    encoder.setBuffer(weightsBuf, offset: weightsOffset, index: 0)
+                    encoder.setBuffer(x, offset: xOffset, index: 1)
+                    encoder.setBuffer(y, offset: yOffset, index: 2)
+                    encoder.setBytes(&rows, length: 4, index: 3)
+                    encoder.setBytes(&columns, length: 4, index: 4)
+                    encoder.setBytes(&tokU, length: 4, index: 5)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: (M + 3) / 4, height: (V + 15) / 16, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                    return
+                }
                 var subT = 0
                 while subT < V {
-                    let subV = min(Self.maxBatchV, V - subT)
+                    let subV = min(4, V - subT)
                     var tokens = UInt32(subV)
-                    encoder.setComputePipelineState(context.gemmQ8InlinePSO)
+                    encoder.setComputePipelineState(useFastQ8 ? pipelines.gemmQ8Batch4FastPSO : context.gemmQ8InlinePSO)
                     encoder.setBuffer(weightsBuf, offset: weightsOffset, index: 0)
                     encoder.setBuffer(x, offset: xOffset + subT * K * 4, index: 1)
                     encoder.setBuffer(y, offset: yOffset + subT * M * 4, index: 2)
@@ -2200,7 +2234,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                     encoder.setBytes(&columns, length: 4, index: 4)
                     encoder.setBytes(&tokens, length: 4, index: 5)
                     encoder.dispatchThreadgroups(
-                        MTLSize(width: (M + 7) / 8, height: (subV + 3) / 4, depth: 1),
+                        MTLSize(width: useFastQ8 ? (M + 31) / 32 : (M + 7) / 8, height: useFastQ8 ? 1 : (subV + 3) / 4, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                     )
                     subT += subV
@@ -2254,10 +2288,25 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         if V > 4 {
             var rowsU = UInt32(M)
             var colsU = UInt32(K)
+            if V > 8 && (K & 3) == 0 && (weightsOffset & 7) == 0 && (xOffset & 15) == 0 {
+                var tokU = UInt32(V)
+                encoder.setComputePipelineState(pipelines.gemmBF16B16PSO)
+                encoder.setBuffer(weightsBuf, offset: weightsOffset, index: 0)
+                encoder.setBuffer(x, offset: xOffset, index: 1)
+                encoder.setBuffer(y, offset: yOffset, index: 2)
+                encoder.setBytes(&rowsU, length: 4, index: 3)
+                encoder.setBytes(&colsU, length: 4, index: 4)
+                encoder.setBytes(&tokU, length: 4, index: 5)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (M + 3) / 4, height: (V + 15) / 16, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+                return
+            }
             let useF32Fast = (K & 3) == 0 && (weightsOffset & 7) == 0 && (xOffset & 15) == 0
             var subT = 0
             while subT < V {
-                let subV = min(Self.maxBatchV, V - subT)
+                let subV = min(4, V - subT)
                 var tokU = UInt32(subV)
                 encoder.setComputePipelineState(
                     useF32Fast ? pipelines.gemmBF16Batch4F32XFastPSO : pipelines.gemmBF16Batch4PSO

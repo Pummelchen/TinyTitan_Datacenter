@@ -107,7 +107,11 @@ public final class NanoSessionSlot: @unchecked Sendable {
         ]
 
         let maxOwnedRows = max(2_048, (contextLimit + worldSize - 1) / worldSize)
-        let envSlotHot = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SLOT_KV_HOT"] ?? "") ?? 1_024
+        let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
+        let defaultSlotHot = expandHot
+            ? (kvCompressionMode == .q4Group64 ? 4_096 : (kvCompressionMode == .q8Group64 ? 2_048 : 1_024))
+            : 1_024
+        let envSlotHot = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SLOT_KV_HOT"] ?? "") ?? defaultSlotHot
         var slotHotCap = 512
         while slotHotCap < min(16_384, max(512, envSlotHot)) {
             slotHotCap <<= 1
@@ -1395,6 +1399,7 @@ extension NanoDistributedBackend {
                 let allGatesBase = state.superGateLogitsBuf.contents().bindMemory(to: Float.self, capacity: M * 512)
                 blockRoutings.reserveCapacity(M)
                 var freqByExpert = [Int](repeating: 0, count: 512)
+                var weightByExpert = [Float](repeating: 0, count: 512)
                 var uniqueSet = Set<Int>()
                 uniqueSet.reserveCapacity(min(512, M * 10))
                 for t in 0..<M {
@@ -1405,11 +1410,19 @@ extension NanoDistributedBackend {
                         cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                     )
                     blockRoutings.append(r)
-                    for eid in r.expertIDs {
+                    for (slotIdx, eid) in r.expertIDs.enumerated() {
                         uniqueSet.insert(eid)
                         freqByExpert[eid] += 1
+                        weightByExpert[eid] += r.weights[slotIdx]
                     }
                 }
+                blockRoutings = Self.pruneSuperPrefillBlockExpertsIfNeeded(
+                    routings: blockRoutings,
+                    uniqueSet: &uniqueSet,
+                    freqByExpert: &freqByExpert,
+                    weightByExpert: weightByExpert,
+                    maxUniqueExperts: qualityProfile.prefillMaxUniqueExpertsPerBlock
+                )
                 if promoteToDecodeLRU, let lastRouting = blockRoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
@@ -2785,7 +2798,8 @@ extension NanoDistributedBackend {
                     outBuffer: state.sparseAttnOutBuf,
                     outOffset: lane * 1_024 * 4,
                     count: slot.processedTokens + 1,
-                    heads: 4
+                    heads: 4,
+                    compressionMode: kvStore.compressionMode
                 )
             }
             sEnc.endEncoding()
@@ -2892,7 +2906,7 @@ extension NanoDistributedBackend {
                 // Fast single-CB batched DCP attention when all `dcpN <= 4` lanes are hot-ring hits (`coldCount == 0`)!
                 var batchedHotLanes: [(dIdx: Int, localCount: Int)] = []
                 batchedHotLanes.reserveCapacity(dcpN)
-                var canBatchAllHot = (dcpN <= NanoSessionState.maxVerifyV)
+                var canBatchAllHot = (dcpN <= 4)
                 var gatheredHotKOffset = 0
                 if canBatchAllHot {
                     for (dIdx, lane) in dcpLanes.enumerated() {
@@ -2901,6 +2915,7 @@ extension NanoDistributedBackend {
                             canBatchAllHot = false
                             break
                         }
+                        let halfStride = kvStore.encodedHalfRowBytes
                         let qSlotDst = state.sparseGatheredQBuf.contents()
                             .advanced(by: dIdx * 16 * 256 * 4)
                             .bindMemory(to: Float.self, capacity: 16 * 256)
@@ -2924,16 +2939,12 @@ extension NanoDistributedBackend {
                             canBatchAllHot = false
                             break
                         }
-                        let kDst = state.sparseGatheredKBF16Buf.contents()
-                            .advanced(by: gatheredHotKOffset * 256 * 2)
-                            .bindMemory(to: UInt16.self, capacity: localCount * 256)
-                        let vDst = state.sparseGatheredVBF16Buf.contents()
-                            .advanced(by: gatheredHotKOffset * 256 * 2)
-                            .bindMemory(to: UInt16.self, capacity: localCount * 256)
-                        _ = try kvStore.gatherHotRowsAndCollectCold(
+                        let kRaw = state.sparseGatheredKBF16Buf.contents().advanced(by: gatheredHotKOffset * halfStride)
+                        let vRaw = state.sparseGatheredVBF16Buf.contents().advanced(by: gatheredHotKOffset * halfStride)
+                        _ = try kvStore.gatherEncodedHotRowsAndCollectCold(
                             localIndices: state.dcpLocalIndices,
-                            keysDestination: kDst,
-                            valuesDestination: vDst,
+                            keysRawDestination: kRaw,
+                            valuesRawDestination: vRaw,
                             coldIndicesOut: &state.dcpColdIndices
                         )
                         if !state.dcpColdIndices.isEmpty {
@@ -2948,6 +2959,8 @@ extension NanoDistributedBackend {
                 if canBatchAllHot && batchedHotLanes.count == dcpN {
                     let hasNonEmpty = batchedHotLanes.contains { $0.localCount > 0 }
                     if hasNonEmpty {
+                        let kvComp = slots[dcpLanes[0]].sparseKVStores[blockIndex]?.compressionMode ?? state.kvCompressionMode
+                        let halfStride = kvComp.encodedHalfRowBytes
                         let dCB = try makeCommandBuffer()
                         guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
                             throw Mistral5NanoMetalError.commandFailed("cannot create batched multi DCP encoder")
@@ -2960,7 +2973,7 @@ extension NanoDistributedBackend {
                                 qOffset: item.dIdx * 16 * 256 * 4,
                                 keysBuffer: state.sparseGatheredKBF16Buf,
                                 valuesBuffer: state.sparseGatheredVBF16Buf,
-                                kvByteOffset: kvRowBase * 256 * 2,
+                                kvByteOffset: kvRowBase * halfStride,
                                 scoresBuffer: state.sparseAttnScoresBuf,
                                 scoresOffset: item.dIdx * 16 * 2_048 * 4,
                                 lseBuffer: state.sparseAttnLSEBuf,
@@ -2968,7 +2981,8 @@ extension NanoDistributedBackend {
                                 outBuffer: state.ffnMidBuf,
                                 outOffset: item.dIdx * 16 * 256 * 4,
                                 count: item.localCount,
-                                heads: 16
+                                heads: 16,
+                                compressionMode: kvComp
                             )
                             kvRowBase += item.localCount
                         }
@@ -3022,12 +3036,13 @@ extension NanoDistributedBackend {
                                 }
                             }
                         } else {
-                            let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: localCount * 256)
-                            let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: localCount * 256)
-                            let hotCount = try kvStore.gatherHotRowsAndCollectCold(
+                            let halfStride = kvStore.encodedHalfRowBytes
+                            let kRaw = state.sparseGatheredKBF16Buf.contents()
+                            let vRaw = state.sparseGatheredVBF16Buf.contents()
+                            let hotCount = try kvStore.gatherEncodedHotRowsAndCollectCold(
                                 localIndices: state.dcpLocalIndices,
-                                keysDestination: kDst,
-                                valuesDestination: vDst,
+                                keysRawDestination: kRaw,
+                                valuesRawDestination: vRaw,
                                 coldIndicesOut: &state.dcpColdIndices
                             )
                             let coldCount = state.dcpColdIndices.count
@@ -3047,15 +3062,16 @@ extension NanoDistributedBackend {
                                     outBuffer: state.sparseAttnColdOutBuf,
                                     outOffset: 0,
                                     count: hotCount,
-                                    heads: 16
+                                    heads: 16,
+                                    compressionMode: kvStore.compressionMode
                                 )
                                 hEnc.endEncoding()
                                 let hotTicket = context.commitAsyncWithTicket(hotCB)
                                 do {
-                                    try kvStore.preadColdRowsParallel(
+                                    try kvStore.preadEncodedColdRowsParallel(
                                         coldIndices: state.dcpColdIndices,
-                                        keysDestination: kDst.advanced(by: hotCount * 256),
-                                        valuesDestination: vDst.advanced(by: hotCount * 256)
+                                        keysRawDestination: kRaw.advanced(by: hotCount * halfStride),
+                                        valuesRawDestination: vRaw.advanced(by: hotCount * halfStride)
                                     )
                                 } catch {
                                     _ = context.waitCompletionTicketFast(hotTicket, fallbackCommandBuffer: hotCB)
@@ -3079,13 +3095,14 @@ extension NanoDistributedBackend {
                                     qOffset: 0,
                                     keysBuffer: state.sparseGatheredKBF16Buf,
                                     valuesBuffer: state.sparseGatheredVBF16Buf,
-                                    kvByteOffset: hotCount * 256 * 2,
+                                    kvByteOffset: hotCount * halfStride,
                                     scoresBuffer: state.sparseAttnColdScoresBuf,
                                     lseBuffer: state.sparseAttnColdLSEBuf,
                                     outBuffer: state.sparseAttnColdOutBuf,
                                     outOffset: 0,
                                     count: coldCount,
-                                    heads: 16
+                                    heads: 16,
+                                    compressionMode: kvStore.compressionMode
                                 )
                                 cEnc.endEncoding()
                                 try commitAndWait(coldCB, label: "nano.multi.dcpCold.\(blockIndex).\(lane)")
@@ -3105,10 +3122,10 @@ extension NanoDistributedBackend {
                                 }
                             } else {
                                 if coldCount > 0 {
-                                    try kvStore.preadColdRowsParallel(
+                                    try kvStore.preadEncodedColdRowsParallel(
                                         coldIndices: state.dcpColdIndices,
-                                        keysDestination: kDst,
-                                        valuesDestination: vDst
+                                        keysRawDestination: kRaw,
+                                        valuesRawDestination: vRaw
                                     )
                                 }
                                 let dCB = try makeCommandBuffer()
@@ -3126,7 +3143,8 @@ extension NanoDistributedBackend {
                                     outBuffer: state.sparseAttnColdOutBuf,
                                     outOffset: 0,
                                     count: localCount,
-                                    heads: 16
+                                    heads: 16,
+                                    compressionMode: kvStore.compressionMode
                                 )
                                 dEnc.endEncoding()
                                 try commitAndWait(dCB, label: "nano.multi.dcp.\(blockIndex).\(lane)")
@@ -3202,9 +3220,11 @@ extension NanoDistributedBackend {
                     if localIndices.isEmpty {
                         partial = Mistral5NanoSparsePartial(attended: [Float](repeating: 0, count: 16 * 256), lse: [Float](repeating: -Float.infinity, count: 16))
                     } else {
-                        let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: localIndices.count * 256)
-                        let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: localIndices.count * 256)
-                        try kvStore.gatherRows(localIndices: localIndices, keysDestination: kDst, valuesDestination: vDst)
+                        try kvStore.gatherEncodedRows(
+                            localIndices: localIndices,
+                            keysRawDestination: state.sparseGatheredKBF16Buf.contents(),
+                            valuesRawDestination: state.sparseGatheredVBF16Buf.contents()
+                        )
                         gathered.allQueries.withUnsafeBytes { raw in
                             if let base = raw.baseAddress { memcpy(state.sparseGatheredQBuf.contents(), base, 16 * 256 * 4) }
                         }
@@ -3212,7 +3232,7 @@ extension NanoDistributedBackend {
                         guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
                             throw Mistral5NanoMetalError.commandFailed("cannot create mock multi DCP encoder")
                         }
-                        pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: localIndices.count, heads: 16)
+                        pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: localIndices.count, heads: 16, compressionMode: kvStore.compressionMode)
                         dEnc.endEncoding()
                         try commitAndWait(dCB, label: "nano.multi.mockDCP.\(blockIndex).\(lane)")
                         let oPtr = state.sparseAttnColdOutBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)
@@ -3274,6 +3294,8 @@ extension NanoDistributedBackend {
             throw Mistral5NanoMetalError.invalidBuffer("missing GDP state for slot \(slot.slotID) block \(blockIndex)")
         }
 
+        let useBatchedGDPPrefill = ProcessInfo.processInfo.environment["TTDD_NANO_BATCH_GDP_PREFILL"] != "0"
+
         if let sc = snapshotAfterTokens, sc > 0, sc < N {
             let projCB = try makeCommandBuffer()
             try encodeNanoBF16GEMM(
@@ -3288,19 +3310,33 @@ extension NanoDistributedBackend {
             guard let preEnc = context.makeDecodeComputeEncoder(projCB) else {
                 throw Mistral5NanoMetalError.commandFailed("cannot create slot GDP pre-snap encoder")
             }
-            for t in 0..<sc {
-                encodeGDPSequenceStep(
+            if useBatchedGDPPrefill {
+                encodeGDPPrefillBatch(
                     encoder: preEnc,
                     handles: handles,
-                    fusedBuffer: state.gdpFusedProjBuf,
-                    fusedBaseOffset: t * 4_632 * 4,
+                    fusedOffset: 0,
                     qConvState: qConv,
                     kConvState: kConv,
                     vConvState: vConv,
                     recurrentState: recState,
-                    normedOutBuffer: state.gdpNormedBatchBuf,
-                    normedOutOffset: t * 384 * 4
+                    normedOutOffset: 0,
+                    steps: sc
                 )
+            } else {
+                for t in 0..<sc {
+                    encodeGDPSequenceStep(
+                        encoder: preEnc,
+                        handles: handles,
+                        fusedBuffer: state.gdpFusedProjBuf,
+                        fusedBaseOffset: t * 4_632 * 4,
+                        qConvState: qConv,
+                        kConvState: kConv,
+                        vConvState: vConv,
+                        recurrentState: recState,
+                        normedOutBuffer: state.gdpNormedBatchBuf,
+                        normedOutOffset: t * 384 * 4
+                    )
+                }
             }
             preEnc.endEncoding()
             try commitAndWait(projCB, label: "nano.slot\(slot.slotID).gdpPre.\(blockIndex)")
@@ -3316,19 +3352,33 @@ extension NanoDistributedBackend {
             guard let postEnc = context.makeDecodeComputeEncoder(postCB) else {
                 throw Mistral5NanoMetalError.commandFailed("cannot create slot GDP post-snap encoder")
             }
-            for t in sc..<N {
-                encodeGDPSequenceStep(
+            if useBatchedGDPPrefill {
+                encodeGDPPrefillBatch(
                     encoder: postEnc,
                     handles: handles,
-                    fusedBuffer: state.gdpFusedProjBuf,
-                    fusedBaseOffset: t * 4_632 * 4,
+                    fusedOffset: sc * 4_632 * 4,
                     qConvState: qConv,
                     kConvState: kConv,
                     vConvState: vConv,
                     recurrentState: recState,
-                    normedOutBuffer: state.gdpNormedBatchBuf,
-                    normedOutOffset: t * 384 * 4
+                    normedOutOffset: sc * 384 * 4,
+                    steps: N - sc
                 )
+            } else {
+                for t in sc..<N {
+                    encodeGDPSequenceStep(
+                        encoder: postEnc,
+                        handles: handles,
+                        fusedBuffer: state.gdpFusedProjBuf,
+                        fusedBaseOffset: t * 4_632 * 4,
+                        qConvState: qConv,
+                        kConvState: kConv,
+                        vConvState: vConv,
+                        recurrentState: recState,
+                        normedOutBuffer: state.gdpNormedBatchBuf,
+                        normedOutOffset: t * 384 * 4
+                    )
+                }
             }
             postEnc.endEncoding()
             try encodeNanoBF16GEMM(
@@ -3357,19 +3407,33 @@ extension NanoDistributedBackend {
         guard let seqEnc = context.makeDecodeComputeEncoder(cb) else {
             throw Mistral5NanoMetalError.commandFailed("cannot create slot GDP scan encoder")
         }
-        for t in 0..<N {
-            encodeGDPSequenceStep(
+        if useBatchedGDPPrefill {
+            encodeGDPPrefillBatch(
                 encoder: seqEnc,
                 handles: handles,
-                fusedBuffer: state.gdpFusedProjBuf,
-                fusedBaseOffset: t * 4_632 * 4,
+                fusedOffset: 0,
                 qConvState: qConv,
                 kConvState: kConv,
                 vConvState: vConv,
                 recurrentState: recState,
-                normedOutBuffer: state.gdpNormedBatchBuf,
-                normedOutOffset: t * 384 * 4
+                normedOutOffset: 0,
+                steps: N
             )
+        } else {
+            for t in 0..<N {
+                encodeGDPSequenceStep(
+                    encoder: seqEnc,
+                    handles: handles,
+                    fusedBuffer: state.gdpFusedProjBuf,
+                    fusedBaseOffset: t * 4_632 * 4,
+                    qConvState: qConv,
+                    kConvState: kConv,
+                    vConvState: vConv,
+                    recurrentState: recState,
+                    normedOutBuffer: state.gdpNormedBatchBuf,
+                    normedOutOffset: t * 384 * 4
+                )
+            }
         }
         seqEnc.endEncoding()
         try encodeNanoBF16GEMM(
@@ -3543,7 +3607,8 @@ extension NanoDistributedBackend {
                     outBuffer: state.sparseAttnOutBuf,
                     outOffset: t * 1_024 * 4,
                     count: startPosition + t + 1,
-                    heads: 4
+                    heads: 4,
+                    compressionMode: kvStore.compressionMode
                 )
             }
             var outTotal = UInt32(N * 1_024)
@@ -3700,14 +3765,16 @@ extension NanoDistributedBackend {
                         for h in 0..<16 { dst.storeBytes(of: negInf, toByteOffset: 16 * 256 * 4 + h * 4, as: UInt32.self) }
                     }
                 } else {
-                    let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                    let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lCount * 256)
-                    try kvStore.gatherRows(localIndices: state.dcpLocalIndices, keysDestination: kDst, valuesDestination: vDst)
+                    try kvStore.gatherEncodedRows(
+                        localIndices: state.dcpLocalIndices,
+                        keysRawDestination: state.sparseGatheredKBF16Buf.contents(),
+                        valuesRawDestination: state.sparseGatheredVBF16Buf.contents()
+                    )
                     let dCB = try makeCommandBuffer()
                     guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create slot prefill DCP encoder")
                     }
-                    pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: lCount, heads: 16)
+                    pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: lCount, heads: 16, compressionMode: kvStore.compressionMode)
                     dEnc.endEncoding()
                     try commitAndWait(dCB, label: "nano.slot\(slot.slotID).dcp.\(blockIndex).\(t)")
                     state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
@@ -3753,7 +3820,7 @@ extension NanoDistributedBackend {
                     guard let aEnc = context.makeDecodeComputeEncoder(aCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create slot boundary allVis encoder")
                     }
-                    pipelines.encodeCoalescedSparseAttention(encoder: aEnc, qBuffer: state.sparseFusedProjBuf, qOffset: t * 1_668 * 4, keysBuffer: kvStore.replicatedKeysBuffer, valuesBuffer: kvStore.replicatedValuesBuffer, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnOutBuf, outOffset: t * 1_024 * 4, count: pos + 1, heads: 4)
+                    pipelines.encodeCoalescedSparseAttention(encoder: aEnc, qBuffer: state.sparseFusedProjBuf, qOffset: t * 1_668 * 4, keysBuffer: kvStore.replicatedKeysBuffer, valuesBuffer: kvStore.replicatedValuesBuffer, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnOutBuf, outOffset: t * 1_024 * 4, count: pos + 1, heads: 4, compressionMode: kvStore.compressionMode)
                     aEnc.endEncoding()
                     try commitAndWait(aCB, label: "nano.slot\(slot.slotID).bAllVis.\(blockIndex).\(t)")
                     continue
@@ -3798,15 +3865,17 @@ extension NanoDistributedBackend {
                 if lIndices.isEmpty {
                     partial = Mistral5NanoSparsePartial(attended: [Float](repeating: 0, count: 16 * 256), lse: [Float](repeating: -Float.infinity, count: 16))
                 } else {
-                    let kDst = state.sparseGatheredKBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lIndices.count * 256)
-                    let vDst = state.sparseGatheredVBF16Buf.contents().bindMemory(to: UInt16.self, capacity: lIndices.count * 256)
-                    try kvStore.gatherRows(localIndices: lIndices, keysDestination: kDst, valuesDestination: vDst)
+                    try kvStore.gatherEncodedRows(
+                        localIndices: lIndices,
+                        keysRawDestination: state.sparseGatheredKBF16Buf.contents(),
+                        valuesRawDestination: state.sparseGatheredVBF16Buf.contents()
+                    )
                     allQueries.withUnsafeBytes { raw in if let b = raw.baseAddress { memcpy(state.sparseGatheredQBuf.contents(), b, 16 * 256 * 4) } }
                     let dCB = try makeCommandBuffer()
                     guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create slot boundary DCP encoder")
                     }
-                    pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: lIndices.count, heads: 16)
+                    pipelines.encodeCoalescedSparseAttention(encoder: dEnc, qBuffer: state.sparseGatheredQBuf, qOffset: 0, keysBuffer: state.sparseGatheredKBF16Buf, valuesBuffer: state.sparseGatheredVBF16Buf, scoresBuffer: state.sparseAttnScoresBuf, lseBuffer: state.sparseAttnLSEBuf, outBuffer: state.sparseAttnColdOutBuf, outOffset: 0, count: lIndices.count, heads: 16, compressionMode: kvStore.compressionMode)
                     dEnc.endEncoding()
                     try commitAndWait(dCB, label: "nano.slot\(slot.slotID).bDCP.\(blockIndex).\(t)")
                     let oPtr = state.sparseAttnColdOutBuf.contents().bindMemory(to: Float.self, capacity: 16 * 256)

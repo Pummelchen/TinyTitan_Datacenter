@@ -339,13 +339,16 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                     ))
             case .sparseMQA:
                 let idxPrefix = "\(attnPrefix).indexer"
-                let fused = try scheduleConcat([
-                    "\(attnPrefix).wq.weight",
-                    "\(attnPrefix).wk.weight",
-                    "\(attnPrefix).wv.weight",
-                    "\(idxPrefix).wk.weight",
-                    "\(idxPrefix).weights_proj.weight",
-                ])
+                let fused = try scheduleConcat(
+                    [
+                        "\(attnPrefix).wq.weight",
+                        "\(attnPrefix).wk.weight",
+                        "\(attnPrefix).wv.weight",
+                        "\(idxPrefix).wk.weight",
+                        "\(idxPrefix).weights_proj.weight",
+                    ],
+                    quantizeQ8Cols: q8Bulk ? hiddenSize : nil
+                )
                 attention = .sparse(
                     NanoSparseHandles(
                         fusedQKVIndexerKW: fused.total,
@@ -360,7 +363,10 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                         ),
                         qInputNormWeight: try scheduleTensor("\(idxPrefix).q_input_norm.weight"),
                         qInputNormBias: try scheduleTensor("\(idxPrefix).q_input_norm.bias"),
-                        indexerWQB: try scheduleTensor("\(idxPrefix).wq_b.weight"),
+                        indexerWQB: try scheduleTensor(
+                            "\(idxPrefix).wq_b.weight",
+                            q8MatrixShape: q8Bulk ? (rows: 512, cols: hiddenSize) : nil
+                        ),
                         kNormWeight: try scheduleTensor("\(idxPrefix).k_norm.weight"),
                         kNormBias: try scheduleTensor("\(idxPrefix).k_norm.bias")
                     ))
@@ -598,13 +604,16 @@ public final class NanoTrunkSlab: @unchecked Sendable {
             let ffnNorm = try scheduleTensor("\(prefix).ffn_norm.weight")
             let shortPreNorm = try scheduleTensor("\(prefix).shortcut_moe_pre_norm.weight")
 
-            let fusedAttn = try scheduleConcat([
-                "\(attnPrefix).wq.weight",
-                "\(attnPrefix).wk.weight",
-                "\(attnPrefix).wv.weight",
-                "\(idxPrefix).wk.weight",
-                "\(idxPrefix).weights_proj.weight",
-            ])
+            let fusedAttn = try scheduleConcat(
+                [
+                    "\(attnPrefix).wq.weight",
+                    "\(attnPrefix).wk.weight",
+                    "\(attnPrefix).wv.weight",
+                    "\(idxPrefix).wk.weight",
+                    "\(idxPrefix).weights_proj.weight",
+                ],
+                quantizeQ8Cols: q8Bulk ? hidden : nil
+            )
             let mtpSparse = NanoSparseHandles(
                 fusedQKVIndexerKW: fusedAttn.total,
                 wqOffset: fusedAttn.parts[0].offset,
@@ -612,10 +621,16 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 wvOffset: fusedAttn.parts[2].offset,
                 indexerWKOffset: fusedAttn.parts[3].offset,
                 indexerWeightsProjOffset: fusedAttn.parts[4].offset,
-                wo: try scheduleTensor("\(attnPrefix).wo.weight"),
+                wo: try scheduleTensor(
+                    "\(attnPrefix).wo.weight",
+                    q8MatrixShape: q8Bulk ? (rows: hidden, cols: 1_024) : nil
+                ),
                 qInputNormWeight: try scheduleTensor("\(idxPrefix).q_input_norm.weight"),
                 qInputNormBias: try scheduleTensor("\(idxPrefix).q_input_norm.bias"),
-                indexerWQB: try scheduleTensor("\(idxPrefix).wq_b.weight"),
+                indexerWQB: try scheduleTensor(
+                    "\(idxPrefix).wq_b.weight",
+                    q8MatrixShape: q8Bulk ? (rows: 512, cols: hidden) : nil
+                ),
                 kNormWeight: try scheduleTensor("\(idxPrefix).k_norm.weight"),
                 kNormBias: try scheduleTensor("\(idxPrefix).k_norm.bias")
             )
