@@ -66,6 +66,7 @@ monitor label/UI revisions were repeatedly shipped while the header still said
 ## Canonical user benchmark prompt
 
 - `"difference swift vs c++ in detail in 10 chapters"` (exact string; use this prompt for user-prompt TTFT, prefill, and decode benchmarks).
+- **OpenCode CLI 24-session golden baseline:** the 24-cell OpenCode CLI multi-stream reality matrix (`TTDD_NANO_QUALITY_LOSS_PCT=0..5` × `1..4` staggered real OpenCode CLI sessions, 8-bit KV, continuous-four, unlimited 10-chapter replies) is TTDD's **measurement golden baseline** for real-session comparisons. Run it via `tools/run_opencode_reality_detached.py`; preserve baseline outputs and compare future engine changes against this same matrix/protocol.
 
 ## Related project
 

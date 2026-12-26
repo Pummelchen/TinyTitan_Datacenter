@@ -4,6 +4,12 @@
 **Commits:** `2a45b8f2` (extended prefix snapshot), `aa2822da` (test runner `--test-binary` / stop-pattern fix), `295111b8` (q8 slot hot rings 4,096)
 **Candidate binary:** `mistral-run/ttdd-opt` on `node1`–`node4`, SHA-256 `e6e5b1b2f226b7948491899aa73942d0799dd9a4e5f94ef3fdf9f1e2b67acd31` (earlier snapshot-only candidate was `5ee62787…`)
 
+> **Measurement golden baseline (owner designation 2026-12-26):** the 24-cell OpenCode CLI
+> multi-stream reality matrix (`0%..5%` × `1..4` staggered real sessions, 8-bit KV,
+> continuous-four, unlimited 10-chapter replies) is TTDD's canonical real-session measurement
+> baseline. Preserve its outputs and compare future engine optimizations against the same
+> matrix and protocol.
+
 ## 1. Problem observed in the live OpenCode CLI matrix
 
 Real OpenCode CLI sessions share an ~8,668-token system+tools prompt prefix (only the final
