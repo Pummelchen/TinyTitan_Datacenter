@@ -18,6 +18,20 @@ struct TTDDCacheStatFile: Codable, Sendable {
     }
 }
 
+struct TTDDKVStatsFile: Codable, Sendable {
+    let kvBits: Int?
+    let indexerBits: Int?
+    let sessions: Int?
+    let contextLimit: Int?
+    let hotBytes: Int64?
+    let indexerBytes: Int64?
+    let diskBytes: Int64?
+    let diskFiles: Int?
+    let maxContextBytes: Int64?
+    let sharedMode: Bool?
+    let updatedAt: Double?
+}
+
 struct TTDDCacheMetricsFile: Codable, Sendable {
     let rank: Int?
     let enabled: Bool?
@@ -27,12 +41,47 @@ struct TTDDCacheMetricsFile: Codable, Sendable {
     let actualBytes: Int64?
     let updatedAt: Double?
     let caches: [String: TTDDCacheStatFile]
+    let kv: TTDDKVStatsFile?
 
     func stat(for kindId: Int, fallbackID: String) -> TTDDCacheStatFile? {
         if let match = caches.values.first(where: { $0.kindId == kindId }) {
             return match
         }
         return caches[fallbackID]
+    }
+}
+
+struct NanoKVDiskSample: Codable, Sendable {
+    let diskBytes: Int64
+    let diskFiles: Int
+}
+
+enum NanoKVDiskScanner {
+    static func directory(rank: Int) -> URL {
+        if let custom = ProcessInfo.processInfo.environment["TTDD_KV_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/run/nano-kv-rank\(rank)", directoryHint: .isDirectory)
+    }
+
+    static func scan(rank: Int) -> NanoKVDiskSample? {
+        let dir = directory(rank: rank)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
+            return nil
+        }
+        var bytes: Int64 = 0
+        var files = 0
+        for name in names where name.hasPrefix("nano-kv-") && name.hasSuffix(".bin") {
+            let path = dir.appendingPathComponent(name)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
+                let size = (attrs[.size] as? NSNumber)?.int64Value
+            {
+                bytes += size
+                files += 1
+            }
+        }
+        return NanoKVDiskSample(diskBytes: bytes, diskFiles: files)
     }
 }
 

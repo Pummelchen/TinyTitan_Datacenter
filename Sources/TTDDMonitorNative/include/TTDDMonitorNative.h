@@ -23,6 +23,8 @@ typedef struct TTDMonitorNativeSample {
     uint64_t ram_used;
     uint64_t swap_total;
     uint64_t swap_used;
+    uint64_t disk_total_bytes;
+    uint64_t disk_free_bytes;
     double tb4_rx_bytes_per_sec;
     double tb4_tx_bytes_per_sec;
     double en2_rx_bytes_per_sec;

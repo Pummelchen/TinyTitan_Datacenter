@@ -204,7 +204,7 @@ public final class NanoSessionState: @unchecked Sendable {
             return buf
         }
 
-        let maxOwnedRows = max(2_048, (contextLimit + worldSize - 1) / worldSize)
+        let maxOwnedRows = NanoSharedKV.localRows(contextLimit: contextLimit, worldSize: worldSize)
         var qConvs: [Int: MTLBuffer] = [:]
         var kConvs: [Int: MTLBuffer] = [:]
         var vConvs: [Int: MTLBuffer] = [:]
@@ -630,6 +630,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     internal var sessionSlotsStorage: [NanoSessionSlot]?
     internal let kvDirectoryURL: URL
     private let slabResidencySet: (any MTLResidencySet)?
+    private let kvStatsQueue = DispatchQueue(label: "ttdd.nano.kvstats", qos: .utility)
+    private var kvStatsTimer: DispatchSourceTimer?
+
+    deinit {
+        kvStatsTimer?.cancel()
+    }
 
     public init(
         reader: Mistral5NanoPackageReader,
@@ -662,6 +668,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             && (ProcessInfo.processInfo.environment["TTDD_NANO_SHARD_UP"] == "1")
         let envL1 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L1_SLOTS"] ?? "")
         let envL2 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L2_SLOTS"] ?? "")
+        let sharedKVMode = ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV"] == "1"
+        let sharedKVL1Cap = max(1_024, Int(ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV_L1_SLOTS"] ?? "") ?? 2_048)
+        let indexerPrecision = Mistral5NanoIndexerKeyStorage.Precision.resolved(
+            environment: ProcessInfo.processInfo.environment)
         let envChunk = Int(ProcessInfo.processInfo.environment["TTDD_NANO_PREFILL_CHUNK"] ?? "")
         // Clean-Sheet MTP v2 policy (`TTDD_NANO_MTP`):
         // - At `0%` lossless default (`tierPercent == 0`, exact top-10 routing), non-MTP `K = 0` single-token decode
@@ -675,7 +685,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         if let mtpEnv {
             enableMTP = (mtpEnv != "0" && !mtpEnv.isEmpty)
         } else {
-            enableMTP = (resolvedQualityProfile.tierPercent > 0) && (l1Slots == nil || (l1Slots ?? 0) >= 1_024)
+            enableMTP = !sharedKVMode
+                && (resolvedQualityProfile.tierPercent > 0)
+                && (l1Slots == nil || (l1Slots ?? 0) >= 1_024)
         }
         let isolatedMTPSlotsForMode: Int? = enableMTP
             ? (resolvedQualityProfile.bonusL1SlotsFromQ8Trunk >= 1_000 ? 224 : nil)
@@ -695,12 +707,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             expandHotWindow: expandKVHot
         )
         let defaultL1AfterMTP = enableMTP ? max(1_024, baseDefaultL1ForMode - 128) : baseDefaultL1ForMode
-        let defaultL1ForMode = (enableMultiSessionSlots
+        let computedDefaultL1 = (enableMultiSessionSlots
             ? max(1_024, defaultL1AfterMTP - 96)
             : defaultL1AfterMTP) + resolvedQualityProfile.bonusL1SlotsFromQ8Trunk + kvBonusL1
-        let defaultL2ForMode = enableMultiSessionSlots
-            ? 416
-            : Self.defaultL2Slots
+        let defaultL1ForMode = sharedKVMode
+            ? min(computedDefaultL1, sharedKVL1Cap)
+            : computedDefaultL1
+        let defaultL2ForMode = sharedKVMode
+            ? 0
+            : (enableMultiSessionSlots ? 416 : Self.defaultL2Slots)
         let localRoutedExperts = reader.node.expertBlocks.reduce(0) { $0 + $1.recordCount }
         let localMTPExperts = reader.node.mtpExpertBlocks.reduce(0) { $0 + $1.recordCount }
         let residentMTPTotal = enableMTP ? localMTPExperts : 0
@@ -747,7 +762,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             engineProfileTag: resolvedQualityProfile.canonicalCacheTag(
                 shardRoutedDownProj: shardDown,
                 shardRoutedUpProj: shardUp,
-                enableMTP: enableMTP)
+                enableMTP: enableMTP,
+                indexerBits: indexerPrecision.rawValue)
         )
 
         let resolvedKVDir =
@@ -1026,6 +1042,56 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let kvMemMiB = Double(kvResidentBytes) / 1_048_576.0
         let kvSavedMiB = Double(kvBaselineBF16Bytes - kvResidentBytes) / 1_048_576.0
         let hotGlobalK = (self.state.kvHotRowsPerRank * collectives.worldSize) / 1_024
+        if ProcessInfo.processInfo.environment["TTDD_NANO_INDEXER_PREALLOC"] == "1" {
+            for store in self.state.sparseIndexerKeys.values {
+                try store.preallocateRows(store.maximumRows)
+            }
+            if let mtp = self.mtpDraftEngine {
+                try mtp.indexerKeys.preallocateRows(mtp.indexerKeys.maximumRows)
+            }
+            if let slots = self.sessionSlotsStorage {
+                for slot in slots where slot.slotID > 0 {
+                    for store in slot.sparseIndexerKeys.values {
+                        try store.preallocateRows(store.maximumRows)
+                    }
+                }
+            }
+        }
+        let sparseBlockCount = max(1, geometry.sparseBlockIndices.count)
+        let kvRowBytes = self.state.kvCompressionMode.encodedFullRowBytes
+        let kvBytesPerNode4 = 4 * NanoSharedKV.localRows(
+            contextLimit: self.state.contextLimit, worldSize: collectives.worldSize)
+            * kvRowBytes * sparseBlockCount
+        let kvBytesCluster4 = kvBytesPerNode4 * collectives.worldSize
+        let indexerBytesPerNode4 = 4 * NanoSharedKV.localRows(
+            contextLimit: self.state.contextLimit, worldSize: collectives.worldSize)
+            * (indexerPrecision == .q8 ? 132 : 256) * sparseBlockCount
+        let indexerAllocatedBytes: Int = {
+            var sum = 0
+            for store in self.state.sparseIndexerKeys.values { sum += store.allocatedBytes }
+            if let mtp = self.mtpDraftEngine { sum += mtp.indexerKeys.allocatedBytes }
+            if let slots = self.sessionSlotsStorage {
+                for slot in slots where slot.slotID > 0 {
+                    for store in slot.sparseIndexerKeys.values { sum += store.allocatedBytes }
+                }
+            }
+            return sum
+        }()
+        FileHandle.standardError.write(
+            Data(
+                String(
+                    format:
+                        "[nano-shared-kv rank=%d shared_kv=%d mode=dcp-local context=%d sessions=4 kv=%dbit kv_node_4s=%.2fMiB kv_cluster_4s=%.2fMiB indexer_bits=%d indexer_node_4s=%.2fMiB indexer_alloc=%.2fMiB l1=%d l2=%d mtp=%d\n",
+                    rank, sharedKVMode ? 1 : 0, self.state.contextLimit,
+                    self.state.kvCompressionMode.rawValue,
+                    Double(kvBytesPerNode4) / 1_048_576.0,
+                    Double(kvBytesCluster4) / 1_048_576.0,
+                    indexerPrecision.rawValue,
+                    Double(indexerBytesPerNode4) / 1_048_576.0,
+                    Double(indexerAllocatedBytes) / 1_048_576.0,
+                    experts.l1Capacity, experts.l2Capacity,
+                    enableMTP ? 1 : 0
+                ).utf8))
         FileHandle.standardError.write(
             Data(
                 String(
@@ -1038,6 +1104,89 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     kvMemMiB, kvSavedMiB, hotGlobalK,
                     resolvedQualityProfile.decodeActiveExperts, resolvedQualityProfile.prefillActiveExperts
                 ).utf8))
+        startKVStatsPublisher()
+    }
+
+    /// Snapshot of this rank's KV cache configuration, RAM footprint, and on-disk KV storage
+    /// published into `ttdd-cache.metrics.json` for `ttdd-monitor`.
+    public func kvStatsSnapshot() -> TTDDKVStatsFile {
+        let kvMode = state.kvCompressionMode
+        let sessions = sessionSlotsStorage != nil ? NanoSessionSlot.maxSlots : 1
+        let contextLimit = state.contextLimit
+        let maxContextBytes = Int64(
+            NanoSharedKV.kvBytesPerNode(
+                contextLimit: contextLimit, sessions: sessions,
+                rowBytes: kvMode.encodedFullRowBytes, worldSize: worldSize))
+        var hotBytes: Int64 = 0
+        var indexerBytes: Int64 = 0
+        func addStores(
+            _ kvStores: [Int: NanoSparseKVStore],
+            _ idxStores: [Int: Mistral5NanoIndexerKeyStorage]
+        ) {
+            for store in kvStores.values {
+                hotBytes += Int64(store.residentMemoryBytes)
+            }
+            for store in idxStores.values {
+                indexerBytes += Int64(store.allocatedBytes)
+            }
+        }
+        addStores(state.sparseKVStores, state.sparseIndexerKeys)
+        if let slots = sessionSlotsStorage {
+            for slot in slots where slot.slotID > 0 {
+                addStores(slot.sparseKVStores, slot.sparseIndexerKeys)
+            }
+        }
+        if let mtp = mtpDraftEngine {
+            hotBytes += Int64(mtp.kvStore.residentMemoryBytes)
+            indexerBytes += Int64(mtp.indexerKeys.allocatedBytes)
+        }
+        var diskBytes: Int64 = 0
+        var diskFiles = 0
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: kvDirectoryURL.path) {
+            for name in names where name.hasPrefix("nano-kv-") && name.hasSuffix(".bin") {
+                let path = kvDirectoryURL.appendingPathComponent(name)
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
+                    let size = (attrs[.size] as? NSNumber)?.int64Value
+                {
+                    diskBytes += size
+                    diskFiles += 1
+                }
+            }
+        }
+        let indexerBits = state.sparseIndexerKeys.values.first?.precision.rawValue
+            ?? Mistral5NanoIndexerKeyStorage.Precision.resolved().rawValue
+        return TTDDKVStatsFile(
+            kvBits: kvMode.rawValue,
+            indexerBits: indexerBits,
+            sessions: sessions,
+            contextLimit: contextLimit,
+            hotBytes: hotBytes,
+            indexerBytes: indexerBytes,
+            diskBytes: diskBytes,
+            diskFiles: diskFiles,
+            maxContextBytes: maxContextBytes,
+            sharedMode: ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV"] == "1",
+            updatedAt: Date().timeIntervalSince1970)
+    }
+
+    /// Publishes KV stats immediately and then every 2 seconds so the monitor cache page stays
+    /// current even while the engine is idle.
+    public func publishKVStats() {
+        if ProcessInfo.processInfo.environment["TTDD_NANO_KV_STATS_DISABLED"] == "1" { return }
+        TTDDCacheStore.shared.updateKVStats(kvStatsSnapshot())
+    }
+
+    private func startKVStatsPublisher() {
+        guard ProcessInfo.processInfo.environment["TTDD_CACHE_RANK"] != nil
+            || ProcessInfo.processInfo.environment["TTDD_CACHE_DIR"] != nil
+            || ProcessInfo.processInfo.environment["TTDD_CACHE_METRICS_PATH"] != nil
+        else { return }
+        publishKVStats()
+        let timer = DispatchSource.makeTimerSource(queue: kvStatsQueue)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in self?.publishKVStats() }
+        kvStatsTimer = timer
+        timer.resume()
     }
 
     /// Resets sequence cursors in microseconds while keeping all weights, Metal pipelines,
@@ -4428,14 +4577,26 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             enc.setBytes(&inStride128, length: 4, index: 7)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-            var cols128: UInt32 = 128
-            enc.setComputePipelineState(pipelines.bf16PackRowsPSO)
-            enc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
-            enc.setBuffer(idxStore.bf16Buffer, offset: slot * 128 * 2, index: 1)
-            enc.setBytes(&cols128, length: 4, index: 2)
-            enc.setBytes(&rows1, length: 4, index: 3)
-            enc.setBytes(&cols128, length: 4, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: 2, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            if idxStore.precision == .q8 {
+                pipelines.encodeIndexerQ8PackF32Rows(
+                    encoder: enc,
+                    xBuffer: state.sparseIdxKeyNormBuf,
+                    xOffset: 0,
+                    xStride: 128,
+                    rows: 1,
+                    keyStorage: idxStore,
+                    dstSlot: slot
+                )
+            } else {
+                var cols128: UInt32 = 128
+                enc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                enc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
+                enc.setBuffer(idxStore.keysBuffer, offset: slot * 128 * 2, index: 1)
+                enc.setBytes(&cols128, length: 4, index: 2)
+                enc.setBytes(&rows1, length: 4, index: 3)
+                enc.setBytes(&cols128, length: 4, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: 2, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
         }
 
         if singleCBAllVisible {
@@ -4523,16 +4684,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
 
             if keyCountForSearch > 0 {
-                var kcU = UInt32(keyCountForSearch)
-                enc.setComputePipelineState(pipelines.indexerScoresPSO)
-                enc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 0)
-                enc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                enc.setBuffer(state.sparseFusedProjBuf, offset: 1_664 * 4, index: 2)
-                enc.setBuffer(state.indexerScoresBuf, offset: 0, index: 3)
-                enc.setBytes(&kcU, length: 4, index: 4)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: (keyCountForSearch + 3) / 4, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                pipelines.encodeIndexerScores(
+                    encoder: enc,
+                    queryBuffer: state.sparseIdxQueryBuf,
+                    queryOffset: 0,
+                    weightsBuffer: state.sparseFusedProjBuf,
+                    weightsOffset: 1_664 * 4,
+                    keyStorage: idxStore,
+                    keyCount: keyCountForSearch,
+                    scoresBuffer: state.indexerScoresBuf,
+                    scoresOffset: 0
                 )
             }
         }
@@ -6644,12 +6805,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let slot = try idxStore.reserveSlot()
-                    memcpy(
-                        idxStore.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                        idxKeyBase.advanced(by: t * 128),
-                        128 * 2
-                    )
+                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 try kvStore.appendReplicatedIfWithinLimit(
@@ -6707,12 +6863,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let slot = try idxStore.reserveSlot()
-                    memcpy(
-                        idxStore.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                        idxKeyBase.advanced(by: t * 128),
-                        128 * 2
-                    )
+                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 visPtr[t] = UInt32(idxStore.count)
@@ -6733,19 +6884,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     guard let sEnc = context.makeDecodeComputeEncoder(sCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create batched prefill idxScore encoder")
                     }
-                    var strideU = UInt32(strideKeys)
-                    var subNU = UInt32(subN)
-                    sEnc.setComputePipelineState(pipelines.indexerScoresBatchPSO)
-                    sEnc.setBuffer(state.sparseIdxQueryBuf, offset: baseT * 512 * 4, index: 0)
-                    sEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                    sEnc.setBuffer(state.sparseFusedProjBuf, offset: baseT * 1_668 * 4, index: 2)
-                    sEnc.setBuffer(state.indexerVisCountsBuf, offset: baseT * 4, index: 3)
-                    sEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 4)
-                    sEnc.setBytes(&strideU, length: 4, index: 5)
-                    sEnc.setBytes(&subNU, length: 4, index: 6)
-                    sEnc.dispatchThreadgroups(
-                        MTLSize(width: (strideKeys + 3) / 4, height: subN, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    pipelines.encodeIndexerScoresBatch(
+                        encoder: sEnc,
+                        queryBuffer: state.sparseIdxQueryBuf,
+                        queryOffset: baseT * 512 * 4,
+                        fusedProjBuffer: state.sparseFusedProjBuf,
+                        fusedProjOffset: baseT * 1_668 * 4,
+                        visibleKeyCountsBuffer: state.indexerVisCountsBuf,
+                        visibleKeyCountsOffset: baseT * 4,
+                        keyStorage: idxStore,
+                        scoresBuffer: state.indexerScoresBuf,
+                        scoresOffset: 0,
+                        maxKeyCount: strideKeys,
+                        tokens: subN
                     )
                     sEnc.endEncoding()
                     for subIdx in 0..<subN {
@@ -7150,12 +7301,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let owns = Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize)
             let kvPtr = kvPackBase.advanced(by: t * 512)
             if owns {
-                let slot = try idxStore.reserveSlot()
-                memcpy(
-                    idxStore.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                    idxKeyBase.advanced(by: t * 128),
-                    128 * 2
-                )
+                _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                 try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
             }
             if allVis {
@@ -7198,16 +7344,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 guard let sEnc = context.makeDecodeComputeEncoder(sCB) else {
                     throw Mistral5NanoMetalError.commandFailed("cannot create prefill idxScore encoder")
                 }
-                var kcU = UInt32(keyCount)
-                sEnc.setComputePipelineState(pipelines.indexerScoresPSO)
-                sEnc.setBuffer(state.sparseIdxQueryBuf, offset: t * 512 * 4, index: 0)
-                sEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                sEnc.setBuffer(state.sparseFusedProjBuf, offset: (t * 1_668 + 1_664) * 4, index: 2)
-                sEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 3)
-                sEnc.setBytes(&kcU, length: 4, index: 4)
-                sEnc.dispatchThreadgroups(
-                    MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                pipelines.encodeIndexerScores(
+                    encoder: sEnc,
+                    queryBuffer: state.sparseIdxQueryBuf,
+                    queryOffset: t * 512 * 4,
+                    weightsBuffer: state.sparseFusedProjBuf,
+                    weightsOffset: (t * 1_668 + 1_664) * 4,
+                    keyStorage: idxStore,
+                    keyCount: keyCount,
+                    scoresBuffer: state.indexerScoresBuf,
+                    scoresOffset: 0
                 )
                 sEnc.endEncoding()
                 try MetalOps.encodeQSAIndexerSelect(
@@ -8392,16 +8538,28 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 MTLSize(width: 1, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
             )
-            enc.setComputePipelineState(pipelines.bf16PackRowsPSO)
-            enc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
-            enc.setBuffer(idxStore.bf16Buffer, offset: slot * 128 * 2, index: 1)
-            enc.setBytes(&dim128, length: 4, index: 2)
-            enc.setBytes(&rows1, length: 4, index: 3)
-            enc.setBytes(&dim128, length: 4, index: 4)
-            enc.dispatchThreadgroups(
-                MTLSize(width: 2, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-            )
+            if idxStore.precision == .q8 {
+                pipelines.encodeIndexerQ8PackF32Rows(
+                    encoder: enc,
+                    xBuffer: state.sparseIdxKeyNormBuf,
+                    xOffset: 0,
+                    xStride: 128,
+                    rows: 1,
+                    keyStorage: idxStore,
+                    dstSlot: slot
+                )
+            } else {
+                enc.setComputePipelineState(pipelines.bf16PackRowsPSO)
+                enc.setBuffer(state.sparseIdxKeyNormBuf, offset: 0, index: 0)
+                enc.setBuffer(idxStore.keysBuffer, offset: slot * 128 * 2, index: 1)
+                enc.setBytes(&dim128, length: 4, index: 2)
+                enc.setBytes(&rows1, length: 4, index: 3)
+                enc.setBytes(&dim128, length: 4, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 2, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+            }
         }
         pipelines.encodeCoalescedSparseAttention(
             encoder: enc,
@@ -9164,19 +9322,31 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
                     if ownedInBatch > 0 {
-                        var dstBaseU = UInt32(baseIdxCount)
-                        var rowCountU = UInt32(ownedInBatch)
-                        pEnc.setComputePipelineState(pipelines.copyBF16RowsIndexedPSO)
-                        pEnc.setBuffer(state.sparseIdxKeyBF16Buf, offset: 0, index: 0)
-                        pEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                        pEnc.setBytes(&ownedTokenRowsLo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
-                        pEnc.setBytes(&dstBaseU, length: 4, index: 3)
-                        pEnc.setBytes(&rowCountU, length: 4, index: 4)
-                        pEnc.setBytes(&ownedTokenRowsHi, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 5)
-                        pEnc.dispatchThreads(
-                            MTLSize(width: 128, height: ownedInBatch, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-                        )
+                        if idxStore.precision == .q8 {
+                            pipelines.encodeIndexerQ8PackIndexed(
+                                encoder: pEnc,
+                                srcBF16Buffer: state.sparseIdxKeyBF16Buf,
+                                srcRowsLo: ownedTokenRowsLo,
+                                srcRowsHi: ownedTokenRowsHi,
+                                keyStorage: idxStore,
+                                dstSlot: baseIdxCount,
+                                rowCount: ownedInBatch
+                            )
+                        } else {
+                            var dstBaseU = UInt32(baseIdxCount)
+                            var rowCountU = UInt32(ownedInBatch)
+                            pEnc.setComputePipelineState(pipelines.copyBF16RowsIndexedPSO)
+                            pEnc.setBuffer(state.sparseIdxKeyBF16Buf, offset: 0, index: 0)
+                            pEnc.setBuffer(idxStore.keysBuffer, offset: 0, index: 1)
+                            pEnc.setBytes(&ownedTokenRowsLo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+                            pEnc.setBytes(&dstBaseU, length: 4, index: 3)
+                            pEnc.setBytes(&rowCountU, length: 4, index: 4)
+                            pEnc.setBytes(&ownedTokenRowsHi, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 5)
+                            pEnc.dispatchThreads(
+                                MTLSize(width: 128, height: ownedInBatch, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                            )
+                        }
                     }
                     var dim3072 = UInt32(hidden)
                     pEnc.setComputePipelineState(pipelines.layerNormBatchPSO)
@@ -9224,19 +9394,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
                     if maxKeyCount > 0 {
-                        var strideU = UInt32(strideKeys)
-                        var subNU = UInt32(V)
-                        pEnc.setComputePipelineState(pipelines.indexerScoresBatchPSO)
-                        pEnc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 0)
-                        pEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                        pEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 2)
-                        pEnc.setBuffer(state.indexerVisCountsBuf, offset: 0, index: 3)
-                        pEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 4)
-                        pEnc.setBytes(&strideU, length: 4, index: 5)
-                        pEnc.setBytes(&subNU, length: 4, index: 6)
-                        pEnc.dispatchThreadgroups(
-                            MTLSize(width: (strideKeys + 3) / 4, height: V, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        pipelines.encodeIndexerScoresBatch(
+                            encoder: pEnc,
+                            queryBuffer: state.sparseIdxQueryBuf,
+                            queryOffset: 0,
+                            fusedProjBuffer: state.sparseFusedProjBuf,
+                            fusedProjOffset: 0,
+                            visibleKeyCountsBuffer: state.indexerVisCountsBuf,
+                            visibleKeyCountsOffset: 0,
+                            keyStorage: idxStore,
+                            scoresBuffer: state.indexerScoresBuf,
+                            scoresOffset: 0,
+                            maxKeyCount: strideKeys,
+                            tokens: V
                         )
                     }
                     pEnc.endEncoding()
@@ -9746,12 +9916,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 let pos = startPosition + t
                                 let kvPtr = kvPackBase.advanced(by: t * 512)
                                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                                    let slot = try idxStore.reserveSlot()
-                                    memcpy(
-                                        idxStore.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                                        idxKeyBase.advanced(by: t * 128),
-                                        128 * 2
-                                    )
+                                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                                 }
                                 try kvStore.appendReplicatedIfWithinLimit(

@@ -71,7 +71,7 @@ func usage() -> String {
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
-      c                        CACHE view (9 cache layers hit rates per node)
+      c                        CACHE view (9 cache layers + KV stats, disk KV, free disk per node)
       1-8                      HISTORY metric: 1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net, 8 SSD
       r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
@@ -321,7 +321,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     linkAge: 0,
                     latencyMilliseconds: localLatencyMilliseconds,
                     isLocal: true,
-                    cache: cacheReader.current()
+                    cache: cacheReader.current(),
+                    kvDisk: NanoKVDiskScanner.scan(rank: 0)
                 )
             ]
             for rank in 1...3 {
@@ -344,13 +345,15 @@ func runMonitor(_ options: MonitorOptions) throws {
                             linkAge: latest.age,
                             latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
                             isLocal: false,
-                            cache: latest.telemetry.cache
+                            cache: latest.telemetry.cache,
+                            kvDisk: latest.telemetry.kvDisk
                         ))
                 } else {
                     displays.append(
                         NodeDisplay(
                             rank: rank, hardware: nil, metrics: nil, linkAge: nil,
-                            latencyMilliseconds: nil, isLocal: false, cache: nil))
+                            latencyMilliseconds: nil, isLocal: false, cache: nil,
+                            kvDisk: nil))
                 }
             }
             updateHistories(displays: displays, histories: &histories, options: options)

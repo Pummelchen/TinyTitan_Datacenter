@@ -106,7 +106,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
             )
         ]
 
-        let maxOwnedRows = max(2_048, (contextLimit + worldSize - 1) / worldSize)
+        let maxOwnedRows = NanoSharedKV.localRows(contextLimit: contextLimit, worldSize: worldSize)
         let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
         // Default q8Group64 slots `1..3` to the same 4,096 owned-row hot ring as slot 0 (`16,384`
         // global tokens): an 8,672-token OpenCode prompt then restores its entire extended prefix
@@ -3041,12 +3041,7 @@ extension NanoDistributedBackend {
             let owns = Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize)
             let kvPtr = kvPackBase.advanced(by: lane * 512)
             if owns {
-                let idxSlot = try idxStore.reserveSlot()
-                memcpy(
-                    idxStore.bf16Buffer.contents().advanced(by: idxSlot * 128 * 2),
-                    idxKeyBase.advanced(by: lane * 128),
-                    128 * 2
-                )
+                _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: lane * 128))
                 try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
             }
             if pos < topK {
@@ -3120,16 +3115,16 @@ extension NanoDistributedBackend {
                     for (dIdx, lane) in dcpLanes.enumerated() {
                         let keyCount = laneKeyCounts[dIdx]
                         guard keyCount > 0, let idxStore = slots[lane].sparseIndexerKeys[blockIndex] else { continue }
-                        var kcU = UInt32(keyCount)
-                        iEnc.setComputePipelineState(pipelines.indexerScoresPSO)
-                        iEnc.setBuffer(state.sparseIdxQueryBuf, offset: lane * 512 * 4, index: 0)
-                        iEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                        iEnc.setBuffer(state.sparseFusedProjBuf, offset: (lane * 1_668 + 1_664) * 4, index: 2)
-                        iEnc.setBuffer(state.indexerScoresBuf, offset: dIdx * maxKeyCount * 4, index: 3)
-                        iEnc.setBytes(&kcU, length: 4, index: 4)
-                        iEnc.dispatchThreadgroups(
-                            MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        pipelines.encodeIndexerScores(
+                            encoder: iEnc,
+                            queryBuffer: state.sparseIdxQueryBuf,
+                            queryOffset: lane * 512 * 4,
+                            weightsBuffer: state.sparseFusedProjBuf,
+                            weightsOffset: (lane * 1_668 + 1_664) * 4,
+                            keyStorage: idxStore,
+                            keyCount: keyCount,
+                            scoresBuffer: state.indexerScoresBuf,
+                            scoresOffset: dIdx * maxKeyCount * 4
                         )
                     }
                     iEnc.endEncoding()
@@ -3491,14 +3486,17 @@ extension NanoDistributedBackend {
                         guard let iEnc = context.makeDecodeComputeEncoder(iCB) else {
                             throw Mistral5NanoMetalError.commandFailed("cannot create mock multi idxScore encoder")
                         }
-                        var kcU = UInt32(keyCount)
-                        iEnc.setComputePipelineState(pipelines.indexerScoresPSO)
-                        iEnc.setBuffer(state.sparseIdxQueryBuf, offset: lane * 512 * 4, index: 0)
-                        iEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                        iEnc.setBuffer(state.sparseFusedProjBuf, offset: (lane * 1_668 + 1_664) * 4, index: 2)
-                        iEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 3)
-                        iEnc.setBytes(&kcU, length: 4, index: 4)
-                        iEnc.dispatchThreadgroups(MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        pipelines.encodeIndexerScores(
+                            encoder: iEnc,
+                            queryBuffer: state.sparseIdxQueryBuf,
+                            queryOffset: lane * 512 * 4,
+                            weightsBuffer: state.sparseFusedProjBuf,
+                            weightsOffset: (lane * 1_668 + 1_664) * 4,
+                            keyStorage: idxStore,
+                            keyCount: keyCount,
+                            scoresBuffer: state.indexerScoresBuf,
+                            scoresOffset: 0
+                        )
                         iEnc.endEncoding()
                         try MetalOps.encodeQSAIndexerSelect(context: context, commandBuffer: iCB, scores: state.indexerScoresBuf, keep: state.indexerKeepBuf, visibleKeys: keyCount, budget: min(topK, keyCount), blockRatio: 1)
                         try commitAndWait(iCB, label: "nano.multi.mockIdx.\(blockIndex).\(lane)")
@@ -3880,8 +3878,7 @@ extension NanoDistributedBackend {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let s = try idxStore.reserveSlot()
-                    memcpy(idxStore.bf16Buffer.contents().advanced(by: s * 128 * 2), idxKeyBase.advanced(by: t * 128), 128 * 2)
+                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 try kvStore.appendReplicatedIfWithinLimit(globalPosition: pos, keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
@@ -3937,8 +3934,7 @@ extension NanoDistributedBackend {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let s = try idxStore.reserveSlot()
-                    memcpy(idxStore.bf16Buffer.contents().advanced(by: s * 128 * 2), idxKeyBase.advanced(by: t * 128), 128 * 2)
+                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 visPtr[t] = UInt32(idxStore.count)
@@ -3956,19 +3952,19 @@ extension NanoDistributedBackend {
                     guard let sEnc = context.makeDecodeComputeEncoder(sCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create slot prefill batched idxScore encoder")
                     }
-                    var strideU = UInt32(strideKeys)
-                    var subNU = UInt32(subN)
-                    sEnc.setComputePipelineState(pipelines.indexerScoresBatchPSO)
-                    sEnc.setBuffer(state.sparseIdxQueryBuf, offset: baseT * 512 * 4, index: 0)
-                    sEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                    sEnc.setBuffer(state.sparseFusedProjBuf, offset: baseT * 1_668 * 4, index: 2)
-                    sEnc.setBuffer(state.indexerVisCountsBuf, offset: baseT * 4, index: 3)
-                    sEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 4)
-                    sEnc.setBytes(&strideU, length: 4, index: 5)
-                    sEnc.setBytes(&subNU, length: 4, index: 6)
-                    sEnc.dispatchThreadgroups(
-                        MTLSize(width: (strideKeys + 3) / 4, height: subN, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    pipelines.encodeIndexerScoresBatch(
+                        encoder: sEnc,
+                        queryBuffer: state.sparseIdxQueryBuf,
+                        queryOffset: baseT * 512 * 4,
+                        fusedProjBuffer: state.sparseFusedProjBuf,
+                        fusedProjOffset: baseT * 1_668 * 4,
+                        visibleKeyCountsBuffer: state.indexerVisCountsBuf,
+                        visibleKeyCountsOffset: baseT * 4,
+                        keyStorage: idxStore,
+                        scoresBuffer: state.indexerScoresBuf,
+                        scoresOffset: 0,
+                        maxKeyCount: strideKeys,
+                        tokens: subN
                     )
                     sEnc.endEncoding()
                     for subIdx in 0..<subN {
@@ -4103,8 +4099,7 @@ extension NanoDistributedBackend {
                 let allVis = (pos + 1) <= topK
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let s = try idxStore.reserveSlot()
-                    memcpy(idxStore.bf16Buffer.contents().advanced(by: s * 128 * 2), idxKeyBase.advanced(by: t * 128), 128 * 2)
+                    _ = try idxStore.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 if allVis {
@@ -4127,14 +4122,17 @@ extension NanoDistributedBackend {
                     guard let sEnc = context.makeDecodeComputeEncoder(sCB) else {
                         throw Mistral5NanoMetalError.commandFailed("cannot create slot boundary idx encoder")
                     }
-                    var kcU = UInt32(keyCount)
-                    sEnc.setComputePipelineState(pipelines.indexerScoresPSO)
-                    sEnc.setBuffer(state.sparseIdxQueryBuf, offset: t * 512 * 4, index: 0)
-                    sEnc.setBuffer(idxStore.bf16Buffer, offset: 0, index: 1)
-                    sEnc.setBuffer(state.sparseFusedProjBuf, offset: (t * 1_668 + 1_664) * 4, index: 2)
-                    sEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 3)
-                    sEnc.setBytes(&kcU, length: 4, index: 4)
-                    sEnc.dispatchThreadgroups(MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    pipelines.encodeIndexerScores(
+                        encoder: sEnc,
+                        queryBuffer: state.sparseIdxQueryBuf,
+                        queryOffset: t * 512 * 4,
+                        weightsBuffer: state.sparseFusedProjBuf,
+                        weightsOffset: (t * 1_668 + 1_664) * 4,
+                        keyStorage: idxStore,
+                        keyCount: keyCount,
+                        scoresBuffer: state.indexerScoresBuf,
+                        scoresOffset: 0
+                    )
                     sEnc.endEncoding()
                     try MetalOps.encodeQSAIndexerSelect(context: context, commandBuffer: sCB, scores: state.indexerScoresBuf, keep: state.indexerKeepBuf, visibleKeys: keyCount, budget: min(topK, keyCount), blockRatio: 1)
                     try commitAndWait(sCB, label: "nano.slot\(slot.slotID).bIdx.\(blockIndex).\(t)")

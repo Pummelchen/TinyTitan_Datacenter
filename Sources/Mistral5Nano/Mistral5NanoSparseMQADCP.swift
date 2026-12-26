@@ -159,9 +159,7 @@ public final class Mistral5NanoSparseMQADCP {
         while indexerKeys.count < ownedRows {
             _ = try indexerKeys.reserveSlot()
         }
-        memset(
-            indexerKeys.bf16Buffer.contents(), 0,
-            indexerKeys.maximumRows * 128 * 2)
+        indexerKeys.clearAllRows()
         localKeyCount = ownedRows
         nextPosition = position
         try attention.setRowsForAudit(ownedRows)
@@ -222,10 +220,16 @@ public final class Mistral5NanoSparseMQADCP {
                         "DCP local index sequence is inconsistent")
                 }
                 let row = try indexerKeys.reserveSlot()
-                try bf16Round.encodePack(
-                    input: keyBuffer, output: indexerKeys.bf16Buffer,
-                    outputOffset: row * 128 * 2, count: 128,
-                    command: keyCommand)
+                if indexerKeys.precision == .q8 {
+                    try indexer.encodePackQ8(
+                        input: keyBuffer, keyStorage: indexerKeys,
+                        row: row, command: keyCommand)
+                } else {
+                    try bf16Round.encodePack(
+                        input: keyBuffer, output: indexerKeys.keysBuffer,
+                        outputOffset: row * 128 * 2, count: 128,
+                        command: keyCommand)
+                }
                 try Mistral5NanoCommandWait.commitAndSpin(
                     keyCommand, context: context,
                     failure: "sparse batch-2 key command failed")
@@ -294,10 +298,16 @@ public final class Mistral5NanoSparseMQADCP {
                         "DCP local index sequence is inconsistent")
                 }
                 let row = try indexerKeys.reserveSlot()
-                try bf16Round.encodePack(
-                    input: keyBuffer, output: indexerKeys.bf16Buffer,
-                    outputOffset: row * 128 * 2, count: 128,
-                    command: keyCommand)
+                if indexerKeys.precision == .q8 {
+                    try indexer.encodePackQ8(
+                        input: keyBuffer, keyStorage: indexerKeys,
+                        row: row, command: keyCommand)
+                } else {
+                    try bf16Round.encodePack(
+                        input: keyBuffer, output: indexerKeys.keysBuffer,
+                        outputOffset: row * 128 * 2, count: 128,
+                        command: keyCommand)
+                }
                 try Mistral5NanoCommandWait.commitAndSpin(
                     keyCommand, context: context,
                     failure: "sparse batch-4 key command failed")
@@ -363,10 +373,16 @@ public final class Mistral5NanoSparseMQADCP {
                         "DCP local index sequence is inconsistent")
                 }
                 let row = try indexerKeys.reserveSlot()
-                try bf16Round.encodePack(
-                    input: keyBuffer, output: indexerKeys.bf16Buffer,
-                    outputOffset: row * 128 * 2, count: 128,
-                    command: keyCommand)
+                if indexerKeys.precision == .q8 {
+                    try indexer.encodePackQ8(
+                        input: keyBuffer, keyStorage: indexerKeys,
+                        row: row, command: keyCommand)
+                } else {
+                    try bf16Round.encodePack(
+                        input: keyBuffer, output: indexerKeys.keysBuffer,
+                        outputOffset: row * 128 * 2, count: 128,
+                        command: keyCommand)
+                }
                 try Mistral5NanoCommandWait.commitAndSpin(
                     keyCommand, context: context,
                     failure: "sparse batch-8 key command failed")
@@ -424,18 +440,37 @@ public final class Mistral5NanoSparseMQADCP {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "DCP local index sequence is inconsistent")
             }
+            guard let keyBuffer else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "missing indexer key buffer for owned sparse stage")
+            }
             let row = try indexerKeys.reserveSlot()
-            try bf16Round.encodePack(
-                input: keyBuffer!, output: indexerKeys.bf16Buffer,
-                outputOffset: row * 128 * 2, count: 128, command: command)
+            if indexerKeys.precision == .q8 {
+                try indexer.encodePackQ8(
+                    input: keyBuffer, keyStorage: indexerKeys,
+                    row: row, command: command)
+            } else {
+                try bf16Round.encodePack(
+                    input: keyBuffer, output: indexerKeys.keysBuffer,
+                    outputOffset: row * 128 * 2, count: 128, command: command)
+            }
         }
         let candidateBuffers: (scores: MTLBuffer, keep: MTLBuffer)?
-        if let preparedBuffers, indexerKeys.count > 0 {
-            candidateBuffers = try indexer.encodeCandidates(
-                query: preparedBuffers.query,
-                weights: preparedBuffers.weights,
-                keyBuffer: indexerKeys.bf16Buffer,
-                keyCount: indexerKeys.count, topK: topK, command: command)
+        if let preparedBuffers, indexerKeys.count != 0 {
+            if indexerKeys.precision == .q8 {
+                candidateBuffers = try indexer.encodeCandidatesQ8(
+                    query: preparedBuffers.query,
+                    weights: preparedBuffers.weights,
+                    keyStorage: indexerKeys,
+                    keyCount: indexerKeys.count, topK: topK,
+                    command: command)
+            } else {
+                candidateBuffers = try indexer.encodeCandidates(
+                    query: preparedBuffers.query,
+                    weights: preparedBuffers.weights,
+                    keyBuffer: indexerKeys.keysBuffer,
+                    keyCount: indexerKeys.count, topK: topK, command: command)
+            }
         } else {
             candidateBuffers = nil
         }

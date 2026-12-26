@@ -226,6 +226,7 @@ struct NodeTelemetry: Codable, Sendable {
     let hardware: HardwareSample
     let ttdd: TTDDMetricsFile?
     let cache: TTDDCacheMetricsFile?
+    let kvDisk: NanoKVDiskSample?
 }
 
 final class TelemetryAgent: @unchecked Sendable {
@@ -334,7 +335,8 @@ final class TelemetryAgent: @unchecked Sendable {
             capturedAt: Date().timeIntervalSince1970,
             hardware: hardware,
             ttdd: metrics,
-            cache: cacheReader.current()
+            cache: cacheReader.current(),
+            kvDisk: NanoKVDiskScanner.scan(rank: rank)
         )
         guard let payload = try? JSONEncoder().encode(telemetry) else {
             return

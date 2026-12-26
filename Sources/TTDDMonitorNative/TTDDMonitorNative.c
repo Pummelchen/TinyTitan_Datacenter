@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -556,6 +557,19 @@ static bool read_interface_totals(uint32_t rx[2], uint32_t tx[2]) {
     return true;
 }
 
+static void read_disk_capacity(TTDMonitorNativeSample *sample) {
+    const char *paths[] = {"/System/Volumes/Data", "/"};
+    struct statfs info;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (statfs(paths[i], &info) == 0 && info.f_blocks > 0) {
+            uint64_t block_size = (uint64_t)info.f_bsize;
+            sample->disk_total_bytes = (uint64_t)info.f_blocks * block_size;
+            sample->disk_free_bytes = (uint64_t)info.f_bavail * block_size;
+            return;
+        }
+    }
+}
+
 void *ttdd_monitor_native_create(void) {
     TTDMonitorNativeSampler *sampler = calloc(1, sizeof(*sampler));
     if (sampler == NULL) {
@@ -587,6 +601,7 @@ bool ttdd_monitor_native_sample(void *opaque, TTDMonitorNativeSample *sample) {
         sample->gpu_available = true;
     }
     read_memory(sample);
+    read_disk_capacity(sample);
 
     uint64_t disk_read = 0;
     uint64_t disk_write = 0;

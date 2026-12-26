@@ -70,6 +70,7 @@ struct NodeDisplay {
     let latencyMilliseconds: Double?
     let isLocal: Bool
     let cache: TTDDCacheMetricsFile?
+    let kvDisk: NanoKVDiskSample?
 }
 
 struct NodeHistory {
@@ -417,6 +418,83 @@ enum MonitorRenderer {
             lines.append(fit(diskLine, width: width))
             lines.append(fit(entryLine, width: width))
         }
+        lines.append("")
+        var kvStatsLine = fit(
+            MonitorANSI.paint("KV STATS", MonitorPalette.headerLabel), width: labelWidth)
+        var kvRamLine = fit(
+            MonitorANSI.paint("KV RAM", MonitorPalette.headerLabel), width: labelWidth)
+        var idxRamLine = fit(
+            MonitorANSI.paint("IDX RAM", MonitorPalette.headerLabel), width: labelWidth)
+        var kvDiskLine = fit(
+            MonitorANSI.paint("KV DISK", MonitorPalette.headerLabel), width: labelWidth)
+        var diskFreeLine = fit(
+            MonitorANSI.paint("DISK FREE", MonitorPalette.headerLabel), width: labelWidth)
+        for rank in 0..<4 {
+            let node = nodes.indices.contains(rank) ? nodes[rank] : nil
+            let kv = node?.cache?.kv
+            let liveKV = statuses[rank] == .live
+            let kvColor = liveKV ? MonitorPalette.secondary : MonitorPalette.amber
+            let statsText: String
+            let ramText: String
+            let idxText: String
+            let diskText: String
+            let diskColor: MonitorRGB
+            if let kv {
+                statsText = Self.kvStatsText(kv)
+                ramText = Self.formatKVBytes(kv.hotBytes)
+                idxText = Self.formatKVBytes(kv.indexerBytes)
+                diskText = Self.formatKVDisk(kv)
+                diskColor = kvColor
+            } else if let fallbackDisk = node?.kvDisk {
+                statsText = "--"
+                ramText = "--"
+                idxText = "--"
+                diskText = String(
+                    format: "%.2fG", Double(fallbackDisk.diskBytes) / 1_073_741_824.0)
+                diskColor = MonitorPalette.secondary
+            } else {
+                statsText = "--"
+                ramText = "--"
+                idxText = "--"
+                diskText = "--"
+                diskColor = MonitorPalette.amber
+            }
+            let freeText: String
+            let freeColor: MonitorRGB
+            if let hardware = node?.hardware,
+                let free = hardware.diskFreeBytes,
+                let total = hardware.diskTotalBytes,
+                total > 0
+            {
+                let freeGiB = Double(free) / 1_073_741_824.0
+                let totalGiB = Double(total) / 1_073_741_824.0
+                if nodeWidth >= 13 {
+                    freeText = String(format: "%.1f/%.1fG", freeGiB, totalGiB)
+                } else {
+                    freeText = String(format: "%.1fG", freeGiB)
+                }
+                let ratio = Double(free) / Double(total)
+                freeColor = ratio < 0.10 ? MonitorPalette.amber : MonitorPalette.green
+            } else if let hardware = node?.hardware,
+                let free = hardware.diskFreeBytes
+            {
+                freeText = String(format: "%.1fG", Double(free) / 1_073_741_824.0)
+                freeColor = MonitorPalette.green
+            } else {
+                freeText = "--"
+                freeColor = MonitorPalette.amber
+            }
+            kvStatsLine += fit(MonitorANSI.paint(statsText, kvColor), width: nodeWidth)
+            kvRamLine += fit(MonitorANSI.paint(ramText, kvColor), width: nodeWidth)
+            idxRamLine += fit(MonitorANSI.paint(idxText, kvColor), width: nodeWidth)
+            kvDiskLine += fit(MonitorANSI.paint(diskText, diskColor), width: nodeWidth)
+            diskFreeLine += fit(MonitorANSI.paint(freeText, freeColor), width: nodeWidth)
+        }
+        lines.append(fit(kvStatsLine, width: width))
+        lines.append(fit(kvRamLine, width: width))
+        lines.append(fit(idxRamLine, width: width))
+        lines.append(fit(kvDiskLine, width: width))
+        lines.append(fit(diskFreeLine, width: width))
         let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
@@ -441,6 +519,44 @@ enum MonitorRenderer {
         }
         let leftMargin = String(repeating: " ", count: margin)
         return lines.map { leftMargin + $0 }
+    }
+
+    private static func kvStatsText(_ kv: TTDDKVStatsFile) -> String {
+        guard let bits = kv.kvBits, let idx = kv.indexerBits,
+            let sessions = kv.sessions, let context = kv.contextLimit
+        else { return "--" }
+        return "\(bits)b/\(idx)b \(sessions)s \(formatContextTokens(context))"
+    }
+
+    private static func formatContextTokens(_ tokens: Int) -> String {
+        if tokens >= 1_048_576, tokens % 1_048_576 == 0 {
+            return "\(tokens / 1_048_576)M"
+        }
+        if tokens >= 1_024, tokens % 1_024 == 0 {
+            return "\(tokens / 1_024)K"
+        }
+        return "\(tokens)"
+    }
+
+    private static func formatKVBytes(_ bytes: Int64?) -> String {
+        guard let bytes, bytes >= 0 else { return "--" }
+        let mib = Double(bytes) / 1_048_576.0
+        if mib >= 1_024 {
+            return String(format: "%.2fG", mib / 1_024.0)
+        }
+        if mib >= 10 {
+            return String(format: "%.0fM", mib)
+        }
+        return String(format: "%.1fM", mib)
+    }
+
+    private static func formatKVDisk(_ kv: TTDDKVStatsFile) -> String {
+        let used = Double(kv.diskBytes ?? 0) / 1_073_741_824.0
+        if let maxBytes = kv.maxContextBytes, maxBytes > 0 {
+            let maxGiB = Double(maxBytes) / 1_073_741_824.0
+            return String(format: "%.2f/%.2fG", used, maxGiB)
+        }
+        return String(format: "%.2fG", used)
     }
 
     private static func renderPanel(

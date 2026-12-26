@@ -403,10 +403,11 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
     public func canonicalCacheTag(
         shardRoutedDownProj: Bool,
         shardRoutedUpProj: Bool,
-        enableMTP: Bool
+        enableMTP: Bool,
+        indexerBits: Int = 16
     ) -> String {
         let skipped = skippedMoEBlockNumbers.sorted().map(String.init).joined(separator: ",")
-        return [
+        var parts = [
             "loss=\(tierPercent)",
             "q8=\(q8TrunkScope.rawValue)",
             "topk=\(decodeActiveExperts)",
@@ -424,7 +425,11 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
             "shardd=\(shardRoutedDownProj ? 1 : 0)",
             "shardu=\(shardRoutedUpProj ? 1 : 0)",
             "mtp=\(enableMTP ? 1 : 0)",
-        ].joined(separator: "|")
+        ]
+        if indexerBits != 16 {
+            parts.append("idx=\(indexerBits)")
+        }
+        return parts.joined(separator: "|")
     }
 
     /// Extra `expertSlab` `L1` slots unlocked at `0` swap when `q8TrunkScope` shrinks `NanoTrunkSlab`!

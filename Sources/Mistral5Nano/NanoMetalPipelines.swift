@@ -36,6 +36,10 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let mxfp4PrefillW2AccumPSO: MTLComputePipelineState
     public let indexerScoresPSO: MTLComputePipelineState
     public let indexerScoresBatchPSO: MTLComputePipelineState
+    public let indexerScoresQ8PSO: MTLComputePipelineState
+    public let indexerScoresBatchQ8PSO: MTLComputePipelineState
+    public let indexerQ8PackF32RowsPSO: MTLComputePipelineState
+    public let indexerQ8PackBF16IndexedPSO: MTLComputePipelineState
     public let sparseScoresAllPSO: MTLComputePipelineState
     public let sparseSoftmaxPSO: MTLComputePipelineState
     public let sparseOutputAllPSO: MTLComputePipelineState
@@ -117,6 +121,10 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.mxfp4PrefillW2AccumPSO = try pso("nano_mxfp4_prefill_w2_accum")
         self.indexerScoresPSO = try pso("nano_indexer_scores")
         self.indexerScoresBatchPSO = try pso("nano_indexer_scores_batch")
+        self.indexerScoresQ8PSO = try pso("nano_indexer_scores_q8")
+        self.indexerScoresBatchQ8PSO = try pso("nano_indexer_scores_batch_q8")
+        self.indexerQ8PackF32RowsPSO = try pso("nano_indexer_q8_pack_f32_rows")
+        self.indexerQ8PackBF16IndexedPSO = try pso("nano_indexer_q8_pack_bf16_indexed")
         self.sparseScoresAllPSO = try pso("nano_sparse_scores_all")
         self.sparseSoftmaxPSO = try pso("nano_sparse_softmax")
         self.sparseOutputAllPSO = try pso("nano_sparse_output_all")
@@ -266,6 +274,149 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         encoder.dispatchThreadgroups(
             MTLSize(width: (projRows + 63) / 64, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
+    // MARK: - DSA indexer score/pack helpers (BF16 or q8, selected by storage precision)
+
+    @inline(__always)
+    public func encodeIndexerScores(
+        encoder: MTLComputeCommandEncoder,
+        queryBuffer: MTLBuffer,
+        queryOffset: Int = 0,
+        weightsBuffer: MTLBuffer,
+        weightsOffset: Int = 0,
+        keyStorage: Mistral5NanoIndexerKeyStorage,
+        keyCount: Int,
+        scoresBuffer: MTLBuffer,
+        scoresOffset: Int = 0
+    ) {
+        guard keyCount > 0 else { return }
+        var countU = UInt32(keyCount)
+        if keyStorage.precision == .q8 {
+            guard let scales = keyStorage.scalesBuffer else { return }
+            encoder.setComputePipelineState(indexerScoresQ8PSO)
+            encoder.setBuffer(queryBuffer, offset: queryOffset, index: 0)
+            encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+            encoder.setBuffer(weightsBuffer, offset: weightsOffset, index: 2)
+            encoder.setBuffer(scoresBuffer, offset: scoresOffset, index: 3)
+            encoder.setBytes(&countU, length: 4, index: 4)
+            encoder.setBuffer(scales, offset: 0, index: 5)
+        } else {
+            encoder.setComputePipelineState(indexerScoresPSO)
+            encoder.setBuffer(queryBuffer, offset: queryOffset, index: 0)
+            encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+            encoder.setBuffer(weightsBuffer, offset: weightsOffset, index: 2)
+            encoder.setBuffer(scoresBuffer, offset: scoresOffset, index: 3)
+            encoder.setBytes(&countU, length: 4, index: 4)
+        }
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+    }
+
+    @inline(__always)
+    public func encodeIndexerScoresBatch(
+        encoder: MTLComputeCommandEncoder,
+        queryBuffer: MTLBuffer,
+        queryOffset: Int = 0,
+        fusedProjBuffer: MTLBuffer,
+        fusedProjOffset: Int = 0,
+        visibleKeyCountsBuffer: MTLBuffer,
+        visibleKeyCountsOffset: Int = 0,
+        keyStorage: Mistral5NanoIndexerKeyStorage,
+        scoresBuffer: MTLBuffer,
+        scoresOffset: Int = 0,
+        maxKeyCount: Int,
+        tokens: Int
+    ) {
+        guard maxKeyCount > 0, tokens > 0 else { return }
+        var strideU = UInt32(maxKeyCount)
+        var tokensU = UInt32(tokens)
+        if keyStorage.precision == .q8 {
+            guard let scales = keyStorage.scalesBuffer else { return }
+            encoder.setComputePipelineState(indexerScoresBatchQ8PSO)
+            encoder.setBuffer(queryBuffer, offset: queryOffset, index: 0)
+            encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+            encoder.setBuffer(fusedProjBuffer, offset: fusedProjOffset, index: 2)
+            encoder.setBuffer(visibleKeyCountsBuffer, offset: visibleKeyCountsOffset, index: 3)
+            encoder.setBuffer(scoresBuffer, offset: scoresOffset, index: 4)
+            encoder.setBytes(&strideU, length: 4, index: 5)
+            encoder.setBytes(&tokensU, length: 4, index: 6)
+            encoder.setBuffer(scales, offset: 0, index: 7)
+        } else {
+            encoder.setComputePipelineState(indexerScoresBatchPSO)
+            encoder.setBuffer(queryBuffer, offset: queryOffset, index: 0)
+            encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+            encoder.setBuffer(fusedProjBuffer, offset: fusedProjOffset, index: 2)
+            encoder.setBuffer(visibleKeyCountsBuffer, offset: visibleKeyCountsOffset, index: 3)
+            encoder.setBuffer(scoresBuffer, offset: scoresOffset, index: 4)
+            encoder.setBytes(&strideU, length: 4, index: 5)
+            encoder.setBytes(&tokensU, length: 4, index: 6)
+        }
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (maxKeyCount + 3) / 4, height: tokens, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+    }
+
+    /// Packs `rows` BF16-indexer-key workspace rows (from FP32 normalized keys at `x`) into the q8
+    /// indexer store starting at `dstSlot`. BF16 stores keep their existing direct pack path.
+    @inline(__always)
+    public func encodeIndexerQ8PackF32Rows(
+        encoder: MTLComputeCommandEncoder,
+        xBuffer: MTLBuffer,
+        xOffset: Int,
+        xStride: Int,
+        rows: Int,
+        keyStorage: Mistral5NanoIndexerKeyStorage,
+        dstSlot: Int
+    ) {
+        guard keyStorage.precision == .q8, rows > 0, let scales = keyStorage.scalesBuffer else { return }
+        var rowsU = UInt32(rows)
+        var strideU = UInt32(xStride)
+        var dstSlotU = UInt32(dstSlot)
+        encoder.setComputePipelineState(indexerQ8PackF32RowsPSO)
+        encoder.setBuffer(xBuffer, offset: xOffset, index: 0)
+        encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(scales, offset: 0, index: 2)
+        encoder.setBytes(&rowsU, length: 4, index: 3)
+        encoder.setBytes(&strideU, length: 4, index: 4)
+        encoder.setBytes(&dstSlotU, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+    }
+
+    /// Packs selected BF16 rows (`ownedTokenRowsLo/Hi` indices into `src`) into q8 rows starting at
+    /// `dstSlot` (verify-batch fused path).
+    public func encodeIndexerQ8PackIndexed(
+        encoder: MTLComputeCommandEncoder,
+        srcBF16Buffer: MTLBuffer,
+        srcRowsLo: SIMD4<UInt32>,
+        srcRowsHi: SIMD4<UInt32>,
+        keyStorage: Mistral5NanoIndexerKeyStorage,
+        dstSlot: Int,
+        rowCount: Int
+    ) {
+        guard keyStorage.precision == .q8, rowCount > 0, let scales = keyStorage.scalesBuffer else { return }
+        var lo = srcRowsLo
+        var hi = srcRowsHi
+        var dstSlotU = UInt32(dstSlot)
+        var rowCountU = UInt32(rowCount)
+        encoder.setComputePipelineState(indexerQ8PackBF16IndexedPSO)
+        encoder.setBuffer(srcBF16Buffer, offset: 0, index: 0)
+        encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(scales, offset: 0, index: 2)
+        encoder.setBytes(&lo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 3)
+        encoder.setBytes(&dstSlotU, length: 4, index: 4)
+        encoder.setBytes(&rowCountU, length: 4, index: 5)
+        encoder.setBytes(&hi, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 6)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (rowCount + 31) / 32, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
     }
 
@@ -3651,6 +3802,154 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             if (lane == 0u) {
                 scoresBatch[token * maxKeyCount + keyIdx] = result;
             }
+        }
+
+        // q8 DSA indexer score kernels (symmetric per-row INT8 keys + FP32 scale, identical math to
+        // the BF16 kernels above after the deterministic BF16-round + rint quantization step).
+        kernel void nano_indexer_scores_q8(
+            device const float* q [[buffer(0)]],
+            device const char* keys [[buffer(1)]],
+            device const float* weights [[buffer(2)]],
+            device float* scores [[buffer(3)]],
+            constant uint& count [[buffer(4)]],
+            device const float* scales [[buffer(5)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            const uint index = tgid * 4u + simd_id;
+            if (index >= count) return;
+            const uint keyBase = index * 128u;
+            const float scale = scales[index];
+            const float k0 = float(keys[keyBase + lane]) * scale;
+            const float k1 = float(keys[keyBase + lane + 32u]) * scale;
+            const float k2 = float(keys[keyBase + lane + 64u]) * scale;
+            const float k3 = float(keys[keyBase + lane + 96u]) * scale;
+            float result = 0.0f;
+            for (uint head = 0u; head < 4u; ++head) {
+                const uint qBase = head * 128u;
+                float dot = q[qBase + lane] * k0;
+                dot = fma(q[qBase + lane + 32u], k1, dot);
+                dot = fma(q[qBase + lane + 64u], k2, dot);
+                dot = fma(q[qBase + lane + 96u], k3, dot);
+                dot = simd_sum(dot);
+                result = fma(weights[head], dot, result);
+            }
+            if (lane == 0u) {
+                scores[index] = result;
+            }
+        }
+
+        kernel void nano_indexer_scores_batch_q8(
+            device const float* qBatch [[buffer(0)]],
+            device const char* keys [[buffer(1)]],
+            device const float* fusedProjBatch [[buffer(2)]],
+            device const uint* visibleKeyCounts [[buffer(3)]],
+            device float* scoresBatch [[buffer(4)]],
+            constant uint& maxKeyCount [[buffer(5)]],
+            constant uint& tokens [[buffer(6)]],
+            device const float* scales [[buffer(7)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            const uint token = tgid.y;
+            const uint keyIdx = tgid.x * 4u + simd_id;
+            if (token >= tokens || keyIdx >= maxKeyCount) return;
+            const uint vis = visibleKeyCounts[token];
+            if (keyIdx >= vis) {
+                if (lane == 0u) scoresBatch[token * maxKeyCount + keyIdx] = -INFINITY;
+                return;
+            }
+            const uint keyBase = keyIdx * 128u;
+            const float scale = scales[keyIdx];
+            const float k0 = float(keys[keyBase + lane]) * scale;
+            const float k1 = float(keys[keyBase + lane + 32u]) * scale;
+            const float k2 = float(keys[keyBase + lane + 64u]) * scale;
+            const float k3 = float(keys[keyBase + lane + 96u]) * scale;
+            device const float* q = qBatch + token * 512u;
+            device const float* w = fusedProjBatch + token * 1668u + 1664u;
+            float result = 0.0f;
+            for (uint head = 0u; head < 4u; ++head) {
+                const uint qBase = head * 128u;
+                float dot = q[qBase + lane] * k0;
+                dot = fma(q[qBase + lane + 32u], k1, dot);
+                dot = fma(q[qBase + lane + 64u], k2, dot);
+                dot = fma(q[qBase + lane + 96u], k3, dot);
+                dot = simd_sum(dot);
+                result = fma(w[head], dot, result);
+            }
+            if (lane == 0u) {
+                scoresBatch[token * maxKeyCount + keyIdx] = result;
+            }
+        }
+
+        kernel void nano_indexer_q8_pack_f32_rows(
+            device const float* x [[buffer(0)]],
+            device char* dstKeys [[buffer(1)]],
+            device float* dstScale [[buffer(2)]],
+            constant uint& rows [[buffer(3)]],
+            constant uint& inStride [[buffer(4)]],
+            constant uint& dstBaseSlot [[buffer(5)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid >= rows) return;
+            device const float* values = x + gid * inStride;
+            float maxAbs = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float v = nano_round_bf16_f32(values[d]);
+                const float a = abs(v);
+                if (a > maxAbs) maxAbs = a;
+            }
+            const float scale = maxAbs > 0.0f ? (maxAbs / 127.0f) : 1.0f;
+            const float inv = maxAbs > 0.0f ? (127.0f / maxAbs) : 0.0f;
+            const uint dstSlot = dstBaseSlot + gid;
+            device char* rowKeys = dstKeys + dstSlot * 128u;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float v = nano_round_bf16_f32(values[d]);
+                float qf = rint(v * inv);
+                qf = clamp(qf, -127.0f, 127.0f);
+                rowKeys[d] = char(int(qf));
+            }
+            dstScale[dstSlot] = scale;
+        }
+
+        kernel void nano_indexer_q8_pack_bf16_indexed(
+            device const ushort* src [[buffer(0)]],
+            device char* dstKeys [[buffer(1)]],
+            device float* dstScale [[buffer(2)]],
+            constant uint4& srcRowsLo [[buffer(3)]],
+            constant uint& dstBaseSlot [[buffer(4)]],
+            constant uint& rowCount [[buffer(5)]],
+            constant uint4& srcRowsHi [[buffer(6)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid >= rowCount) return;
+            uint srcRow = 0u;
+            if (gid < 4u) {
+                srcRow = (gid == 0u) ? srcRowsLo.x : ((gid == 1u) ? srcRowsLo.y : ((gid == 2u) ? srcRowsLo.z : srcRowsLo.w));
+            } else {
+                const uint kh = gid - 4u;
+                srcRow = (kh == 0u) ? srcRowsHi.x : ((kh == 1u) ? srcRowsHi.y : ((kh == 2u) ? srcRowsHi.z : srcRowsHi.w));
+            }
+            device const ushort* s = src + srcRow * 128u;
+            float maxAbs = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float x = nano_bf16_to_f32(s[d]);
+                const float a = abs(x);
+                if (a > maxAbs) maxAbs = a;
+            }
+            const float scale = maxAbs > 0.0f ? (maxAbs / 127.0f) : 1.0f;
+            const float inv = maxAbs > 0.0f ? (127.0f / maxAbs) : 0.0f;
+            const uint dstSlot = dstBaseSlot + gid;
+            device char* rowKeys = dstKeys + dstSlot * 128u;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float x = nano_bf16_to_f32(s[d]);
+                float qf = rint(x * inv);
+                qf = clamp(qf, -127.0f, 127.0f);
+                rowKeys[d] = char(int(qf));
+            }
+            dstScale[dstSlot] = scale;
         }
 
         // 32-lane SIMD-parallelized sparse MQA score dot-product (4 positions per 128-thread TG).

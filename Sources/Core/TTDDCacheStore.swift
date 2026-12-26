@@ -59,6 +59,49 @@ public struct TTDDCacheStat: Codable, Sendable {
     }
 }
 
+/// Per-node KV cache configuration and storage stats published by `NanoDistributedBackend`
+/// into the cache metrics JSON consumed by `ttdd-monitor`. All fields are optional so older
+/// metrics files and disabled-cache nodes continue to decode cleanly.
+public struct TTDDKVStatsFile: Codable, Sendable {
+    public let kvBits: Int?
+    public let indexerBits: Int?
+    public let sessions: Int?
+    public let contextLimit: Int?
+    public let hotBytes: Int64?
+    public let indexerBytes: Int64?
+    public let diskBytes: Int64?
+    public let diskFiles: Int?
+    public let maxContextBytes: Int64?
+    public let sharedMode: Bool?
+    public let updatedAt: Double?
+
+    public init(
+        kvBits: Int? = nil,
+        indexerBits: Int? = nil,
+        sessions: Int? = nil,
+        contextLimit: Int? = nil,
+        hotBytes: Int64? = nil,
+        indexerBytes: Int64? = nil,
+        diskBytes: Int64? = nil,
+        diskFiles: Int? = nil,
+        maxContextBytes: Int64? = nil,
+        sharedMode: Bool? = nil,
+        updatedAt: Double? = nil
+    ) {
+        self.kvBits = kvBits
+        self.indexerBits = indexerBits
+        self.sessions = sessions
+        self.contextLimit = contextLimit
+        self.hotBytes = hotBytes
+        self.indexerBytes = indexerBytes
+        self.diskBytes = diskBytes
+        self.diskFiles = diskFiles
+        self.maxContextBytes = maxContextBytes
+        self.sharedMode = sharedMode
+        self.updatedAt = updatedAt
+    }
+}
+
 public struct TTDDCacheMetricsFile: Codable, Sendable {
     public let rank: Int
     public let enabled: Bool
@@ -69,6 +112,7 @@ public struct TTDDCacheMetricsFile: Codable, Sendable {
     public let updatedAt: Double
     public let caches: [String: TTDDCacheStat]
     public let subCaches: [String: TTDDCacheStat]?
+    public let kv: TTDDKVStatsFile?
 }
 
 public enum TTDDCacheKey {
@@ -222,6 +266,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private var lastMetricsWrite: TimeInterval = 0
     private var metricsWritePending = false
+    private var latestKVStats: TTDDKVStatsFile?
     private var pendingHits = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
     private var pendingMisses = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
     private var pendingSub: [String: (kind: TTDDCacheKind, hits: UInt64, misses: UInt64)] = [:]
@@ -637,6 +682,15 @@ public final class TTDDCacheStore: @unchecked Sendable {
         maybeWriteMetricsLocked(force: true)
     }
 
+    /// Publishes the owning TTDD process's KV cache stats into the cache metrics JSON so the
+    /// monitor cache page can show per-node KV mode/RAM/disk state. Safe to call periodically.
+    public func updateKVStats(_ stats: TTDDKVStatsFile?) {
+        lock.lock()
+        latestKVStats = stats
+        maybeWriteMetricsLocked(force: true)
+        lock.unlock()
+    }
+
     /// Runs a passive WAL checkpoint; call between requests/idle (autocheckpoint is disabled).
     public func checkpoint() {
         guard enabled, operational else { return }
@@ -937,7 +991,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
             quotaBytes: quotaBytes, usedBytes: used,
             actualBytes: enabled ? directoryDiskBytesLocked() : 0,
             updatedAt: Date().timeIntervalSince1970, caches: stats,
-            subCaches: subStats.isEmpty ? nil : subStats)
+            subCaches: subStats.isEmpty ? nil : subStats,
+            kv: latestKVStats)
     }
 
     private func directoryDiskBytesLocked() -> Int64 {

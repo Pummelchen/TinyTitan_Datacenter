@@ -111,7 +111,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         self.useUnretainedCB = ProcessInfo.processInfo.environment["TTDD_NANO_UNRETAINED_CB"] != "0"
         self.useSlidingDraftKV = ProcessInfo.processInfo.environment["TTDD_NANO_MTP_SLIDING_KV"] == "1"
 
-        let maxOwnedRows = max(2_048, (contextLimit + worldSize - 1) / worldSize)
+        let maxOwnedRows = NanoSharedKV.localRows(contextLimit: contextLimit, worldSize: worldSize)
         let envHotRows = Int(ProcessInfo.processInfo.environment["TTDD_NANO_MTP_KV_HOT_ROWS"] ?? "") ?? 2_048
         var resolvedHotCap = 512
         while resolvedHotCap < min(16_384, max(512, envHotRows)) {
@@ -1498,12 +1498,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                     let pos = startPos + t
                     let kvPtr = kvPackBase.advanced(by: t * 512)
                     if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                        let slot = try indexerKeys.reserveSlot()
-                        memcpy(
-                            indexerKeys.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                            idxKeyBase.advanced(by: t * 128),
-                            128 * 2
-                        )
+                        _ = try indexerKeys.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                         try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                     }
                     if pos < NanoSparseKVStore.allVisibleLimit && kvStore.allVisibleCount == pos {
@@ -1743,12 +1738,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let slot = try indexerKeys.reserveSlot()
-                    memcpy(
-                        indexerKeys.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                        idxKeyBase.advanced(by: t * 128),
-                        128 * 2
-                    )
+                    _ = try indexerKeys.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 if pos < topK && kvStore.allVisibleCount == pos {
@@ -1815,12 +1805,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 let pos = startPosition + t
                 let kvPtr = kvPackBase.advanced(by: t * 512)
                 if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                    let slot = try indexerKeys.reserveSlot()
-                    memcpy(
-                        indexerKeys.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                        idxKeyBase.advanced(by: t * 128),
-                        128 * 2
-                    )
+                    _ = try indexerKeys.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                     try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
                 }
                 visPtr[t] = UInt32(indexerKeys.count)
@@ -1838,19 +1823,19 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 guard let sEnc = context.makeDecodeComputeEncoder(sCB) else {
                     throw Mistral5NanoMetalError.commandFailed("cannot create MTP batched idxScore encoder")
                 }
-                var strideU = UInt32(strideKeys)
-                var subNU = UInt32(N)
-                sEnc.setComputePipelineState(pipelines.indexerScoresBatchPSO)
-                sEnc.setBuffer(state.sparseIdxQueryBuf, offset: 0, index: 0)
-                sEnc.setBuffer(indexerKeys.bf16Buffer, offset: 0, index: 1)
-                sEnc.setBuffer(state.sparseFusedProjBuf, offset: 0, index: 2)
-                sEnc.setBuffer(state.indexerVisCountsBuf, offset: 0, index: 3)
-                sEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 4)
-                sEnc.setBytes(&strideU, length: 4, index: 5)
-                sEnc.setBytes(&subNU, length: 4, index: 6)
-                sEnc.dispatchThreadgroups(
-                    MTLSize(width: (strideKeys + 3) / 4, height: N, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                pipelines.encodeIndexerScoresBatch(
+                    encoder: sEnc,
+                    queryBuffer: state.sparseIdxQueryBuf,
+                    queryOffset: 0,
+                    fusedProjBuffer: state.sparseFusedProjBuf,
+                    fusedProjOffset: 0,
+                    visibleKeyCountsBuffer: state.indexerVisCountsBuf,
+                    visibleKeyCountsOffset: 0,
+                    keyStorage: indexerKeys,
+                    scoresBuffer: state.indexerScoresBuf,
+                    scoresOffset: 0,
+                    maxKeyCount: strideKeys,
+                    tokens: N
                 )
                 sEnc.endEncoding()
                 for t in 0..<N {
@@ -2035,12 +2020,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
             let pos = startPosition + t
             let kvPtr = kvPackBase.advanced(by: t * 512)
             if Mistral5NanoDCP.owns(position: pos, rank: rank, worldSize: worldSize) {
-                let slot = try indexerKeys.reserveSlot()
-                memcpy(
-                    indexerKeys.bf16Buffer.contents().advanced(by: slot * 128 * 2),
-                    idxKeyBase.advanced(by: t * 128),
-                    128 * 2
-                )
+                _ = try indexerKeys.appendOwnedRowBF16(idxKeyBase.advanced(by: t * 128))
                 try kvStore.appendOwned(keyBF16: kvPtr, valueBF16: kvPtr.advanced(by: 256))
             }
             if pos < topK {
@@ -2058,16 +2038,16 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 guard let iEnc = context.makeDecodeComputeEncoder(iCB) else {
                     throw Mistral5NanoMetalError.commandFailed("cannot create MTP idxScore encoder")
                 }
-                var kcU = UInt32(keyCount)
-                iEnc.setComputePipelineState(pipelines.indexerScoresPSO)
-                iEnc.setBuffer(state.sparseIdxQueryBuf, offset: t * 512 * 4, index: 0)
-                iEnc.setBuffer(indexerKeys.bf16Buffer, offset: 0, index: 1)
-                iEnc.setBuffer(state.sparseFusedProjBuf, offset: (t * 1_668 + 1_664) * 4, index: 2)
-                iEnc.setBuffer(state.indexerScoresBuf, offset: 0, index: 3)
-                iEnc.setBytes(&kcU, length: 4, index: 4)
-                iEnc.dispatchThreadgroups(
-                    MTLSize(width: (keyCount + 3) / 4, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                pipelines.encodeIndexerScores(
+                    encoder: iEnc,
+                    queryBuffer: state.sparseIdxQueryBuf,
+                    queryOffset: t * 512 * 4,
+                    weightsBuffer: state.sparseFusedProjBuf,
+                    weightsOffset: (t * 1_668 + 1_664) * 4,
+                    keyStorage: indexerKeys,
+                    keyCount: keyCount,
+                    scoresBuffer: state.indexerScoresBuf,
+                    scoresOffset: 0
                 )
                 iEnc.endEncoding()
                 try MetalOps.encodeQSAIndexerSelect(

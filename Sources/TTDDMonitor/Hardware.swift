@@ -16,6 +16,8 @@ struct HardwareSample: Codable, Sendable {
     var ramUsed: UInt64 = 0
     var swapTotal: UInt64 = 0
     var swapUsed: UInt64 = 0
+    var diskTotalBytes: UInt64? = nil
+    var diskFreeBytes: UInt64? = nil
     var tb4RxBytesPerSecond = 0.0
     var tb4TxBytesPerSecond = 0.0
     var en2RxBytesPerSecond = 0.0
@@ -75,6 +77,8 @@ final class HardwareSampler {
             ramUsed: raw.ram_used,
             swapTotal: raw.swap_total,
             swapUsed: raw.swap_used,
+            diskTotalBytes: raw.disk_total_bytes,
+            diskFreeBytes: raw.disk_free_bytes,
             tb4RxBytesPerSecond: raw.tb4_rx_bytes_per_sec,
             tb4TxBytesPerSecond: raw.tb4_tx_bytes_per_sec,
             en2RxBytesPerSecond: raw.en2_rx_bytes_per_sec,

@@ -43,6 +43,8 @@ public final class Mistral5NanoIndexer {
     private let layerNorm: Mistral5NanoLayerNormKernel
     private let bf16Round: Mistral5NanoBF16RoundKernel
     private let scorePipeline: MTLComputePipelineState
+    private let scorePipelineQ8: MTLComputePipelineState
+    private let packPipelineQ8: MTLComputePipelineState
     private var scratch: [String: MTLBuffer] = [:]
 
     public init(context: MetalContext? = nil) throws {
@@ -59,7 +61,10 @@ public final class Mistral5NanoIndexer {
         } catch {
             throw Mistral5NanoMetalError.shaderCompilation("\(error)")
         }
-        guard let function = library.makeFunction(name: "indexer_scores") else {
+        guard let function = library.makeFunction(name: "indexer_scores"),
+            let functionQ8 = library.makeFunction(name: "indexer_scores_q8"),
+            let functionPackQ8 = library.makeFunction(name: "indexer_q8_pack_f32")
+        else {
             throw Mistral5NanoMetalError.missingFunction("indexer_scores")
         }
         self.context = resolved
@@ -68,6 +73,10 @@ public final class Mistral5NanoIndexer {
         self.bf16Round = try Mistral5NanoBF16RoundKernel(context: resolved)
         self.scorePipeline = try resolved.device.makeComputePipelineState(
             function: function)
+        self.scorePipelineQ8 = try resolved.device.makeComputePipelineState(
+            function: functionQ8)
+        self.packPipelineQ8 = try resolved.device.makeComputePipelineState(
+            function: functionPackQ8)
     }
 
     public func prepare(
@@ -450,6 +459,130 @@ public final class Mistral5NanoIndexer {
         return (scoresBuffer, keepBuffer)
     }
 
+    /// Encodes a GPU q8 pack of one 128-element FP32 normalized key at `input` into
+    /// `keyStorage.keysBuffer` / `scalesBuffer` row `row`.
+    public func encodePackQ8(
+        input: MTLBuffer, keyStorage: Mistral5NanoIndexerKeyStorage,
+        row: Int, command: MTLCommandBuffer
+    ) throws {
+        guard keyStorage.precision == .q8, let scales = keyStorage.scalesBuffer,
+            input.length >= 128 * MemoryLayout<Float>.stride
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid q8 indexer key pack inputs")
+        }
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate q8 indexer pack encoder")
+        }
+        var rowsU: UInt32 = 1
+        var strideU: UInt32 = 128
+        var dstU = UInt32(row)
+        encoder.setComputePipelineState(packPipelineQ8)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(scales, offset: 0, index: 2)
+        encoder.setBytes(&rowsU, length: 4, index: 3)
+        encoder.setBytes(&strideU, length: 4, index: 4)
+        encoder.setBytes(&dstU, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encoder.endEncoding()
+    }
+
+    /// Synchronous q8 indexer scoring helper (tests / oracle comparison).
+    public func scoresQ8(
+        query: [Float], weights: [Float],
+        keyStorage: Mistral5NanoIndexerKeyStorage, keyCount: Int
+    ) throws -> [Float] {
+        guard query.count == 512, weights.count == 4, keyCount > 0,
+            keyStorage.precision == .q8,
+            let scales = keyStorage.scalesBuffer,
+            keyStorage.keysBuffer.length >= keyCount * 128
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("invalid q8 indexer score inputs")
+        }
+        let queryBuffer = makeBuffer(query)
+        let weightsBuffer = makeBuffer(weights)
+        guard let scoresBuffer = context.device.makeBuffer(
+            length: keyCount * MemoryLayout<Float>.stride,
+            options: .storageModeShared),
+            let command = context.commandQueue.makeCommandBuffer(),
+            let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer("cannot allocate q8 indexer score buffers")
+        }
+        var count = UInt32(keyCount)
+        encoder.setComputePipelineState(scorePipelineQ8)
+        encoder.setBuffer(queryBuffer, offset: 0, index: 0)
+        encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weightsBuffer, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.setBuffer(scales, offset: 0, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else {
+            throw Mistral5NanoMetalError.commandFailed(
+                command.error?.localizedDescription ?? "q8 indexer score command failed")
+        }
+        let pointer = scoresBuffer.contents().bindMemory(to: Float.self, capacity: keyCount)
+        return Array(UnsafeBufferPointer(start: pointer, count: keyCount))
+    }
+
+    public func encodeCandidatesQ8(
+        query: MTLBuffer, weights: MTLBuffer,
+        keyStorage: Mistral5NanoIndexerKeyStorage,
+        keyCount: Int, topK: Int, command: MTLCommandBuffer
+    ) throws -> (scores: MTLBuffer, keep: MTLBuffer) {
+        guard keyCount > 0, topK > 0,
+            keyStorage.precision == .q8,
+            let scales = keyStorage.scalesBuffer,
+            query.length >= 512 * MemoryLayout<Float>.stride,
+            weights.length >= 4 * MemoryLayout<Float>.stride,
+            keyStorage.keysBuffer.length >= keyCount * 128
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid q8 encoded indexer candidate inputs")
+        }
+        let scoresBuffer = try scratchBuffer(
+            "candidates.scores", length: keyCount * MemoryLayout<Float>.stride)
+        let keepBuffer = try scratchBuffer(
+            "candidates.keep", length: keyCount)
+        guard let encoder = command.makeComputeCommandEncoder()
+        else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot allocate q8 encoded candidate buffers")
+        }
+        let budget = min(topK, keyCount)
+        var count = UInt32(keyCount)
+        encoder.setComputePipelineState(scorePipelineQ8)
+        encoder.setBuffer(query, offset: 0, index: 0)
+        encoder.setBuffer(keyStorage.keysBuffer, offset: 0, index: 1)
+        encoder.setBuffer(weights, offset: 0, index: 2)
+        encoder.setBuffer(scoresBuffer, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.setBuffer(scales, offset: 0, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (keyCount + 63) / 64, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        do {
+            try MetalOps.encodeQSAIndexerSelect(
+                context: context, commandBuffer: command,
+                scores: scoresBuffer, keep: keepBuffer,
+                visibleKeys: keyCount, budget: budget, blockRatio: 1)
+        } catch {
+            throw Mistral5NanoMetalError.commandFailed("\(error)")
+        }
+        return (scoresBuffer, keepBuffer)
+    }
+
     public func readCandidates(
         scores: MTLBuffer, keep: MTLBuffer, keyCount: Int, topK: Int,
         rank: Int, worldSize: Int = Mistral5NanoDCP.worldSize
@@ -603,6 +736,74 @@ public final class Mistral5NanoIndexer {
                 result = fma(weights[head], dot, result);
             }
             scores[index] = result;
+        }
+
+        inline float q8_bf16_to_f32(ushort bits) {
+            return as_type<float>(uint(bits) << 16);
+        }
+
+        inline ushort q8_f32_to_bf16(float value) {
+            uint bits = as_type<uint>(value);
+            uint lsb = (bits >> 16) & 1u;
+            return ushort((bits + 0x7FFFu + lsb) >> 16);
+        }
+
+        inline float q8_round_bf16(float value) {
+            return q8_bf16_to_f32(q8_f32_to_bf16(value));
+        }
+
+        kernel void indexer_scores_q8(
+            device const float* q [[buffer(0)]],
+            device const char* keys [[buffer(1)]],
+            device const float* weights [[buffer(2)]],
+            device float* scores [[buffer(3)]],
+            constant uint& count [[buffer(4)]],
+            device const float* scales [[buffer(5)]],
+            uint index [[thread_position_in_grid]])
+        {
+            if (index >= count) return;
+            const float scale = scales[index];
+            const uint keyBase = index * 128u;
+            float result = 0.0f;
+            for (uint head = 0u; head < 4u; ++head) {
+                float dot = 0.0f;
+                const uint qBase = head * 128u;
+                for (uint d = 0u; d < 128u; ++d) {
+                    dot = fma(q[qBase + d], float(keys[keyBase + d]) * scale, dot);
+                }
+                result = fma(weights[head], dot, result);
+            }
+            scores[index] = result;
+        }
+
+        kernel void indexer_q8_pack_f32(
+            device const float* x [[buffer(0)]],
+            device char* dstKeys [[buffer(1)]],
+            device float* dstScale [[buffer(2)]],
+            constant uint& rows [[buffer(3)]],
+            constant uint& inStride [[buffer(4)]],
+            constant uint& dstBaseSlot [[buffer(5)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid >= rows) return;
+            device const float* values = x + gid * inStride;
+            float maxAbs = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float v = q8_round_bf16(values[d]);
+                const float a = abs(v);
+                if (a > maxAbs) maxAbs = a;
+            }
+            const float scale = maxAbs > 0.0f ? (maxAbs / 127.0f) : 1.0f;
+            const float inv = maxAbs > 0.0f ? (127.0f / maxAbs) : 0.0f;
+            const uint dstSlot = dstBaseSlot + gid;
+            device char* rowKeys = dstKeys + dstSlot * 128u;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float v = q8_round_bf16(values[d]);
+                float qf = rint(v * inv);
+                qf = clamp(qf, -127.0f, 127.0f);
+                rowKeys[d] = char(int(qf));
+            }
+            dstScale[dstSlot] = scale;
         }
         """
 }
