@@ -62,6 +62,7 @@ USERS = ["node1", "node2", "node3", "node4"]
 
 DEFAULT_LAUNCHD_LABEL = "com.pummelchen.ttdd-opencode-reality"
 STAGING_DIR = Path.home() / "Library" / "Application Support" / "ttdd-opencode-reality"
+OC_TEST_HOME = STAGING_DIR / "oc-home"
 
 STOP_REQUESTED = False
 _ACTIVE_PROCS: list[subprocess.Popen[str]] = []
@@ -136,12 +137,72 @@ def prepare_test_opencode_config(
     return target
 
 
+def prepare_test_opencode_home(
+    source: Path | None = None, home: Path | None = None
+) -> Path | None:
+    """Build an isolated HOME for deterministic OpenCode CLI runs.
+
+    OpenCode ignores env-based config overlays for MCP in v2.6.7 and merges the
+    global `mcp` block even from a project config, so the only reliable way to
+    pin `mcp: {}` is a separate HOME whose `.config/opencode/opencode.jsonc`
+    has no MCP servers. Shared read-only caches/auth/skills are linked from the
+    real home so the real coding-agent tool catalog and skills stay identical.
+    """
+    real_home = Path.home()
+    home = home or OC_TEST_HOME
+    config_dir = home / ".config" / "opencode"
+    config_target = config_dir / "opencode.jsonc"
+    cfg_path = prepare_test_opencode_config(source=source, target=config_target)
+    if cfg_path is None:
+        return None
+    for rel in (".local/share/opencode", ".local/state", ".cache"):
+        (home / rel).mkdir(parents=True, exist_ok=True)
+    cache_link = home / ".cache" / "opencode"
+    real_cache = real_home / ".cache" / "opencode"
+    if real_cache.exists() and not cache_link.exists():
+        try:
+            cache_link.symlink_to(real_cache, target_is_directory=True)
+        except OSError:
+            pass
+    auth_src = real_home / ".local" / "share" / "opencode" / "auth.json"
+    auth_dst = home / ".local" / "share" / "opencode" / "auth.json"
+    if auth_src.exists() and not auth_dst.exists():
+        try:
+            shutil.copy2(auth_src, auth_dst)
+        except OSError:
+            pass
+    for rel in (".claude/skills", ".agents/skills", ".config/opencode/AGENTS.md"):
+        src = real_home / rel
+        dst = home / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.exists() and not dst.exists():
+            try:
+                dst.symlink_to(src)
+            except OSError:
+                pass
+    return home
+
+
 def opencode_test_env() -> dict[str, str]:
     env = dict(os.environ)
-    config_path = prepare_test_opencode_config()
-    if config_path is not None:
-        env["OPENCODE_CONFIG"] = str(config_path)
-    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    home = prepare_test_opencode_home()
+    if home is not None:
+        env["HOME"] = str(home)
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        for key in (
+            "OPENCODE",
+            "OPENCODE_CLIENT",
+            "OPENCODE_TERMINAL",
+            "OPENCODE_SESSION_ID",
+            "OPENCODE_EXPERIMENTAL_FILEWATCHER",
+            "OPENCODE_EXPERIMENTAL_ICON_DISCOVERY",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_CONTENT",
+            "AI_AGENT",
+            "__CFBundleIdentifier",
+            "npm_config_user_agent",
+        ):
+            env.pop(key, None)
     return env
 
 
@@ -307,29 +368,42 @@ def prime_opencode_prefix(pct: int) -> float:
     probe_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     log(f"Priming OpenCode agent system prefix on Tier {pct}%...")
-    proc = subprocess.run(
-        [
-            OPENCODE_BIN,
-            "run",
-            "--standalone",
-            "--agent",
-            "plan",
-            "--archived",
-            "--format",
-            "json",
-            "-m",
-            OPENCODE_MODEL,
-            "Reply with the single word READY.",
-        ],
+    cmd = [
+        OPENCODE_BIN,
+        "run",
+        "--standalone",
+        "--agent",
+        "plan",
+        "--archived",
+        "--format",
+        "json",
+        "-m",
+        OPENCODE_MODEL,
+        "Reply with the single word READY.",
+    ]
+    proc = subprocess.Popen(
+        cmd,
         cwd=str(probe_dir),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=900.0,
         env=opencode_test_env(),
     )
+    register_proc(proc)
+    rc = -1
+    try:
+        try:
+            proc.communicate(timeout=900.0)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            rc = -9
+    finally:
+        unregister_proc(proc)
     dt = time.monotonic() - t0
-    log(f"Tier {pct}% OpenCode prefix prime completed in {dt:.2f}s (rc={proc.returncode})")
+    log(f"Tier {pct}% OpenCode prefix prime completed in {dt:.2f}s (rc={rc})")
     return dt
 
 
@@ -856,10 +930,6 @@ def spawn_launchd(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     STAGING_DIR.mkdir(parents=True, exist_ok=True)
 
-    check = subprocess.run(["launchctl", "print", domain_label], capture_output=True, text=True)
-    if check.returncode == 0:
-        print(f"ERROR: LaunchAgent {domain_label} is already loaded; bootout it before relaunching.", file=sys.stderr)
-        return 2
     pid_file = out_dir / "runner.pid"
     if pid_file.exists():
         try:
@@ -871,6 +941,16 @@ def spawn_launchd(args: argparse.Namespace) -> int:
             pass
         except PermissionError:
             pass
+    check = subprocess.run(["launchctl", "print", domain_label], capture_output=True, text=True)
+    if check.returncode == 0:
+        if "state = running" in check.stdout:
+            print(f"ERROR: LaunchAgent {domain_label} is already running; bootout it before relaunching.", file=sys.stderr)
+            return 2
+        if "state = not running" in check.stdout or "state = exited" in check.stdout:
+            subprocess.run(["launchctl", "bootout", domain_label], capture_output=True, text=True)
+        else:
+            print(f"ERROR: LaunchAgent {domain_label} is loaded in an unknown state; inspect with launchctl print.", file=sys.stderr)
+            return 2
 
     staged_script = STAGING_DIR / "runner.py"
     shutil.copy2(Path(__file__).resolve(), staged_script)
