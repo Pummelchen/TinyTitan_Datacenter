@@ -1939,6 +1939,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             {
                 nextStop = cursor + 2
             }
+            if let rawForced = ProcessInfo.processInfo.environment[
+                "TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS"],
+                let forced = Int(rawForced), forced > 0
+            {
+                nextStop = min(tokens.count, cursor + forced)
+            }
             let spanRemaining = nextStop - cursor
 
             if useSuperChunkPrefill
@@ -1951,7 +1957,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 try advancePrefillSuperChunk(
                     tokens: superTokens,
                     mediaRows: mediaRows,
-                    mediaStartIndex: mediaCursor
+                    mediaStartIndex: mediaCursor,
+                    allowMTP: mediaTokenCount == 0
                 )
                 mediaCursor += superTokens.reduce(0) {
                     $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
@@ -1980,7 +1987,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         tokens: chunk,
                         inPlaceSnapshotCount: snapOffsetInChunk,
                         mediaRows: mediaRows,
-                        mediaStartIndex: mediaCursor
+                        mediaStartIndex: mediaCursor,
+                        allowMTP: mediaTokenCount == 0
                     )
                     mediaCursor += chunk.reduce(0) {
                         $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
@@ -4958,7 +4966,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     private func advancePrefillChunk(
         tokens: [Int], inPlaceSnapshotCount: Int? = nil,
-        mediaRows: [Float]? = nil, mediaStartIndex: Int = 0
+        mediaRows: [Float]? = nil, mediaStartIndex: Int = 0,
+        allowMTP: Bool = true
     ) throws {
         let N = tokens.count
         guard N > 0, N <= state.maxChunkTokens else {
@@ -5389,7 +5398,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // Eagle pairs `(tokens[t + 1], hidden_after_block39[t])` (and any bridging boundary pair from the previous chunk!)
         // in batches of up to 4!
         var inPlaceSnapMTPCursor: NanoMTPDraftEngine.CursorSnapshot?
-        if let mtp = mtpDraftEngine {
+        if allowMTP, let mtp = mtpDraftEngine {
             let finalReadCB = try makeCommandBuffer()
             guard let fEnc = context.makeDecodeComputeEncoder(finalReadCB) else {
                 throw Mistral5NanoMetalError.commandFailed("cannot create MTP prefill readout encoder")
@@ -5486,7 +5495,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     private func advancePrefillSuperChunk(
         tokens: [Int],
         mediaRows: [Float]? = nil,
-        mediaStartIndex: Int = 0
+        mediaStartIndex: Int = 0,
+        allowMTP: Bool = true
     ) throws {
         let M = tokens.count
         let B = state.maxChunkTokens
@@ -6095,7 +6105,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // 3. If MTP v2 is active, advance `mtpDraftEngine` across all `M` tokens in one non-evicting
         //    `B = 64` vectorized KV-only `prefillEagleBatch` pass (`0` target L1 eviction, `100%` prefix-cache
         //    and full-prompt MTP KV readiness across both `0%` lossless and `1%..5%` tiers!):
-        if let mtp = mtpDraftEngine {
+        if allowMTP, let mtp = mtpDraftEngine {
             var subStart = 0
             while subStart < M {
                 let N = min(B, M - subStart)

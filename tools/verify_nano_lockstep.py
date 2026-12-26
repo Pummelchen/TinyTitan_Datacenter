@@ -413,29 +413,52 @@ def run_image_suite(port: int) -> dict:
         "TTDD_NANO_PREFIX_MILESTONES": "128,256",
     }
     results = {}
-    for serving in ["continuous-four", "single-stream"]:
-        tag = f"image_{serving}"
-        boot_cluster(tag, serving, port, env)
+    cases = [
+        ("continuous-four", "continuous-four", {}),
+        ("continuous-four-n1", "continuous-four",
+         {"TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS": "1"}),
+        ("single-stream", "single-stream", {}),
+    ]
+    for label, serving, extra_env in cases:
+        tag = f"image_{label}"
+        run_env = dict(env)
+        run_env.update(extra_env)
+        boot_cluster(tag, serving, port, run_env)
         try:
             code, resp = post_json(port, "/v1/chat/completions", payload, timeout=240)
             if code != 200 or not isinstance(resp, dict):
-                raise AssertionError(f"image {serving} failed HTTP {code}: {resp}")
+                raise AssertionError(f"image {label} failed HTTP {code}: {resp}")
             sha = response_content_sha(resp)
         finally:
             stop_candidate_cluster()
         logs = fetch_logs(tag)
-        seq = assert_lockstep_sequences(logs, f"image {serving}")
+        seq = assert_lockstep_sequences(logs, f"image {label}")
         media_lines = [
             line for line in logs[0].splitlines()
             if "MISTRAL_LOCKSTEP" in line and "action=prefill" in line and "media=1" in line
         ]
         if not media_lines:
-            raise AssertionError(f"image {serving}: no media=1 lockstep prefill line on rank0")
-        results[serving] = {"sha": sha, "prefill_chunks": len(seq),
-                            "media_chunks": len(media_lines)}
-    if results["continuous-four"]["sha"] != results["single-stream"]["sha"]:
-        raise AssertionError(
-            "image lockstep parity mismatch: continuous-four vs single-stream greedy output differs")
+            raise AssertionError(f"image {label}: no media=1 lockstep prefill line on rank0")
+        if label == "continuous-four-n1":
+            if any(n != 1 for _, n in seq):
+                raise AssertionError(
+                    f"image forced N==1 failed: chunk sizes were {[n for _, n in seq][:12]}")
+            if len(media_lines) != len(seq):
+                raise AssertionError(
+                    f"image forced N==1 media line count {len(media_lines)} != chunks {len(seq)}")
+        swap_values = [int(x) for x in re.findall(r"swapOut=(\d+)", logs[0])]
+        if any(v != 0 for v in swap_values):
+            raise AssertionError(f"image {label}: non-zero swapOut in rank0 log: {swap_values}")
+        results[label] = {
+            "sha": sha, "prefill_chunks": len(seq),
+            "media_chunks": len(media_lines),
+            "swap_out_max": max(swap_values) if swap_values else 0,
+        }
+    reference = results["continuous-four"]["sha"]
+    for label in ("continuous-four-n1", "single-stream"):
+        if results[label]["sha"] != reference:
+            raise AssertionError(
+                f"image lockstep parity mismatch: {label} vs continuous-four greedy output differs")
     results["ok"] = True
     return results
 

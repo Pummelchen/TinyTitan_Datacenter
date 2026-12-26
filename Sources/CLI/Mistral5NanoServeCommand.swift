@@ -1251,6 +1251,12 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     if nextBoundary - cursor == 1, cursor + 2 <= total, baseChunkCap >= 2 {
                         nextBoundary = cursor + 2
                     }
+                    if let rawForced = ProcessInfo.processInfo.environment[
+                        "TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS"],
+                        let forced = Int(rawForced), forced > 0
+                    {
+                        nextBoundary = min(total, cursor + forced)
+                    }
                     let chunk = Array(st.job.prompt[cursor..<nextBoundary])
                     let isFirst = (cursor == 0)
                     let captureLast = st.job.allowPrefixCache
@@ -1347,7 +1353,8 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 backend.mtpDraftEngine != nil,
                 let st0 = activeSlots[0],
                 st0.job.preparedConstraint == nil,
-                !st0.job.sampling.captureLogprobs
+                !st0.job.sampling.captureLogprobs,
+                st0.job.mediaRows == nil
             {
                 let rem0 = st0.job.maxTokens - st0.generated.count
                 if rem0 >= 2 {
@@ -3167,10 +3174,12 @@ public enum Mistral5NanoServeCommand {
                     ?? backend.qualityProfile.mtpMaxDrafts
             )
         )
+        let promptHasMedia = prompt.contains(Mistral5NanoVisionEncoder.imageTokenID)
         let useSpeculativeMTP =
             (backend.mtpDraftEngine != nil)
             && !request.constraintActive
             && !baseSampling.captureLogprobs
+            && !promptHasMedia
             && (maximum >= 2)
         do {
             if useSpeculativeMTP {

@@ -1455,7 +1455,7 @@ extension NanoDistributedBackend {
                 contentsOf: UnsafeBufferPointer(start: hiddensPtr.advanced(by: (N - 1) * hidden), count: hidden)
             )
         } else if slotID == 0 {
-            if mtpDraftEngine != nil {
+            if mtpDraftEngine != nil && !mediaActive {
                 mtpDesyncFallbackCount &+= 1
             }
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
@@ -2055,7 +2055,7 @@ extension NanoDistributedBackend {
                 mtpPendingEagleHiddens.removeFirst(drainCount * hidden)
             }
         } else if slotID == 0 {
-            if mtpDraftEngine != nil {
+            if mtpDraftEngine != nil && !hasMedia {
                 mtpDesyncFallbackCount &+= 1
             }
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)

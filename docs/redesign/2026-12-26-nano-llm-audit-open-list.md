@@ -105,6 +105,17 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
         solo resumed; `MISTRAL_MTP_TRACE` slot1 steps=9 then slot0 steps=83 (`desync=0`,
         `activeVocab=1871`, proposed=134/accepted=60), confirming MTP continued after the concurrent
         batch.
+      - Follow-up image fixes (candidate SHA-256
+        `855400c6d276b07cfd94c13dc42662061656f14d3c3f93fa48d396b55d18c090`): media prompts skip MTP
+        prefill/decode consistently in single-stream and continuous-four; added
+        `TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS=1` to force slot-0 media `N == 1` chunks. Re-ran
+        `image-lockstep` and full `all` on the four nodes:
+        - `continuous-four` 1 chunk, `continuous-four-n1` 52 one-token media chunks, and
+          `single-stream` 1 chunk all produced identical greedy SHA-256
+          `b57a9c19b330726b755acdfebf2bd87c305adc4645d37b72f10d007d3e69d15a` with `swap_out_max=0`
+          on all three cases (single-stream image swapout fixed from 352 to 0).
+        - Fault-injection and MTP continuity re-passed (slot1 steps=8 -> slot0 steps=76, desync=0,
+          activeVocab=1681, accepted/proposed 65/118).
       - Candidate cluster stopped cleanly after the run; production `ttdd`/`ttdd-test` untouched.
       - Golden 24-cell performance matrix remains a separate benchmark run (no new baseline recorded).
 
