@@ -94,3 +94,24 @@ CACHE DISK  4.18 / 16.00 GiB   ENTRIES 41
 - `exact_response` caches only deterministic greedy (or explicit stochastic opt-in) requests; real OpenCode `temperature=1.0` traffic intentionally does not hit it.
 - Rank-0-only caches (#5/#6/#8/#9) show `-- 0/0` on nodes 2–4 in the cache page because only rank 0 executes the HTTP/prepare path; shared caches show on all four nodes.
 - Re-run the 24-cell golden OpenCode baseline matrix against the new cache build to quantify multi-session gains (not yet done).
+
+
+## Monitor v81 update (2026-12-27)
+
+- Cache page now renders five additional per-node rows:
+  - `KV STATS` (`<kvBits>b/<indexerBits>b <sessions>s <context>`, e.g. `8b/8b 4s 1M`)
+  - `KV RAM` (resident KV hot rings + replicated buffers)
+  - `IDX RAM` (allocated DSA indexer key state)
+  - `KV DISK` (on-disk `nano-kv-*.bin` bytes / configured 4-session max-context capacity in GiB)
+  - `DISK FREE` (free/total data-volume GiB from `statfs`, or free GiB on narrow terminals)
+- New backend stats (optional `kv` block in `ttdd-cache.metrics.json`, refreshed every 2 s while
+  serving) carry `kv_bits`, `indexer_bits`, `sessions`, `context_limit`, `hot_bytes`,
+  `indexer_bytes`, `disk_bytes`, `disk_files`, `max_context_bytes`, `shared_mode`, `updated_at`.
+- Telemetry agents also scan `~/Downloads/TTDD/run/nano-kv-rank<N>/nano-kv-*.bin` as a fallback
+  for `KV DISK` when an older production `ttdd` has no `kv` metrics block.
+- `ttdd-monitor` **v81** SHA-256
+  `c56a95ef8df55b99b8daf796c0fb9759adc3673a26713f54c364c14bdff4b344` built via
+  `tools/build_ttdd_monitor.sh`, deployed to `bin/ttdd-monitor` on node1–node4 with agents
+  restarted on nodes 2–4; verified live output:
+  `KV STATS 8b/8b 4s 1M`, `KV RAM 102M`, `IDX RAM 4.1M`, `KV DISK 0.00/4.25G`,
+  `DISK FREE 112.0/228.3G · 133.3/228.3G · 130.8/228.3G · 137.4/228.3G`.

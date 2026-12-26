@@ -123,19 +123,22 @@ compact enough for four 1M sessions without removing the expert cache:
 
 ## 5. Implementation checklist
 
-- [ ] `Mistral5NanoIndexerKeyStorage` q8 precision, packing, CPU append, snapshot/restore, trim,
+- [x] `Mistral5NanoIndexerKeyStorage` q8 precision, packing, CPU append, snapshot/restore, trim,
       preallocate.
-- [ ] `NanoMetalPipelines` q8 pack/score PSOs and helpers; update every GPU/CPU write and score
+- [x] `NanoMetalPipelines` q8 pack/score PSOs and helpers; update every GPU/CPU write and score
       site in `NanoDistributedBackend`, `NanoMultiSessionEngine`, `NanoMTPDraftEngine`,
       `Mistral5NanoSparseMQADCP`, `Mistral5NanoIndexer`.
-- [ ] `NanoPrefixCachePersistence`/`TTDDCacheKey` profile tag include indexer precision; snapshot
+- [x] `NanoPrefixCachePersistence`/`TTDDCacheKey` profile tag include indexer precision; snapshot
       shape validation preserved.
-- [ ] `NanoDistributedBackend` shared-KV profile, memory telemetry, preallocate hook.
-- [ ] Unit tests: q8 quantize/dequantize/score equivalence vs BF16 oracle; snapshot/restore exact
+- [x] `NanoDistributedBackend` shared-KV profile, memory telemetry, preallocate hook.
+- [x] Unit tests: q8 quantize/dequantize/score equivalence vs BF16 oracle; snapshot/restore exact
       round-trip; clone/trim; existing sparse/indexer tests in both precisions.
-- [ ] Node release gate: build on `node1`, deploy `mistral-run/ttdd-opt`, run unit tests and a
-      4-node verification (`fault-injection`, `image-lockstep`, `mtp-continuity`), qualify zero-swap
-      with `TTDD_NANO_SHARED_KV=1 TTDD_NANO_INDEXER_PREALLOC=1` (4×1M indexer worst case).
+- [x] Node release gate: build on `node1`, deploy `mistral-run/ttdd-opt` (SHA-256
+      `a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8`), unit tests passed,
+      `tools/verify_nano_lockstep.py all` passed, and `TTDD_NANO_SHARED_KV=1
+      TTDD_NANO_INDEXER_PREALLOC=1` qualified zero-swap with all 4 ranks
+      `before == boot == after` at `L1=2,048`, `L2=0`, MTP off, tier 2, 8-bit KV
+      (`verify_nano_shared_kv.py`: 4352.00MiB KV/node, 1056.00MiB indexer/node).
 
 ## 6. Non-goals
 

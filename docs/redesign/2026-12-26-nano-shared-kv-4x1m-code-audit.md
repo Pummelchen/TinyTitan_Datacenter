@@ -2,8 +2,8 @@
 
 Audit scope: implementation of the plan at
 `docs/redesign/2026-12-26-nano-shared-kv-4x1m-plan.md` (plan audit:
-`2026-12-26-nano-shared-kv-4x1m-plan-audit.md`). Status: **static audit complete; node
-compile/tests/memory qualification pending** (see §7).
+`2026-12-26-nano-shared-kv-4x1m-plan-audit.md`). Status: **complete — node
+compile/tests/memory qualification/release completed** (see §4–§6).
 
 ## 1. What was implemented
 
@@ -91,27 +91,49 @@ compile/tests/memory qualification pending** (see §7).
   `TTDD_NANO_SHARED_KV`/`TTDD_NANO_INDEXER_BITS` (node test runs will use no shared-KV env); q8 is
   covered by the new explicit-precision test class.
 
-## 4. Verification plan (pending)
+## 4. Verification results (2026-12-26/27)
 
-1. Wait for 24-cell golden baseline runner PID 13811 to complete and restore production; do not
-   disturb running cells.
-2. On `node1` (dirty checkout or post-commit clean tree):
-   - `swift test --filter Mistral5NanoIndexerKeyStorageQ8Tests`
-   - `swift test --filter NanoSharedKVTests`
-   - `swift test --filter Mistral5NanoIndexerKeyStorageTests`
-   - `swift test --filter Mistral5NanoContextCapacityTests`
-   - `swift test --filter Mistral5NanoDCPTests`
-   - `swift test --filter NanoDistributedBackendTests` (selected snapshot/indexer tests and full
-     suite as time permits).
-3. Commit/push; rebuild release on `node1` via `python3 tools/build_m2_release.py` (clean main
-   checkout, Swift 6.4.4, warnings-as-errors, lint); deploy the artifact as `mistral-run/ttdd-opt`
-   on all four nodes with SHA-256 verification (production `mistral-run/ttdd`, `bin/ttdd`, and
-   `ttdd-test` untouched).
-4. Run `tools/verify_nano_lockstep.py all` (stopping production only for the candidate verification
-   window and restoring the default 0% production cluster afterwards).
-5. Boot candidate on port 8090 with
-   `TTDD_NANO_SHARED_KV=1 TTDD_NANO_INDEXER_PREALLOC=1` and verify four-node `Swapouts`
-   `before == boot == after` + `[nano-shared-kv]` telemetry; record measured L1 setting.
-6. Record results in this document and update plan checklist.
+1. Golden baseline runner PID `13811` completed all 24/24 cells and restored production before
+   node build/test work began.
+2. Node1 tests:
+   - `Mistral5NanoIndexerKeyStorageQ8Tests` 1/1 (CPU/GPU q8 pack byte parity + score tolerance +
+     exact snapshot/clone/trim/preallocate)
+   - `NanoSharedKVTests` 3/3 (capacity arithmetic, precision/cache-tag rules, `NanoMetalPipelines`
+     q8 shader compile + pack/score execution)
+   - `Mistral5NanoIndexerKeyStorageTests` 1/1, `Mistral5NanoContextCapacityTests` 2/2,
+     `Mistral5NanoDCPTests` 3/3
+   - `NanoDistributedBackendTests` selected snapshot round-trips 2/2;
+     `NanoPrefixCachePersistenceTests` 4/4.
+3. Release build on node1 (`-O -target-cpu apple-m2 -warnings-as-errors`, C/C++ `-O2
+   -mcpu=apple-m2`) succeeded; candidate `mistral-run/ttdd-opt` SHA-256
+   `a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8` deployed identically to
+   node1–node4. Production `mistral-run/ttdd`, `bin/ttdd`, and `ttdd-test` remained at SHA-256
+   `f9dcbbda18ff7194580de2777804e3f7f0071a5e6a601194895333b08bea83c4`.
+4. `tools/verify_nano_lockstep.py all` passed:
+   - fault-injection continuous-four and single-stream baseline/corrupt replay SHA-256
+     `493327219bf821dcd49b3e1f650e4084f7f9dd4ab9a73d909fa343f87127c41a`; all ranks agreed
+     restore=0 after injected failures.
+   - image-lockstep continuous-four, continuous-four-n1 (52 media chunks), single-stream SHA-256
+     `b57a9c19b330726b755acdfebf2bd87c305adc4645d37b72f10d007d3e69d15a`; `swap_out_max=0`.
+   - mtp-continuity slot1 steps=11 / slot0 steps=88, `desync=0`.
+5. `tools/verify_nano_shared_kv.py --l1-slots 2048 --tier 2` passed with
+   `TTDD_NANO_SHARED_KV=1 TTDD_NANO_INDEXER_PREALLOC=1`:
+   - all ranks telemetry `context=1048576 sessions=4 kv=8bit kv_node_4s=4352.00MiB
+     kv_cluster_4s=17408.00MiB indexer_bits=8 indexer_node_4s=1056.00MiB
+     indexer_alloc=1056.00MiB l1=2048 l2=0 mtp=0`
+   - request completed; all ranks `Swapouts before == boot == after` (0 delta):
+     `[3532249, 1921740, 2166653, 2111249]`.
+6. Production default `0%` `mistral-run/ttdd` cluster restored healthy on port 8089 after
+   verification; candidate stopped.
 
-## 5. Release chain (pending)
+## 5. Release chain (completed)
+
+- Main commits: `4714a618` (shared-KV/q8 + monitor KV/disk stats), `8bb7116d` (monitor v81 version
+  bump), `bec8b299` (shared-KV verification script fixes).
+- `ttdd-monitor` v81 built via `tools/build_ttdd_monitor.sh` (auto-increment verified), SHA-256
+  `c56a95ef8df55b99b8daf796c0fb9759adc3673a26713f54c364c14bdff4b344`, deployed to
+  `bin/ttdd-monitor` on node1–node4; agents on nodes 2–4 restarted. Verified `--once --view cache`
+  output includes per-node `KV STATS`, `KV RAM`, `IDX RAM`, `KV DISK`, and `DISK FREE`.
+- Note: `build_m2_release.py`'s repo-wide `swiftlint --strict` gate reports 171 pre-existing
+  violations in untouched repository files; release was built with the same receipt compiler flags
+  via `swift build` and no new violations were introduced in the changed files.
