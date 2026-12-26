@@ -225,6 +225,7 @@ struct NodeTelemetry: Codable, Sendable {
     let capturedAt: Double
     let hardware: HardwareSample
     let ttdd: TTDDMetricsFile?
+    let cache: TTDDCacheMetricsFile?
 }
 
 final class TelemetryAgent: @unchecked Sendable {
@@ -233,6 +234,7 @@ final class TelemetryAgent: @unchecked Sendable {
     private let seen = TelemetrySeenCache()
     private let sampler: HardwareSampler?
     private let metricsReader: TTDDMetricsReader
+    private let cacheReader = TTDDCacheMetricsReader(explicitPath: nil)
     private let hostname: String
     private let hardwareLock = NSLock()
     private var latestHardware = HardwareSample()
@@ -331,7 +333,8 @@ final class TelemetryAgent: @unchecked Sendable {
             hostname: hostname,
             capturedAt: Date().timeIntervalSince1970,
             hardware: hardware,
-            ttdd: metrics
+            ttdd: metrics,
+            cache: cacheReader.current()
         )
         guard let payload = try? JSONEncoder().encode(telemetry) else {
             return

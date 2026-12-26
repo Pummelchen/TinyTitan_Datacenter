@@ -7,6 +7,7 @@ struct MonitorOptions {
     var historySeconds = 300.0
     var metricsFile: String?
     var usageFile: String?
+    var cacheMetricsFile: String?
     var once = false
     var noColor = false
     var tb4Gbps = 80.0
@@ -54,6 +55,7 @@ func usage() -> String {
       --history-seconds N      history window in seconds (default 300)
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
       --usage-file PATH         local monthly usage summary JSON (default: latest ttdd-usage-monthly.json)
+      --cache-metrics-file PATH local cache hit-rate metrics JSON (default: run/ttdd-cache.metrics.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
       --view now|history       start in live NOW or 5-minute HISTORY view (default now)
@@ -69,6 +71,7 @@ func usage() -> String {
     Keys:
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
+      c                        CACHE view (9 cache layers hit rates per node)
       1-8                      HISTORY metric: 1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net, 8 SSD
       r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
@@ -138,6 +141,12 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --usage-file")
             }
             options.usageFile = arguments[index]
+            index += 1
+        case "--cache-metrics-file":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --cache-metrics-file")
+            }
+            options.cacheMetricsFile = arguments[index]
             index += 1
         case "--tb4-gbps":
             guard index < arguments.count else {
@@ -250,6 +259,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localSampler = HardwareSampler()
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let usageReader = TTDDUsageReader(explicitPath: options.usageFile)
+    let cacheReader = TTDDCacheMetricsReader(explicitPath: options.cacheMetricsFile)
     let collector = try TelemetryCollector(rank: 0)
     let localLatency = SSHLatencySampler()
     collector.start()
@@ -310,7 +320,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     metrics: localMetrics,
                     linkAge: 0,
                     latencyMilliseconds: localLatencyMilliseconds,
-                    isLocal: true
+                    isLocal: true,
+                    cache: cacheReader.current()
                 )
             ]
             for rank in 1...3 {
@@ -332,13 +343,14 @@ func runMonitor(_ options: MonitorOptions) throws {
                             metrics: metrics,
                             linkAge: latest.age,
                             latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
-                            isLocal: false
+                            isLocal: false,
+                            cache: latest.telemetry.cache
                         ))
                 } else {
                     displays.append(
                         NodeDisplay(
                             rank: rank, hardware: nil, metrics: nil, linkAge: nil,
-                            latencyMilliseconds: nil, isLocal: false))
+                            latencyMilliseconds: nil, isLocal: false, cache: nil))
                 }
             }
             updateHistories(displays: displays, histories: &histories, options: options)
@@ -380,6 +392,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     view = .now
                 case 104, 72:
                     view = .history
+                case 99, 67:
+                    view = .cache
                 case 49...56:
                     let index = Int(key - 49)
                     let metrics = HistoryMetric.allCases

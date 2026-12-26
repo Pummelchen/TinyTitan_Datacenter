@@ -30,6 +30,13 @@ private enum MistralServeError: Error, CustomStringConvertible {
     }
 }
 
+private struct MistralCachedResponse: Codable {
+    let tokens: [Int]
+    let stopped: Bool
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+}
+
 private enum MistralServeSamplingTLS {
     private static let key = "MistralServeSampling"
     static func set(_ value: SamplingConfiguration) {
@@ -1476,6 +1483,40 @@ public enum Mistral5NanoServeCommand {
                 var cacheReadTokens = 0
                 var cacheWriteTokens = 0
                 let allowPrefixCache = MistralServePromptCacheTLS.current()
+                let responseCache = TTDDCacheStore.shared
+                let responseCacheStochastic = ProcessInfo.processInfo.environment[
+                    "TTDD_RESPONSE_CACHE_STOCHASTIC"] == "1"
+                let responseCacheEligible = attachments.isEmpty
+                    && preparedConstraint == nil && !serviceSampling.captureLogprobs
+                    && (serviceSampling.temperature == 0 || responseCacheStochastic)
+                let responseCacheKey: String? = responseCacheEligible
+                    ? TTDDCacheKey.sha256Hex(
+                        "resp-v1|\(TTDDCacheKey.fingerprint())|"
+                            + "\(promptIDs.map(String.init).joined(separator: ","))|"
+                            + "max=\(limit)|t=\(serviceSampling.temperature)|"
+                            + "k=\(serviceSampling.topK ?? -1)|p=\(serviceSampling.topP)|"
+                            + "m=\(serviceSampling.minP)|s=\(serviceSampling.seed)|"
+                            + "pc=\(allowPrefixCache)")
+                    : nil
+                if let responseCacheKey,
+                    let data = responseCache.lookupData(.exactResponse, key: responseCacheKey),
+                    let cached = try? PropertyListDecoder().decode(
+                        MistralCachedResponse.self, from: data)
+                {
+                    let finalText = try decodeGeneratedForRouter(
+                        ids: cached.tokens, tokenizer: tokenizer, final: true)
+                    if !finalText.isEmpty {
+                        try emit(OpenAIGeneratedDelta(text: finalText))
+                    }
+                    return OpenAIGenerationResult(
+                        text: finalText,
+                        promptTokens: promptIDs.count,
+                        completionTokens: cached.tokens.count,
+                        finishReason: cached.stopped ? .stop : .length,
+                        tokenLogprobs: nil,
+                        cacheReadTokens: cached.cacheReadTokens,
+                        cacheWriteTokens: cached.cacheWriteTokens)
+                }
                 let output: (tokens: [Int], stopped: Bool)
                 var streamedSingle = false
                 var collectedLogprobs: [OpenAITokenLogprob] = []
@@ -1624,6 +1665,18 @@ public enum Mistral5NanoServeCommand {
                 }
                 let finalText = try decodeGeneratedForRouter(
                     ids: output.tokens, tokenizer: tokenizer, final: true)
+                if let responseCacheKey {
+                    let cached = MistralCachedResponse(
+                        tokens: output.tokens, stopped: output.stopped,
+                        cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens)
+                    let encoder = PropertyListEncoder()
+                    encoder.outputFormat = .binary
+                    if let data = try? encoder.encode(cached) {
+                        responseCache.putData(
+                            .exactResponse, key: responseCacheKey, data: data,
+                            ttlSeconds: 7 * 24 * 3600, recordEntryMetrics: true)
+                    }
+                }
                 return OpenAIGenerationResult(
                     text: finalText,
                     promptTokens: promptIDs.count,
@@ -2131,7 +2184,47 @@ public enum Mistral5NanoServeCommand {
         return (expansions, rows)
     }
 
+    private static func encodeCacheTokenIDs(_ ids: [Int]) -> Data? {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return try? encoder.encode(ids)
+    }
+
+    private static func decodeCacheTokenIDs(_ data: Data) -> [Int]? {
+        try? PropertyListDecoder().decode([Int].self, from: data)
+    }
+
     internal static func tokenizePrompt(
+        _ prompt: String, tokenizer: Mistral5NanoTokenizer,
+        mediaExpansions: [[Int]]? = nil
+    ) throws -> [Int] {
+        let cache = TTDDCacheStore.shared
+        let mediaKey: String
+        if let mediaExpansions, !mediaExpansions.isEmpty {
+            mediaKey = mediaExpansions.map { expansion in
+                expansion.map(String.init).joined(separator: ",")
+            }.joined(separator: ";")
+        } else {
+            mediaKey = ""
+        }
+        let key = TTDDCacheKey.sha256Hex(
+            "tok-v1|\(TTDDCacheKey.fingerprint())|\(mediaKey)|\(prompt)")
+        if let data = cache.lookupData(.tokenization, key: key),
+            let cached = decodeCacheTokenIDs(data)
+        {
+            return cached
+        }
+        let ids = try tokenizePromptUncached(
+            prompt, tokenizer: tokenizer, mediaExpansions: mediaExpansions)
+        if let encoded = encodeCacheTokenIDs(ids) {
+            cache.putData(
+                .tokenization, key: key, data: encoded, ttlSeconds: 7 * 24 * 3600,
+                recordEntryMetrics: true)
+        }
+        return ids
+    }
+
+    private static func tokenizePromptUncached(
         _ prompt: String, tokenizer: Mistral5NanoTokenizer,
         mediaExpansions: [[Int]]? = nil
     ) throws -> [Int] {

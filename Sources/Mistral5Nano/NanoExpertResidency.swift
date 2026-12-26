@@ -488,6 +488,9 @@ public final class NanoExpertResidency: @unchecked Sendable {
         guard topK == routing.weights.count, topK > 0 else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid routing count \(topK)")
         }
+        if block != Self.mtpBlockLayer {
+            TTDDExpertHotness.shared.record(block: block, expertIDs: routing.expertIDs)
+        }
         if block == Self.mtpBlockLayer, mtpCache != nil {
             let uniqueSorted = Array(Set(routing.expertIDs)).sorted()
             let loaded = try beginMTPDraftUnionLoad(uniqueSortedExperts: uniqueSorted, promoteToLRU: true)
@@ -1072,6 +1075,9 @@ public final class NanoExpertResidency: @unchecked Sendable {
         guard uniqueSortedExperts.count <= l1Capacity else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "prefill union (\(uniqueSortedExperts.count)) exceeds L1 capacity (\(l1Capacity))")
+        }
+        if block != Self.mtpBlockLayer {
+            TTDDExpertHotness.shared.record(block: block, expertIDs: uniqueSortedExperts)
         }
 
         let lookups: [CacheLookupResult]

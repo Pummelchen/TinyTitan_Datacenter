@@ -465,6 +465,13 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         return result
     }
 
+    /// Snapshot of currently resident expert keys (used to persist per-prefix warm-preload metadata).
+    public func residentKeys() -> [ExpertKey] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return slotToKey.compactMap { $0 }
+    }
+
     /// Read-only O(1) residency check (never mutates LRU order or hit/miss counters).
     @inline(__always)
     public func contains(_ key: ExpertKey) -> Bool {

@@ -64,7 +64,11 @@ let package = Package(
         .target(name: "TB4Net", dependencies: ["TB4NetC", "Transport"], swiftSettings: swiftSettings),
         .target(name: "TB4NetSwiftC", cSettings: [.unsafeFlags(strictC99Flags)]),
         .target(name: "TB4NetSwift", dependencies: ["TB4NetSwiftC"], swiftSettings: swiftSettings),
-        .target(name: "Core", swiftSettings: swiftSettings),
+        .target(
+            name: "Core",
+            swiftSettings: swiftSettings,
+            linkerSettings: [.linkedLibrary("sqlite3")]
+        ),
         .target(
             name: "TTDDMemoryBandwidth",
             path: "Sources/TTDDMemoryBandwidth",

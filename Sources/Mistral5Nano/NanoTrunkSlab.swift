@@ -746,65 +746,104 @@ public final class NanoTrunkSlab: @unchecked Sendable {
 
         // Load every scheduled trunk slice via F_NOCACHE pread sorted by physical file offset.
         let basePtr = slab.contents()
-        var fdsByPath: [String: Int32] = [:]
-        defer {
-            for fd in fdsByPath.values {
-                Darwin.close(fd)
-            }
-        }
-        let sortedOps = copyOps.sorted {
+        var keyBuilder = "trunk-v1|\(TTDDCacheKey.fingerprint())|q8=\(q8TrunkScope.rawValue)"
+            + "|shardD=\(shardRoutedDownProj)|shardU=\(shardRoutedUpProj)"
+            + "|mtp=\(loadMTP)|bytes=\(alignedTotal)|ops=\(copyOps.count)"
+        for op in copyOps.sorted(by: {
             if $0.fileURL.path != $1.fileURL.path { return $0.fileURL.path < $1.fileURL.path }
+            if $0.dstOffset != $1.dstOffset { return $0.dstOffset < $1.dstOffset }
             return $0.fileOffset < $1.fileOffset
+        }) {
+            keyBuilder += "|\(op.fileURL.path):\(op.fileOffset):\(op.dstOffset):\(op.length):\(op.q8Rows)x\(op.q8Cols)"
         }
-        let maxQ8SourceBytes = sortedOps.reduce(0) { max($0, $1.q8Rows > 0 ? $1.length : 0) }
-        let q8ReadScratch: UnsafeMutableRawPointer? = maxQ8SourceBytes > 0
-            ? UnsafeMutableRawPointer.allocate(byteCount: maxQ8SourceBytes, alignment: 16_384)
-            : nil
-        defer {
-            q8ReadScratch?.deallocate()
-        }
-        for op in sortedOps {
-            let path = op.fileURL.path
-            let fd: Int32
-            if let existing = fdsByPath[path] {
-                fd = existing
-            } else {
-                let opened = Darwin.open(path, O_RDONLY)
-                guard opened >= 0 else {
-                    throw Mistral5NanoMetalError.invalidBuffer(
-                        "failed to open trunk file \(path): errno \(errno)")
-                }
-                _ = Darwin.fcntl(opened, F_NOCACHE, 1)
-                fdsByPath[path] = opened
-                fd = opened
-            }
-            if op.q8Rows > 0, let scratch = q8ReadScratch {
-                try Self.preadExact(
-                    fd: fd,
-                    destination: scratch,
-                    byteCount: op.length,
-                    fileOffset: op.fileOffset
-                )
-                NanoInlineQ8Quantizer.quantizeBF16Matrix(
-                    bf16Source: UnsafeRawPointer(scratch),
-                    rows: op.q8Rows,
-                    cols: op.q8Cols,
-                    into: basePtr.advanced(by: op.dstOffset)
-                )
-            } else {
-                try Self.preadExact(
-                    fd: fd,
-                    destination: basePtr.advanced(by: op.dstOffset),
-                    byteCount: op.length,
-                    fileOffset: op.fileOffset
-                )
-            }
-        }
-
         for fix in biasFixups {
-            fix.values.withUnsafeBytes { raw in
-                guard let src = raw.baseAddress, !raw.isEmpty else { return }
-                memcpy(basePtr.advanced(by: fix.dstOffset), src, raw.count)
+            let valueHash = fix.values.withUnsafeBytes { raw -> String in
+                guard let base = raw.baseAddress else { return "0" }
+                return TTDDCacheKey.sha256Hex(Data(bytes: base, count: raw.count))
+            }
+            keyBuilder += "|bf:\(fix.dstOffset):\(valueHash)"
+        }
+        let trunkCacheKey = TTDDCacheKey.sha256Hex(keyBuilder)
+        let trunkCache = TTDDCacheStore.shared
+        var loadedTrunkFromCache = false
+        if let cachedURL = trunkCache.lookupFile(.quantizedWeights, key: trunkCacheKey) {
+            if Self.readFileIntoPointer(url: cachedURL, destination: basePtr, byteCount: alignedTotal) {
+                loadedTrunkFromCache = true
+            } else {
+                trunkCache.discard(.quantizedWeights, key: trunkCacheKey)
+            }
+        }
+        if !loadedTrunkFromCache {
+            var fdsByPath: [String: Int32] = [:]
+            defer {
+                for fd in fdsByPath.values {
+                    Darwin.close(fd)
+                }
+            }
+            let sortedOps = copyOps.sorted {
+                if $0.fileURL.path != $1.fileURL.path { return $0.fileURL.path < $1.fileURL.path }
+                return $0.fileOffset < $1.fileOffset
+            }
+            let maxQ8SourceBytes = sortedOps.reduce(0) { max($0, $1.q8Rows > 0 ? $1.length : 0) }
+            let q8ReadScratch: UnsafeMutableRawPointer? = maxQ8SourceBytes > 0
+                ? UnsafeMutableRawPointer.allocate(byteCount: maxQ8SourceBytes, alignment: 16_384)
+                : nil
+            defer {
+                q8ReadScratch?.deallocate()
+            }
+            for op in sortedOps {
+                let path = op.fileURL.path
+                let fd: Int32
+                if let existing = fdsByPath[path] {
+                    fd = existing
+                } else {
+                    let opened = Darwin.open(path, O_RDONLY)
+                    guard opened >= 0 else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "failed to open trunk file \(path): errno \(errno)")
+                    }
+                    _ = Darwin.fcntl(opened, F_NOCACHE, 1)
+                    fdsByPath[path] = opened
+                    fd = opened
+                }
+                if op.q8Rows > 0, let scratch = q8ReadScratch {
+                    try Self.preadExact(
+                        fd: fd,
+                        destination: scratch,
+                        byteCount: op.length,
+                        fileOffset: op.fileOffset
+                    )
+                    NanoInlineQ8Quantizer.quantizeBF16Matrix(
+                        bf16Source: UnsafeRawPointer(scratch),
+                        rows: op.q8Rows,
+                        cols: op.q8Cols,
+                        into: basePtr.advanced(by: op.dstOffset)
+                    )
+                } else {
+                    try Self.preadExact(
+                        fd: fd,
+                        destination: basePtr.advanced(by: op.dstOffset),
+                        byteCount: op.length,
+                        fileOffset: op.fileOffset
+                    )
+                }
+            }
+
+            for fix in biasFixups {
+                fix.values.withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress, !raw.isEmpty else { return }
+                    memcpy(basePtr.advanced(by: fix.dstOffset), src, raw.count)
+                }
+            }
+            if trunkCache.enabled {
+                let tmpURL = trunkCache.temporaryBlobURL()
+                if Self.writePointerToFile(
+                    source: basePtr, byteCount: alignedTotal, url: tmpURL)
+                {
+                    _ = trunkCache.registerFile(
+                        .quantizedWeights, key: trunkCacheKey, fileURL: tmpURL,
+                        bytes: Int64(alignedTotal), ttlSeconds: 30 * 24 * 3600)
+                }
             }
         }
 
@@ -828,6 +867,48 @@ public final class NanoTrunkSlab: @unchecked Sendable {
                 return Float(bitPattern: UInt32(littleEndian: bits))
             }
         }
+    }
+
+    private static func readFileIntoPointer(
+        url: URL, destination: UnsafeMutableRawPointer, byteCount: Int
+    ) -> Bool {
+        let fd = Darwin.open(url.path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        var completed = 0
+        while completed < byteCount {
+            let n = Darwin.read(
+                fd, destination.advanced(by: completed), byteCount - completed)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            completed += n
+        }
+        return true
+    }
+
+    private static func writePointerToFile(
+        source: UnsafeRawPointer, byteCount: Int, url: URL
+    ) -> Bool {
+        let fd = Darwin.open(
+            url.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var written = 0
+        while written < byteCount {
+            let n = Darwin.write(
+                fd, source.advanced(by: written), byteCount - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            written += n
+        }
+        return true
     }
 
     fileprivate static func preadExact(

@@ -839,6 +839,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 )
                 blockPriors.append((NanoExpertResidency.mtpBlockLayer, mtpRanked))
             }
+            let hotSeeds = TTDDExpertHotness.shared.activateSeeds()
+            if !hotSeeds.isEmpty {
+                blockPriors = blockPriors.map { entry in
+                    var merged = hotSeeds[entry.block] ?? []
+                    let existing = Set(merged)
+                    merged.append(contentsOf: entry.rankedExperts.filter { !existing.contains($0) })
+                    return (entry.block, merged)
+                }
+            }
             let allowMTPL2Prewarm = (ProcessInfo.processInfo.environment["TTDD_NANO_PREWARM_MTP_L2"] ?? "0") != "0"
             try? self.experts.prewarmFromRouterPriors(
                 blockPriors: blockPriors,
@@ -974,6 +983,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// to prefill so final logits are computed cleanly) and returns the number of restored tokens.
     public func restoreLongestPrefixIfAvailable(promptTokens: [Int]) throws -> Int {
         guard isPrefixCacheEnabled, promptTokens.count >= 16 else { return 0 }
+        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: promptTokens) {
+            insertPrefixSnapshot(persistent, persist: false)
+        }
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
         var bestIdx: Int?
@@ -997,11 +1009,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             bestIdx = idx
         }
         guard let matchIdx = bestIdx else {
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
             forceResetSequenceState()
             return 0
         }
 
         let snap = prefixSnapshots[matchIdx]
+        NanoPrefixCachePersistence.recordRestoreMetric(for: snap)
         let useInPlaceRewind =
             snap.tokenIDs.count <= processedTokenHistory.count
             && Array(processedTokenHistory.prefix(snap.tokenIDs.count)) == snap.tokenIDs
@@ -1180,10 +1194,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 return 0
             }
         }
+        NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
         return snap.tokenIDs.count
     }
 
-    internal func insertPrefixSnapshot(_ snap: NanoPrefixCacheSnapshot) {
+    internal func insertPrefixSnapshot(_ snap: NanoPrefixCacheSnapshot, persist: Bool = true) {
         prefixSnapshots.removeAll { $0.tokenIDs == snap.tokenIDs }
         prefixSnapshots.append(snap)
         while prefixSnapshots.count > Self.maxPrefixSnapshots {
@@ -1193,16 +1208,33 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 prefixSnapshots.removeFirst()
             }
         }
+        if persist, snap.selfContainedSparse != nil,
+            snap.isPinned || NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
+        {
+            var warmByBlock: [Int: [Int]] = [:]
+            for key in experts.l1Cache.residentKeys() where key.layer < 64 {
+                warmByBlock[Int(key.layer), default: []].append(Int(key.expert))
+            }
+            for (block, ids) in warmByBlock {
+                warmByBlock[block] = Array(ids.prefix(64))
+            }
+            NanoPrefixCachePersistence.store(snap, expertWarmByBlock: warmByBlock)
+        }
     }
 
-    private func capturePrefixSnapshot(ttlSeconds: Double = 1_800, isPinned: Bool = false) {
+    private func capturePrefixSnapshot(
+        ttlSeconds: Double = 1_800,
+        isPinned: Bool = false,
+        allowExtendedSelfContained: Bool = false
+    ) {
         guard isPrefixCacheEnabled, processedTokens >= 15 else { return }
         try? flushDeferredFinalTailIfNeeded()
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = []
         var sparseOwned: [Int] = []
         var sparseRep: [Int] = []
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? =
-            (isPinned && processedTokens <= Self.maxSelfContainedPinnedTokens) ? [] : nil
+            ((isPinned || allowExtendedSelfContained)
+                && processedTokens <= Self.maxSelfContainedPinnedTokens) ? [] : nil
         for block in geometry.blocks {
             switch block.mixer {
             case .gdp:
@@ -1454,6 +1486,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
             if let milestone = pendingPinnedMilestone, cursor == milestone {
                 capturePrefixSnapshot(isPinned: true)
+            }
+            if prefixCacheAllowed, isPrefixCacheEnabled,
+                NanoPrefixCachePersistence.isBlockCheckpointTokenCount(cursor)
+            {
+                let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
+                if !TTDDCacheStore.shared.contains(.prefixTrie, key: key) {
+                    capturePrefixSnapshot(allowExtendedSelfContained: true)
+                }
             }
             if cursor == tokens.count && snapshotBoundary == tokens.count - 1 {
                 // Ensure `chunkCount == 1` (`advanceSingleToken` on the final token) leaves `mtp.nextPosition == tokens.count - 1`

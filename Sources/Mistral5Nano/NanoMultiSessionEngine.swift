@@ -360,6 +360,9 @@ extension NanoDistributedBackend {
             return 0
         }
 
+        if let persistent = NanoPrefixCachePersistence.loadLongest(promptTokens: fullPromptTokens) {
+            insertPrefixSnapshot(persistent, persist: false)
+        }
         let now = Date()
         prefixSnapshots.removeAll { !$0.isPinned && now.timeIntervalSince($0.createdAt) > $0.ttlSeconds }
         var bestIdx: Int?
@@ -385,6 +388,7 @@ extension NanoDistributedBackend {
         }
 
         guard let matchIdx = bestIdx else {
+            NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
             slot.needsFreshResetIfNoRestore = false
             try slot.resetAndTrimStates()
             if slotID == 0 {
@@ -399,6 +403,7 @@ extension NanoDistributedBackend {
         slot.needsFreshResetIfNoRestore = false
 
         let snap = prefixSnapshots[matchIdx]
+        NanoPrefixCachePersistence.recordRestoreMetric(for: snap)
         let useInPlaceRewind =
             snap.tokenIDs.count <= slot.processedTokenHistory.count
             && Array(slot.processedTokenHistory.prefix(snap.tokenIDs.count)) == snap.tokenIDs
@@ -504,6 +509,7 @@ extension NanoDistributedBackend {
                 }
             }
         }
+        NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
         return snap.tokenIDs.count
     }
 
@@ -515,7 +521,8 @@ extension NanoDistributedBackend {
         sparseRepOverride: [Int]? = nil,
         mtpCursorOverride: NanoMTPDraftEngine.CursorSnapshot? = nil,
         tokensOverride: [Int]? = nil,
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        allowExtendedSelfContained: Bool = false
     ) {
         guard slot.allowPrefixCache, isPrefixCacheEnabled else { return }
         let snapTokens = tokensOverride ?? slot.processedTokenHistory
@@ -524,7 +531,7 @@ extension NanoDistributedBackend {
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = gdpOverride ?? []
         var sparseOwned: [Int] = sparseOwnedOverride ?? []
         var sparseRep: [Int] = sparseRepOverride ?? []
-        let selfContainedLimit = isPinned
+        let selfContainedLimit = (isPinned || allowExtendedSelfContained)
             ? Self.maxSelfContainedPinnedTokens
             : min(NanoSparseKVStore.allVisibleLimit, 2_048)
         let wantSelfContained = snapTokens.count <= selfContainedLimit
@@ -1248,6 +1255,12 @@ extension NanoDistributedBackend {
             {
                 captureSlotPrefixSnapshot(slot: slot, isPinned: true)
             }
+            if NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens) {
+                let key = TTDDCacheKey.prefixHash(tokenIDs: slot.processedTokenHistory)
+                if !TTDDCacheStore.shared.contains(.prefixTrie, key: key) {
+                    captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
+                }
+            }
         }
     }
 
@@ -1813,6 +1826,12 @@ extension NanoDistributedBackend {
                 && !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
             {
                 captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+            }
+            if NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens) {
+                let key = TTDDCacheKey.prefixHash(tokenIDs: slot.processedTokenHistory)
+                if !TTDDCacheStore.shared.contains(.prefixTrie, key: key) {
+                    captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
+                }
             }
         }
     }

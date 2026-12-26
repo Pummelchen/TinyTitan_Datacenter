@@ -1,3 +1,4 @@
+import Core
 import Foundation
 import Mistral5Nano
 import Runtime
@@ -319,10 +320,19 @@ final class ServeConstraintBox: @unchecked Sendable {
 /// handlers and the decode loop are synchronous; compilation happens on a
 /// detached task while the HTTP thread waits, then matchers run synchronously.
 final class XGrammarConstraintEngine: @unchecked Sendable {
+    private struct PreparedConstraintWire: Codable {
+        let compiledJSON: Data
+        let prefill: String
+        let stopTokenIDs: [Int32]
+        let vocabularySize: Int
+    }
+
     private let vocabularySize: Int
     private let stopTokenIDs: [Int32]
     private let toolCallFormat: XGrammarToolCallFormat
     private let compiler: Grammar.Compiler
+    private let tokenizerInfo: TokenizerInfo
+    private let vocabularyKey: String
 
     convenience init(
         tokenizer: QwenRawTokenizer, vocabularySize: Int, stopTokenIDs: [Int],
@@ -357,6 +367,9 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             vocabularySize: vocabularySize,
             stopTokenIDs: self.stopTokenIDs,
             addPrefixSpace: false)
+        self.tokenizerInfo = tokenizerInfo
+        self.vocabularyKey = TTDDCacheKey.sha256Hex(
+            "xg-vocab|\(vocabularySize)|\(self.stopTokenIDs)|\(encodedVocab.joined(separator: "\u{1f}"))")
         self.compiler = Grammar.Compiler(
             tokenizerInfo: tokenizerInfo,
             maximumThreadCount: 4,
@@ -365,6 +378,17 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
     }
 
     func prepare(_ constraint: GenerationConstraint) throws -> PreparedTokenConstraint {
+        let cache = TTDDCacheStore.shared
+        let cacheKey = constraintCacheKey(constraint)
+        if let data = cache.lookupData(.grammar, key: cacheKey),
+            let wire = try? PropertyListDecoder().decode(PreparedConstraintWire.self, from: data),
+            let compiled = try? Grammar.Compiled(
+                jsonData: wire.compiledJSON, tokenizerInfo: tokenizerInfo)
+        {
+            return PreparedTokenConstraint(
+                compiled: compiled, prefill: wire.prefill,
+                stopTokenIDs: wire.stopTokenIDs, vocabularySize: wire.vocabularySize)
+        }
         let grammar: Grammar
         let prefill: String
         switch constraint {
@@ -389,9 +413,45 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             prefill = forcedPrefill
         }
         let compiled = try compileSync(grammar)
+        let wire = PreparedConstraintWire(
+            compiledJSON: compiled.jsonData, prefill: prefill,
+            stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        if let data = try? encoder.encode(wire) {
+            cache.putData(
+                .grammar, key: cacheKey, data: data, ttlSeconds: 30 * 24 * 3600,
+                recordEntryMetrics: true)
+        }
         return PreparedTokenConstraint(
             compiled: compiled, prefill: prefill,
             stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
+    }
+
+    private func constraintCacheKey(_ constraint: GenerationConstraint) -> String {
+        func jsonText(_ value: SendableJSON) -> String {
+            if let data = try? JSONSerialization.data(
+                withJSONObject: value.anyValue, options: [.sortedKeys]),
+                let text = String(data: data, encoding: .utf8)
+            {
+                return text
+            }
+            return String(describing: value)
+        }
+        func callsText(_ calls: [GenerationToolCall]) -> String {
+            calls.map { "\($0.name):\(jsonText($0.parameters))" }.joined(separator: "|")
+        }
+        let body: String
+        switch constraint {
+        case .structuredOutput(let output):
+            body = "so|\(output.grammarSchemaText)|strict=\(output.grammarStrictMode)"
+        case .structuredOrToolCalls(let output, let calls, let maxCalls):
+            body = "sotc|\(output.grammarSchemaText)|strict=\(output.grammarStrictMode)|max=\(maxCalls)|\(callsText(calls))"
+        case .toolCalls(let calls, let prefill, let maxCalls):
+            body = "tc|max=\(maxCalls)|prefill=\(prefill)|\(callsText(calls))"
+        }
+        return TTDDCacheKey.sha256Hex(
+            "xg-v2|\(TTDDCacheKey.fingerprint())|\(vocabularyKey)|fmt=\(toolCallFormat)|\(body)")
     }
 
     private func compileSync(_ grammar: Grammar) throws -> Grammar.Compiled {

@@ -1,3 +1,4 @@
+import Core
 import Foundation
 import Runtime
 
@@ -5,7 +6,7 @@ import Runtime
 /// tools. Qwen has one tool-call shape, so custom tools are exposed to it as a
 /// function with one required string `input`; the protocol adapters convert the
 /// call back to each API's custom-tool response shape.
-struct OpenAIToolCatalog: Sendable {
+struct OpenAIToolCatalog: Codable, Sendable {
     let modelTools: [SendableJSON]?
     let customNames: Set<String>
     /// model-facing name -> original (namespace-local) name
@@ -38,13 +39,13 @@ struct OpenAIToolCatalog: Sendable {
     }
 }
 
-struct OpenAIToolSearchSpec: Sendable, Equatable {
+struct OpenAIToolSearchSpec: Codable, Sendable, Equatable {
     let description: String?
     let parameters: SendableJSON?
     let execution: String?
 }
 
-struct OpenAICustomToolGrammar: Sendable, Equatable {
+struct OpenAICustomToolGrammar: Codable, Sendable, Equatable {
     let syntax: String
     let definition: String
 
@@ -90,6 +91,17 @@ enum OpenAIToolCatalogBuilder {
         _ tools: [SendableJSON]?, allowNamespaces: Bool = false
     ) throws -> OpenAIToolCatalog? {
         guard let tools else { return nil }
+        let cache = TTDDCacheStore.shared
+        let canonicalTools = (try? JSONSerialization.data(
+            withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])) ?? Data()
+        let cacheKey = TTDDCacheKey.sha256Hex(
+            "toolcat-v1|\(TTDDCacheKey.fingerprint())|ns=\(allowNamespaces)|"
+                + canonicalTools.base64EncodedString())
+        if let data = cache.lookupData(.toolCatalog, key: cacheKey),
+            let cached = try? JSONDecoder().decode(OpenAIToolCatalog.self, from: data)
+        {
+            return cached
+        }
         var modelTools: [SendableJSON] = []
         var customNames: Set<String> = []
         var originalNames: [String: String] = [:]
@@ -256,10 +268,16 @@ enum OpenAIToolCatalogBuilder {
                     ])
                 ]))
         }
-        return OpenAIToolCatalog(
+        let catalog = OpenAIToolCatalog(
             modelTools: modelTools.isEmpty ? nil : modelTools, customNames: customNames,
             originalNames: originalNames, namespaces: namespaces, toolSearch: toolSearch,
             customGrammars: customGrammars)
+        if let data = try? JSONEncoder().encode(catalog) {
+            cache.putData(
+                .toolCatalog, key: cacheKey, data: data, ttlSeconds: 7 * 24 * 3600,
+                recordEntryMetrics: true)
+        }
+        return catalog
     }
 
     private static func modelName(_ name: String, namespace: String?) -> String {

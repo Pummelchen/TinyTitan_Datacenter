@@ -3,6 +3,7 @@ import Foundation
 enum MonitorView: String, Sendable {
     case now = "NOW"
     case history = "HISTORY"
+    case cache = "CACHE"
 }
 
 enum MonitorTheme: String, Sendable {
@@ -68,6 +69,7 @@ struct NodeDisplay {
     let linkAge: TimeInterval?
     let latencyMilliseconds: Double?
     let isLocal: Bool
+    let cache: TTDDCacheMetricsFile?
 }
 
 struct NodeHistory {
@@ -188,6 +190,11 @@ enum MonitorRenderer {
     ) -> [String] {
         let margin = columns >= 100 ? 2 : (columns >= 80 ? 1 : 0)
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
+        if options.view == .cache {
+            return renderCacheView(
+                nodes: nodes, width: width, rows: rows, options: options,
+                margin: margin)
+        }
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
         let footerHeight = 5
@@ -249,6 +256,8 @@ enum MonitorRenderer {
             + MonitorANSI.paint("Now", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("5m History", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Cache", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Reset", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
@@ -286,6 +295,99 @@ enum MonitorRenderer {
             lines.append(contentsOf: Array(repeating: "", count: targetRows - lines.count))
         }
         lines = Array(lines.prefix(targetRows))
+        if options.color && options.theme == .neonGreen {
+            lines = lines.map { applyNeonGreenTheme($0) }
+        } else if !options.color {
+            lines = lines.map { stripANSI($0) }
+        }
+        let leftMargin = String(repeating: " ", count: margin)
+        return lines.map { leftMargin + $0 }
+    }
+
+    private static let cacheIdeas: [(id: String, kindId: Int, label: String)] = [
+        ("prefix_snapshot", 0, "1 Persistent KV snapshot"),
+        ("prefix_trie", 1, "2 Block prefix trie"),
+        ("expert_warm", 2, "3 Expert warm-preload"),
+        ("expert_hotness", 3, "4 Expert hotness seed"),
+        ("tokenization", 4, "5 Tokenization/template"),
+        ("grammar", 5, "6 XGrammar grammar"),
+        ("quantized_weights", 6, "7 Quantized weights"),
+        ("exact_response", 7, "8 Exact response"),
+        ("tool_catalog", 8, "9 Tool catalog"),
+    ]
+
+    private static func renderCacheView(
+        nodes: [NodeDisplay], width: Int, rows: Int,
+        options: MonitorRenderOptions, margin: Int
+    ) -> [String] {
+        let online = nodes.filter { $0.cache != nil || $0.hardware != nil || $0.metrics != nil }.count
+        let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
+            + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
+            + " · " + MonitorANSI.paint("CACHE HIT RATES", MonitorPalette.green)
+        let statusColor = online == 4 ? MonitorPalette.green : MonitorPalette.amber
+        let titleRight = MonitorANSI.paint("●", MonitorPalette.green)
+            + " " + MonitorANSI.paint("LIVE", MonitorPalette.green, bold: true)
+            + "    " + MonitorANSI.paint("\(online)/4 ONLINE", statusColor, bold: true)
+        let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
+        let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
+        let labelWidth = max(22, min(34, width / 4))
+        let nodeWidth = max(10, (width - labelWidth) / 4)
+        var lines: [String] = [title, rule, ""]
+        var header = fit("CACHE IDEA", width: labelWidth)
+        for rank in 0..<4 {
+            header += fit("node\(rank + 1) % / hits/misses", width: nodeWidth)
+        }
+        lines.append(MonitorANSI.paint(header, MonitorPalette.headerLabel, bold: true))
+        lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
+        for idea in cacheIdeas {
+            var line = fit(idea.label, width: labelWidth)
+            for rank in 0..<4 {
+                let node = nodes.indices.contains(rank) ? nodes[rank] : nil
+                if let stat = node?.cache?.stat(for: idea.kindId, fallbackID: idea.id) {
+                    if let rate = stat.hitRate {
+                        let text = String(
+                            format: "%5.1f%% %llu/%llu", rate * 100, stat.hits, stat.misses)
+                        let color = rate > 0.05 ? MonitorPalette.green : MonitorPalette.amber
+                        line += fit(MonitorANSI.paint(text, color), width: nodeWidth)
+                    } else {
+                        line += fit(MonitorANSI.paint("-- 0/0", MonitorPalette.muted), width: nodeWidth)
+                    }
+                } else {
+                    line += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
+                }
+            }
+            lines.append(line)
+        }
+        lines.append("")
+        if let local = nodes.first?.cache {
+            let quotaGiB = Double(local.quotaBytes ?? 0) / 1_073_741_824.0
+            let usedGiB = Double(local.usedBytes ?? 0) / 1_073_741_824.0
+            let cacheEntries = cacheIdeas.compactMap {
+                local.stat(for: $0.kindId, fallbackID: $0.id)
+            }
+            let totalEntries = cacheEntries.reduce(0) { $0 + ($1.entries ?? 0) }
+            let summary = String(
+                format: "CACHE DISK  %.2f / %.2f GiB   ENTRIES %d   (cell = hit rate, hits/misses)",
+                usedGiB, quotaGiB, totalEntries)
+            lines.append(MonitorANSI.paint(summary, MonitorPalette.secondary))
+        }
+        let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Cache", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Now", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("5m History", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Quit", MonitorPalette.text)
+        let footer = fit(leftRight(footerLeft, "", width: width), width: width)
+        let footerPadding = max(0, rows - (lines.count + 2))
+        lines.append(contentsOf: Array(repeating: "", count: footerPadding))
+        lines.append(rule)
+        lines.append(footer)
+        if lines.count < rows {
+            lines.append(contentsOf: Array(repeating: "", count: rows - lines.count))
+        }
+        lines = Array(lines.prefix(rows))
         if options.color && options.theme == .neonGreen {
             lines = lines.map { applyNeonGreenTheme($0) }
         } else if !options.color {
@@ -346,6 +448,8 @@ enum MonitorRenderer {
             content = historyContent(
                 display: display, history: history, inner: inner, contentRows: contentRows,
                 options: options)
+        case .cache:
+            content = []
         }
 
         var panel: [String] = []
