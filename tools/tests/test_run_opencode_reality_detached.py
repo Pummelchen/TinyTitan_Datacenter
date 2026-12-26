@@ -79,5 +79,27 @@ class BackfillTests(unittest.TestCase):
             self.assertAlmostEqual(stream["tok_per_s_decode"], 1.0, places=3)
 
 
+class TestConfigTests(unittest.TestCase):
+    def test_prepare_test_opencode_config_disables_mcp_and_keeps_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "opencode.jsonc"
+            target = root / "opencode-test.json"
+            source.write_text(
+                json.dumps(
+                    {
+                        "provider": {"ttdd-mistral": {"name": "TTDD"}},
+                        "mcp": {"gitea": {"enabled": True}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out = runner.prepare_test_opencode_config(source=source, target=target)
+            self.assertEqual(out, target)
+            cfg = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["mcp"], {})
+            self.assertEqual(cfg["provider"], {"ttdd-mistral": {"name": "TTDD"}})
+
+
 if __name__ == "__main__":
     unittest.main()

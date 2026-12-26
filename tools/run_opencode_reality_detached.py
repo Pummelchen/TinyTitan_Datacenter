@@ -98,7 +98,7 @@ def terminate_active_children() -> None:
                 proc.terminate()
             except Exception:
                 pass
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 1.0
     for proc in procs:
         remaining = max(0.0, deadline - time.monotonic())
         try:
@@ -108,6 +108,41 @@ def terminate_active_children() -> None:
                 proc.kill()
             except Exception:
                 pass
+
+
+def prepare_test_opencode_config(
+    source: Path | None = None, target: Path | None = None
+) -> Path | None:
+    """Create a pinned OpenCode config copy with MCP servers disabled.
+
+    OpenCode's MCP servers connect asynchronously and can race into the system
+    prompt, roughly doubling the prompt from ~8.7K to >18K tokens between runs.
+    Pinning `mcp: {}` keeps the real coding-agent prompt and tool catalog
+    deterministic across every stream and tier.
+    """
+    source = source or (Path.home() / ".config" / "opencode" / "opencode.jsonc")
+    target = target or (STAGING_DIR / "opencode-test.json")
+    if not source.exists():
+        return None
+    try:
+        cfg = json.loads(source.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log(f"WARNING: could not parse {source} for no-MCP test config: {exc}")
+        return None
+    if isinstance(cfg, dict):
+        cfg["mcp"] = {}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return target
+
+
+def opencode_test_env() -> dict[str, str]:
+    env = dict(os.environ)
+    config_path = prepare_test_opencode_config()
+    if config_path is not None:
+        env["OPENCODE_CONFIG"] = str(config_path)
+    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    return env
 
 
 def cell_is_complete(cell: dict[str, Any]) -> bool:
@@ -291,6 +326,7 @@ def prime_opencode_prefix(pct: int) -> float:
         capture_output=True,
         text=True,
         timeout=900.0,
+        env=opencode_test_env(),
     )
     dt = time.monotonic() - t0
     log(f"Tier {pct}% OpenCode prefix prime completed in {dt:.2f}s (rc={proc.returncode})")
@@ -350,6 +386,7 @@ def run_single_opencode_stream(
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        env=opencode_test_env(),
     )
     register_proc(proc)
     assert proc.stdout is not None
