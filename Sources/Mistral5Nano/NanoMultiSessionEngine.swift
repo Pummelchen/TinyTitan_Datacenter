@@ -230,11 +230,13 @@ extension NanoDistributedBackend {
         guard let slots = sessionSlotsStorage else { return freeSlotIDs[0] }
         let maxMatch = max(0, prompt.count - 1)
         let pinnedBaseline = prefixSnapshots.filter(\.isPinned).map(\.tokenIDs.count).max() ?? 0
-        // Require a prefix match strictly longer than any shared pinned system prompt (`~2,091` tokens when the
-        // universal Three-Role prompt is pinned at `2,048`, or `> 15` tokens for shorter custom system prompts)
-        // so distinct new conversations pick empty slots `1..3` while multi-turn continuations stick to their warm slot!
+        // Require a prefix match beyond the shared pinned system prompt plus a 256-token margin so distinct
+        // new agent sessions (sharing the ~8,660-token OpenCode system+tools prefix, only ~84 tokens past the
+        // 8,576 extended snapshot) land on empty slots `1..3` and restore the self-contained extended snapshot,
+        // while real multi-turn continuations (sharing generated history) stick to their warm slot!
         var bestPrefixSlot: Int?
-        var bestPrefixLen = pinnedBaseline > 0 ? (pinnedBaseline + 44) : 15
+        let pinnedAffinityMargin = max(44, 256)
+        var bestPrefixLen = pinnedBaseline > 0 ? (pinnedBaseline + pinnedAffinityMargin) : 15
         for sid in freeSlotIDs where sid >= 0 && sid < slots.count {
             let hist = slots[sid].processedTokenHistory
             guard hist.count > bestPrefixLen else { continue }
@@ -514,8 +516,10 @@ extension NanoDistributedBackend {
         var gdpSnaps: [(qConv: [Float], kConv: [Float], vConv: [Float], recurrent: [Float])] = gdpOverride ?? []
         var sparseOwned: [Int] = sparseOwnedOverride ?? []
         var sparseRep: [Int] = sparseRepOverride ?? []
-        let wantSelfContained = (snapTokens.count <= NanoSparseKVStore.allVisibleLimit)
-            && (isPinned || snapTokens.count <= 2_048)
+        let selfContainedLimit = isPinned
+            ? Self.maxSelfContainedPinnedTokens
+            : min(NanoSparseKVStore.allVisibleLimit, 2_048)
+        let wantSelfContained = snapTokens.count <= selfContainedLimit
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? = wantSelfContained ? [] : nil
 
         if gdpOverride == nil || sparseOwnedOverride == nil || sparseRepOverride == nil || scSparse != nil {
@@ -1227,13 +1231,15 @@ extension NanoDistributedBackend {
             processedTokenHistory = slot.processedTokenHistory
         }
 
-        // Capture immortal cross-slot pinned system-prefix snapshot if we just hit `pinnedSystemPrefixMilestone` (`2,048` tokens)!
-        if slot.allowPrefixCache,
-            isPrefixCacheEnabled,
-            slot.processedTokens == Self.pinnedSystemPrefixMilestone,
-            !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
-        {
-            captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+        // Capture immortal cross-slot pinned system-prefix snapshot(s) at every configured milestone
+        // (`2,048` universal Three-Role prompt + `8,576` extended OpenCode system+tools prefix)!
+        if slot.allowPrefixCache, isPrefixCacheEnabled {
+            for milestone in Self.pinnedPrefixMilestones
+            where slot.processedTokens == milestone
+                && !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
+            {
+                captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+            }
         }
     }
 
@@ -1793,12 +1799,13 @@ extension NanoDistributedBackend {
             processedTokenHistory = slot.processedTokenHistory
         }
 
-        if slot.allowPrefixCache,
-            isPrefixCacheEnabled,
-            slot.processedTokens == Self.pinnedSystemPrefixMilestone,
-            !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
-        {
-            captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+        if slot.allowPrefixCache, isPrefixCacheEnabled {
+            for milestone in Self.pinnedPrefixMilestones
+            where slot.processedTokens == milestone
+                && !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == slot.processedTokenHistory })
+            {
+                captureSlotPrefixSnapshot(slot: slot, isPinned: true)
+            }
         }
     }
 

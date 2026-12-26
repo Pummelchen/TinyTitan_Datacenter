@@ -305,18 +305,20 @@ public final class NanoSparseKVStore: @unchecked Sendable {
 
     /// Captures the first `replicatedRows` (`<= 2,048`) all-visible K/V rows and `ownedRows` (`<= 512`) local rows
     /// into compact native-encoded CPU arrays (`~0.80 MiB/block` in `8`-bit default, `~1.50 MiB/block` in `16`-bit)
-    /// so a pinned system-prefix snapshot restores via pure `memcpy` in `< 0.1 ms` with zero re-quantization drift!
+    /// Supports both hot-ring rows and (`ownedRows > hotCapacity`) cold `F_NOCACHE` SSD rows so a pinned
+    /// agent-system-prefix snapshot (`<= 12,288` tokens) restores with zero re-quantization drift!
     public func captureShortContextSnapshot(
         ownedRows: Int,
         replicatedRows: Int
     ) -> (replicatedK: [UInt16], replicatedV: [UInt16], ownedK: [UInt16], ownedV: [UInt16])? {
-        guard ownedRows >= 0, ownedRows <= min(ownedRowCount, hotCapacity),
+        guard ownedRows >= 0, ownedRows <= min(ownedRowCount, maximumOwnedRows),
             replicatedRows >= 0, replicatedRows <= min(replicatedRowCount, Self.allVisibleLimit)
         else {
             return nil
         }
         let halfBytes = compressionMode.encodedHalfRowBytes
         let halfWords = halfBytes / 2
+        let rowBytes = compressionMode.encodedFullRowBytes
         let repWords = replicatedRows * halfWords
         var repK = [UInt16](repeating: 0, count: repWords)
         var repV = [UInt16](repeating: 0, count: repWords)
@@ -326,8 +328,16 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         }
 
         let mask = hotCapacity - 1
+        let hotTailStart = max(0, ownedRows - hotCapacity)
         var ownK = [UInt16](repeating: 0, count: ownedRows * halfWords)
         var ownV = [UInt16](repeating: 0, count: ownedRows * halfWords)
+        if hotTailStart > 0 {
+            do {
+                try flushAllDirty()
+            } catch {
+                return nil
+            }
+        }
         var ok = true
         ownK.withUnsafeMutableBytes { dk in
             ownV.withUnsafeMutableBytes { dv in
@@ -335,7 +345,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                     ok = false
                     return
                 }
-                for row in 0..<ownedRows {
+                for row in hotTailStart..<ownedRows {
                     let slot = row & mask
                     guard hotTags[slot] == row else {
                         ok = false
@@ -365,13 +375,47 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                         }
                     }
                 }
+                if hotTailStart > 0, ok {
+                    let chunkRows = 64
+                    var coldStage = [UInt8](repeating: 0, count: min(chunkRows, hotTailStart) * rowBytes)
+                    var rowCursor = 0
+                    while rowCursor < hotTailStart, ok {
+                        let nRows = min(chunkRows, hotTailStart - rowCursor)
+                        let okChunk = coldStage.withUnsafeMutableBytes { st -> Bool in
+                            guard let stageBase = st.baseAddress else { return false }
+                            do {
+                                try Self.preadExactStatic(
+                                    fd: fd,
+                                    destination: stageBase,
+                                    byteCount: nRows * rowBytes,
+                                    fileOffset: UInt64(rowCursor) * UInt64(rowBytes)
+                                )
+                            } catch {
+                                return false
+                            }
+                            for i in 0..<nRows {
+                                let row = rowCursor + i
+                                let src = stageBase.advanced(by: i * rowBytes)
+                                memcpy(dkBase.advanced(by: row * halfBytes), src, halfBytes)
+                                memcpy(dvBase.advanced(by: row * halfBytes), src.advanced(by: halfBytes), halfBytes)
+                            }
+                            return true
+                        }
+                        if !okChunk {
+                            ok = false
+                            break
+                        }
+                        rowCursor += nRows
+                    }
+                }
             }
         }
         guard ok else { return nil }
         return (repK, repV, ownK, ownV)
     }
 
-    /// Restores a self-contained short-context (`<= 2,048` tokens) KV snapshot in `< 0.1 ms` without disk I/O!
+    /// Restores a self-contained KV snapshot (hot rows copied in RAM; cold rows written back to the
+    /// `F_NOCACHE` SSD file) with zero re-quantization drift!
     public func restoreShortContextSnapshot(
         ownedRows: Int,
         replicatedRows: Int,
@@ -382,6 +426,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
     ) throws {
         let halfBytes = compressionMode.encodedHalfRowBytes
         let halfWords = halfBytes / 2
+        let rowBytes = compressionMode.encodedFullRowBytes
         let isNativeEncoded =
             replicatedK.count == replicatedRows * halfWords
             && replicatedV.count == replicatedRows * halfWords
@@ -393,7 +438,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             && replicatedV.count == replicatedRows * Self.headDim
             && ownedK.count == ownedRows * Self.headDim
             && ownedV.count == ownedRows * Self.headDim
-        guard ownedRows >= 0, ownedRows <= min(maximumOwnedRows, hotCapacity),
+        guard ownedRows >= 0, ownedRows <= maximumOwnedRows,
             replicatedRows >= 0, replicatedRows <= Self.allVisibleLimit,
             isNativeEncoded || isLegacyBF16
         else {
@@ -435,11 +480,45 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         }
         replicatedRowCount = replicatedRows
         let mask = hotCapacity - 1
+        let hotTailStart = max(0, ownedRows - hotCapacity)
         if isNativeEncoded {
-            ownedK.withUnsafeBytes { ok in
-                ownedV.withUnsafeBytes { ov in
-                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
-                    for row in 0..<ownedRows {
+            try ownedK.withUnsafeBytes { ok in
+                try ownedV.withUnsafeBytes { ov in
+                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else {
+                        throw Mistral5NanoMetalError.invalidBuffer("invalid snapshot owned rows")
+                    }
+                    if hotTailStart > 0 {
+                        let chunkRows = 64
+                        var coldStage = [UInt8](repeating: 0, count: min(chunkRows, hotTailStart) * rowBytes)
+                        var rowCursor = 0
+                        while rowCursor < hotTailStart {
+                            let nRows = min(chunkRows, hotTailStart - rowCursor)
+                            coldStage.withUnsafeMutableBytes { st in
+                                guard let stageBase = st.baseAddress else { return }
+                                for i in 0..<nRows {
+                                    let row = rowCursor + i
+                                    memcpy(
+                                        stageBase.advanced(by: i * rowBytes),
+                                        okB.advanced(by: row * halfBytes),
+                                        halfBytes
+                                    )
+                                    memcpy(
+                                        stageBase.advanced(by: i * rowBytes + halfBytes),
+                                        ovB.advanced(by: row * halfBytes),
+                                        halfBytes
+                                    )
+                                }
+                            }
+                            try pwriteExact(
+                                source: coldStage,
+                                byteCount: nRows * rowBytes,
+                                fileOffset: UInt64(rowCursor) * UInt64(rowBytes)
+                            )
+                            rowCursor += nRows
+                        }
+                        flushedRowCount = hotTailStart
+                    }
+                    for row in hotTailStart..<ownedRows {
                         let slot = row & mask
                         if compressionMode == .bf16 {
                             hotKeys.withUnsafeMutableBytes { hk in
@@ -470,10 +549,28 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                 }
             }
         } else {
-            ownedK.withUnsafeBufferPointer { ok in
-                ownedV.withUnsafeBufferPointer { ov in
-                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else { return }
-                    for row in 0..<ownedRows {
+            try ownedK.withUnsafeBufferPointer { ok in
+                try ownedV.withUnsafeBufferPointer { ov in
+                    guard let okB = ok.baseAddress, let ovB = ov.baseAddress else {
+                        throw Mistral5NanoMetalError.invalidBuffer("invalid snapshot owned rows")
+                    }
+                    var rowStage = [UInt8](repeating: 0, count: rowBytes)
+                    for row in 0..<hotTailStart {
+                        rowStage.withUnsafeMutableBytes { st in
+                            guard let sb = st.baseAddress else { return }
+                            compressionMode.packHalfRow(
+                                fromBF16: okB.advanced(by: row * Self.headDim), into: sb)
+                            compressionMode.packHalfRow(
+                                fromBF16: ovB.advanced(by: row * Self.headDim), into: sb.advanced(by: halfBytes))
+                        }
+                        try pwriteExact(
+                            source: rowStage,
+                            byteCount: rowBytes,
+                            fileOffset: UInt64(row) * UInt64(rowBytes)
+                        )
+                    }
+                    flushedRowCount = hotTailStart
+                    for row in hotTailStart..<ownedRows {
                         let slot = row & mask
                         storeHotSlot(
                             slot,

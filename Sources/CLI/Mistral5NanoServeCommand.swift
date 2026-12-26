@@ -915,10 +915,13 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     let cursor = st.prefillCursor
                     let baseChunkCap = backend.state.maxChunkTokens
                     let soloPrefill = decodingIDs.isEmpty
-                    let milestone = NanoDistributedBackend.pinnedSystemPrefixMilestone
+                    let pendingMilestone = st.job.allowPrefixCache
+                        ? backend.nextUncapturedPinnedPrefixMilestone(
+                            cursor: cursor, promptTokens: st.job.prompt)
+                        : nil
                     let snapshotBoundary = st.job.allowPrefixCache && total > 16 ? (total - 1) : -1
                     let nextBoundary: Int
-                    if st.job.allowPrefixCache && cursor < milestone && total > milestone {
+                    if let milestone = pendingMilestone, cursor < milestone, total > milestone {
                         let cap = soloPrefill
                             ? (NanoSessionState.superPrefillTokens / baseChunkCap) * baseChunkCap
                             : baseChunkCap

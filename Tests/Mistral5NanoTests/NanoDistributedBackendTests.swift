@@ -2260,6 +2260,88 @@ final class NanoDistributedBackendTests: XCTestCase {
         XCTAssertEqual(gatheredV, beforeResetV, "Native 8-bit short-context snapshot restore must have zero re-quantization drift")
     }
 
+    func testExtendedPinnedSnapshotRoundTripsColdOwnedRows() throws {
+        let context = try MetalContext()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nano-ext-snap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let ownedRows = 800
+        let replicatedRows = 128
+        let kv = try NanoSparseKVStore(
+            device: context.device,
+            directory: tempDir,
+            blockIndex: 3,
+            rank: 0,
+            maximumOwnedRows: 2_048,
+            hotCapacity: 512,
+            context: context
+        )
+        let idx = try Mistral5NanoIndexerKeyStorage(
+            device: context.device,
+            maximumRows: 2_048,
+            initialCapacity: 512,
+            context: context
+        )
+        for pos in 0..<ownedRows {
+            var k = [UInt16](repeating: 0, count: 256)
+            var v = [UInt16](repeating: 0, count: 256)
+            for d in 0..<256 {
+                k[d] = BF16.fromFloat(Float((pos * 13 + d) % 61) * 0.05)
+                v[d] = BF16.fromFloat(Float((pos * 17 + d) % 67) * 0.05)
+            }
+            try k.withUnsafeBufferPointer { kp in
+                try v.withUnsafeBufferPointer { vp in
+                    guard let kb = kp.baseAddress, let vb = vp.baseAddress else { return }
+                    if pos < replicatedRows {
+                        try kv.appendReplicatedIfWithinLimit(globalPosition: pos, keyBF16: kb, valueBF16: vb)
+                    }
+                    try kv.appendOwned(keyBF16: kb, valueBF16: vb)
+                    try idx.append((0..<128).map { Float((pos + $0) % 31) * 0.05 })
+                }
+            }
+        }
+        var beforeK = [UInt16](repeating: 0, count: ownedRows * 256)
+        var beforeV = [UInt16](repeating: 0, count: ownedRows * 256)
+        try beforeK.withUnsafeMutableBufferPointer { kp in
+            try beforeV.withUnsafeMutableBufferPointer { vp in
+                guard let kb = kp.baseAddress, let vb = vp.baseAddress else { return }
+                try kv.gatherRows(localIndices: Array(0..<ownedRows), keysDestination: kb, valuesDestination: vb)
+            }
+        }
+        guard let snap = kv.captureShortContextSnapshot(ownedRows: ownedRows, replicatedRows: replicatedRows),
+            let idxSnap = idx.captureFirstRows(ownedRows)
+        else {
+            XCTFail("extended cold-row captureShortContextSnapshot returned nil")
+            return
+        }
+        kv.reset()
+        idx.reset()
+        XCTAssertEqual(kv.localCount, 0)
+        try kv.restoreShortContextSnapshot(
+            ownedRows: ownedRows,
+            replicatedRows: replicatedRows,
+            replicatedK: snap.replicatedK,
+            replicatedV: snap.replicatedV,
+            ownedK: snap.ownedK,
+            ownedV: snap.ownedV
+        )
+        try idx.restoreFirstRows(idxSnap, rowCount: ownedRows)
+        XCTAssertEqual(kv.localCount, ownedRows)
+        XCTAssertEqual(kv.allVisibleCount, replicatedRows)
+        XCTAssertEqual(idx.count, ownedRows)
+        var afterK = [UInt16](repeating: 0, count: ownedRows * 256)
+        var afterV = [UInt16](repeating: 0, count: ownedRows * 256)
+        try afterK.withUnsafeMutableBufferPointer { kp in
+            try afterV.withUnsafeMutableBufferPointer { vp in
+                guard let kb = kp.baseAddress, let vb = vp.baseAddress else { return }
+                try kv.gatherRows(localIndices: Array(0..<ownedRows), keysDestination: kb, valuesDestination: vb)
+            }
+        }
+        XCTAssertEqual(afterK, beforeK, "Extended cold-row snapshot restore must preserve every K row bit-for-bit")
+        XCTAssertEqual(afterV, beforeV, "Extended cold-row snapshot restore must preserve every V row bit-for-bit")
+    }
+
     func testRealPackageFourSessionContinuousBatchMatchesSoloDecodeBitForBit() throws {
         guard
             let root = ProcessInfo.processInfo.environment["MISTRAL5NANO_PACKAGE_ROOT"],

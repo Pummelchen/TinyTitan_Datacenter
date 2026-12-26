@@ -181,7 +181,7 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         indexerKeys: [UInt16]
     )? {
         let cur = captureCursorSnapshot()
-        guard cur.nextPosition <= NanoSparseKVStore.allVisibleLimit,
+        guard cur.nextPosition >= 0,
             let kvSnap = kvStore.captureShortContextSnapshot(
                 ownedRows: cur.ownedKVRows,
                 replicatedRows: cur.replicatedKVRows

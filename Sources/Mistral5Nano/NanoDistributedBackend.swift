@@ -435,6 +435,30 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// `NanoSparseKVStore.allVisibleLimit` (`2,048`) so EVERY distinct user request restores `2,048`
     /// system tokens from unified RAM in `< 2 ms` and prefills only `~65` new user tokens (`~2.0 s` TTFT)!
     public static let pinnedSystemPrefixMilestone = 2_048 // 32 * 64 tokens inside TTDDSystemPrompt.defaultPrompt
+    /// Extended shared agent-prefix milestone (`8,576` tokens = `134 * 64`, the OpenCode CLI system+tools
+    /// prompt shared by every staggered session). Captured once as a self-contained pinned snapshot (hot + cold
+    /// owned KV rows), every new session restores it across slots in RAM/SSD and prefills only the ~96-token
+    /// user-message tail instead of ~6,620 tokens (`TTDD_NANO_EXTENDED_PREFIX_MILESTONE=0` disables).
+    public static let extendedPinnedPrefixMilestoneDefault = 8_576
+    public static var extendedPinnedPrefixMilestone: Int {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_EXTENDED_PREFIX_MILESTONE"],
+            let value = Int(raw)
+        {
+            return max(0, min(16_384, value))
+        }
+        return extendedPinnedPrefixMilestoneDefault
+    }
+    public static var pinnedPrefixMilestones: [Int] {
+        var milestones = [pinnedSystemPrefixMilestone]
+        let extended = extendedPinnedPrefixMilestone
+        if extended > pinnedSystemPrefixMilestone && !milestones.contains(extended) {
+            milestones.append(extended)
+        }
+        return milestones
+    }
+    public static var maxSelfContainedPinnedTokens: Int {
+        pinnedPrefixMilestones.max() ?? pinnedSystemPrefixMilestone
+    }
     private static let maxPrefixSnapshots = 8
 
     private struct NanoStageProfile {
@@ -926,6 +950,26 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
     }
 
+    /// Returns the next uncaptured pinned prefix milestone (`> cursor`) for `promptTokens`, if any.
+    /// Used by both single-stream `prefill()` and continuous-four prefill scheduler to split chunks
+    /// exactly at `2,048` and `TTDD_NANO_EXTENDED_PREFIX_MILESTONE` (`8,576` default) so the pinned
+    /// snapshots can be captured at the exact token boundary on the first request after boot.
+    public func nextUncapturedPinnedPrefixMilestone(
+        cursor: Int, promptTokens: [Int]
+    ) -> Int? {
+        guard isPrefixCacheEnabled, promptTokens.count > 16 else { return nil }
+        for milestone in Self.pinnedPrefixMilestones
+        where milestone > cursor && promptTokens.count > milestone {
+            let prefix = promptTokens.prefix(milestone)
+            let alreadyCaptured = prefixSnapshots.contains { snap in
+                snap.isPinned && snap.tokenIDs.count == milestone
+                    && snap.tokenIDs.elementsEqual(prefix)
+            }
+            if !alreadyCaptured { return milestone }
+        }
+        return nil
+    }
+
     /// Restores the longest valid prefix snapshot matching `promptTokens` (leaving at least 1 token
     /// to prefill so final logits are computed cleanly) and returns the number of restored tokens.
     public func restoreLongestPrefixIfAvailable(promptTokens: [Int]) throws -> Int {
@@ -1158,7 +1202,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var sparseOwned: [Int] = []
         var sparseRep: [Int] = []
         var scSparse: [NanoPrefixCacheSnapshot.ShortContextSparseBlockSnapshot]? =
-            (isPinned && processedTokens <= NanoSparseKVStore.allVisibleLimit) ? [] : nil
+            (isPinned && processedTokens <= Self.maxSelfContainedPinnedTokens) ? [] : nil
         for block in geometry.blocks {
             switch block.mixer {
             case .gdp:
@@ -1326,15 +1370,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // the final token into a second 40-block pass!
         let snapshotBoundary = (prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16)
             ? (tokens.count - 1) : -1
-        let wantPinnedSystemMilestone: Bool = {
-            guard prefixCacheAllowed,
-                isPrefixCacheEnabled,
-                restored < Self.pinnedSystemPrefixMilestone,
-                tokens.count > Self.pinnedSystemPrefixMilestone
-            else { return false }
-            let targetPrefix = Array(tokens.prefix(Self.pinnedSystemPrefixMilestone))
-            return !prefixSnapshots.contains(where: { $0.isPinned && $0.tokenIDs == targetPrefix })
-        }()
         let useSuperChunkPrefill = ProcessInfo.processInfo.environment["TTDD_NANO_SUPER_PREFILL"] != "0"
             && state.maxChunkTokens >= 16
 
@@ -1346,12 +1381,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
         var cursor = restored
         while cursor < tokens.count {
-            // Stop cleanly at `pinnedSystemPrefixMilestone` (`1,408` tokens inside `TTDDSystemPrompt.defaultPrompt`)
-            // on the first request after startup so we capture an immortal self-contained RAM snapshot (`~21 MiB`)
-            // shared by EVERY subsequent distinct user prompt!
+            // Stop cleanly at the next uncaptured pinned prefix milestone (`2,048` universal Three-Role
+            // prompt + `8,576` extended OpenCode system+tools prefix) on the first request after startup
+            // so we capture immortal self-contained snapshots shared by EVERY subsequent new session!
+            let pendingPinnedMilestone: Int? =
+                (prefixCacheAllowed && isPrefixCacheEnabled)
+                ? nextUncapturedPinnedPrefixMilestone(cursor: cursor, promptTokens: tokens)
+                : nil
             let nextStop: Int = {
-                if wantPinnedSystemMilestone && cursor < Self.pinnedSystemPrefixMilestone {
-                    return Self.pinnedSystemPrefixMilestone
+                if let milestone = pendingPinnedMilestone, cursor < milestone {
+                    return milestone
                 }
                 if snapshotBoundary > cursor && (snapshotBoundary - cursor) >= state.maxChunkTokens * 2 {
                     // Leave the final `<= maxChunkTokens` tail to `advancePrefillChunk` so `inPlaceSnapshotCount`
@@ -1413,7 +1452,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 cursor = limitForChunk
             }
 
-            if wantPinnedSystemMilestone && cursor == Self.pinnedSystemPrefixMilestone {
+            if let milestone = pendingPinnedMilestone, cursor == milestone {
                 capturePrefixSnapshot(isPinned: true)
             }
             if cursor == tokens.count && snapshotBoundary == tokens.count - 1 {
