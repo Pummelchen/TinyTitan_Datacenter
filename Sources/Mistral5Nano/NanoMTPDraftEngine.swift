@@ -43,6 +43,13 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
     public let shortlistLocalRows: Int
     /// Global token ID (`rank * lmHeadLocalRows + localIdx`) for each row `0..<shortlistLocalRows` in `shortlistWeightsBuf`.
     public let shortlistGlobalTokenIDs: [Int32]
+    /// Session active-vocabulary candidate IDs (prompt + verified tokens) evaluated via scattered
+    /// lm_head row dot products outside the static shortlist (bounded, zero extra weight RAM).
+    private let activeVocabLock = NSLock()
+    private var activeVocabIDs: [Int] = []
+    private var activeVocabSet: Set<Int> = []
+    private let activeVocabCapacity = 8_192
+    public private(set) var activeVocabCandidateEvaluations: UInt64 = 0
     public let shortlistWeightsBuf: MTLBuffer
     public let shortlistLogitsBuf: MTLBuffer
     public let kvStore: NanoSparseKVStore
@@ -169,6 +176,67 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         self.outHiddenBuf = try alloc(V * hidden * 4)
     }
 
+    /// Records prompt/verified token IDs into the bounded active-vocabulary candidate set.
+    public func recordActiveCandidateTokens(_ tokens: [Int]) {
+        guard !tokens.isEmpty else { return }
+        activeVocabLock.lock()
+        defer { activeVocabLock.unlock() }
+        for token in tokens where activeVocabIDs.count < activeVocabCapacity {
+            guard token >= 0, token < 262_144 else { continue }
+            if activeVocabSet.insert(token).inserted {
+                activeVocabIDs.append(token)
+            }
+        }
+    }
+
+    private func activeCandidateLocalTop2(
+        hiddenSlot: Int
+    ) -> (best1Val: Float, best1ID: Int, best2Val: Float)? {
+        activeVocabLock.lock()
+        let candidates = activeVocabIDs
+        activeVocabLock.unlock()
+        guard !candidates.isEmpty else { return nil }
+        let hidden = Mistral5NanoModelGeometry.hiddenSize
+        let localStart = trunk.topLevel.lmHeadLocalStart
+        let localRows = trunk.topLevel.lmHeadLocalRows
+        let localEnd = localStart + localRows
+        let hiddenPtr = outHiddenBuf.contents()
+            .advanced(by: hiddenSlot * hidden * 4)
+            .assumingMemoryBound(to: Float.self)
+        let weightBase = trunk.buffer.contents()
+            .advanced(by: trunk.topLevel.lmHead.offset)
+        var best1Val = -Float.infinity
+        var best1ID = Int.max
+        var best2Val = -Float.infinity
+        var evaluated = 0
+        for gid in candidates {
+            guard gid >= localStart, gid < localEnd else { continue }
+            let row = gid - localStart
+            if row < shortlistLocalRows { continue }
+            let rowPtr = weightBase.advanced(by: row * hidden * 2)
+                .assumingMemoryBound(to: UInt16.self)
+            var sum: Float = 0
+            for j in 0..<hidden {
+                sum += BF16.toFloat(rowPtr[j]) * hiddenPtr[j]
+            }
+            evaluated += 1
+            if sum > best1Val || (sum == best1Val && gid < best1ID) {
+                best2Val = best1Val
+                best1Val = sum
+                best1ID = gid
+            } else if sum > best2Val {
+                best2Val = sum
+            }
+        }
+        if evaluated > 0 {
+            activeVocabLock.lock()
+            activeVocabCandidateEvaluations &+= UInt64(evaluated)
+            activeVocabLock.unlock()
+        }
+        guard best1Val.isFinite else { return nil }
+        return (best1Val, best1ID, best2Val)
+    }
+
     /// Captures a self-contained short-context (`<= 2,048` tokens) snapshot of the MTP draft engine's
     /// KV store (`blockIndex: 40`) + indexer keys (`~1.6 MiB`) so pinned system-prefix snapshots work
     /// seamlessly with `MTP v2` across distinct user requests!
@@ -215,6 +283,10 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
     }
 
     public func reset() {
+        activeVocabLock.lock()
+        activeVocabIDs.removeAll(keepingCapacity: true)
+        activeVocabSet.removeAll(keepingCapacity: true)
+        activeVocabLock.unlock()
         nextPosition = 0
         shortlistReadyForSlot = -1
         slidingRollbackSlots.removeAll(keepingCapacity: true)
@@ -1497,10 +1569,28 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
             }
 
             let slPtr = shortlistLogitsBuf.contents().bindMemory(to: Float.self, capacity: shortlistLocalRows)
-            let top2 = try distributedTop2(
+            var local = localTop2(
                 logitsPtr: slPtr,
                 count: shortlistLocalRows,
                 globalIDAt: { localStart + $0 }
+            )
+            if let extra = activeCandidateLocalTop2(hiddenSlot: slot) {
+                // Merge the rank-local candidate top-2 into the shortlist local top-2.
+                for (value, gid) in [(extra.best1Val, extra.best1ID), (extra.best2Val, -1)] {
+                    guard gid >= 0, value.isFinite else { continue }
+                    if value > local.best1Val || (value == local.best1Val && gid < local.best1ID) {
+                        local.best2Val = local.best1Val
+                        local.best1Val = value
+                        local.best1ID = gid
+                    } else if gid != local.best1ID, value > local.best2Val {
+                        local.best2Val = value
+                    }
+                }
+            }
+            let top2 = try distributedTop2(
+                localBest1Val: local.best1Val,
+                localBest1ID: local.best1ID,
+                localBest2Val: local.best2Val
             )
             if top2.margin >= fallbackMarginThreshold || !allowFullFallback {
                 shortlistDraftSteps &+= 1
@@ -1551,11 +1641,11 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
 
     // MARK: - Internal Helpers
 
-    private func distributedTop2(
+    private func localTop2(
         logitsPtr: UnsafePointer<Float>,
         count: Int,
         globalIDAt: (Int) -> Int
-    ) throws -> (bestToken: Int, margin: Float) {
+    ) -> (best1Val: Float, best1ID: Int, best2Val: Float) {
         var best1Val = -Float.infinity
         var best1ID = Int.max
         var best2Val = -Float.infinity
@@ -1571,6 +1661,25 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
                 best2Val = v
             }
         }
+        return (best1Val, best1ID, best2Val)
+    }
+
+    private func distributedTop2(
+        logitsPtr: UnsafePointer<Float>,
+        count: Int,
+        globalIDAt: (Int) -> Int
+    ) throws -> (bestToken: Int, margin: Float) {
+        let local = localTop2(logitsPtr: logitsPtr, count: count, globalIDAt: globalIDAt)
+        return try distributedTop2(
+            localBest1Val: local.best1Val, localBest1ID: local.best1ID,
+            localBest2Val: local.best2Val)
+    }
+
+    private func distributedTop2(
+        localBest1Val best1Val: Float,
+        localBest1ID best1ID: Int,
+        localBest2Val best2Val: Float
+    ) throws -> (bestToken: Int, margin: Float) {
         if let ringColl = collectives as? Mistral5NanoRingCollectives {
             // 12-byte local top-2 packet (`best1Bits`, `best1ID`, `best2Bits`) -> 48-byte `allGatherRaw`!
             var packet = (best1Val.bitPattern, Int32(best1ID == Int.max ? -1 : best1ID), best2Val.bitPattern)

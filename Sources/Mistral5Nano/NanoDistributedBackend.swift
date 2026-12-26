@@ -1067,6 +1067,24 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     // MARK: - Prefix Cache (Default-On Multi-Turn Prompt Reuse)
 
+    /// True when a bounded RAM metadata snapshot or persistent snapshot already exists for
+    /// `tokenIDs`. Used to skip duplicate mid-chunk capture work; callers that make a
+    /// lockstep decision must only consult this on rank 0 and broadcast the result.
+    public func hasCachedMetadataSnapshot(tokenIDs: [Int]) -> Bool {
+        if prefixSnapshots.contains(where: {
+            $0.tokenIDs == tokenIDs && $0.selfContainedSparse == nil
+        }) { return true }
+        let key = TTDDCacheKey.prefixHash(tokenIDs: tokenIDs)
+        return TTDDCacheStore.shared.contains(.prefixTrie, key: key)
+            || TTDDCacheStore.shared.contains(.prefixSnapshot, key: key)
+    }
+
+    private func hasRAMMetadataSnapshot(tokenIDs: [Int]) -> Bool {
+        prefixSnapshots.contains(where: {
+            $0.tokenIDs == tokenIDs && $0.selfContainedSparse == nil
+        })
+    }
+
     internal var isPrefixCacheEnabled: Bool {
         ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
     }
@@ -1819,6 +1837,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
+        mtpDraftEngine?.recordActiveCandidateTokens(tokens)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let mediaTokenCount = tokens.reduce(0) {
             $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
@@ -1848,7 +1867,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         // Capture a prefix snapshot at `tokens.count - 1` inside `advancePrefillChunk` without splitting off
         // the final token into a second 40-block pass!
-        let snapshotBoundary = (prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16)
+        let endSnapshotTokens = tokens.count > 16
+            ? Array(tokens.prefix(tokens.count - 1)) : []
+        let snapshotBoundary = (prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16
+            && !hasRAMMetadataSnapshot(tokenIDs: endSnapshotTokens))
             ? (tokens.count - 1) : -1
         let useSuperChunkPrefill = ProcessInfo.processInfo.environment["TTDD_NANO_SUPER_PREFILL"] != "0"
             && state.maxChunkTokens >= 16
@@ -1893,7 +1915,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let pendingStop: Int? = [
                 pendingPinnedMilestone, blockCheckpointBoundary,
             ].compactMap { $0 }.filter { $0 > cursor }.min()
-            let nextStop: Int = {
+            var nextStop: Int = {
                 if let milestone = pendingStop, cursor < milestone {
                     return milestone
                 }
@@ -1907,6 +1929,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
                 return tokens.count
             }()
+            // Coalesce a 1-token milestone tail into the following token so a prefill pass is
+            // never scheduled for a single token when more prompt tokens remain.
+            if nextStop - cursor == 1, cursor + 2 <= tokens.count,
+                state.maxChunkTokens >= 2
+            {
+                nextStop = cursor + 2
+            }
             let spanRemaining = nextStop - cursor
 
             if useSuperChunkPrefill
@@ -2395,7 +2424,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let maskBytes = wordCount * MemoryLayout<UInt32>.stride
         if tokenMaskLocalBuf.count != maskBytes {
             tokenMaskLocalBuf = [UInt8](repeating: 0, count: maskBytes)
-            tokenMaskRecvBuf = [UInt8](repeating: 0, count: worldSize * maskBytes)
+            tokenMaskRecvBuf = []
             tokenMaskWords = [UInt32](repeating: 0, count: wordCount)
         }
         tokenMaskLocalBuf.withUnsafeMutableBytes { raw in
@@ -2410,17 +2439,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
             }
         }
-        try tokenMaskLocalBuf.withUnsafeBytes { source in
-            try tokenMaskRecvBuf.withUnsafeMutableBytes { destination in
-                guard let sourceBase = source.baseAddress,
-                    let destinationBase = destination.baseAddress
-                else { return }
-                try ringColl.allGatherRaw(
-                    local: sourceBase, output: destinationBase,
-                    chunkBytes: maskBytes, layer: 0xFB)
-            }
+        try tokenMaskLocalBuf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            try ringColl.broadcastRaw(buffer: base, byteCount: maskBytes, layer: 0xFB)
         }
-        tokenMaskRecvBuf.withUnsafeBytes { raw in
+        tokenMaskLocalBuf.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             tokenMaskWords.withUnsafeMutableBytes { dst in
                 if let dstBase = dst.baseAddress {
@@ -10113,7 +10136,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // Therefore, for accepted drafts `d_0 .. d_{acceptedDrafts - 1}`, MTP needs pairs:
         //   `(verifiedTokens[1], verifyFinalHidden[0])`, ..., `(verifiedTokens[acceptedDrafts], verifyFinalHidden[acceptedDrafts - 1])`
         // PLUS `verifyFinalHidden[acceptedDrafts]` waiting to pair with the newly sampled `nextBonus`!
-        if mtpDraftEngine != nil {
+        if let mtp = mtpDraftEngine {
+            mtp.recordActiveCandidateTokens(verifiedTokens)
             let hidBase = state.verifyFinalHiddenBuf.contents().bindMemory(to: Float.self, capacity: V * hidden)
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)

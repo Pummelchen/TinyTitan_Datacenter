@@ -1408,6 +1408,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             includeUsage: options.includeUsage,
             promptCache: Self.openAIPromptCachePolicy(body: body),
             promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
+            promptCacheInMemory: Self.openAIPromptCacheInMemory(body: body),
             streamEventWriter: streamEventWriter,
             streamPrefillOpenHandler: streamPrefillOpenHandler
         )
@@ -1549,6 +1550,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             chatTemplateOptionsForCache: templateOptions,
             promptCache: Self.openAIPromptCachePolicy(body: body),
             promptCacheTTL: Self.openAIPromptCacheDefaultTTL(body: body) ?? 1_800,
+            promptCacheInMemory: Self.openAIPromptCacheInMemory(body: body),
             promptCacheBreakpoints:
                 Self.openAIChatPromptCacheBreakpointSpecs(body: body),
             streamEventWriter: streamEventWriter,
@@ -1582,6 +1584,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         chatTemplateOptionsForCache: ChatTemplateOptions? = nil,
         promptCache: Bool? = nil,
         promptCacheTTL: TimeInterval? = nil,
+        promptCacheInMemory: Bool = false,
         promptCacheBreakpoints: [PromptCacheBreakpointSpec] = [],
         streamEventWriter: ((Data) throws -> Void)?,
         streamPrefillOpenHandler: (() throws -> Void)? = nil
@@ -1598,10 +1601,12 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         defer { applySampling(.greedy) }
         applyPromptCache?(promptCache)
         applyPromptCacheTTL?(promptCacheTTL)
+        PromptCacheInMemoryTLS.set(promptCacheInMemory)
         defer { applyPromptCache?(nil) }
         defer { applyPromptCacheTTL?(nil) }
         defer { applyPromptCacheBreakpoints?(nil) }
         defer { applyPromptCacheBreakpointTTLs?(nil) }
+        defer { PromptCacheInMemoryTLS.set(false) }
         if !promptCacheBreakpoints.isEmpty, let tokenizePrompt {
             let placements = Self.promptCacheBreakpointPlacements(
                 prompt: prompt,

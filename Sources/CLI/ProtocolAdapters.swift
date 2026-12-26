@@ -768,6 +768,28 @@ extension OpenAIClusterRouter {
         return min(value, cap)
     }
 
+    static func openAIPromptCacheInMemory(body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { return false }
+        if let retention = object["prompt_cache_retention"] as? String,
+            retention.lowercased() == "in_memory"
+        {
+            return true
+        }
+        if let options = object["prompt_cache_options"] as? [String: Any],
+            let retention = options["retention"] as? String,
+            retention.lowercased() == "in_memory"
+        {
+            return true
+        }
+        if let options = object["prompt_cache_options"] as? [String: Any],
+            (options["mode"] as? String)?.lowercased() == "in_memory"
+        {
+            return true
+        }
+        return false
+    }
+
     static func openAIPromptCachePolicy(body: Data) -> Bool? {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return nil }

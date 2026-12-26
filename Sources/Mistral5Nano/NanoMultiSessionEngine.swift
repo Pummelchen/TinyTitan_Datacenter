@@ -763,7 +763,7 @@ extension NanoDistributedBackend {
         if wantsSelfContained && storeAvailable && snapTokens.count > selfContainedLimit {
             return
         }
-        if !wantsSelfContained && gdpOverride == nil
+        if !wantsSelfContained
             && prefixSnapshots.contains(where: {
                 $0.tokenIDs == snapTokens && !$0.isPinned && $0.selfContainedSparse == nil
             })
@@ -928,6 +928,7 @@ extension NanoDistributedBackend {
         let slot = try sessionSlot(slotID)
         if slotID == 0 {
             try flushDeferredFinalTailIfNeeded()
+            mtpDraftEngine?.recordActiveCandidateTokens(tokens)
         }
         if isFirstChunk && (slot.needsFreshResetIfNoRestore || slot.processedTokens == 0) {
             slot.needsFreshResetIfNoRestore = false
@@ -1536,6 +1537,7 @@ extension NanoDistributedBackend {
         let slot = try sessionSlot(slotID)
         if slotID == 0 {
             try flushDeferredFinalTailIfNeeded()
+            mtpDraftEngine?.recordActiveCandidateTokens(tokens)
         }
         if isFirstChunk && (slot.needsFreshResetIfNoRestore || slot.processedTokens == 0) {
             slot.needsFreshResetIfNoRestore = false
@@ -3186,19 +3188,27 @@ extension NanoDistributedBackend {
                 let partRecBytes = NanoSessionState.sparsePartialRecordBytes
                 let partChunkBytes = dcpN * partRecBytes
 
-                // Fast single-CB batched DCP attention when all `dcpN <= 4` lanes are hot-ring hits (`coldCount == 0`)!
-                var batchedHotLanes: [(dIdx: Int, localCount: Int)] = []
-                batchedHotLanes.reserveCapacity(dcpN)
-                var canBatchAllHot = (dcpN <= 4)
-                var gatheredHotKOffset = 0
-                if canBatchAllHot {
+                // Batched single-CB DCP attention for all `dcpN <= 4` lanes: hot-ring rows are
+                // copied and cold rows are cached/pread into cumulative per-lane row regions, then
+                // every lane's attention runs in one GPU command buffer (no per-lane blocking waits
+                // or heap partial copies). Falls back per-lane only if the shared buffer capacity or
+                // mixed compression modes prevent batching.
+                let baseKVComp = slots[dcpLanes[0]].sparseKVStores[blockIndex]?.compressionMode
+                    ?? state.kvCompressionMode
+                let baseHalfStride = baseKVComp.encodedHalfRowBytes
+                var batchedLanes: [(dIdx: Int, localCount: Int, rowBase: Int)] = []
+                batchedLanes.reserveCapacity(dcpN)
+                var canBatchLanes = (dcpN <= 4)
+                var gatheredRowOffset = 0
+                if canBatchLanes {
                     for (dIdx, lane) in dcpLanes.enumerated() {
                         let slot = slots[lane]
-                        guard let kvStore = slot.sparseKVStores[blockIndex] else {
-                            canBatchAllHot = false
+                        guard let kvStore = slot.sparseKVStores[blockIndex],
+                            kvStore.compressionMode == baseKVComp
+                        else {
+                            canBatchLanes = false
                             break
                         }
-                        let halfStride = kvStore.encodedHalfRowBytes
                         let qSlotDst = state.sparseGatheredQBuf.contents()
                             .advanced(by: dIdx * 16 * 256 * 4)
                             .bindMemory(to: Float.self, capacity: 16 * 256)
@@ -3215,48 +3225,51 @@ extension NanoDistributedBackend {
                         }
                         let localCount = state.dcpLocalIndices.count
                         if localCount == 0 {
-                            batchedHotLanes.append((dIdx, 0))
+                            batchedLanes.append((dIdx, 0, gatheredRowOffset))
                             continue
                         }
-                        if gatheredHotKOffset + localCount > 4 * 2_048 {
-                            canBatchAllHot = false
+                        if gatheredRowOffset + localCount > 4 * 2_048 {
+                            canBatchLanes = false
                             break
                         }
-                        let kRaw = state.sparseGatheredKBF16Buf.contents().advanced(by: gatheredHotKOffset * halfStride)
-                        let vRaw = state.sparseGatheredVBF16Buf.contents().advanced(by: gatheredHotKOffset * halfStride)
-                        _ = try kvStore.gatherEncodedHotRowsAndCollectCold(
+                        let kRaw = state.sparseGatheredKBF16Buf.contents()
+                            .advanced(by: gatheredRowOffset * baseHalfStride)
+                        let vRaw = state.sparseGatheredVBF16Buf.contents()
+                            .advanced(by: gatheredRowOffset * baseHalfStride)
+                        let hotCount = try kvStore.gatherEncodedHotRowsAndCollectCold(
                             localIndices: state.dcpLocalIndices,
                             keysRawDestination: kRaw,
                             valuesRawDestination: vRaw,
                             coldIndicesOut: &state.dcpColdIndices
                         )
-                        if !state.dcpColdIndices.isEmpty {
-                            canBatchAllHot = false
-                            break
+                        let coldCount = state.dcpColdIndices.count
+                        if coldCount > 0 {
+                            try kvStore.preadEncodedColdRowsParallel(
+                                coldIndices: state.dcpColdIndices,
+                                keysRawDestination: kRaw.advanced(by: hotCount * baseHalfStride),
+                                valuesRawDestination: vRaw.advanced(by: hotCount * baseHalfStride)
+                            )
                         }
-                        batchedHotLanes.append((dIdx, localCount))
-                        gatheredHotKOffset += localCount
+                        batchedLanes.append((dIdx, localCount, gatheredRowOffset))
+                        gatheredRowOffset += localCount
                     }
                 }
 
-                if canBatchAllHot && batchedHotLanes.count == dcpN {
-                    let hasNonEmpty = batchedHotLanes.contains { $0.localCount > 0 }
+                if canBatchLanes && batchedLanes.count == dcpN {
+                    let hasNonEmpty = batchedLanes.contains { $0.localCount > 0 }
                     if hasNonEmpty {
-                        let kvComp = slots[dcpLanes[0]].sparseKVStores[blockIndex]?.compressionMode ?? state.kvCompressionMode
-                        let halfStride = kvComp.encodedHalfRowBytes
                         let dCB = try makeCommandBuffer()
                         guard let dEnc = context.makeDecodeComputeEncoder(dCB) else {
                             throw Mistral5NanoMetalError.commandFailed("cannot create batched multi DCP encoder")
                         }
-                        var kvRowBase = 0
-                        for item in batchedHotLanes where item.localCount > 0 {
+                        for item in batchedLanes where item.localCount > 0 {
                             pipelines.encodeCoalescedSparseAttention(
                                 encoder: dEnc,
                                 qBuffer: state.sparseGatheredQBuf,
                                 qOffset: item.dIdx * 16 * 256 * 4,
                                 keysBuffer: state.sparseGatheredKBF16Buf,
                                 valuesBuffer: state.sparseGatheredVBF16Buf,
-                                kvByteOffset: kvRowBase * halfStride,
+                                kvByteOffset: item.rowBase * baseHalfStride,
                                 scoresBuffer: state.sparseAttnScoresBuf,
                                 scoresOffset: item.dIdx * 16 * 2_048 * 4,
                                 lseBuffer: state.sparseAttnLSEBuf,
@@ -3265,16 +3278,15 @@ extension NanoDistributedBackend {
                                 outOffset: item.dIdx * 16 * 256 * 4,
                                 count: item.localCount,
                                 heads: 16,
-                                compressionMode: kvComp
+                                compressionMode: baseKVComp
                             )
-                            kvRowBase += item.localCount
                         }
                         dEnc.endEncoding()
                         try commitAndWait(dCB, label: "nano.multi.dcpBatch.\(blockIndex)")
                     }
                     state.dcpPartialSendBuf.withUnsafeMutableBytes { raw in
                         guard let sendBase = raw.baseAddress else { return }
-                        for item in batchedHotLanes {
+                        for item in batchedLanes {
                             let dst = sendBase.advanced(by: item.dIdx * partRecBytes)
                             if item.localCount == 0 {
                                 memset(dst, 0, 16 * 256 * 4)
@@ -4208,7 +4220,7 @@ extension NanoDistributedBackend {
         let maskBytes = wordCount * 4
         if tokenMaskLocalBuf.count != maskBytes {
             tokenMaskLocalBuf = [UInt8](repeating: 0, count: maskBytes)
-            tokenMaskRecvBuf = [UInt8](repeating: 0, count: worldSize * maskBytes)
+            tokenMaskRecvBuf = []
             tokenMaskWords = [UInt32](repeating: 0, count: wordCount)
         }
         tokenMaskLocalBuf.withUnsafeMutableBytes { raw in
@@ -4217,20 +4229,22 @@ extension NanoDistributedBackend {
             guard rank == 0, let source = slot.tokenMaskSource else { return }
             let words = source.nextTokenMask()
             guard words.count == wordCount else { return }
-            for idx in 0..<wordCount {
-                base.storeBytes(of: words[idx], toByteOffset: idx * 4, as: UInt32.self)
+            words.withUnsafeBufferPointer { src in
+                if let srcBase = src.baseAddress {
+                    memcpy(base, srcBase, maskBytes)
+                }
             }
         }
-        try tokenMaskLocalBuf.withUnsafeBytes { sRaw in
-            try tokenMaskRecvBuf.withUnsafeMutableBytes { rRaw in
-                guard let sb = sRaw.baseAddress, let rb = rRaw.baseAddress else { return }
-                try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: maskBytes, layer: 0xFB)
-            }
-        }
-        tokenMaskRecvBuf.withUnsafeBytes { raw in
+        try tokenMaskLocalBuf.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
-            for idx in 0..<wordCount {
-                tokenMaskWords[idx] = base.loadUnaligned(fromByteOffset: idx * 4, as: UInt32.self)
+            try ringColl.broadcastRaw(buffer: base, byteCount: maskBytes, layer: 0xFB)
+        }
+        tokenMaskLocalBuf.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tokenMaskWords.withUnsafeMutableBytes { dst in
+                if let dstBase = dst.baseAddress {
+                    memcpy(dstBase, base, maskBytes)
+                }
             }
         }
         return tokenMaskWords

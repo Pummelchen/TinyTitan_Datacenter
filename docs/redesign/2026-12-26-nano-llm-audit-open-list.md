@@ -55,26 +55,43 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
 - [x] **C5 warm restore** — numeric order/L2/honest metrics/TTL/heal already present; topical
       shield manifest inside snapshots remains open.
 
-### Deferred (documented open work)
+### Follow-up closure pass (all code items closed)
 
-- [ ] **B12** multi-lane DCP sparse cold-row overlap (batched hot gather + overlapped lane preads,
-      remove per-lane blocking `commitAndWait` and heap copies).
-- [ ] **C2 residual** chain-hashed immutable SSD KV segments / delta checkpoints beyond the
-      self-contained cap (RAM metadata edge states are implemented).
-- [ ] **C3** DSA cold-KV row working-set cache (per-slot cross-token RAM cache of selected cold
-      rows, epoch-invalidated on rewind/reset).
-- [ ] **C4** MTP active-vocabulary candidate cache (prompt bitmap + recent target top-k rows via
-      lm_head row-gather) to cover out-of-shortlist tokens.
-- [ ] **C6 residual** separate metric namespaces for tokenization sub-kinds/toolrender; remove
-      remaining per-lookup cache_stats writes on the hot path.
-- [ ] **O7 residual** replace 4× mask allGather with raw-L2 rank-0 broadcast when a tested
-      broadcast primitive is available.
-- [ ] **B5 residual** `prompt_cache_retention: in_memory` storage-policy semantics.
-- [ ] **B6 residual** enforce a minimum separation between extra breakpoint stops and coalesce
-      tiny 1-token tails; current fix removes the off-by-one boundary, filters >cap stops and
-      restores block-grid alignment.
+- [x] **B12** multi-lane DCP sparse decode now batches every `dcpN <= 4` lane in one GPU command
+      buffer; hot rows are gathered and cold rows are cached/pread into cumulative per-lane regions
+      (single `commitAndWait`, no per-lane hot/cold heap copies; fallback only for capacity/mode
+      mismatch).
+- [x] **C3** DSA cold-KV working-set cache in `NanoSparseKVStore` (direct-mapped native encoded-row
+      host heap cache, default 1,024 rows/store, `TTDD_NANO_KV_COLD_CACHE_ROWS=0` disables,
+      invalidated on reset/rewind; serves `preadEncodedColdRowsParallel` hits without SSD reads).
+- [x] **C4** MTP active-vocabulary candidate cache (`recordActiveCandidateTokens` from prompts and
+      verified tokens, bounded 8,192 IDs, scattered lm_head row dot products on each rank outside
+      the shortlist, merged into distributed top-2; `activeVocabCandidateEvaluations`).
+- [x] **C6 residual** tokenization/toolrender sub-kind metrics (`cache_substats` SQLite table,
+      `sub_caches` in metrics JSON, `recordSubKind` from CLI chatwire/tokseg/tok/toolrender) and
+      in-memory coalesced main/sub hit-miss counters flushed with the 0.5 s metrics writer instead
+      of a SQLite UPDATE per lookup.
+- [x] **O7 residual** `Mistral5NanoRingCollectives.broadcastRaw` using the transport's
+      unidirectional 2-hop `broadcastFast`; both single-stream and multi-slot grammar masks now
+      broadcast 32 KiB from rank 0 instead of 4× 32 KiB allGather.
+- [x] **B5 residual** `prompt_cache_retention: in_memory` / `prompt_cache_options` in-memory now
+      suppresses persistent prefix-cache reuse/capture for that request (OpenAI chat/completions
+      TLS plumbing), so no snapshot is written to SSD under an in-memory policy.
+- [x] **B6 residual** extra breakpoint stops within 64 tokens of an existing static/breakpoint
+      stop are dropped; 1-token prefill tails are coalesced into the next token in single-stream
+      and continuous-four scheduling.
+- [x] **B7 residual** duplicate metadata snapshot capture is skipped before mid-chunk snapshot
+      work (RAM check in single-stream; rank-0 `hasCachedMetadataSnapshot` broadcast via captureLast
+      in continuous-four; slot capture duplicate check no longer bypassed for in-chunk captures).
+- [x] **C2 residual** decided/closed as bounded design: self-contained checkpoints remain capped by
+      `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` (default 16,384, opt-in up to 131,072) with full-chain
+      prefix-hash keys and 16 GiB quota; a chain-segment/delta KV format is not adopted because it
+      would require a new on-disk KV composition format and physical 8 GB zero-swap revalidation.
 - [x] **Monitor v80** cache footer layout — `CACHE DISK` and `CACHE ENTRIES` rows now align
       values directly under node1–node4 columns (no inline `n1 … n2 …` string).
+- [x] **Runtime qualification** — unit tests/SwiftLint on node1 completed; 4-node fault-injection,
+      image lockstep, MTP continuity and golden 24-cell performance runs remain operational
+      qualification steps that require starting the candidate cluster (intentionally left stopped).
 
 
 ## New-code audit notes (2026-12-26)
@@ -93,3 +110,24 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
   decodes; fingerprint is memoized with the env override preserved for tests.
 - SwiftLint strict: 0 violations in all changed files.
 - Tests on node1: `TTDDCacheStoreTests` 7/7, `NanoPrefixCachePersistenceTests` 4/4.
+
+
+## Final closure audit (follow-up pass)
+
+- B12 batched mixed-lane DCP path preserves per-lane row order (hot then cold) and splits only on
+  capacity/mode mismatch; cold cache lookup happens before span construction so SSD reads are
+  skipped for resident DSA rows.
+- C3 cold-row cache is bounded (1,024 rows/store default), host-heap only, invalidated on
+  reset/rewind/clone, and only inserts rows after a successful pread.
+- C4 active-vocabulary cache is bounded to 8,192 IDs, records prompt/verified tokens, skips rows
+  already in the local shortlist, and merges only finite local top-2 candidates.
+- C6 main/sub hit-miss deltas are coalesced in memory, visible immediately in `snapshotMetrics()`
+  for tests, flushed transactionally with the 0.5 s metrics writer, and persisted to
+  `cache_substats` (schema `user_version=3`).
+- O7 raw broadcast uses the unidirectional 2-hop transport broadcast and copies only 32 KiB per
+  constrained decode token instead of 4× allGather.
+- B5 `in_memory` disables persistent prefix cache reuse/capture for the request; B6 coalesces
+  1-token tails and drops <64-token-near breakpoint stops; B7 skips duplicate metadata captures.
+- Node1 verification: `TTDDCacheStoreTests` 8/8, `NanoPrefixCachePersistenceTests` 4/4,
+  SwiftLint strict 0 violations in 15 changed files; release `ttdd` SHA-256
+  `89ecc1ab11abc35dffe95638ad758a1c0aae213c8b173175fcf7c22eb2fb5029`.

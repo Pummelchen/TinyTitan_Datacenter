@@ -44,6 +44,11 @@ public final class NanoSparseKVStore: @unchecked Sendable {
     private var hotCompKeys: [UInt8]
     private var hotCompValues: [UInt8]
     private var writeStaging: [UInt8]
+    /// DSA cold-row working-set cache (direct-mapped, native encoded full rows). Ordinary host
+    /// heap bytes (not wired MTLBuffers); invalidated on reset/rewind.
+    private var coldCacheCapacity: Int = 0
+    private var coldCacheTags: [Int] = []
+    private var coldCacheData: [UInt8] = []
 
     public init(
         device: MTLDevice,
@@ -125,6 +130,61 @@ public final class NanoSparseKVStore: @unchecked Sendable {
             self.hotCompValues = [UInt8](repeating: 0, count: hotCapacity * resolvedComp.encodedHalfRowBytes)
         }
         self.writeStaging = [UInt8](repeating: 0, count: 64 * resolvedComp.encodedFullRowBytes)
+        let rawCacheRows = Int(
+            ProcessInfo.processInfo.environment["TTDD_NANO_KV_COLD_CACHE_ROWS"] ?? "") ?? 1_024
+        let requested = max(0, min(4_096, rawCacheRows))
+        if requested > 0 {
+            var cap = 1
+            while cap < requested { cap <<= 1 }
+            self.coldCacheCapacity = cap
+            self.coldCacheTags = [Int](repeating: -1, count: cap)
+            self.coldCacheData = [UInt8](
+                repeating: 0, count: cap * resolvedComp.encodedFullRowBytes)
+        }
+    }
+
+    private func invalidateColdRowCache() {
+        guard coldCacheCapacity > 0 else { return }
+        for i in 0..<coldCacheCapacity { coldCacheTags[i] = -1 }
+    }
+
+    @inline(__always)
+    private func coldCacheLookup(
+        row: Int,
+        keyRawDst: UnsafeMutableRawPointer,
+        valueRawDst: UnsafeMutableRawPointer
+    ) -> Bool {
+        guard coldCacheCapacity > 0 else { return false }
+        let slot = row & (coldCacheCapacity - 1)
+        guard coldCacheTags[slot] == row else { return false }
+        let half = encodedHalfRowBytes
+        let rowStride = encodedFullRowBytes
+        let offset = slot * rowStride
+        coldCacheData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(keyRawDst, base.advanced(by: offset), half)
+            memcpy(valueRawDst, base.advanced(by: offset + half), half)
+        }
+        return true
+    }
+
+    @inline(__always)
+    private func coldCacheInsert(
+        row: Int,
+        keyRawSrc: UnsafeRawPointer,
+        valueRawSrc: UnsafeRawPointer
+    ) {
+        guard coldCacheCapacity > 0 else { return }
+        let slot = row & (coldCacheCapacity - 1)
+        let half = encodedHalfRowBytes
+        let rowStride = encodedFullRowBytes
+        let offset = slot * rowStride
+        coldCacheData.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(base.advanced(by: offset), keyRawSrc, half)
+            memcpy(base.advanced(by: offset + half), valueRawSrc, half)
+        }
+        coldCacheTags[slot] = row
     }
 
     public var encodedHalfRowBytes: Int { compressionMode.encodedHalfRowBytes }
@@ -590,6 +650,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         ownedRowCount = 0
         flushedRowCount = 0
         replicatedRowCount = 0
+        invalidateColdRowCache()
         for i in 0..<hotTags.count {
             hotTags[i] = -1
             hotDirty[i] = false
@@ -605,6 +666,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid NanoSparseKVStore rewind counts")
         }
+        invalidateColdRowCache()
         for i in 0..<hotTags.count where hotTags[i] >= ownedRows {
             hotTags[i] = -1
             hotDirty[i] = false
@@ -1027,29 +1089,50 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         valuesRawDestination: UnsafeMutableRawPointer
     ) throws {
         if coldIndices.isEmpty { return }
+        let halfStride = encodedHalfRowBytes
+        let rowStride = encodedFullRowBytes
+        var misses: [(dstIdx: Int, row: Int)] = []
+        misses.reserveCapacity(coldIndices.count)
+        for (idx, row) in coldIndices.enumerated() {
+            if coldCacheLookup(
+                row: row,
+                keyRawDst: keysRawDestination.advanced(by: idx * halfStride),
+                valueRawDst: valuesRawDestination.advanced(by: idx * halfStride)
+            ) {
+                continue
+            }
+            misses.append((idx, row))
+        }
+        if misses.isEmpty { return }
+
         struct ColdSpan: Sendable {
             let dstStartIdx: Int
             let startRow: Int
             let count: Int
         }
         var spans: [ColdSpan] = []
-        spans.reserveCapacity(coldIndices.count)
+        spans.reserveCapacity(misses.count)
         var cursor = 0
-        while cursor < coldIndices.count {
-            let startIdx = cursor
-            let startRow = coldIndices[cursor]
+        while cursor < misses.count {
+            let startMissIdx = cursor
+            let startDstIdx = misses[cursor].dstIdx
+            let startRow = misses[cursor].row
             var endRow = startRow
-            while cursor + 1 < coldIndices.count && coldIndices[cursor + 1] == endRow + 1 {
+            while cursor + 1 < misses.count,
+                misses[cursor + 1].row == endRow + 1,
+                misses[cursor + 1].dstIdx == misses[startMissIdx].dstIdx + (cursor + 1 - startMissIdx)
+            {
                 cursor += 1
-                endRow = coldIndices[cursor]
+                endRow = misses[cursor].row
             }
-            spans.append(ColdSpan(dstStartIdx: startIdx, startRow: startRow, count: endRow - startRow + 1))
+            spans.append(
+                ColdSpan(
+                    dstStartIdx: startDstIdx, startRow: startRow,
+                    count: endRow - startRow + 1))
             cursor += 1
         }
 
         let fileDescriptor = self.fd
-        let rowStride = encodedFullRowBytes
-        let halfStride = encodedHalfRowBytes
         if spans.count <= 2 {
             let maxRun = spans.map(\.count).max() ?? 1
             let needed = maxRun * rowStride
@@ -1076,6 +1159,12 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                         )
                     }
                 }
+            }
+            for miss in misses {
+                coldCacheInsert(
+                    row: miss.row,
+                    keyRawSrc: keysRawDestination.advanced(by: miss.dstIdx * halfStride),
+                    valueRawSrc: valuesRawDestination.advanced(by: miss.dstIdx * halfStride))
             }
             return
         }
@@ -1128,6 +1217,12 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         for w in 0..<workerChunks where errCodes[w] != 0 {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "NanoSparseKVStore parallel encoded cold pread failed on block \(blockIndex): errno \(errCodes[w])")
+        }
+        for miss in misses {
+            coldCacheInsert(
+                row: miss.row,
+                keyRawSrc: keysRawDestination.advanced(by: miss.dstIdx * halfStride),
+                valueRawSrc: valuesRawDestination.advanced(by: miss.dstIdx * halfStride))
         }
     }
 

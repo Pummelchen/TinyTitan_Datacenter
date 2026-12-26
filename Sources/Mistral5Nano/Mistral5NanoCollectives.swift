@@ -496,6 +496,30 @@ public final class Mistral5NanoRingCollectives: Mistral5NanoCollectives {
         }
     }
 
+    /// Raw rank-0 broadcast to all ranks using the ring's unidirectional 2-hop fast path.
+    /// All ranks pass the same `buffer`; root rank's bytes overwrite every rank's buffer.
+    public func broadcastRaw(
+        rootRank: Int = 0,
+        buffer: UnsafeMutableRawPointer,
+        byteCount: Int,
+        layer: UInt8 = 0xFF
+    ) throws {
+        guard byteCount > 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("empty raw broadcast")
+        }
+        if skipAllGather { return }
+        let root = Rank(rawValue: UInt8(clamping: rootRank)) ?? .zero
+        let stepMax = transport.maxPayloadBytes
+        var offset = 0
+        while offset < byteCount {
+            let sub = min(stepMax, byteCount - offset)
+            try transport.broadcastFast(
+                root: root, buffer: buffer.advanced(by: offset),
+                byteCount: sub, layer: layer)
+            offset += sub
+        }
+    }
+
     /// Raw zero-copy all-gather across the 4-rank ring (`output` must have capacity `4 * chunkBytes`).
     /// Chunks large payloads automatically if `chunkBytes > transport.maxPayloadBytes`.
     public func allGatherRaw(

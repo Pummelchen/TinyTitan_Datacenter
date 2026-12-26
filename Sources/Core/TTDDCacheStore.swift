@@ -68,6 +68,7 @@ public struct TTDDCacheMetricsFile: Codable, Sendable {
     public let actualBytes: Int64?
     public let updatedAt: Double
     public let caches: [String: TTDDCacheStat]
+    public let subCaches: [String: TTDDCacheStat]?
 }
 
 public enum TTDDCacheKey {
@@ -206,7 +207,7 @@ public enum TTDDCacheKey {
 public final class TTDDCacheStore: @unchecked Sendable {
     public static let defaultQuotaBytes: Int64 = 16 * 1024 * 1024 * 1024
     private static let blobThreshold = 128 * 1024
-    private static let schemaVersion: Int32 = 2
+    private static let schemaVersion: Int32 = 3
 
     public let directory: URL
     public let blobDirectory: URL
@@ -221,6 +222,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private var lastMetricsWrite: TimeInterval = 0
     private var metricsWritePending = false
+    private var pendingHits = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
+    private var pendingMisses = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
+    private var pendingSub: [String: (kind: TTDDCacheKind, hits: UInt64, misses: UInt64)] = [:]
     private let metricsQueue = DispatchQueue(label: "ttdd.cache.metrics", qos: .utility)
     private let fingerprint: String
 
@@ -302,13 +306,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         guard enabled, operational, count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard let stmt = prepareLocked(
-            "UPDATE cache_stats SET hits = hits + ? WHERE kind = ?")
-        else { return }
-        sqlite3_bind_int64(stmt, 1, Int64(count))
-        sqlite3_bind_int(stmt, 2, Int32(kind.rawValue))
-        _ = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
+        pendingHits[kind.rawValue] &+= count
         maybeWriteMetricsLocked(force: false)
     }
 
@@ -316,13 +314,21 @@ public final class TTDDCacheStore: @unchecked Sendable {
         guard enabled, operational, count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard let stmt = prepareLocked(
-            "UPDATE cache_stats SET misses = misses + ? WHERE kind = ?")
-        else { return }
-        sqlite3_bind_int64(stmt, 1, Int64(count))
-        sqlite3_bind_int(stmt, 2, Int32(kind.rawValue))
-        _ = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
+        pendingMisses[kind.rawValue] &+= count
+        maybeWriteMetricsLocked(force: false)
+    }
+
+    /// Records a sub-kind cache event (e.g. tokenization `chatwire`/`tokseg`/`tok` or
+    /// `toolrender`) into a separate metrics namespace while still counting toward the parent
+    /// cache layer. Pending counters are coalesced into SQLite with the main stats flush.
+    public func recordSubKind(_ name: String, kind: TTDDCacheKind, hit: Bool) {
+        guard enabled, operational, !name.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var entry = pendingSub[name] ?? (kind: kind, hits: 0, misses: 0)
+        entry.kind = kind
+        if hit { entry.hits &+= 1 } else { entry.misses &+= 1 }
+        pendingSub[name] = entry
         maybeWriteMetricsLocked(force: false)
     }
 
@@ -677,6 +683,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         if currentVersion != Self.schemaVersion {
             _ = execLocked("DROP TABLE IF EXISTS cache_entries;")
             _ = execLocked("DROP TABLE IF EXISTS cache_stats;")
+            _ = execLocked("DROP TABLE IF EXISTS cache_substats;")
         }
         guard execLocked(
             "CREATE TABLE IF NOT EXISTS cache_entries(kind INTEGER NOT NULL, key TEXT NOT NULL, token_count INTEGER NOT NULL DEFAULT 0, token_ids BLOB, value BLOB, file_path TEXT, bytes INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, last_used REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(kind, key));"),
@@ -688,6 +695,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
                 "CREATE INDEX IF NOT EXISTS idx_cache_entries_expiry ON cache_entries(expires_at);"),
             execLocked(
                 "CREATE TABLE IF NOT EXISTS cache_stats(kind INTEGER PRIMARY KEY, hits INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, entries INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0);"),
+            execLocked(
+                "CREATE TABLE IF NOT EXISTS cache_substats(name TEXT PRIMARY KEY, kind INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0);"),
             execLocked("PRAGMA user_version = \(Self.schemaVersion);")
         else {
             lastError = "schema setup failed"
@@ -813,6 +822,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         if metricsWritePending, !force { return }
         metricsWritePending = true
         lastMetricsWrite = now
+        flushPendingStatsLocked()
         let metrics = buildMetricsLocked()
         let path = metricsPath
         metricsQueue.async { [weak self] in
@@ -836,21 +846,98 @@ public final class TTDDCacheStore: @unchecked Sendable {
         }
     }
 
+    private func flushPendingStatsLocked() {
+        var any = false
+        if pendingHits.contains(where: { $0 > 0 }) || pendingMisses.contains(where: { $0 > 0 }) {
+            any = true
+        }
+        if !pendingSub.isEmpty { any = true }
+        guard any else { return }
+        _ = execLocked("BEGIN IMMEDIATE;")
+        for kind in TTDDCacheKind.allCases {
+            let h = pendingHits[kind.rawValue]
+            let m = pendingMisses[kind.rawValue]
+            guard h > 0 || m > 0 else { continue }
+            if let stmt = prepareLocked(
+                "UPDATE cache_stats SET hits = hits + ?, misses = misses + ? WHERE kind = ?")
+            {
+                sqlite3_bind_int64(stmt, 1, Int64(h))
+                sqlite3_bind_int64(stmt, 2, Int64(m))
+                sqlite3_bind_int(stmt, 3, Int32(kind.rawValue))
+                _ = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+            pendingHits[kind.rawValue] = 0
+            pendingMisses[kind.rawValue] = 0
+        }
+        for (name, entry) in pendingSub {
+            if let stmt = prepareLocked(
+                "INSERT OR IGNORE INTO cache_substats(name, kind, hits, misses) VALUES (?, ?, 0, 0)")
+            {
+                bindString(stmt, 1, name)
+                sqlite3_bind_int(stmt, 2, Int32(entry.kind.rawValue))
+                _ = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+            if let stmt = prepareLocked(
+                "UPDATE cache_substats SET hits = hits + ?, misses = misses + ? WHERE name = ?")
+            {
+                sqlite3_bind_int64(stmt, 1, Int64(entry.hits))
+                sqlite3_bind_int64(stmt, 2, Int64(entry.misses))
+                bindString(stmt, 3, name)
+                _ = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+            }
+        }
+        pendingSub.removeAll(keepingCapacity: true)
+        _ = execLocked("COMMIT;")
+    }
+
     private func buildMetricsLocked() -> TTDDCacheMetricsFile {
         var stats: [String: TTDDCacheStat] = [:]
         var used: Int64 = 0
         for kind in TTDDCacheKind.allCases {
             let row = statRowLocked(kind: kind)
             used += row.bytes
+            let pendingH = kind.rawValue < pendingHits.count ? pendingHits[kind.rawValue] : 0
+            let pendingM = kind.rawValue < pendingMisses.count ? pendingMisses[kind.rawValue] : 0
             stats[kind.id] = TTDDCacheStat(
                 id: kind.id, kindId: kind.rawValue, label: kind.label,
-                hits: row.hits, misses: row.misses, entries: row.entries, bytes: row.bytes)
+                hits: row.hits + pendingH, misses: row.misses + pendingM,
+                entries: row.entries, bytes: row.bytes)
+        }
+        var subStats: [String: TTDDCacheStat] = [:]
+        if let stmt = prepareLocked(
+            "SELECT name, kind, hits, misses FROM cache_substats ORDER BY name")
+        {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let name = columnString(stmt, 0) else { continue }
+                let kindId = Int(sqlite3_column_int(stmt, 1))
+                var hits = UInt64(sqlite3_column_int64(stmt, 2))
+                var misses = UInt64(sqlite3_column_int64(stmt, 3))
+                if let pending = pendingSub[name] {
+                    hits &+= pending.hits
+                    misses &+= pending.misses
+                }
+                subStats[name] = TTDDCacheStat(
+                    id: name, kindId: kindId,
+                    label: "sub:\(name)", hits: hits, misses: misses,
+                    entries: 0, bytes: 0)
+            }
+        }
+        for (name, pending) in pendingSub where subStats[name] == nil {
+            subStats[name] = TTDDCacheStat(
+                id: name, kindId: pending.kind.rawValue,
+                label: "sub:\(name)", hits: pending.hits, misses: pending.misses,
+                entries: 0, bytes: 0)
         }
         return TTDDCacheMetricsFile(
             rank: rank, enabled: enabled, operational: operational,
             quotaBytes: quotaBytes, usedBytes: used,
             actualBytes: enabled ? directoryDiskBytesLocked() : 0,
-            updatedAt: Date().timeIntervalSince1970, caches: stats)
+            updatedAt: Date().timeIntervalSince1970, caches: stats,
+            subCaches: subStats.isEmpty ? nil : subStats)
     }
 
     private func directoryDiskBytesLocked() -> Int64 {

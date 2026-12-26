@@ -202,4 +202,30 @@ final class TTDDCacheStoreTests: XCTestCase {
         XCTAssertEqual(Set(seeds[2] ?? []), Set([4, 5, 6]))
     }
 
+
+    func testSubKindMetricsAndCoalescedStatsPersist() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-subtest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("cache")
+        let store = TTDDCacheStore(
+            directory: dir, metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 1_000_000, rank: 0, enabled: true)
+        store.recordHit(.tokenization)
+        store.recordSubKind("tokseg", kind: .tokenization, hit: true)
+        store.recordSubKind("tokseg", kind: .tokenization, hit: false)
+        var metrics = store.snapshotMetrics()
+        XCTAssertEqual(metrics.caches["tokenization"]?.hits, 1)
+        XCTAssertEqual(metrics.subCaches?["tokseg"]?.hits, 1)
+        XCTAssertEqual(metrics.subCaches?["tokseg"]?.misses, 1)
+        store.flushMetrics()
+        let reopened = TTDDCacheStore(
+            directory: dir, metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 1_000_000, rank: 0, enabled: true)
+        metrics = reopened.snapshotMetrics()
+        XCTAssertEqual(metrics.caches["tokenization"]?.hits, 1)
+        XCTAssertEqual(metrics.subCaches?["tokseg"]?.hits, 1)
+        XCTAssertEqual(metrics.subCaches?["tokseg"]?.misses, 1)
+    }
+
 }

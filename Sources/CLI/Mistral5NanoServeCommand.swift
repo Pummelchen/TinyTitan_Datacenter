@@ -197,6 +197,20 @@ private enum MistralServePromptCacheTLS {
     }
 }
 
+internal enum PromptCacheInMemoryTLS {
+    private static let key = "TTDD_PromptCacheInMemory"
+    static func set(_ value: Bool) {
+        if value {
+            Thread.current.threadDictionary[key] = true
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: key)
+        }
+    }
+    static func current() -> Bool {
+        (Thread.current.threadDictionary[key] as? Bool) ?? false
+    }
+}
+
 private enum MistralServePromptCacheTTLTLS {
     private static let key = "MistralServePromptCacheTTL"
     static func set(_ value: TimeInterval?) {
@@ -1186,7 +1200,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         staticPendingMilestone, extraPendingMilestone?.position, blockBoundary,
                     ].compactMap { $0 }.filter { $0 > cursor }.min()
                     let snapshotBoundary = st.job.allowPrefixCache && total > 16 ? (total - 1) : -1
-                    let nextBoundary: Int
+                    var nextBoundary: Int
                     if let milestone = pendingMilestone, cursor < milestone, total > milestone {
                         let cap = soloPrefill
                             ? (NanoSessionState.superPrefillTokens / baseChunkCap) * baseChunkCap
@@ -1207,12 +1221,17 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     } else {
                         nextBoundary = min(cursor + baseChunkCap, total)
                     }
+                    if nextBoundary - cursor == 1, cursor + 2 <= total, baseChunkCap >= 2 {
+                        nextBoundary = cursor + 2
+                    }
                     let chunk = Array(st.job.prompt[cursor..<nextBoundary])
                     let isFirst = (cursor == 0)
                     let captureLast = st.job.allowPrefixCache
                         && total > 16
                         && (nextBoundary == total)
                         && (chunk.count <= baseChunkCap)
+                        && !backend.hasCachedMetadataSnapshot(
+                            tokenIDs: Array(st.job.prompt.prefix(total - 1)))
                     _ = try control.broadcastContinuousStep(
                         .prefillChunk(
                             slotID: pfSID,
@@ -1396,6 +1415,15 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
 /// Mistral `ttdd serve` path. Rank 0 hosts the OpenAI HTTP server; ranks 1-3
 /// wait on request-control broadcasts and run the same batch generation.
 public enum Mistral5NanoServeCommand {
+    private static func recordSub(_ cache: TTDDCacheStore, kind: TTDDCacheKind, sub: String, hit: Bool) {
+        if hit {
+            cache.recordHit(kind)
+        } else {
+            cache.recordMiss(kind)
+        }
+        cache.recordSubKind(sub, kind: kind, hit: hit)
+    }
+
     internal static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
     public static func run(options: ServeOptions) async throws {
@@ -1777,6 +1805,7 @@ public enum Mistral5NanoServeCommand {
                 var cacheReadTokens = 0
                 var cacheWriteTokens = 0
                 let allowPrefixCache = MistralServePromptCacheTLS.current()
+                    && !PromptCacheInMemoryTLS.current()
                 var promptMilestoneSpecs: [MistralServePrefixMilestone] = []
                 if allowPrefixCache, mediaRowsOrNil == nil {
                     var specs: [MistralServePrefixMilestone] = []
@@ -1807,6 +1836,11 @@ public enum Mistral5NanoServeCommand {
                         }
                         staticSpecs.removeAll { $0.position == position }
                         breakpointSpecs.removeAll { $0.position == position }
+                        if staticSpecs.contains(where: { abs($0.position - position) < 64 })
+                            || breakpointSpecs.contains(where: { abs($0.position - position) < 64 })
+                        {
+                            continue
+                        }
                         breakpointSpecs.append(
                             MistralServePrefixMilestone(position: position, ttlSeconds: ttl))
                     }
@@ -2285,19 +2319,19 @@ public enum Mistral5NanoServeCommand {
                 "toolrender-v2|\(TTDDCacheKey.fingerprint())|"
                     + canonical.base64EncodedString())
             if let cacheKey, let cached = MistralPromptRAMCache.shared.string(forKey: cacheKey) {
-                cache.recordHit(.toolCatalog)
+                recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: true)
                 return cached
             }
             if let cacheKey, let data = cache.fetchData(.toolCatalog, key: cacheKey) {
                 if let cached = String(data: data, encoding: .utf8) {
-                    cache.recordHit(.toolCatalog)
+                    recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: true)
                     MistralPromptRAMCache.shared.setString(cached, forKey: cacheKey)
                     return cached
                 }
                 cache.discard(.toolCatalog, key: cacheKey)
-                cache.recordMiss(.toolCatalog)
+                recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: false)
             } else if cacheKey != nil {
-                cache.recordMiss(.toolCatalog)
+                recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: false)
             }
         }
         let serializedTools = tools.compactMap { tool -> String? in
@@ -2400,19 +2434,19 @@ public enum Mistral5NanoServeCommand {
         let cacheKey = cache.enabled ? chatWireCacheKey(messages: messages, options: options) : nil
         if let cacheKey {
             if let cached = ram.string(forKey: cacheKey) {
-                cache.recordHit(.tokenization)
+                recordSub(cache, kind: .tokenization, sub: "chatwire", hit: true)
                 return cached
             }
             if let data = cache.fetchData(.tokenization, key: cacheKey) {
                 if let cached = String(data: data, encoding: .utf8) {
-                    cache.recordHit(.tokenization)
+                    recordSub(cache, kind: .tokenization, sub: "chatwire", hit: true)
                     ram.setString(cached, forKey: cacheKey)
                     return cached
                 }
                 cache.discard(.tokenization, key: cacheKey)
-                cache.recordMiss(.tokenization)
+                recordSub(cache, kind: .tokenization, sub: "chatwire", hit: false)
             } else {
-                cache.recordMiss(.tokenization)
+                recordSub(cache, kind: .tokenization, sub: "chatwire", hit: false)
             }
         }
         var wire: [MistralServeChatMessage] = []
@@ -2711,19 +2745,19 @@ public enum Mistral5NanoServeCommand {
             "tokseg-v1|\(TTDDCacheKey.fingerprint())|\(text)")
         let ram = MistralPromptRAMCache.shared
         if let cached = ram.tokens(forKey: key) {
-            cache.recordHit(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tokseg", hit: true)
             return cached
         }
         if let data = cache.fetchData(.tokenization, key: key) {
             if let cached = decodeCacheTokenIDs(data) {
-                cache.recordHit(.tokenization)
+                recordSub(cache, kind: .tokenization, sub: "tokseg", hit: true)
                 ram.setTokens(cached, forKey: key)
                 return cached
             }
             cache.discard(.tokenization, key: key)
-            cache.recordMiss(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tokseg", hit: false)
         } else {
-            cache.recordMiss(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tokseg", hit: false)
         }
         let ids = tokenizer.encode(text)
         ram.setTokens(ids, forKey: key)
@@ -2761,14 +2795,14 @@ public enum Mistral5NanoServeCommand {
         let ram = MistralPromptRAMCache.shared
         let isChatWire = prompt.hasPrefix(chatPrefix)
         if let cached = ram.prompt(forKey: key) {
-            cache.recordHit(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
             return (tokens: cached.tokens, milestones: cached.milestones)
         }
         // Full chat prompts grow every turn (zero SSD hit rate, large plist rows); keep only
         // the bounded RAM cache for them and use SQLite tokseg segments for cross-turn reuse.
         if !isChatWire, let data = cache.fetchData(.tokenization, key: key) {
             if let cached = decodeCacheTokenization(data) {
-                cache.recordHit(.tokenization)
+                recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
                 ram.setPrompt(
                     MistralPromptRAMCache.PromptResult(
                         tokens: cached.tokens, milestones: cached.milestones),
@@ -2776,9 +2810,9 @@ public enum Mistral5NanoServeCommand {
                 return (tokens: cached.tokens, milestones: cached.milestones)
             }
             cache.discard(.tokenization, key: key)
-            cache.recordMiss(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
         } else {
-            cache.recordMiss(.tokenization)
+            recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
         }
         let result = try tokenizePromptUncachedDetailed(
             prompt, tokenizer: tokenizer, mediaExpansions: mediaExpansions,
