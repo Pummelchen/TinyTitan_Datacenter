@@ -137,3 +137,25 @@ compile/tests/memory qualification/release completed** (see §4–§6).
 - Note: `build_m2_release.py`'s repo-wide `swiftlint --strict` gate reports 171 pre-existing
   violations in untouched repository files; release was built with the same receipt compiler flags
   via `swift build` and no new violations were introduced in the changed files.
+
+## 6. Production promotion (2026-12-27, explicit user request)
+
+Per explicit user instruction, the latest release was promoted beyond candidate-only:
+
+- Release artifact built on `node1` from `1d43896d` with the receipt compiler flags
+  (`-O -target-cpu apple-m2 -warnings-as-errors`, C/C++ `-O2 -mcpu=apple-m2`),
+  SHA-256 `a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8`
+  (`25,965,624` bytes).
+- Updated `bin/ttdd`, `mistral-run/ttdd`, `bin/ttdd-test`, and `mistral-run/ttdd-test`
+  (plus `mistral-run/ttdd-opt`) on node1–node4 to the same SHA-256.
+- Updated `bin/ttdd.build-receipt.json`, `bin/ttdd-test.build-receipt.json`,
+  `mistral-run/ttdd.build-receipt.json`, and `mistral-run/ttdd-test.build-receipt.json`
+  on all four nodes (`commit=1d43896dbe85e9e96fa4f3667df973eabb732dd1`, receipt SHA-256
+  `e2ab76b45b43b57268340a780566b6bf2f9d7db691b335bff6cd3f9e8d3a2903`) plus
+  `bin/ttdd.build.log`.
+- Default `0%` production cluster restarted on port 8089 from the promoted `mistral-run/ttdd`;
+  all four ranks healthy, smoke request HTTP 200, swapouts unchanged
+  (`3591093, 1921740, 2166653, 2111249`), no candidate process running.
+- Monitor v81 live page now reports `● LIVE 4/4 ONLINE` with per-node
+  `KV STATS 8b/16b 4s 1M`, `KV RAM 102M`, `IDX RAM 8.0M`, `KV DISK 0.00/4.25G`,
+  `DISK FREE 111.0/228.3G`, `131.1/228.3G`, `128.6/228.3G`, `135.2/228.3G`.
