@@ -10,10 +10,11 @@ The monitor has two switchable views:
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
   has a `nodeN • SSH • Swap used/total` or `nodeN • TB4 • Swap used/total`
   header and a green latency status (`● 0.8 ms`), followed by the eight hardware
-  gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. A single
-  full-width line above the grid shows `Cluster Prefill` and `Cluster Decode`
-  together, using rank-0 metrics and hardware-style bars with a 25 tok/s maximum
-  (`v84`) and numeric rates. NOW cards are capped at 12 rows with eight content
+  gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. The cluster
+  section above the grid shows `Cluster Prefill` and `Cluster Decode` on separate
+  left-aligned lines, with one blank line above Prefill and two blank lines below
+  Decode. The v85 renderer uses rank-0 metrics and hardware-style bars with a
+  25 tok/s maximum and numeric rates. NOW cards are capped at 12 rows with eight content
   rows, so the duplicate per-card cluster rows are removed and the layout uses
   fewer vertical lines. Group separators remain after ANE, E-CPU and TB4Net
   (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
@@ -236,10 +237,11 @@ worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 
 The monitor refreshes each node row after each pull. TTDD state remains in the
-metrics JSON. The renderer shows one full-width `Cluster Prefill` / `Cluster
-Decode` line above the node grid, using rank-0 metrics and hardware-style bars
-against a 25 tok/s maximum (`v84`), with the real tok/s values right-aligned in
-each segment. Per-card cluster rows and state or stale-age lines are not drawn.
+metrics JSON. The renderer shows `Cluster Prefill` and `Cluster Decode` on
+separate left-aligned lines above the node grid, with one blank line above
+Prefill and two blank lines below Decode. The v85 renderer uses rank-0 metrics
+and hardware-style bars against a 25 tok/s maximum, with the real tok/s values
+right-aligned. Per-card cluster rows and state or stale-age lines are not drawn.
 
 ## Live-data rules (v18)
 
@@ -314,6 +316,23 @@ All four nodes reported the expected v84 SHA-256; `ttdd` and `ttdd-test` remaine
 unchanged. Swap-out counters were unchanged during installation and agent
 restarts (node1 `3647913`, node2 `1923636`, node3 `2166653`, node4 `2111249`).
 
+## v85 cluster spacing and alignment verification (2026-12-27)
+
+`tools/build_ttdd_monitor.sh` built `ttdd-monitor` v85 on node1 with SHA-256
+`f1c0edc0b64240d25b41b5286cda286f4c11fdcc11de308f367eb08d155a44cf`.
+The cluster section now has one blank line above Prefill, Prefill and Decode on
+adjacent left-aligned lines, and two blank lines below Decode. `--once --no-color`
+and synthetic decode-state metrics were checked at 20, 40, 60, 80, 100, 134, and
+160 columns.
+The binary was deployed to `bin/ttdd-monitor` on node1–node4 on 2026-12-27.
+Nodes 2–4 restarted their monitor agents through the existing `KeepAlive`
+LaunchDaemon; node1's detached monitor was restarted in `screen` (`ttdd-monitor`).
+The deployed one-shot snapshot showed `4/4 ONLINE` and the requested spacing.
+`ttdd` and `ttdd-test` remained unchanged. Final swap-out counters were node1
+`3647913`, node2 `1923684`, node3 `2166653`, node4 `2111249`; node2 increased
+from `1923636` to `1923684` during subsequent verification, while the immediate
+agent-restart checks were unchanged.
+
 ## Usage
 
 Build:
@@ -325,7 +344,7 @@ tools/build_ttdd_monitor.sh
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
 supported path: it would silently ship a stale `vNN`. The current source and
-deployed build is `v84`. Each build advances the version by one.
+deployed build is `v85`. Each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
@@ -360,7 +379,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v84` and exit |
+| `--version` | — | print `TTDD Monitor v85` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

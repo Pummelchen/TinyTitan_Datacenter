@@ -198,7 +198,10 @@ enum MonitorRenderer {
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
         let footerHeight = 5
-        let panelArea = max(0, rows - headerHeight - footerHeight - 1)
+        let clusterLines = clusterMetricLines(metrics: nodes.first?.metrics, inner: width)
+        let clusterSectionHeight = clusterLines.count + 3
+        let clusterMetricIndexes = 3..<(3 + clusterLines.count)
+        let panelArea = max(0, rows - headerHeight - footerHeight - clusterSectionHeight)
         let maximumCardHeight = options.view == .now ? 12 : 15
         let topHeight = min(maximumCardHeight, max(2, (panelArea + 1) / 2))
         let bottomHeight = min(maximumCardHeight, max(2, panelArea - topHeight))
@@ -267,11 +270,9 @@ enum MonitorRenderer {
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
         let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
 
-        var lines: [String] = [
-            title,
-            rule,
-            clusterMetricLine(metrics: nodes.first?.metrics, inner: width),
-        ]
+        var lines: [String] = [title, rule, ""]
+        lines.append(contentsOf: clusterLines)
+        lines.append(contentsOf: ["", ""])
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
             panel(for: 1, height: topHeight, width: rightWidth),
@@ -302,7 +303,10 @@ enum MonitorRenderer {
             lines = lines.map { stripANSI($0) }
         }
         let leftMargin = String(repeating: " ", count: margin)
-        return lines.map { leftMargin + $0 }
+        return lines.enumerated().map { index, line in
+            let lineMargin = clusterMetricIndexes.contains(index) ? "" : leftMargin
+            return lineMargin + line
+        }
     }
 
     private static let cacheIdeas: [(id: String, kindId: Int, label: String)] = [
@@ -971,57 +975,51 @@ enum MonitorRenderer {
         return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
     }
 
-    private static func clusterMetricLine(metrics: TTDDMetricsSnapshot?, inner: Int) -> String {
+    private static func clusterMetricLines(metrics: TTDDMetricsSnapshot?, inner: Int) -> [String] {
         let prefillRate = metrics?.file.prefillTokPerSec ?? 0
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
         } ?? 0
-        let separatorWidth = 3
-        let leftWidth = max(1, (inner - separatorWidth) / 2)
-        let rightWidth = max(1, inner - separatorWidth - leftWidth)
 
-        func segment(
-            label: String, shortLabel: String, rate: Double, width: Int, color: MonitorRGB
-        ) -> String {
-            let style = gaugeStyle(for: width)
+        func line(label: String, shortLabel: String, rate: Double, color: MonitorRGB) -> String {
+            let style = gaugeStyle(for: inner)
             let value = String(format: "%.0f", rate)
             let valueWidth = max(3, value.count)
             let fullLabelWidth = 15
-            let fullLabelAvailable = width - style.leadingWidth - fullLabelWidth - 1 - valueWidth
+            // Cluster metrics start at column 1, without the card's leading margin.
+            let fullLabelAvailable = inner - fullLabelWidth - 1 - valueWidth
             let useFullLabel = fullLabelAvailable >= 20
             let labelText = useFullLabel ? label : shortLabel
             let labelWidth = useFullLabel ? fullLabelWidth : max(style.labelWidth, shortLabel.count)
-            let available = width - style.leadingWidth - labelWidth - 1 - valueWidth
+            let available = inner - labelWidth - 1 - valueWidth
             let labelPart = MonitorANSI.paint(fit(labelText, width: labelWidth), color)
             let valuePart = MonitorANSI.paint(padLeading(value, valueWidth), color)
 
             guard available >= 20 else {
                 // Keep narrow terminals readable instead of truncating a gauge
                 // or dropping the numeric rate.
-                let fallbackLabelWidth = min(labelWidth, max(1, width - valueWidth - 1))
+                let fallbackLabelWidth = min(labelWidth, max(1, inner - valueWidth - 1))
                 let fallbackLabel = MonitorANSI.paint(
                     fit(labelText, width: fallbackLabelWidth), color)
-                return leftRight(fallbackLabel, valuePart, width: width)
+                return leftRight(fallbackLabel, valuePart, width: inner)
             }
 
             let gaugeWidth = min(style.gaugeWidth, available)
             let gauge = gaugeString(
                 ratio: rate / tokenRateBarMaximum, width: gaugeWidth, color: color)
-            let prefix = String(repeating: " ", count: style.leadingWidth)
-                + labelPart + " " + gauge
-            let gap = max(0, width - visibleWidth(prefix) - valueWidth)
-            return fit(prefix + String(repeating: " ", count: gap) + valuePart, width: width)
+            let prefix = labelPart + " " + gauge
+            let gap = max(0, inner - visibleWidth(prefix) - valueWidth)
+            return fit(prefix + String(repeating: " ", count: gap) + valuePart, width: inner)
         }
 
-        let prefill = segment(
-            label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate,
-            width: leftWidth, color: MonitorPalette.cyan)
-        let decode = segment(
-            label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate,
-            width: rightWidth, color: MonitorPalette.teal)
-        return fit(
-            prefill + MonitorANSI.paint(" | ", MonitorPalette.secondary) + decode,
-            width: inner)
+        return [
+            line(
+                label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate,
+                color: MonitorPalette.cyan),
+            line(
+                label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate,
+                color: MonitorPalette.teal),
+        ]
     }
 
     private static func subheaderLine(width: Int, nodes: [NodeDisplay], options: MonitorRenderOptions) -> String {
