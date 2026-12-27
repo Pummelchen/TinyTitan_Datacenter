@@ -290,7 +290,11 @@ P-CPU 5%, E-CPU 23%, RAM 24%, and remote-node values all filled exactly
 `c6141642dc8b32303d30d94fc92b83234a436d5e0f3d25ef62bdcca0e1c670f9`.
 A `ttdd-monitor --once --no-color` snapshot showed one `Cluster Prefill` /
 `Cluster Decode` line above the 2×2 node grid and no per-card cluster rows.
-The binary was built for inspection and was not deployed by this change.
+The binary was deployed to `bin/ttdd-monitor` on node1–node4 on 2026-12-27.
+Nodes 2–4 restarted their monitor agents through the existing `KeepAlive`
+LaunchDaemon; node1 had no monitor process running and was left stopped. Node2
+recorded +628 swap-out pages during the deployment work; the other nodes'
+counters were unchanged.
 
 ## Usage
 
