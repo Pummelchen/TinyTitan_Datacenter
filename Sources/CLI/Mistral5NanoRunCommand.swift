@@ -165,7 +165,7 @@ public enum Mistral5NanoRunCommand {
         var timeoutSeconds = 120
         var temperature: Float = 0
         var topK: Int?
-        var reasoningEffort = "high"
+        var reasoningEffort = "max"
         var seed: UInt64 = 0
         var auditSeedPosition: Int?
         var requestCount = 1

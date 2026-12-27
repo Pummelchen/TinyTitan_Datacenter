@@ -25,6 +25,22 @@ final class Mistral5NanoContextCapacityTests: XCTestCase {
         }
     }
 
+    func testNanoSessionStateDefaultsToOneMillionContext() throws {
+        guard let root = ProcessInfo.processInfo.environment["MISTRAL5NANO_PACKAGE_ROOT"], !root.isEmpty else {
+            throw XCTSkip("Set MISTRAL5NANO_PACKAGE_ROOT to run the Nano session default-context test")
+        }
+        let reader = try Mistral5NanoPackageReader(rootDirectory: URL(fileURLWithPath: root), rank: 0)
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let context = try MetalContext()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = try NanoSessionState(
+            device: context.device, geometry: geometry, rank: 0, worldSize: 4,
+            kvDirectory: directory, context: context)
+        XCTAssertEqual(state.contextLimit, 1_048_576)
+    }
+
     func testIndexerReserveSlotAndGPUPacking() throws {
         let context = try MetalContext()
         let storage = try Mistral5NanoIndexerKeyStorage(

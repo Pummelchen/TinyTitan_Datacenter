@@ -2338,7 +2338,11 @@ public enum Mistral5NanoServeCommand {
         switch options.reasoningEffort?.lowercased() {
         case "low", "minimal", "off", "none", "disabled":
             return "low"
+        case "medium", "high":
+            return "high"
         case "max", "xhigh":
+            return "max"
+        case nil:
             return "max"
         default:
             return "high"
@@ -2889,7 +2893,7 @@ public enum Mistral5NanoServeCommand {
                 assistantPrefill = payload.assistantPrefill
             } else {
                 wire = try JSONDecoder().decode([MistralServeChatMessage].self, from: data)
-                effort = "high"
+                effort = "max"
             }
             let messages = wire.map { message -> Mistral5NanoChatMessage in
                 let role: Mistral5NanoChatRole

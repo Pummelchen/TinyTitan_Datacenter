@@ -76,20 +76,25 @@ accounting remain in the shared `OpenAIClusterRouter`/`OpenAIHTTPServer`.
 - **1M context window.** `ServeOptions.parse` no longer caps `--max-context`
   at the Qwen 262,144-token limit before the engine is known. For `--engine
   mistral` the default and maximum are `Mistral5NanoModelGeometry.contextLength`
-  (1,048,576). Qwen keeps its 262,144 default/cap. The Mistral serve path
-  already used the SSD-backed `NanoSparseKVStore` hot ring plus growable BF16
-  indexer keys, so the 1M window adds no fixed KV-RAM growth: sparse rows spill
-  to per-block SSD files and the indexer-key buffers grow only as tokens are
-  processed. The router capability and `OpenAIURLModelAdapter` context window
-  report the resolved limit.
+  (1,048,576). Qwen keeps its 262,144 default/cap. The session-state and
+  distributed-backend initializer defaults use the same geometry constant, so
+  `run-mistral` and direct backend construction also default to 1M. The Mistral
+  serve path already used the SSD-backed `NanoSparseKVStore` hot ring plus
+  growable BF16 indexer keys, so the 1M window adds no fixed KV-RAM growth:
+  sparse rows spill to per-block SSD files and the indexer-key buffers grow only
+  as tokens are processed. The router capability and `OpenAIURLModelAdapter`
+  context window report the resolved limit.
 - **Tunable reasoning effort.** Mistral's chat template accepts its native
   `low`, `high` and `max` ladder (plus `medium`/`xhigh` compatibility aliases);
   the shared router validation rejected `max` for every model. The router now
   carries a per-adapter `supportedReasoningEfforts` list, and the Mistral adapter
-  sets `["low", "medium", "high", "max", "xhigh"]`. `medium` maps to `high` and
-  `xhigh` maps to `max` in `MistralServeChatPayload.reasoningEffort`, so Chat
-  Completions, Responses and Anthropic Messages all accept the requested ladder
-  and encode it into the `[MODEL_SETTINGS]` block.
+  sets `["low", "medium", "high", "max", "xhigh"]`. When reasoning effort is
+  omitted, TTDD defaults to `max`, the highest native Nano mode. Explicit
+  `high` and compatibility `medium` requests continue to map to `high`;
+  `max` and `xhigh` map to `max`, and thinking-off continues to map to `low`.
+  The resolved value is encoded into `MistralServeChatPayload.reasoningEffort`
+  and the `[MODEL_SETTINGS]` block for Chat Completions, Responses and
+  Anthropic Messages.
 - **Multimodal URL API (image, PDF, video -> text).**
   `Mistral5NanoVisionEncoder` implements the Pixtral vision tower (patch
   convolution, RMSNorm, 30 pre-norm transformer layers, SwiGLU MLP, axial 2D
@@ -126,6 +131,13 @@ Mistral-backed router built by the unified factory:
 Backend tests in `Mistral5NanoAPIEngineTests` cover byte-level grammar
 vocabulary, XGrammar JSON Schema masking, Mistral JSON tool-call grammar with
 prefill, chat-wire prefill tokenization, and mask/logprob helpers.
+
+Default regression coverage includes `testMistralDefaultReasoningEffortIsMaxAndExplicitEffortsRemainStable`,
+`testMistralContextDefaultsTo1MAndReasoningEffortLimits`,
+`testNanoSessionStateDefaultsToOneMillionContext`, and the real-Tekken tokenizer
+round-trip. Focused node1 runs of these tests and the explicit-effort parity/
+transcript tests passed with zero swap-out delta. No full-suite or distributed
+inference run was performed for this defaults change.
 
 The Mistral vision tower was parity-checked against a NumPy implementation of
 the official Pixtral/NemoChonk weights (SiLU SwiGLU, adjacent-pair axial 2D

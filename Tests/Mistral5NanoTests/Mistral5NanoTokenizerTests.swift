@@ -45,7 +45,8 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
                 Mistral5NanoChatMessage(role: .user, content: "Hello"),
                 Mistral5NanoChatMessage(role: .assistant, content: "Hi!"),
                 Mistral5NanoChatMessage(role: .user, content: "How are you?"),
-            ])
+            ],
+            reasoningEffort: "high")
         XCTAssertEqual(chat, [
             1, 17, 8683, 1907, 30469, 1046, 18,
             36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
@@ -54,7 +55,8 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
             3, 14137, 1907, 2072, 1063, 4,
         ])
         let simple = try tokenizer.encodeChat(
-            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")])
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
+            reasoningEffort: "high")
         XCTAssertEqual(simple, [
             1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
             3, 21424, 4,
@@ -66,6 +68,7 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
                 Mistral5NanoChatMessage(role: .assistant, content: "Hi!"),
                 Mistral5NanoChatMessage(role: .user, content: "How are you?"),
             ],
+            reasoningEffort: "high",
             segmentEncoder: { tokenizer.encode($0) })
         XCTAssertEqual(segmented, chat)
         let detailed = try tokenizer.encodeChatWithBoundaries(
@@ -73,6 +76,7 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
             messages: [
                 Mistral5NanoChatMessage(role: .user, content: "Hello"),
             ],
+            reasoningEffort: "high",
             segmentEncoder: { tokenizer.encode($0) })
         XCTAssertEqual(detailed.ids, [
             1, 17, 8683, 1907, 30469, 1046, 18,
@@ -80,5 +84,12 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
             3, 21424, 4,
         ])
         XCTAssertEqual(detailed.leadingSystemEnd, 7)
+
+        let defaultChat = try tokenizer.encodeChat(
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")])
+        let maxChat = try tokenizer.encodeChat(
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
+            reasoningEffort: "max")
+        XCTAssertEqual(defaultChat, maxChat)
     }
 }

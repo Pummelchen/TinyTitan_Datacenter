@@ -179,7 +179,7 @@ public final class NanoSessionState: @unchecked Sendable {
         rank: Int,
         worldSize: Int,
         kvDirectory: URL,
-        contextLimit: Int = 262_144,
+        contextLimit: Int = Mistral5NanoModelGeometry.contextLength,
         maxChunkTokens: Int = 256,
         kvCompressionMode: NanoKVCompressionMode = .q8Group64,
         context: MetalContext? = nil
@@ -642,7 +642,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         collectives: Mistral5NanoCollectives,
         context: MetalContext? = nil,
         kvDirectory: URL? = nil,
-        contextLimit: Int = 262_144,
+        contextLimit: Int = Mistral5NanoModelGeometry.contextLength,
         l1Slots: Int? = nil,
         l2Slots: Int? = nil,
         prefillChunkTokens: Int? = nil,

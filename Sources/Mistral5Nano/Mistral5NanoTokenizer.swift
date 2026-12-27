@@ -353,7 +353,7 @@ public final class Mistral5NanoTokenizer {
     public func encodeChat(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
-        reasoningEffort: String = "high",
+        reasoningEffort: String = "max",
         placeholderExpansions: [[Int]]? = nil,
         segmentEncoder: ((String) -> [Int])? = nil
     ) throws -> [Int] {
@@ -370,7 +370,7 @@ public final class Mistral5NanoTokenizer {
     public func encodeChatWithBoundaries(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
-        reasoningEffort: String = "high",
+        reasoningEffort: String = "max",
         placeholderExpansions: [[Int]]? = nil,
         segmentEncoder: ((String) -> [Int])? = nil
     ) throws -> (ids: [Int], leadingSystemEnd: Int?) {
