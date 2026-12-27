@@ -176,7 +176,6 @@ private struct HistorySpec {
 }
 
 enum MonitorRenderer {
-    private static let tokenLabelWidth = 15
     private static let tokenRateBarMaximum = 25.0
 
     static func render(
@@ -199,8 +198,8 @@ enum MonitorRenderer {
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
         let footerHeight = 5
-        let panelArea = max(0, rows - headerHeight - footerHeight)
-        let maximumCardHeight = 15
+        let panelArea = max(0, rows - headerHeight - footerHeight - 1)
+        let maximumCardHeight = options.view == .now ? 12 : 15
         let topHeight = min(maximumCardHeight, max(2, (panelArea + 1) / 2))
         let bottomHeight = min(maximumCardHeight, max(2, panelArea - topHeight))
         let targetRows = max(1, rows)
@@ -271,6 +270,7 @@ enum MonitorRenderer {
         var lines: [String] = [
             title,
             rule,
+            clusterMetricLine(metrics: nodes.first?.metrics, inner: width),
         ]
         lines.append(contentsOf: combinedRow(
             panel(for: 0, height: topHeight, width: leftWidth),
@@ -287,12 +287,12 @@ enum MonitorRenderer {
             usage: monthlyUsage,
             servedModel: servedModel ?? billingModel ?? monthlyUsage?.latestModel,
             width: width))
-        let footerPadding = max(0, targetRows - (lines.count + 2))
+        let footerPadding = options.view == .now ? 0 : max(0, targetRows - (lines.count + 2))
         lines.append(contentsOf: Array(repeating: "", count: footerPadding))
         lines.append(rule)
         lines.append(footer)
 
-        if lines.count < targetRows {
+        if options.view != .now, lines.count < targetRows {
             lines.append(contentsOf: Array(repeating: "", count: targetRows - lines.count))
         }
         lines = Array(lines.prefix(targetRows))
@@ -836,7 +836,6 @@ enum MonitorRenderer {
                 ratio: ssdGauge(display: display, options: options), color: MonitorPalette.amber,
                 inner: inner, style: style),
         ]
-        let tokens = tokenMetricLines(metrics: display.metrics, inner: inner)
         let drawGroupRules = options.theme != .neonGreen
         let gaugeRows = drawGroupRules ? [
             gauges[0], groupSeparator(gauges[1]),
@@ -844,11 +843,7 @@ enum MonitorRenderer {
             gauges[4], groupSeparator(gauges[5]),
             gauges[6], groupSeparator(gauges[7]),
         ] : gauges
-        var tokenRows = tokens
-        if drawGroupRules, tokenRows.count > 1 {
-            tokenRows[1] = groupSeparator(tokenRows[1])
-        }
-        let baseCount = gauges.count + tokens.count
+        let baseCount = gauges.count
         let extra = max(0, contentRows - baseCount)
         var gaps: [Int] = []
         let gapCount = 3
@@ -864,7 +859,6 @@ enum MonitorRenderer {
         result.append(contentsOf: Array(repeating: "", count: gaps[1]))
         result.append(contentsOf: Array(gaugeRows[4...7]))
         result.append(contentsOf: Array(repeating: "", count: gaps[2]))
-        result.append(contentsOf: tokenRows)
         if contentRows < 10 {
             result = Array(result.prefix(contentRows))
         }
@@ -890,7 +884,7 @@ enum MonitorRenderer {
                 + MonitorANSI.paint(fit(spec.value, width: 17), color),
             width: inner
         )
-        let reservedRows = 6
+        let reservedRows = 4
         let chartRows = max(1, contentRows - reservedRows)
         let chartWidth = max(1, inner - 1)
         let charts = Sparkline.renderRows(
@@ -904,7 +898,6 @@ enum MonitorRenderer {
                 " " + MonitorANSI.paint(chart, color), width: inner))
         }
         content.append("")
-        content.append(contentsOf: tokenMetricLines(metrics: display.metrics, inner: inner))
         content.append(
             MonitorANSI.paint(fit(" " + memoryValue(display: display), width: inner),
                 MonitorPalette.secondary))
@@ -978,39 +971,37 @@ enum MonitorRenderer {
         return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
     }
 
-    private static func tokenMetricLines(metrics: TTDDMetricsSnapshot?, inner: Int) -> [String] {
+    private static func clusterMetricLine(metrics: TTDDMetricsSnapshot?, inner: Int) -> String {
         let prefillRate = metrics?.file.prefillTokPerSec ?? 0
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
         } ?? 0
+        let gaugeWidth = inner >= 100 ? 20 : (inner >= 70 ? 12 : 0)
 
-        func line(label: String, rate: Double) -> String {
-            let style = gaugeStyle(for: inner)
+        func segment(label: String, shortLabel: String, rate: Double) -> String {
             let value = String(format: "%.0f", rate)
-            let valueWidth = max(3, value.count)
-            let available = inner - style.leadingWidth - tokenLabelWidth - 1 - valueWidth
-            let gaugeWidth = max(20, min(style.gaugeWidth, available))
+            let labelText = inner >= 70 ? label : shortLabel
+            let labelWidth = inner >= 70 ? 15 : 8
             let labelPart = MonitorANSI.paint(
-                fit(label, width: tokenLabelWidth), MonitorPalette.text)
+                fit(labelText, width: labelWidth), MonitorPalette.text)
+            let valuePart = MonitorANSI.paint(
+                padLeading(value, max(3, value.count)), MonitorPalette.text)
+            guard gaugeWidth > 0 else {
+                return labelPart + " " + valuePart
+            }
             let gauge = gaugeString(
                 ratio: rate / tokenRateBarMaximum, width: gaugeWidth,
                 color: MonitorPalette.text)
-            let valuePart = MonitorANSI.paint(
-                padLeading(value, valueWidth), MonitorPalette.text)
-            // One bar cell is two terminal columns (square + gap); the extra
-            // two spaces move the rate bar into the same cell column as the
-            // other gauges.
-            let prefix = String(repeating: " ", count: style.leadingWidth)
-                + labelPart + "   " + gauge
-            let gap = max(0, inner - visibleWidth(prefix) - valueWidth)
-            return fit(
-                prefix + String(repeating: " ", count: gap) + valuePart,
-                width: inner)
+            return labelPart + " " + gauge + " " + valuePart
         }
-        return [
-            line(label: "Cluster Prefill", rate: prefillRate),
-            line(label: "Cluster Decode", rate: decodeRate),
-        ]
+
+        let prefill = segment(
+            label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate)
+        let decode = segment(
+            label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate)
+        return fit(
+            prefill + MonitorANSI.paint(" | ", MonitorPalette.secondary) + decode,
+            width: inner)
     }
 
     private static func subheaderLine(width: Int, nodes: [NodeDisplay], options: MonitorRenderOptions) -> String {

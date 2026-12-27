@@ -9,19 +9,19 @@ The monitor has two switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
   has a `nodeN • SSH • Swap used/total` or `nodeN • TB4 • Swap used/total`
-  header and a green latency status
-  (`● 0.8 ms`), followed by GPU, ANE, P-CPU, E-CPU, RAM, SSD, TB4Net, Cluster Prefill,
-  and Cluster Decode rows. At the target 134×36 terminal both panel rows are
-  14 rows high with ten content rows each, with exactly one empty line before Cluster Prefill, with bright group-separator rules after ANE, E-CPU, TB4Net
-  and Cluster Decode (omitted in the monochrome theme); taller terminals keep the
-  same 14-row card cap and place the surplus as padding above the footer. P-CPU and E-CPU are
-  adjacent. No TTDD state/age row is rendered. Cluster Prefill and Cluster Decode
-  use 20-cell bars with a 25 tok/s maximum (`v73`) and the real numeric tok/s
-  rate at the right (or `0` when idle). Each gauge has 20
-  cells (filled count is ceil(ratio × 20)), no brackets, and a right-aligned
-  integer percentage; CPU/GPU/ANE power readouts are not displayed. Below the
-  four cards are two full-width rolling-usage lines: one for the 365/12-day
-  token totals and cache-hit percentage, and one for the Qwen3.8 Flash cost.
+  header and a green latency status (`● 0.8 ms`), followed by the eight hardware
+  gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. A single
+  full-width line above the grid shows `Cluster Prefill` and `Cluster Decode`
+  together, using rank-0 metrics and compact bars with a 25 tok/s maximum
+  (`v82`) and numeric rates. NOW cards are capped at 12 rows with eight content
+  rows, so the duplicate per-card cluster rows are removed and the layout uses
+  fewer vertical lines. Group separators remain after ANE, E-CPU and TB4Net
+  (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
+  state/age row is rendered. Each hardware gauge has 20 cells (filled count is
+  ceil(ratio × 20)), no brackets, and a right-aligned integer percentage;
+  CPU/GPU/ANE power readouts are not displayed. Below the four cards are two
+  full-width rolling-usage lines: one for the 365/12-day token totals and
+  cache-hit percentage, and one for the Qwen3.8 Flash cost.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
@@ -165,9 +165,11 @@ latency sample shows `-- ms`.
 The 2×2 grid is recomputed from the terminal size on every refresh. At the
 target width the app leaves a two-column margin and a two-column center gap;
 the remaining 130 columns split into two 64-column cards. Panel heights split
-the rows left after the five-row header, the one-row center gap and the footer.
-Extra vertical space expands the focused HISTORY chart; the NOW gauges also
-stretch to the terminal width with spacing that fills the panel height.
+the rows left after the five-row header, the one-row cluster line, the one-row
+center gap and the footer. NOW cards use a 12-row cap; HISTORY retains the
+15-row cap and expands its focused chart. Extra vertical space expands the
+focused HISTORY chart; the NOW gauges also stretch to the terminal width with
+spacing that fills the panel height.
 Margins leave the right frame clear of the per-line clear-to-EOL escape.
 
 ## Data path
@@ -234,9 +236,10 @@ worker ranks get the same prefill/decode counts because the progress callbacks
 run on every rank.
 
 The monitor refreshes each node row after each pull. TTDD state remains in the
-metrics JSON. The renderer shows `Cluster Prefill` and `Cluster Decode` as
-20-step bars against a temporary 20 tok/s maximum, with the real tok/s value at
-the right; no state or stale-age line is drawn.
+metrics JSON. The renderer shows one full-width `Cluster Prefill` / `Cluster
+Decode` line above the node grid, using rank-0 metrics and compact bars against
+a 25 tok/s maximum (`v82`), with the real tok/s values at the right. Per-card
+cluster rows and state or stale-age lines are not drawn.
 
 ## Live-data rules (v18)
 
@@ -247,10 +250,9 @@ A metrics snapshot is used only when all of the following hold:
 - its state is `prefill` or `decode` (an active request).
 
 A fresh idle file from a live service is not shown: when no request is active
-the renderer displays `0` in the Cluster Prefill/Cluster Decode bars, and the
-last request's rates do not persist. During prefill Cluster Decode is `0`;
-during decode both the
-current decode rate and the completed prefill rate are shown. Dead processes
+the renderer displays `0` in the cluster metric line, and the last request's
+rates do not persist. During prefill Cluster Decode is `0`; during decode both
+the current decode rate and the completed prefill rate are shown. Dead processes
 and stale files are ignored even if the file is syntactically valid.
 
 Remote telemetry has a receive-age timeout of `max(2.5 s, 3 × poll interval)`.
@@ -282,6 +284,14 @@ The higher-load run also confirmed the other bars are not decorative:
 P-CPU 5%, E-CPU 23%, RAM 24%, and remote-node values all filled exactly
 `round(percent / 5)` cells. Power readouts remain absent from the display.
 
+## v82 compact layout verification (2026-12-27)
+
+`tools/build_ttdd_monitor.sh` built `ttdd-monitor` v82 on node1 with SHA-256
+`c6141642dc8b32303d30d94fc92b83234a436d5e0f3d25ef62bdcca0e1c670f9`.
+A `ttdd-monitor --once --no-color` snapshot showed one `Cluster Prefill` /
+`Cluster Decode` line above the 2×2 node grid and no per-card cluster rows.
+The binary was built for inspection and was not deployed by this change.
+
 ## Usage
 
 Build:
@@ -292,9 +302,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. This build is `v65`:
-`v19` was the last pre-refresh build, and the 39 monitor revisions since then
-advance it one per build.
+supported path: it would silently ship a stale `vNN`. The current build is
+`v82`; each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
@@ -329,7 +338,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v65` and exit |
+| `--version` | — | print `TTDD Monitor v82` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
