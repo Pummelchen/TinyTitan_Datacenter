@@ -15,9 +15,9 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 | File | Purpose |
 |---|---|
 | [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the local `qwen3.8-flash-next` model with its sampling defaults and effort variants, the Mistral 5 Nano model entry, and the optional Qwen Cloud `qwen4-35b-a3b` model |
-| [`opencode.live.jsonc`](opencode.live.jsonc) | Sanitized TTDD-only copy of the live CLI/app config with loopback endpoints and placeholder API keys |
+| [`opencode.live.jsonc`](opencode.live.jsonc) | Sanitized TTDD-only copy of the live CLI/app config with one consolidated `ttdd` provider, a loopback endpoint, and a placeholder API key |
 
-`opencode.live.jsonc` contains only the TTDD providers and placeholder endpoints and API keys. Edit those values locally before use. The original live config remains outside git to avoid committing unrelated providers or credentials.
+`opencode.live.jsonc` contains only the consolidated TTDD provider and placeholder endpoint and API key. Edit those values locally before use. The original live config remains outside git to avoid committing unrelated providers or credentials.
 
 ## Install
 
@@ -25,7 +25,7 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 mkdir -p ~/.config/opencode
 cp configs/opencode/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode models | grep ttdd        # -> ttdd/qwen3.8-flash-next
-opencode models | grep mistral     # -> ttdd/mistral5nano
+opencode models | grep mistral     # -> ttdd/mistral-5-nano
 opencode models | grep qwen4       # -> ttdd/qwen4-35b-a3b when Qwen Cloud is enabled
 ```
 
@@ -50,7 +50,7 @@ opencode run -m ttdd/qwen3.8-flash-next "explain this function"
 opencode run -m ttdd/qwen3.8-flash-next#off "answer in one sentence"   # no scratchpad
 opencode run -m ttdd/qwen3.8-flash-next#low "summarise this log"
 opencode run -m ttdd/qwen3.8-flash-next --file photo.jpg "name the subject"
-opencode run -m ttdd/mistral5nano#low "difference swift vs c++ in detail in 10 chapters"
+opencode run -m ttdd/mistral-5-nano#low "difference swift vs c++ in detail in 10 chapters"
 ```
 
 | Variant | Effect |
@@ -61,9 +61,11 @@ opencode run -m ttdd/mistral5nano#low "difference swift vs c++ in detail in 10 c
 Mistral 5 Nano uses `#low`, `#high`, or `#max`; its default is `#max` and it
 has no `#off` mode. The model always emits reasoning between `[THINK]` and
 `[/THINK]`; its runner default of 64 tokens is too short to reach the final
-answer, so use a large output budget. The entry requires a Mistral-capable
-TTDD OpenAI-compatible endpoint at the provider base URL; the current Qwen-only
-`ttdd serve` endpoint does not expose it.
+answer, so use a large output budget. The default selector is
+`ttdd/mistral-5-nano`, and the `ttdd` provider is consolidated under one TTDD
+endpoint. The repository template uses `http://127.0.0.1:8089/v1`; the live
+config uses the active Mistral endpoint. Other models may require a different
+TTDD endpoint.
 
 ## What the server does with these fields
 

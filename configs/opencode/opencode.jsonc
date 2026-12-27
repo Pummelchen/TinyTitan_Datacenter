@@ -11,12 +11,13 @@
 // `apiKey` is arbitrary — the server does not authenticate requests.
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "ttdd/mistral-5-nano",
   "providers": {
     "ttdd": {
       "name": "TinyTitan Datacenter",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://127.0.0.1:8080/v1",
+        "baseURL": "http://127.0.0.1:8089/v1",
         "apiKey": "ttdd",
         // A generation on this cluster is slow and its prefill can outlast any
         // sane header timeout (a 6.5K-token agent prompt is ~8.6 minutes at
@@ -79,8 +80,8 @@
         // reasoning_effort low, high, or max (default max). There is no off
         // mode; asking for `none` falls back to low. This entry requires a
         // Mistral-capable TTDD OpenAI-compatible endpoint at the same base URL.
-        "mistral5nano": {
-          "modelID": "mistral5nano",
+        "mistral-5-nano": {
+          "modelID": "mistral-5-nano",
           "name": "Mistral 5 Nano 95B-A7B (4-Node TTDD)",
           "body": {
             "reasoning_effort": "max",
