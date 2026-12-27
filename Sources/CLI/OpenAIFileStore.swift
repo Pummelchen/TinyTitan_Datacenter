@@ -16,12 +16,15 @@ struct OpenAIFileRecord: Codable, Equatable, Sendable {
 /// lifetime and are also pruned by count.
 final class OpenAIFileStore: @unchecked Sendable {
     private let lock = NSLock()
-    private let directory: URL?
     private let defaultTTL: TimeInterval
     private let limit: Int
     private let maxFileBytes: Int
+    private let maxMemoryCacheBytes: Int
+    public let directory: URL?
     private var records: [String: OpenAIFileRecord] = [:]
     private var dataCache: [String: Data] = [:]
+    private var dataCacheOrder: [String] = []
+    private var dataCacheBytes = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -31,6 +34,9 @@ final class OpenAIFileStore: @unchecked Sendable {
         self.limit = max(1, Int(environment["TTDD_FILE_STORE_LIMIT"] ?? "") ?? 512)
         self.maxFileBytes = max(
             1, Int(environment["TTDD_FILE_STORE_MAX_BYTES"] ?? "") ?? (64 * 1024 * 1024))
+        self.maxMemoryCacheBytes = max(
+            maxFileBytes,
+            Int(environment["TTDD_FILE_STORE_MEMORY_MAX_BYTES"] ?? "") ?? (128 * 1024 * 1024))
         self.directory = (directory ?? Self.resolveDirectory(environment)).flatMap(Self.prepareDirectory)
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
@@ -100,7 +106,13 @@ final class OpenAIFileStore: @unchecked Sendable {
                 return nil
             }
         } else {
+            while dataCacheBytes + data.count > maxMemoryCacheBytes, !dataCacheOrder.isEmpty {
+                let evicted = dataCacheOrder.removeFirst()
+                removeFilesLocked(evicted)
+            }
             dataCache[id] = data
+            dataCacheOrder.append(id)
+            dataCacheBytes += data.count
             records[id] = record
         }
         pruneLocked(now: now)
@@ -115,9 +127,24 @@ final class OpenAIFileStore: @unchecked Sendable {
     }
 
     func data(for id: String) -> Data? {
-        guard retrieve(id) != nil else { return nil }
-        if let cached = dataCache[id] { return cached }
-        guard let url = fileURL(id) else { return nil }
+        let url: URL?
+        lock.lock()
+        pruneLocked(now: Date())
+        guard records[id] != nil else {
+            lock.unlock()
+            return nil
+        }
+        if let cached = dataCache[id] {
+            if let idx = dataCacheOrder.firstIndex(of: id) {
+                dataCacheOrder.remove(at: idx)
+                dataCacheOrder.append(id)
+            }
+            lock.unlock()
+            return cached
+        }
+        url = fileURL(id)
+        lock.unlock()
+        guard let url else { return nil }
         return try? Data(contentsOf: url)
     }
 
@@ -133,10 +160,8 @@ final class OpenAIFileStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: Date())
-        guard records.removeValue(forKey: id) != nil else { return false }
-        dataCache.removeValue(forKey: id)
-        if let url = fileURL(id) { try? FileManager.default.removeItem(at: url) }
-        if let url = metadataURL(id) { try? FileManager.default.removeItem(at: url) }
+        guard records[id] != nil else { return false }
+        removeFilesLocked(id)
         return true
     }
 
@@ -189,7 +214,12 @@ final class OpenAIFileStore: @unchecked Sendable {
 
     private func removeFilesLocked(_ id: String) {
         records.removeValue(forKey: id)
-        dataCache.removeValue(forKey: id)
+        if let removed = dataCache.removeValue(forKey: id) {
+            dataCacheBytes = max(0, dataCacheBytes - removed.count)
+        }
+        if let idx = dataCacheOrder.firstIndex(of: id) {
+            dataCacheOrder.remove(at: idx)
+        }
         if let url = fileURL(id) { try? FileManager.default.removeItem(at: url) }
         if let url = metadataURL(id) { try? FileManager.default.removeItem(at: url) }
     }

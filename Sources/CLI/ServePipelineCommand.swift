@@ -388,58 +388,92 @@ public enum ServePipelineCommand {
         var maxContext = 262_144
         var timeoutSeconds = 300
         var fanout = 1
+        let env = ProcessInfo.processInfo.environment
+        var apiKey: String? = {
+            guard let raw = env["TTDD_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            else { return nil }
+            return raw
+        }()
+        var requireAuth = env["TTDD_REQUIRE_AUTH"] == "1"
 
         var idx = 0
-        while idx + 1 < arguments.count {
+        while idx < arguments.count {
             let option = arguments[idx]
-            let value = arguments[idx + 1]
+            func nextVal() throws -> String {
+                guard idx + 1 < arguments.count else {
+                    throw RunModelCLIError.invalidOptionValue(option, "missing value")
+                }
+                idx += 1
+                return arguments[idx]
+            }
             switch option {
             case "--rank":
+                let value = try nextVal()
                 guard let raw = UInt8(value), Rank(rawValue: raw) != nil else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected 0...3")
                 }
                 rankVal = raw
-            case "--stage-dir": stageDir = value
-            case "--tp-dir": tpDir = value
-            case "--tokenizer": tokenizerPath = value
-            case "--host": host = value
+            case "--stage-dir": stageDir = try nextVal()
+            case "--tp-dir": tpDir = try nextVal()
+            case "--tokenizer": tokenizerPath = try nextVal()
+            case "--host": host = try nextVal()
             case "--port":
+                let value = try nextVal()
                 guard let parsed = UInt16(value) else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected 0...65535")
                 }
                 port = parsed
             case "--streams":
+                let value = try nextVal()
                 guard let parsed = Int(value) else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected integer")
                 }
                 streamCount = parsed
             case "--slots":
+                let value = try nextVal()
                 guard let parsed = Int(value), parsed > 0 else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
                 }
                 cacheSlots = parsed
             case "--max-context":
+                let value = try nextVal()
                 guard let parsed = Int(value), (1...ServeCommand.maxPromptTokens).contains(parsed) else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected 1...\(ServeCommand.maxPromptTokens)")
                 }
                 maxContext = parsed
             case "--timeout":
+                let value = try nextVal()
                 guard let parsed = Int(value), parsed > 0 else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
                 }
                 timeoutSeconds = parsed
             case "--fanout":
+                let value = try nextVal()
                 guard let parsed = Int(value), parsed > 0 else {
                     throw RunModelCLIError.invalidOptionValue(option, "expected positive integer")
                 }
                 fanout = parsed
+            case "--api-key":
+                let value = try nextVal().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else {
+                    throw RunModelCLIError.invalidOptionValue(option, "expected non-empty API key")
+                }
+                apiKey = value
+            case "--require-auth":
+                requireAuth = true
+            case "--allow-unauthenticated":
+                requireAuth = false
+                apiKey = nil
             default:
                 throw RunModelCLIError.unknownOption(option)
             }
-            idx += 2
+            idx += 1
         }
-        if idx < arguments.count {
-            throw RunModelCLIError.invalidOptionValue(arguments[idx], "missing value")
+        if requireAuth, (apiKey == nil || apiKey?.isEmpty == true) {
+            throw RunModelCLIError.invalidOptionValue(
+                "--require-auth",
+                "authentication required, but neither --api-key nor TTDD_API_KEY was provided")
         }
 
         guard let rv = rankVal, let rank = Rank(rawValue: rv), let sDir = stageDir, let tDir = tpDir else {
@@ -484,6 +518,8 @@ public enum ServePipelineCommand {
                 tokenizer: tokenizer,
                 maxContext: maxContext,
                 fanout: effectiveMaxFanout,
+                apiKey: apiKey,
+                requireAuth: requireAuth,
                 enqueue: { promptIDs, maxTokens, cloneFromSlot, pinHandle, onToken in
                     let req = QueuedRequest(
                         promptIDs: promptIDs, maxTokens: maxTokens, cloneFromSlot: cloneFromSlot,
@@ -1090,6 +1126,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
     private let tokenizer: QwenRawTokenizer
     private let maxContext: Int
     private let fanout: Int
+    private let apiKey: String?
+    private let requireAuth: Bool
     private let enqueue:
         @Sendable ([Int], Int, Int, PrefixSlotPin?, @escaping (Int) throws -> Void) throws
         -> ([Int], OpenAIFinishReason, Int)
@@ -1106,6 +1144,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         tokenizer: QwenRawTokenizer,
         maxContext: Int,
         fanout: Int = 1,
+        apiKey: String? = nil,
+        requireAuth: Bool = false,
         enqueue: @escaping @Sendable ([Int], Int, Int, PrefixSlotPin?, @escaping (Int) throws -> Void) throws -> ([Int], OpenAIFinishReason, Int),
         enqueueBatch: @escaping @Sendable ([([Int], Int, Int, PrefixSlotPin?, (Int) throws -> Void)]) throws -> [() throws -> ([Int], OpenAIFinishReason, Int)]
     ) throws {
@@ -1113,6 +1153,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.maxContext = maxContext
         self.fanout = max(1, fanout)
+        self.apiKey = apiKey
+        self.requireAuth = requireAuth
         self.enqueue = enqueue
         self.enqueueBatch = enqueueBatch
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -1262,6 +1304,10 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
     }
 
     private func prepareChatRequest(body: Data) throws -> PreparedChatRequest {
+        if OpenAIClusterRouter.exceedsJSONNestingLimit(body) {
+            throw PipelineRequestError.badRequest(
+                "JSON nesting depth exceeds maximum of \(OpenAIClusterRouter.maxJSONNestingDepth)")
+        }
         let req: OpenAIChatCompletionRequest
         do {
             req = try JSONDecoder().decode(OpenAIChatCompletionRequest.self, from: body)
@@ -1349,7 +1395,8 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             throw PipelineRequestError.payloadTooLarge(promptIDs.count)
         }
         let remainingContext = maxContext - promptIDs.count
-        let requestedMaxTokens = req.maxCompletionTokens ?? req.maxTokens ?? remainingContext
+        let defaultTokens = min(OpenAIClusterRouter.defaultGenerationTokens, remainingContext)
+        let requestedMaxTokens = req.maxCompletionTokens ?? req.maxTokens ?? max(1, defaultTokens)
         guard (1...OpenAIClusterRouter.maxGenerationTokens).contains(requestedMaxTokens) else {
             throw PipelineRequestError.badRequest(
                 "max tokens must be in 1...\(OpenAIClusterRouter.maxGenerationTokens)")
@@ -1383,7 +1430,7 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
             return
         }
         let method = request.method.uppercased()
-        let path = request.path
+        let path = request.path.routePath
         if method == "GET" && (path == "/health" || path == "/ready") {
             let payload = Data("{\"status\":\"ok\"}".utf8)
             Self.writeBestEffort(
@@ -1391,6 +1438,55 @@ private final class ConcurrentPipelineHTTPServer: @unchecked Sendable {
                 data: Data(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
                         .utf8) + payload)
+            return
+        }
+        if let expected = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+            var authorized = false
+            for (rawName, rawVal) in request.headers {
+                let name = rawName.lowercased()
+                let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                let candidate: String?
+                if name == "authorization", trimmed.count >= 7,
+                    trimmed.prefix(7).lowercased() == "bearer "
+                {
+                    candidate = String(trimmed.dropFirst(7))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if name == "x-api-key", !trimmed.isEmpty {
+                    candidate = trimmed
+                } else {
+                    candidate = nil
+                }
+                if let candidate, !candidate.isEmpty {
+                    let left = Array(candidate.utf8)
+                    let right = Array(expected.utf8)
+                    let maxCount = max(left.count, right.count)
+                    var diff = UInt8(truncatingIfNeeded: left.count ^ right.count)
+                    for i in 0..<maxCount {
+                        let a = i < left.count ? left[i] : 0
+                        let b = i < right.count ? right[i] : 0
+                        diff |= (a ^ b)
+                    }
+                    if diff == 0, left.count == right.count {
+                        authorized = true
+                        break
+                    }
+                }
+            }
+            if !authorized {
+                Self.writeBestEffort(
+                    fd: fd,
+                    data: Self.httpErrorResponse(
+                        statusCode: 401, statusText: "Unauthorized",
+                        message: "invalid or missing API key", type: "authentication_error"))
+                return
+            }
+        } else if requireAuth {
+            Self.writeBestEffort(
+                fd: fd,
+                data: Self.httpErrorResponse(
+                    statusCode: 401, statusText: "Unauthorized",
+                    message: "authentication required, but no API key is configured",
+                    type: "authentication_error"))
             return
         }
         if method == "GET" && path == "/v1/models" {

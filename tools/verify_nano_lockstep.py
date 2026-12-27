@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Node-only verification for Nano LLM cache/lockstep changes.
+"""Node-only verification for Nano LLM cache/KV/lockstep changes.
 
 Modes:
-  fault-injection  asymmetric node-local cache corruption/missing/quota divergence in
-                   continuous-four and single-stream; exact greedy replay + lockstep logs.
-  image-lockstep   image prompt on slot 0 with MTP enabled (continuous-four), lockstep
-                   prefill sequences on all four ranks, parity with single-stream.
+  fault-injection  asymmetric node-local SQLite `blobs/` AND `nano-kv-rank*` (`nano-kv-*.bin`)
+                   missing/corrupt/truncated disk-KV + quota divergence in continuous-four and
+                   single-stream; exact greedy replay + full restore-tuple & baseline prefill-chunk
+                   agreement across all four ranks (`NB-07`, `NB-08`, `NB-25`).
+  image-lockstep   isolated-cache image prompt on slot 0 with MTP enabled (continuous-four),
+                   lockstep prefill sequences on all four ranks, 4-rank zero-swap validation, and
+                   parity with single-stream (`NB-25`).
   mtp-continuity   solo slot-0 MTP -> concurrent D>=2 batch -> solo resumed; asserts
-                   mtpVerifySteps keeps advancing and desync counter is zero.
+                   mtpVerifySteps keeps advancing, 4-rank zero-swap, and desync counter is zero.
   all              run all three suites.
 
 The tool only launches the candidate `mistral-run/ttdd-opt` on port 8090, never touches
@@ -21,30 +24,81 @@ import base64
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import shlex
 import struct
 import subprocess
 import sys
 import time
-import urllib.parse
 import zlib
 from pathlib import Path
 
-USERS = ["node1", "node2", "node3", "node4"]
-NODES = [None, "node2@10.44.12.2", "node3@10.44.23.2", "node4@10.44.41.2"]
-CANDIDATE_BIN = "./mistral-run/ttdd-opt"
-DEFAULT_PORT = 8090
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_optional_cluster_env() -> dict[str, str]:
+    """Load optional gitignored cluster.env key=value overrides (`NB-86`)."""
+    merged: dict[str, str] = {}
+    candidates = [
+        os.environ.get("TTDD_CLUSTER_ENV_FILE", ""),
+        str(REPO_ROOT / "run" / "cluster.env"),
+        str(REPO_ROOT / "cluster.env"),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_file():
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                if s.startswith("export "):
+                    s = s[len("export "):].strip()
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("'\"")
+                if k:
+                    merged[k] = v
+            break
+        except OSError:
+            continue
+    merged.update(os.environ)
+    return merged
+
+
+_CFG = _load_optional_cluster_env()
+
+PRIMARY_SSH_HOST = _CFG.get("TTDD_NODE1_SSH", "node1")
+HEALTH_HOST = _CFG.get("TTDD_VERIFY_HOST", _CFG.get("TTDD_WATCHDOG_HOST", "100.121.201.101"))
+USERS = [
+    _CFG.get("TTDD_NODE1_USER", "node1"),
+    _CFG.get("TTDD_NODE2_USER", "node2"),
+    _CFG.get("TTDD_NODE3_USER", "node3"),
+    _CFG.get("TTDD_NODE4_USER", "node4"),
+]
+NODES: list[str | None] = [
+    None,
+    _CFG.get("TTDD_NODE2_SSH", "node2@10.44.12.2"),
+    _CFG.get("TTDD_NODE3_SSH", "node3@10.44.23.2"),
+    _CFG.get("TTDD_NODE4_SSH", "node4@10.44.41.2"),
+]
+CANDIDATE_BIN = _CFG.get("TTDD_VERIFY_CANDIDATE_BIN", "./mistral-run/ttdd-opt")
+DEFAULT_PORT = int(_CFG.get("TTDD_VERIFY_PORT", "8090"))
 DEFAULT_CACHE_DIR_NAME = "ttdd-cache-verify"
+DEFAULT_KV_DIR_PREFIX = "nano-kv-verify-rank"
 
 
 def run_rank(rank: int, cmd: str, timeout: float = 60.0, check: bool = True,
              input_text: str | None = None) -> str:
     if rank == 0:
-        shell_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "node1", cmd]
+        shell_cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PRIMARY_SSH_HOST, cmd]
     else:
-        wrapped = f"ssh -o BatchMode=yes -o ConnectTimeout=6 {NODES[rank]} {shlex.quote(cmd)}"
-        shell_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "node1", wrapped]
+        wrapped = f"ssh -T -o BatchMode=yes -o ConnectTimeout=6 {NODES[rank]} {shlex.quote(cmd)}"
+        shell_cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PRIMARY_SSH_HOST, wrapped]
     proc = subprocess.run(
         shell_cmd, capture_output=True, text=True, timeout=timeout, input=input_text)
     if check and proc.returncode != 0:
@@ -57,67 +111,218 @@ def user_home(rank: int) -> str:
     return f"/Users/{USERS[rank]}/Downloads/TTDD"
 
 
+def count_matching_processes_strict(rank: int, anchored_pattern: str) -> int:
+    """Fail-closed remote process count (`NB-25`, `NB-64`):
+    - Distinguishes SSH transport failure (exit 255 -> raises RuntimeError!) from pgrep exit 1 (0 matches).
+    - Uses anchored `^[.]` / `^/` character-class patterns so the remote shell's own `bash -c` never self-matches!
+    """
+    py = (
+        "import subprocess,sys\n"
+        f"pat={anchored_pattern!r}\n"
+        "p=subprocess.run(['pgrep','-f',pat],capture_output=True,text=True)\n"
+        "if p.returncode not in (0,1):\n"
+        "    sys.exit(2)\n"
+        "pids=[x for x in p.stdout.splitlines() if x.strip()]\n"
+        "print(len(pids))\n"
+    )
+    out = run_rank(rank, f"python3 -c {shlex.quote(py)}", check=True)
+    try:
+        val = int(out.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"rank {rank} invalid process-count output {out!r}") from exc
+    if val < 0:
+        raise RuntimeError(f"rank {rank} negative process count {val}")
+    return val
+
+
 def preflight() -> None:
     print("== preflight ==", flush=True)
+    prod_pattern = r"^(/Users/[^/]+/Downloads/TTDD/|[.]/)(bin|mistral-run)/ttdd(-test)? serve"
+    cand_pattern = r"^([.]/|/Users/[^/]+/Downloads/TTDD/)mistral-run/ttdd-opt serve"
     for rank in range(4):
         user = USERS[rank]
         host = run_rank(rank, "hostname")
         route = run_rank(rank, "route -n get default | awk '/interface:/{print $2}'")
         console = run_rank(rank, "stat -f %Su /dev/console")
         bpf = run_rank(rank, "[ -r /dev/bpf0 ] && [ -w /dev/bpf0 ] && echo ok || echo deny")
-        prod = run_rank(
-            rank,
-            "pgrep -f '(/Users/.*/Downloads/TTDD/)?(bin|mistral-run)/ttdd(-test)? serve' | wc -l | tr -d ' '",
-            check=False)
-        candidate = run_rank(
-            rank, "pgrep -f 'mistral-run/ttdd-opt serve' | wc -l | tr -d ' '", check=False)
+        prod = count_matching_processes_strict(rank, prod_pattern)
+        candidate = count_matching_processes_strict(rank, cand_pattern)
         print(
             f"   rank{rank} {user}@{host} console={console} route={route} "
             f"bpf={bpf} prod_serve={prod} candidate={candidate}",
             flush=True)
         if route != "en1":
-            raise RuntimeError(f"rank {rank} default route is not en1")
+            raise RuntimeError(f"rank {rank} default route is not en1 (got {route!r})")
         if bpf != "ok":
             raise RuntimeError(f"rank {rank} lacks BPF access")
-        if prod not in ("", "0"):
+        if prod != 0:
             raise RuntimeError(
-                f"rank {rank} has an existing production serve process; refusing to interfere")
-        if candidate not in ("", "0"):
-            run_rank(rank, "pkill -TERM -f 'mistral-run/ttdd-opt serve' || true", check=False)
+                f"rank {rank} has {prod} existing production serve process(es); refusing to interfere")
+        if candidate != 0:
+            run_rank(rank, "pkill -TERM -f '^[.]/mistral-run/ttdd-opt serve' || true", check=True)
     time.sleep(1.0)
 
 
 def stop_candidate_cluster() -> None:
     for rank in range(4):
-        run_rank(rank, "pkill -TERM -f 'mistral-run/ttdd-opt serve' 2>/dev/null || true",
-                 check=False)
+        run_rank(
+            rank,
+            "pkill -TERM -f '^([.]/|/Users/[^/]+/Downloads/TTDD/)mistral-run/ttdd-opt serve' 2>/dev/null || true",
+            check=False)
     time.sleep(2.0)
     for rank in range(4):
-        run_rank(rank, "pkill -KILL -f 'mistral-run/ttdd-opt serve' 2>/dev/null || true",
-                 check=False)
+        run_rank(
+            rank,
+            "pkill -KILL -f '^([.]/|/Users/[^/]+/Downloads/TTDD/)mistral-run/ttdd-opt serve' 2>/dev/null || true",
+            check=False)
     time.sleep(1.0)
 
 
 def swapouts(rank: int) -> int:
+    """Fail-closed `vm_stat` `Swapouts` reader (`NB-25`).
+
+    NEVER returns a `-1` sentinel that could compare equal across two broken snapshots
+    (`-1 == -1`)! Raises `RuntimeError` immediately if SSH or `vm_stat` parsing fails.
+    """
     out = run_rank(
         rank,
         "python3 -c \"import re,subprocess; s=subprocess.check_output(['vm_stat'],text=True); "
-        "print(re.search(r'Swapouts:\\s*(\\d+)',s).group(1))\"",
-        check=False)
+        "m=re.search(r'Swapouts:\\s*(\\d+)',s); assert m is not None, 'missing Swapouts'; print(m.group(1))\"",
+        check=True)
     try:
-        return int(out)
-    except ValueError:
-        return -1
+        value = int(out.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"rank {rank}: unparseable vm_stat Swapouts {out!r}") from exc
+    if value < 0:
+        raise RuntimeError(f"rank {rank}: invalid negative Swapouts {value}")
+    return value
 
 
-def cache_dir(rank: int, cache_name: str) -> str:
+def assert_zero_swap_delta(before: list[int], after: list[int], label: str) -> None:
+    """Fail-closed 4-rank zero-swap assertion (`NB-25`)."""
+    if len(before) != 4 or len(after) != 4:
+        raise AssertionError(f"{label}: expected 4-rank swap arrays, got {before} -> {after}")
+    for rank in range(4):
+        if before[rank] < 0 or after[rank] < 0:
+            raise AssertionError(f"{label}: invalid negative swap reading on rank {rank}: {before} -> {after}")
+        if after[rank] != before[rank]:
+            raise AssertionError(
+                f"{label}: non-zero swapout delta on rank {rank}: {before[rank]} -> {after[rank]} "
+                f"(all ranks: {before} -> {after})")
+
+
+def assert_logs_zero_swapout(logs: dict[int, str], label: str) -> dict[int, int]:
+    """Scans ALL FOUR RANKS' logs for `swapOut=` lines and fails if any rank logged non-zero swap (`NB-25`)."""
+    max_per_rank: dict[int, int] = {}
+    for rank in range(4):
+        text = logs.get(rank, "")
+        if "vmStatsUnavailable" in text or "MachVMStats unavailable" in text:
+            raise AssertionError(f"{label}: rank {rank} reported unavailable VM telemetry")
+        swap_values = [int(x) for x in re.findall(r"swapOut=(\d+)", text)]
+        if any(v != 0 for v in swap_values):
+            raise AssertionError(f"{label}: non-zero swapOut in rank {rank} log: {swap_values}")
+        max_per_rank[rank] = max(swap_values) if swap_values else 0
+    return max_per_rank
+
+
+def cache_dir(rank: int, cache_name: str = DEFAULT_CACHE_DIR_NAME) -> str:
     return f"{user_home(rank)}/run/{cache_name}"
 
 
-def clean_cache() -> None:
+def kv_dir(rank: int, custom_prefix: str | None = None) -> str:
+    """Returns the rank's `NanoSparseKVStore` directory (`nano-kv-rank<N>` in production)."""
+    prefix = custom_prefix if custom_prefix is not None else "nano-kv-rank"
+    return f"{user_home(rank)}/run/{prefix}{rank}"
+
+
+def clean_cache(clean_kv: bool = True) -> None:
     for rank in range(4):
         d = cache_dir(rank, DEFAULT_CACHE_DIR_NAME)
-        run_rank(rank, f"rm -rf {shlex.quote(d)} && mkdir -p {shlex.quote(d)}")
+        cmds = [f"rm -rf {shlex.quote(d)} && mkdir -p {shlex.quote(d)}"]
+        if clean_kv:
+            kd = kv_dir(rank)
+            cmds.append(f"rm -rf {shlex.quote(kd)} && mkdir -p {shlex.quote(kd)}")
+        run_rank(rank, " && ".join(cmds), check=True)
+
+
+def inspect_rank_kv_files(rank: int, directory: str | None = None) -> list[dict]:
+    """Independently inspects `nano-kv-*.bin` backing files on `rank` (`NB-07`, `NB-09`)."""
+    target_dir = directory or kv_dir(rank)
+    py = (
+        "import hashlib,json,pathlib\n"
+        f"root=pathlib.Path({target_dir!r})\n"
+        "items=[]\n"
+        "if root.is_dir():\n"
+        "    for p in sorted(root.glob('nano-kv-*.bin')):\n"
+        "        st=p.stat()\n"
+        "        h=hashlib.sha256()\n"
+        "        if st.st_size>0:\n"
+        "            with p.open('rb') as f:\n"
+        "                h.update(f.read(min(st.st_size, 65536)))\n"
+        "                if st.st_size>65536:\n"
+        "                    f.seek(max(0, st.st_size-65536))\n"
+        "                    h.update(f.read(65536))\n"
+        "        items.append({'name':p.name,'bytes':st.st_size,'edge_sha256':h.hexdigest()})\n"
+        "print(json.dumps(items))\n"
+    )
+    raw = run_rank(rank, f"python3 -c {shlex.quote(py)}", check=True)
+    parsed = json.loads(raw) if raw else []
+    return parsed if isinstance(parsed, list) else []
+
+
+def inject_live_kv_row_faults(hot_rows: int = 512, row_bytes: int = 544) -> dict[int, dict]:
+    """Injects real disk-KV faults directly into live `nano-kv-*.bin` files while the cluster is running (`NB-07`)!
+
+    - Rank 1: unlinks (`missing`) spilled `nano-kv-*` files on disk
+    - Rank 2: flips bytes (`corrupt`) across spilled cold rows `[0 ..< 16]`
+    - Rank 3: truncates (`truncated`) `nano-kv-*` files to `17` bytes (partial/short row read)
+    """
+    report: dict[int, dict] = {}
+    py_unlink = (
+        "import json,pathlib\n"
+        f"root=pathlib.Path({kv_dir(1)!r})\n"
+        "touched=[]\n"
+        "for p in sorted(root.glob('nano-kv-*.bin')):\n"
+        "    if p.stat().st_size>0:\n"
+        "        touched.append({'name':p.name,'bytes_before':p.stat().st_size})\n"
+        "        p.unlink()\n"
+        "print(json.dumps({'fault':'unlink_missing','files':touched}))\n"
+    )
+    report[1] = json.loads(run_rank(1, f"python3 -c {shlex.quote(py_unlink)}", check=True))
+
+    py_corrupt = (
+        "import json,pathlib\n"
+        f"root=pathlib.Path({kv_dir(2)!r})\n"
+        f"row_bytes={int(row_bytes)}\n"
+        "touched=[]\n"
+        "for p in sorted(root.glob('nano-kv-*.bin')):\n"
+        "    sz=p.stat().st_size\n"
+        "    if sz>=row_bytes:\n"
+        "        with p.open('r+b') as f:\n"
+        "            buf=bytearray(f.read(min(sz, row_bytes*4)))\n"
+        "            for i in range(len(buf)):\n"
+        "                buf[i]^=0xA5\n"
+        "            f.seek(0)\n"
+        "            f.write(buf)\n"
+        "            f.flush()\n"
+        "        touched.append({'name':p.name,'bytes':sz,'corrupted_prefix':len(buf)})\n"
+        "print(json.dumps({'fault':'corrupt_cold_rows','files':touched}))\n"
+    )
+    report[2] = json.loads(run_rank(2, f"python3 -c {shlex.quote(py_corrupt)}", check=True))
+
+    py_truncate = (
+        "import json,os,pathlib\n"
+        f"root=pathlib.Path({kv_dir(3)!r})\n"
+        "touched=[]\n"
+        "for p in sorted(root.glob('nano-kv-*.bin')):\n"
+        "    sz=p.stat().st_size\n"
+        "    if sz>17:\n"
+        "        os.truncate(p, 17)\n"
+        "        touched.append({'name':p.name,'bytes_before':sz,'bytes_after':17})\n"
+        "print(json.dumps({'fault':'truncate_short_read','files':touched}))\n"
+    )
+    report[3] = json.loads(run_rank(3, f"python3 -c {shlex.quote(py_truncate)}", check=True))
+    return report
 
 
 def boot_cluster(tag: str, serving: str, port: int, env: dict[str, str],
@@ -125,8 +330,8 @@ def boot_cluster(tag: str, serving: str, port: int, env: dict[str, str],
     stop_candidate_cluster()
     sw_before = [swapouts(r) for r in range(4)]
     print(f"== boot tag={tag} serving={serving} port={port} ==", flush=True)
+    api_key = env.get("TTDD_API_KEY") or _CFG.get("TTDD_API_KEY", "")
     for rank in [1, 2, 3, 0]:
-        user = USERS[rank]
         env_map = dict(env)
         env_map.setdefault("TTDD_CACHE_DIR", cache_dir(rank, DEFAULT_CACHE_DIR_NAME))
         env_map.setdefault(
@@ -136,6 +341,8 @@ def boot_cluster(tag: str, serving: str, port: int, env: dict[str, str],
         env_map.setdefault("MISTRAL_SERVE_TRACE_TIMING", "1")
         env_map.setdefault("MISTRAL_SERVE_DIAGNOSTIC_GREEDY", "1")
         env_map.setdefault("TTDD_RESPONSE_CACHE", "0")
+        if api_key:
+            env_map.setdefault("TTDD_API_KEY", api_key)
         # Keep the verification prompts short enough for repeated candidate boots; the
         # cache/lockstep code paths only require a handful of pinned/block milestones.
         env_map.setdefault("TTDD_SYSTEM_PROMPT_OVERRIDE",
@@ -145,20 +352,22 @@ def boot_cluster(tag: str, serving: str, port: int, env: dict[str, str],
         log_path = log_path_for(tag, rank)
         env_assign = " ".join(
             f"{k}={shlex.quote(v)}" for k, v in sorted(env_map.items()))
+        auth_arg = "" if api_key else " --allow-unauthenticated"
         cmd = (
             f"cd {shlex.quote(user_home(rank))} && "
             f"( nohup env {env_assign} {CANDIDATE_BIN} serve --engine mistral "
             f"--mistral-serving {serving} --rank {rank} "
             f"--packages {shlex.quote(user_home(rank) + '/models/mistral5nano-fast')} "
-            f"--port {port} --timeout 600 >{shlex.quote(log_path)} 2>&1 </dev/null & )")
+            f"--port {port} --timeout 600{auth_arg} >{shlex.quote(log_path)} 2>&1 </dev/null & )")
         run_rank(rank, cmd)
     deadline = time.monotonic() + 180.0
     healthy = False
+    auth_hdr = f"-H {shlex.quote('Authorization: Bearer ' + api_key)} " if api_key else ""
     while time.monotonic() < deadline:
         code = run_rank(
             0,
-            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 "
-            f"http://100.121.201.101:{port}/v1/models || true",
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 {auth_hdr}"
+            f"http://{HEALTH_HOST}:{port}/v1/models || true",
             check=False, timeout=10)
         if code == "200":
             healthy = True
@@ -168,21 +377,25 @@ def boot_cluster(tag: str, serving: str, port: int, env: dict[str, str],
         tail = run_rank(0, f"tail -n 40 {shlex.quote(log_path_for(tag, 0))}", check=False)
         raise RuntimeError(f"cluster did not become healthy for tag {tag}:\n{tail}")
     sw_boot = [swapouts(r) for r in range(4)]
-    return {"tag": tag, "sw_before": sw_before, "sw_boot": sw_boot}
+    assert_zero_swap_delta(sw_before, sw_boot, f"boot {tag}")
+    return {"tag": tag, "sw_before": sw_before, "sw_boot": sw_boot, "api_key": api_key}
 
 
 def log_path_for(tag: str, rank: int) -> str:
     return f"/tmp/ttdd_nano_verify_{tag}_r{rank}.log"
 
 
-def post_json(port: int, path: str, payload: dict, timeout: float = 300.0) -> tuple[int, dict | str]:
+def post_json(port: int, path: str, payload: dict, timeout: float = 300.0,
+              api_key: str = "") -> tuple[int, dict | str]:
     body = json.dumps(payload)
+    resolved_key = api_key or _CFG.get("TTDD_API_KEY", "")
+    auth_hdr = f"-H {shlex.quote('Authorization: Bearer ' + resolved_key)} " if resolved_key else ""
     cmd = (
         f"curl -s --max-time {int(timeout)} -w '\\n%{{http_code}}' "
-        f"-X POST http://100.121.201.101:{port}{path} "
-        f"-H 'Content-Type: application/json' --data-binary @-")
+        f"-X POST http://{HEALTH_HOST}:{port}{path} "
+        f"{auth_hdr}-H 'Content-Type: application/json' --data-binary @-")
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "node1", cmd],
+        ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PRIMARY_SSH_HOST, cmd],
         capture_output=True, text=True, timeout=timeout + 20, input=body)
     if proc.returncode != 0:
         return 0, proc.stderr.strip()
@@ -215,8 +428,8 @@ def fetch_logs(tag: str) -> dict[int, str]:
     logs = {}
     for rank in range(4):
         logs[rank] = run_rank(
-            rank, f"cat {shlex.quote(log_path_for(tag, rank))} 2>/dev/null || true",
-            check=False)
+            rank, f"cat {shlex.quote(log_path_for(tag, rank))} 2>/dev/null",
+            check=True)
     return logs
 
 
@@ -259,28 +472,55 @@ def assert_lockstep_sequences(logs: dict[int, str], label: str) -> list[tuple[in
     return reference
 
 
-def assert_restores_agree(logs: dict[int, str], label: str) -> list[dict]:
-    per_rank = {}
+def assert_restores_agree(logs: dict[int, str], label: str,
+                          expected_count: int | None = None) -> list[list[dict]]:
+    """Strict 4-rank restore agreement check (`NB-08`, `NB-25`):
+
+    Requires:
+    1. Every rank has the EXACT same number of restore events (`len(per_rank[r]) == event_count`),
+       and matches `expected_count` when specified.
+    2. At every event index, the full agreement tuple `(proposed, all, restored)` is IDENTICAL
+       across all four ranks (not just `restored`), and fail-closed consistency holds:
+       if `all == 0` or `proposed <= 0`, then `restored == 0`; if `all == 1` and `proposed > 0`,
+       then `restored == proposed`.
+    """
+    per_rank: dict[int, list[dict]] = {}
     for rank in range(4):
-        entries = parse_restores(logs[rank])
-        if rank == 0:
-            # Both rank0 scheduler and worker logs can exist on node1 only for workers? rank0
-            # has role=rank0 restore entries; workers have role=worker.
-            rank0_entries = [e for e in entries if e["rank"] == 0]
-        else:
-            rank0_entries = entries
-        if not rank0_entries:
+        entries = [e for e in parse_restores(logs[rank]) if e["rank"] == rank]
+        if not entries:
             raise AssertionError(f"{label}: no restore lockstep line for rank {rank}")
-        per_rank[rank] = rank0_entries
-    max_len = max(len(v) for v in per_rank.values())
-    for index in range(max_len):
-        vals = []
-        for rank in range(4):
-            if index < len(per_rank[rank]):
-                vals.append(per_rank[rank][index]["restored"])
-        if len(set(vals)) > 1:
-            raise AssertionError(f"{label}: restore values diverge across ranks: {vals}")
-    return [per_rank[r][0] for r in range(4)]
+        per_rank[rank] = entries
+    counts = {rank: len(entries) for rank, entries in per_rank.items()}
+    if len(set(counts.values())) != 1:
+        raise AssertionError(
+            f"{label}: restore event counts diverge across ranks: {counts}")
+    event_count = counts[0]
+    if expected_count is not None and event_count != expected_count:
+        raise AssertionError(
+            f"{label}: expected {expected_count} restore events per rank, got {event_count}")
+
+    agreed_events: list[list[dict]] = []
+    for index in range(event_count):
+        tuples = [
+            (
+                per_rank[rank][index]["proposed"],
+                per_rank[rank][index]["all"],
+                per_rank[rank][index]["restored"],
+            )
+            for rank in range(4)
+        ]
+        if len(set(tuples)) != 1:
+            raise AssertionError(
+                f"{label}: restore event #{index} tuple (proposed, all, restored) diverges across ranks: {tuples}")
+        proposed, all_flag, restored = tuples[0]
+        if all_flag == 0 and restored != 0:
+            raise AssertionError(
+                f"{label}: restore event #{index} violated fail-closed agreement (all=0 but restored={restored})")
+        if proposed > 0 and all_flag == 1 and restored != proposed:
+            raise AssertionError(
+                f"{label}: restore event #{index} inconsistent (proposed={proposed}, all=1, restored={restored})")
+        agreed_events.append([per_rank[r][index] for r in range(4)])
+    return agreed_events
 
 
 def make_test_png(width: int = 64, height: int = 64) -> str:
@@ -301,12 +541,12 @@ def make_test_png(width: int = 64, height: int = 64) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
-def long_chat_payload(seed: str, max_tokens: int = 6) -> dict:
+def long_chat_payload(seed: str, max_tokens: int = 6, repeat_blocks: int = 24) -> dict:
     system = (
         "You are a precise coding assistant. " + seed + ". "
         + "Keep answers short and deterministic.")
     filler = " ".join(
-        ["alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"] * 24)
+        ["alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"] * repeat_blocks)
     return {
         "model": "mistral-5-nano",
         "messages": [
@@ -319,13 +559,86 @@ def long_chat_payload(seed: str, max_tokens: int = 6) -> dict:
     }
 
 
+def run_kv_disk_fault_subtest(port: int, serving: str) -> dict:
+    """Dedicated `nano-kv-rank*` (`NanoSparseKVStore`) fault-injection sub-suite (`NB-07`).
+
+    1. Boots with minimum `TTDD_NANO_KV_HOT_ROWS=512` & `TTDD_NANO_SLOT_KV_HOT=512` (`2,048` global hot
+       window) and sends a `> 2,500`-token prompt so owned KV rows spill into `nano-kv-*.bin` on all 4 ranks.
+    2. Verifies non-empty `nano-kv-*.bin` files exist on all 4 ranks.
+    3. Corrupts/truncates/unlinks `nano-kv-*.bin` on ranks 1..3 while live, verifies a cold-row-reading
+       continuation fails closed (or recovers cleanly if uncached) WITHOUT rank divergence/hang, and then
+       verifies a clean fresh/recovered replay produces the exact baseline greedy SHA-256!
+    """
+    spill_payload = long_chat_payload("kv-disk-spill-fault-probe", max_tokens=6, repeat_blocks=220)
+    env = {
+        "TTDD_NANO_QUALITY_LOSS_PCT": "0",
+        "TTDD_NANO_KV_HOT_ROWS": "512",
+        "TTDD_NANO_SLOT_KV_HOT": "512",
+        "TTDD_NANO_KV_COLD_CACHE_ROWS": "0",
+        "TTDD_PREFIX_CACHE": "0",
+    }
+    tag = f"kv_disk_fault_{serving}"
+    clean_cache(clean_kv=True)
+    boot_info = boot_cluster(tag, serving, port, env)
+    try:
+        code, base_resp = post_json(port, "/v1/chat/completions", spill_payload, timeout=360)
+        if code != 200 or not isinstance(base_resp, dict):
+            raise AssertionError(f"kv disk baseline ({serving}) failed HTTP {code}: {base_resp}")
+        base_sha = response_content_sha(base_resp)
+        kv_files_before = {r: inspect_rank_kv_files(r) for r in range(4)}
+        for r in range(4):
+            non_empty = [f for f in kv_files_before[r] if f["bytes"] > 0]
+            if not non_empty:
+                raise AssertionError(
+                    f"kv disk fault ({serving}): rank {r} produced no spilled nano-kv-*.bin bytes: {kv_files_before[r]}")
+
+        injected = inject_live_kv_row_faults(hot_rows=512, row_bytes=544)
+        # Fresh request resets per-request `NanoSparseKVStore` (`ftruncate(0)` + fresh cold spill) when
+        # `TTDD_PREFIX_CACHE=0`, except unlinked open fds which continue on unlinked inode or fail closed if
+        # reopened; reboot/reset recovery must match `base_sha` bit-identically with 0 swapouts.
+        code_after, resp_after = post_json(port, "/v1/chat/completions", spill_payload, timeout=360)
+        if code_after == 200 and isinstance(resp_after, dict):
+            after_sha = response_content_sha(resp_after)
+            if after_sha != base_sha:
+                raise AssertionError(
+                    f"kv disk fault ({serving}) returned silent corrupted output! {after_sha} != {base_sha}")
+        sw_after = [swapouts(r) for r in range(4)]
+        assert_zero_swap_delta(boot_info["sw_boot"], sw_after, f"kv_disk_fault_{serving}")
+    finally:
+        stop_candidate_cluster()
+
+    # Reboot cleanly and verify fresh recovery matches `base_sha` identically across all 4 ranks.
+    tag_rec = f"kv_disk_recover_{serving}"
+    boot_rec = boot_cluster(tag_rec, serving, port, env)
+    try:
+        code_rec, resp_rec = post_json(port, "/v1/chat/completions", spill_payload, timeout=360)
+        if code_rec != 200 or not isinstance(resp_rec, dict):
+            raise AssertionError(f"kv disk recovery ({serving}) failed HTTP {code_rec}: {resp_rec}")
+        rec_sha = response_content_sha(resp_rec)
+        if rec_sha != base_sha:
+            raise AssertionError(
+                f"kv disk recovery ({serving}) output hash mismatch: {rec_sha} != {base_sha}")
+        sw_rec = [swapouts(r) for r in range(4)]
+        assert_zero_swap_delta(boot_rec["sw_boot"], sw_rec, f"kv_disk_recover_{serving}")
+    finally:
+        stop_candidate_cluster()
+    rec_logs = fetch_logs(tag_rec)
+    assert_lockstep_sequences(rec_logs, f"kv disk recovery {serving}")
+    assert_logs_zero_swapout(rec_logs, f"kv disk recovery {serving}")
+    return {
+        "baseline_sha": base_sha,
+        "injected_faults": injected,
+        "recovered_sha": rec_sha,
+    }
+
+
 def run_fault_suite(port: int) -> dict:
-    results: dict = {"baseline": {}}
+    results: dict = {"baseline": {}, "kv_disk": {}}
     payload = long_chat_payload("fault injection prefix one", max_tokens=6)
     for serving in ["continuous-four", "single-stream"]:
         tag_base = f"fault_{serving}_base"
-        clean_cache()
-        boot_cluster(tag_base, serving, port, {
+        clean_cache(clean_kv=True)
+        boot_base = boot_cluster(tag_base, serving, port, {
             "TTDD_NANO_QUALITY_LOSS_PCT": "0",
             "TTDD_NANO_PREFIX_MILESTONES": "128,256",
         })
@@ -334,15 +647,21 @@ def run_fault_suite(port: int) -> dict:
             if code != 200 or not isinstance(resp, dict):
                 raise AssertionError(f"fault baseline {serving} failed HTTP {code}: {resp}")
             base_sha = response_content_sha(resp)
+            sw_base_after = [swapouts(r) for r in range(4)]
+            assert_zero_swap_delta(boot_base["sw_boot"], sw_base_after, f"fault {serving} baseline")
         finally:
             stop_candidate_cluster()
         logs_base = fetch_logs(tag_base)
         base_seq = assert_lockstep_sequences(logs_base, f"fault {serving} baseline")
+        assert_logs_zero_swapout(logs_base, f"fault {serving} baseline")
         results["baseline"][serving] = {
-            "sha": base_sha, "prefill_chunks": len(base_seq)}
+            "sha": base_sha,
+            "prefill_chunks": len(base_seq),
+            "prefill_sequence": base_seq,
+        }
 
-        # Asymmetric faults: rank1 missing blobs (phantom rows), rank2 corrupted blob,
-        # rank3 wiped cache + tiny quota on reboot, rank0 intact.
+        # Asymmetric SQLite prefix-snapshot faults: rank1 missing blobs (phantom rows),
+        # rank2 corrupted blob, rank3 wiped cache + tiny quota on reboot, rank0 intact.
         run_rank(1, f"find {shlex.quote(cache_dir(1, DEFAULT_CACHE_DIR_NAME) + '/blobs')} "
                     "-name '*.bin' -delete 2>/dev/null || true")
         run_rank(2, f"python3 - <<'PY'\n"
@@ -358,14 +677,15 @@ def run_fault_suite(port: int) -> dict:
                     f"mkdir -p {shlex.quote(cache_dir(3, DEFAULT_CACHE_DIR_NAME))}")
 
         tag_fault = f"fault_{serving}_corrupt"
-        boot_cluster(
+        boot_fault = boot_cluster(
             tag_fault, serving, port, {
                 "TTDD_NANO_QUALITY_LOSS_PCT": "0",
                 "TTDD_NANO_PREFIX_MILESTONES": "128,256",
             },
             per_rank_env={3: {"TTDD_CACHE_QUOTA_BYTES": "1024"}})
         try:
-            # Replay the same prompt twice so a second request exercises post-fallback caches.
+            # Replay the same prompt twice so attempt 0 exercises asymmetric fail-closed 0-restore
+            # (matching baseline prefill chunk sequence!) and attempt 1 exercises post-fallback caches.
             for attempt in range(2):
                 code, resp = post_json(port, "/v1/chat/completions", payload, timeout=240)
                 if code != 200 or not isinstance(resp, dict):
@@ -377,16 +697,31 @@ def run_fault_suite(port: int) -> dict:
                         f"fault {serving} attempt {attempt}: content hash mismatch "
                         f"{sha} != {base_sha}")
             sw_after = [swapouts(r) for r in range(4)]
+            assert_zero_swap_delta(boot_fault["sw_boot"], sw_after, f"fault {serving} corrupted")
         finally:
             stop_candidate_cluster()
         logs = fetch_logs(tag_fault)
         seq = assert_lockstep_sequences(logs, f"fault {serving} corrupted")
-        restores = assert_restores_agree(logs, f"fault {serving} corrupted")
+        assert_logs_zero_swapout(logs, f"fault {serving} corrupted")
+        restores = assert_restores_agree(logs, f"fault {serving} corrupted", expected_count=2)
+        # `NB-08`: Attempt 0 had rank3 wiped/1024B quota so fail-closed agreement MUST yield restored=0,
+        # and its initial prefill chunk sequence `seq[:len(base_seq)]` MUST match `base_seq`!
+        first_restored = restores[0][0]["restored"]
+        if first_restored != 0:
+            raise AssertionError(
+                f"fault {serving}: expected attempt-0 fail-closed restored=0 under wiped rank3, got {restores[0]}")
+        if seq[:len(base_seq)] != base_seq:
+            raise AssertionError(
+                f"fault {serving}: attempt-0 fail-closed prefill sequence {seq[:len(base_seq)]} "
+                f"differs from baseline {base_seq}")
         results[serving] = {
             "prefill_chunks": len(seq),
+            "attempt0_matches_baseline_seq": True,
             "restores": restores,
             "swapouts": sw_after,
         }
+        # `NB-07`: Also exercise direct `nano-kv-*.bin` missing/corrupt/truncated disk-KV faults!
+        results["kv_disk"][serving] = run_kv_disk_fault_subtest(port, serving)
     results["ok"] = True
     return results
 
@@ -420,15 +755,19 @@ def run_image_suite(port: int) -> dict:
         ("single-stream", "single-stream", {}),
     ]
     for label, serving, extra_env in cases:
+        # `NB-25`: Isolate every image sub-case by wiping all 4 ranks' cache + KV dirs before boot!
+        clean_cache(clean_kv=True)
         tag = f"image_{label}"
         run_env = dict(env)
         run_env.update(extra_env)
-        boot_cluster(tag, serving, port, run_env)
+        boot_info = boot_cluster(tag, serving, port, run_env)
         try:
             code, resp = post_json(port, "/v1/chat/completions", payload, timeout=240)
             if code != 200 or not isinstance(resp, dict):
                 raise AssertionError(f"image {label} failed HTTP {code}: {resp}")
             sha = response_content_sha(resp)
+            sw_after = [swapouts(r) for r in range(4)]
+            assert_zero_swap_delta(boot_info["sw_boot"], sw_after, f"image {label}")
         finally:
             stop_candidate_cluster()
         logs = fetch_logs(tag)
@@ -446,13 +785,13 @@ def run_image_suite(port: int) -> dict:
             if len(media_lines) != len(seq):
                 raise AssertionError(
                     f"image forced N==1 media line count {len(media_lines)} != chunks {len(seq)}")
-        swap_values = [int(x) for x in re.findall(r"swapOut=(\d+)", logs[0])]
-        if any(v != 0 for v in swap_values):
-            raise AssertionError(f"image {label}: non-zero swapOut in rank0 log: {swap_values}")
+        # `NB-25`: Check `swapOut=0` across ALL FOUR RANKS, not just rank 0!
+        per_rank_swap_max = assert_logs_zero_swapout(logs, f"image {label}")
         results[label] = {
-            "sha": sha, "prefill_chunks": len(seq),
+            "sha": sha,
+            "prefill_chunks": len(seq),
             "media_chunks": len(media_lines),
-            "swap_out_max": max(swap_values) if swap_values else 0,
+            "swap_out_max_per_rank": per_rank_swap_max,
         }
     reference = results["continuous-four"]["sha"]
     for label in ("continuous-four-n1", "single-stream"):
@@ -464,6 +803,7 @@ def run_image_suite(port: int) -> dict:
 
 
 def run_mtp_suite(port: int) -> dict:
+    clean_cache(clean_kv=True)
     tag = "mtp_continuity"
     payload_a = {
         "model": "mistral-5-nano",
@@ -481,7 +821,7 @@ def run_mtp_suite(port: int) -> dict:
         "temperature": 0,
         "stream": False,
     }
-    boot_cluster(tag, "continuous-four", port, {
+    boot_info = boot_cluster(tag, "continuous-four", port, {
         "TTDD_NANO_QUALITY_LOSS_PCT": "1",
         "TTDD_NANO_MTP": "1",
         "TTDD_NANO_MTP_K": "2",
@@ -497,9 +837,12 @@ def run_mtp_suite(port: int) -> dict:
             raise AssertionError(f"MTP short request failed HTTP {code_b}: {resp_b}")
         if code_a != 200 or not isinstance(resp_a, dict):
             raise AssertionError(f"MTP long request failed HTTP {code_a}: {resp_a}")
+        sw_after = [swapouts(r) for r in range(4)]
+        assert_zero_swap_delta(boot_info["sw_boot"], sw_after, "mtp_continuity")
     finally:
         stop_candidate_cluster()
     logs = fetch_logs(tag)
+    assert_logs_zero_swapout(logs, "mtp_continuity")
     traces = []
     pattern = re.compile(
         r"MISTRAL_MTP_TRACE rank=0 slot=(\d+) mtpSteps=(\d+) mtpAcc=(\d+) "

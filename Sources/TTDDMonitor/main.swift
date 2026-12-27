@@ -214,45 +214,174 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
 func updateHistories(
     displays: [NodeDisplay],
     histories: inout [NodeHistory],
-    options: MonitorOptions
+    options: MonitorOptions,
+    timestampSeconds: Double = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
 ) {
     for (rank, display) in displays.enumerated() where rank < histories.count {
         if let hardware = display.hardware {
-            histories[rank].pcpu.append(hardware.pcpuUsage)
-            histories[rank].ecpu.append(hardware.ecpuUsage)
-            histories[rank].gpu.append(hardware.gpuAvailable ? hardware.gpuUtilization : 0)
+            histories[rank].pcpu.append(hardware.pcpuUsage, at: timestampSeconds)
+            histories[rank].ecpu.append(hardware.ecpuUsage, at: timestampSeconds)
+            histories[rank].gpu.append(
+                hardware.gpuAvailable ? hardware.gpuUtilization : 0, at: timestampSeconds)
             histories[rank].ane.append(
-                hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs) ?? 0)
+                hardware.aneUsageRatio(maxBandwidthGBs: options.aneMaxGBs) ?? 0,
+                at: timestampSeconds)
             histories[rank].ram.append(
                 hardware.memoryAvailable && hardware.ramTotal > 0
                     ? min(1.0, max(0.0, Double(hardware.ramUsed) / Double(hardware.ramTotal)))
-                    : 0)
+                    : 0,
+                at: timestampSeconds)
             histories[rank].tb4.append(
-                min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)))
+                min(1.0, max(0.0, hardware.tb4TotalBytesPerSecond / options.tb4MaxBytesPerSecond)),
+                at: timestampSeconds)
             histories[rank].ssd.append(
-                min(1.0, max(0.0, hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond)))
+                min(1.0, max(0.0, hardware.ssdReadBytesPerSecond / options.ssdMaxBytesPerSecond)),
+                at: timestampSeconds)
             histories[rank].socBW.append(
                 hardware.socBandwidthAvailable == true && options.socMaxGBs > 0
                     ? min(1.0, max(0.0, (hardware.socBandwidthGBs ?? 0) / options.socMaxGBs))
-                    : 0)
+                    : 0,
+                at: timestampSeconds)
         } else {
-            histories[rank].pcpu.append(0)
-            histories[rank].ecpu.append(0)
-            histories[rank].gpu.append(0)
-            histories[rank].ane.append(0)
-            histories[rank].ram.append(0)
-            histories[rank].tb4.append(0)
-            histories[rank].ssd.append(0)
-            histories[rank].socBW.append(0)
+            histories[rank].pcpu.append(0, at: timestampSeconds)
+            histories[rank].ecpu.append(0, at: timestampSeconds)
+            histories[rank].gpu.append(0, at: timestampSeconds)
+            histories[rank].ane.append(0, at: timestampSeconds)
+            histories[rank].ram.append(0, at: timestampSeconds)
+            histories[rank].tb4.append(0, at: timestampSeconds)
+            histories[rank].ssd.append(0, at: timestampSeconds)
+            histories[rank].socBW.append(0, at: timestampSeconds)
         }
         if let metrics = display.metrics {
-            histories[rank].prefill.append(metrics.file.prefillTokPerSec)
-            histories[rank].decode.append(metrics.file.decodeTokPerSec)
+            histories[rank].prefill.append(metrics.file.prefillTokPerSec, at: timestampSeconds)
+            histories[rank].decode.append(metrics.file.decodeTokPerSec, at: timestampSeconds)
         } else {
-            histories[rank].prefill.append(0)
-            histories[rank].decode.append(0)
+            histories[rank].prefill.append(0, at: timestampSeconds)
+            histories[rank].decode.append(0, at: timestampSeconds)
         }
     }
+}
+
+/// Asynchronous background worker for local file/KV-directory/usage/SSH-RTT polling on node1
+/// so the interactive UI render loop never stalls on disk scans or TCP probes (`NB-138`, `NB-139`).
+private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        var metrics: TTDDMetricsSnapshot?
+        var modelDetection: (model: String?, isLive: Bool) = (nil, false)
+        var monthlyUsage: TTDDMonthlyUsage?
+        var resetPending = false
+        var cache: TTDDCacheMetricsFile?
+        var kvDisk: NanoKVDiskSample?
+        var latencyMilliseconds: Double?
+    }
+
+    private let localReader: TTDDMetricsReader
+    private let usageReader: TTDDUsageReader
+    private let cacheReader: TTDDCacheMetricsReader
+    private let localLatency: SSHLatencySampler
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "ttdd.monitor.local-io", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var snapshot = Snapshot()
+
+    init(
+        localReader: TTDDMetricsReader,
+        usageReader: TTDDUsageReader,
+        cacheReader: TTDDCacheMetricsReader,
+        localLatency: SSHLatencySampler
+    ) {
+        self.localReader = localReader
+        self.usageReader = usageReader
+        self.cacheReader = cacheReader
+        self.localLatency = localLatency
+    }
+
+    func start(intervalSeconds: Double, blockingInitialRead: Bool) {
+        if blockingInitialRead {
+            refreshSync(blockingLatency: true)
+        } else {
+            refreshSync(blockingLatency: false)
+        }
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        let period = max(0.2, intervalSeconds)
+        source.schedule(deadline: .now() + period, repeating: period)
+        source.setEventHandler { [weak self] in
+            self?.refreshSync(blockingLatency: false)
+        }
+        timer = source
+        source.resume()
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    func current() -> Snapshot {
+        lock.lock()
+        let copy = snapshot
+        lock.unlock()
+        return copy
+    }
+
+    func requestUsageReset() {
+        let live = localReader.isServeProcessRunning()
+        _ = usageReader.requestReset(serveIsLive: live)
+        refreshSync(blockingLatency: false)
+    }
+
+    private func refreshSync(blockingLatency: Bool) {
+        let nowEpoch = Date().timeIntervalSince1970
+        let nowDate = Date(timeIntervalSince1970: nowEpoch)
+        let metrics = localReader.current(nowEpoch: nowEpoch)
+        let detection = localReader.currentModel()
+        let serveLive = detection.isLive || localReader.isServeProcessRunning()
+        // NB-148: Read `usageReader.current()` ONCE per tick instead of duplicating via `monthlyUsageModelHint`!
+        let usage = usageReader.current()
+        let pending = usageReader.isResetPending(serveIsLive: serveLive, now: nowDate)
+        let cache = cacheReader.current(nowEpoch: nowEpoch)
+        // Skip redundant KV directory stat scan when `cache.kv` already reports live `diskBytes`,
+        // and otherwise respect `NanoKVDiskScanner`'s 5 s rate limit (`NB-138`).
+        let kvDisk: NanoKVDiskSample? = (cache?.kv?.diskBytes != nil)
+            ? nil
+            : NanoKVDiskScanner.scan(rank: 0)
+        let rtt = localLatency.sampleMilliseconds(blockingFirstSample: blockingLatency)
+
+        let next = Snapshot(
+            metrics: metrics,
+            modelDetection: detection,
+            monthlyUsage: usage,
+            resetPending: pending,
+            cache: cache,
+            kvDisk: kvDisk,
+            latencyMilliseconds: rtt
+        )
+        lock.lock()
+        snapshot = next
+        lock.unlock()
+    }
+}
+
+/// Computes the next monotonic tick deadline (`NB-139`), ensuring that when a tick overruns
+/// `intervalNanoseconds`, the scheduler advances cleanly to a future cadence boundary with a
+/// minimum non-zero pacing floor instead of spinning at `wait(0)` (100% CPU burn).
+func advanceMonitorDeadline(
+    previousDeadlineNs: UInt64,
+    nowNs: UInt64,
+    intervalNs: UInt64,
+    minimumFloorNs: UInt64 = 25_000_000
+) -> (nextDeadlineNs: UInt64, waitSeconds: Double) {
+    let step = max(1_000_000, intervalNs)
+    var candidate = previousDeadlineNs &+ step
+    if candidate <= nowNs {
+        let behind = nowNs - candidate
+        let skippedSteps = (behind / step) + 1
+        candidate &+= skippedSteps &* step
+    }
+    let minTarget = nowNs &+ minimumFloorNs
+    let waitTarget = max(candidate, minTarget)
+    let waitSeconds = Double(waitTarget - nowNs) / 1_000_000_000.0
+    return (candidate, waitSeconds)
 }
 
 func runMonitor(_ options: MonitorOptions) throws {
@@ -262,7 +391,14 @@ func runMonitor(_ options: MonitorOptions) throws {
     let cacheReader = TTDDCacheMetricsReader(explicitPath: options.cacheMetricsFile)
     let collector = try TelemetryCollector(rank: 0)
     let localLatency = SSHLatencySampler()
+    let localWorker = LocalMonitorTelemetryWorker(
+        localReader: localReader,
+        usageReader: usageReader,
+        cacheReader: cacheReader,
+        localLatency: localLatency
+    )
     collector.start()
+    localWorker.start(intervalSeconds: options.intervalSeconds, blockingInitialRead: options.once)
     var sequence: UInt32 = UInt32.random(in: 1...UInt32.max)
     // Start the first pull before the initial collection window so the first
     // rendered frame already has remote-node data where available.
@@ -278,63 +414,75 @@ func runMonitor(_ options: MonitorOptions) throws {
         terminal.enter()
     }
     defer {
+        localWorker.stop()
         if interactive {
             terminal.leave()
         }
         collector.stop()
     }
     _ = localSampler?.sample()
+    let initialCollectSeconds = options.once ? min(0.25, options.intervalSeconds) : options.intervalSeconds
     if interactive {
-        _ = terminal.wait(seconds: options.intervalSeconds)
+        _ = terminal.wait(seconds: initialCollectSeconds)
     } else {
-        Thread.sleep(forTimeInterval: options.intervalSeconds)
+        Thread.sleep(forTimeInterval: initialCollectSeconds)
     }
 
     let historyCapacity = max(
-        2, Int(ceil(options.historySeconds / options.intervalSeconds)))
+        2, Int(ceil(options.historySeconds / options.intervalSeconds)) + 16)
     let remoteStaleAfter = max(2.5, options.intervalSeconds * 3.0)
-    var histories = (0..<4).map { _ in NodeHistory(capacity: historyCapacity) }
+    var histories = (0..<4).map { _ in
+        NodeHistory(capacity: historyCapacity, windowSeconds: options.historySeconds)
+    }
     var view = options.view
     var historyMetric = options.historyMetric
+    let intervalNs = UInt64(max(0.2, options.intervalSeconds) * 1_000_000_000.0)
+    var tickDeadlineNs = DispatchTime.now().uptimeNanoseconds
+
     while true {
         let shouldExit: Bool = autoreleasepool {
-            let tickStart = Date()
-            let localHardware = localSampler?.sample()
-            let localMetrics = localReader.current()
-            let modelDetection = localReader.currentModel()
-            let servedModel = modelDetection.isLive ? modelDetection.model : nil
-            let billingModel = modelDetection.model ?? monthlyUsageModelHint(usageReader)
-            var monthlyUsage = usageReader.current()
-            if usageReader.isResetPending() {
-                monthlyUsage = .zero()
-            }
+            // Issue the next TB4 poll asynchronously for the *upcoming* interval instead of
+            // blocking every tick with a fixed 200 ms `Thread.sleep(0.2)` (`NB-139`).
             collector.poll(sequence: sequence)
             sequence = sequence == UInt32.max ? 1 : sequence + 1
-            Thread.sleep(forTimeInterval: 0.2)
-            let now = Date()
-            let localLatencyMilliseconds = localLatency.sampleMilliseconds()
+
+            let localHardware = localSampler?.sample()
+            let localSnap = localWorker.current()
+            let servedModel = localSnap.modelDetection.isLive ? localSnap.modelDetection.model : nil
+            var monthlyUsage = localSnap.monthlyUsage
+            let billingModel = localSnap.modelDetection.model ?? monthlyUsage?.latestModel
+            if localSnap.resetPending {
+                monthlyUsage = .zero()
+            }
+            let nowEpoch = Date().timeIntervalSince1970
+            let nowMonoSec = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
             var displays: [NodeDisplay] = [
                 NodeDisplay(
                     rank: 0,
                     hardware: localHardware,
-                    metrics: localMetrics,
+                    metrics: localSnap.metrics,
                     linkAge: 0,
-                    latencyMilliseconds: localLatencyMilliseconds,
+                    latencyMilliseconds: localSnap.latencyMilliseconds,
                     isLocal: true,
-                    cache: cacheReader.current(),
-                    kvDisk: NanoKVDiskScanner.scan(rank: 0)
+                    cache: localSnap.cache,
+                    kvDisk: localSnap.kvDisk
                 )
             ]
             for rank in 1...3 {
                 if let latest = collector.latest(rank: rank), latest.age <= remoteStaleAfter {
                     let metrics = latest.telemetry.ttdd.flatMap { file -> TTDDMetricsSnapshot? in
+                        // NB-150: Prefer node-local `ttddAgeSeconds` + monotonic `latest.age`
+                        // rather than comparing remote `file.updatedAt` against node1's wall clock.
+                        let effectiveAge: Double
+                        if let remoteAge = latest.telemetry.ttddAgeSeconds {
+                            effectiveAge = max(0, remoteAge + latest.age)
+                        } else {
+                            effectiveAge = max(0, nowEpoch - file.updatedAt)
+                        }
                         let snapshot = TTDDMetricsSnapshot(
                             file: file,
-                            ageSeconds: max(0, now.timeIntervalSince1970 - file.updatedAt)
+                            ageSeconds: effectiveAge
                         )
-                        // The agent checked PID liveness on its own node. A PID
-                        // from a remote node is not meaningful on node1, so only
-                        // validate freshness and active state here.
                         return snapshot.isFreshActive ? snapshot : nil
                     }
                     displays.append(
@@ -356,7 +504,12 @@ func runMonitor(_ options: MonitorOptions) throws {
                             kvDisk: nil))
                 }
             }
-            updateHistories(displays: displays, histories: &histories, options: options)
+            updateHistories(
+                displays: displays,
+                histories: &histories,
+                options: options,
+                timestampSeconds: nowMonoSec
+            )
 
             let size = terminal.size()
             let lines = MonitorRenderer.render(
@@ -385,11 +538,15 @@ func runMonitor(_ options: MonitorOptions) throws {
                 return true
             }
             terminal.draw(lines: lines)
-            let elapsed = Date().timeIntervalSince(tickStart)
-            let remaining = max(0, options.intervalSeconds - elapsed)
-            if let key = terminal.wait(seconds: remaining) {
+            let schedule = advanceMonitorDeadline(
+                previousDeadlineNs: tickDeadlineNs,
+                nowNs: DispatchTime.now().uptimeNanoseconds,
+                intervalNs: intervalNs
+            )
+            tickDeadlineNs = schedule.nextDeadlineNs
+            if let key = terminal.wait(seconds: schedule.waitSeconds) {
                 switch key {
-                case 113, 3, 27:
+                case 113, 81, 3, 27:
                     return true
                 case 110, 78:
                     view = .now
@@ -404,11 +561,11 @@ func runMonitor(_ options: MonitorOptions) throws {
                         historyMetric = metrics[index]
                         view = .history
                     }
-                case 114:
+                case 114, 82:
                     for index in histories.indices {
                         histories[index].reset()
                     }
-                    usageReader.requestReset()
+                    localWorker.requestUsageReset()
                 case 116, 84:
                     theme = theme == .color ? .neonGreen : .color
                     terminal.setBackground(
@@ -424,10 +581,6 @@ func runMonitor(_ options: MonitorOptions) throws {
             return
         }
     }
-}
-
-func monthlyUsageModelHint(_ reader: TTDDUsageReader) -> String? {
-    reader.current()?.latestModel
 }
 
 do {

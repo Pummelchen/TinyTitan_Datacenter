@@ -14,11 +14,44 @@ import Transport
 /// - **Slot `0`** aliases `backend.state`'s GDP conv/recurrent buffers and `NanoSparseKVStore`/`Mistral5NanoIndexerKeyStorage`
 ///   instances (`0` extra `MTLBuffer` bytes!), so `D = 1` on Slot `0` has `0.0` overhead.
 /// - **Slots `1..3`** allocate only their per-sequence GDP conv/recurrent states (`6.38 MiB/slot`), `NanoSparseKVStore`
-///   (`slotID: s`, `hotCapacity = 1,024` owned rows/rank = `4,096` global hot rows/slot + `<= 1M` `F_NOCACHE` SSD spill),
+///   (`slotID: s`, default `4,096` owned rows/rank in `8`-bit `q8Group64` = `16,384` global hot rows/slot [`8,192` / `32,768`
+///   when `TTDD_NANO_KV_EXPAND_HOT=1`; `1,024` / `4,096` in `bf16` or default `q4Group64`] + `<= 1M` `F_NOCACHE` SSD spill),
 ///   demand-grown `Mistral5NanoIndexerKeyStorage` (auto-trimmed back to `1,024` rows on `releaseSlot`!), and `18 KiB`
 ///   BF16 `wideStreamsBuf` — keeping all 4 active sessions under `~4,244 MiB` `IOGPU` (`< 4,342 MiB` cliff, `0` swap!).
+///
+/// ### Concurrency & Thread-Confinement Contract (`NB-88`)
+/// `NanoSessionSlot` is `@unchecked Sendable` only so an initialized `[NanoSessionSlot]` array can cross from the
+/// startup thread to the single dedicated inference/scheduler thread (`MistralContinuousFourScheduler.loop` on Rank 0,
+/// `MistralContinuousFourScheduler.runWorkerLoop` on Ranks 1–3). Once running, all mutable slot and engine state MUST
+/// be accessed exclusively from that single owner thread (`assertOwnerThread()`).
 public final class NanoSessionSlot: @unchecked Sendable {
     public static let maxSlots = 4
+
+    private let ownerLock = NSLock()
+    private var ownerThread: ObjectIdentifier?
+
+    /// Verifies single-scheduler-thread confinement in debug and release assertions (`NB-88`).
+    /// The first thread to touch the slot after creation/reset becomes the bound owner thread.
+    public func assertOwnerThread(function: StaticString = #function) {
+        let current = ObjectIdentifier(Thread.current)
+        ownerLock.lock()
+        if let existing = ownerThread {
+            ownerLock.unlock()
+            precondition(
+                existing == current,
+                "NanoSessionSlot[\(slotID)] concurrent cross-thread mutation in \(function)")
+        } else {
+            ownerThread = current
+            ownerLock.unlock()
+        }
+    }
+
+    /// Releases thread ownership binding when a scheduler loop hands off or resets in unit tests.
+    public func unbindOwnerThread() {
+        ownerLock.lock()
+        ownerThread = nil
+        ownerLock.unlock()
+    }
 
     public let slotID: Int
     public let gdpQConvStates: [Int: MTLBuffer]
@@ -178,6 +211,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
     }
 
     public func resetAndTrimStates() throws {
+        assertOwnerThread()
         for buf in gdpQConvStates.values { memset(buf.contents(), 0, buf.length) }
         for buf in gdpKConvStates.values { memset(buf.contents(), 0, buf.length) }
         for buf in gdpVConvStates.values { memset(buf.contents(), 0, buf.length) }
@@ -224,7 +258,9 @@ extension NanoDistributedBackend {
         guard let slots = sessionSlotsStorage, slotID >= 0, slotID < slots.count else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid or uninitialized NanoSessionSlot \(slotID)")
         }
-        return slots[slotID]
+        let slot = slots[slotID]
+        slot.assertOwnerThread()
+        return slot
     }
 
     /// Prefix-affinity sticky slot picker (`Milestone M1.2`):

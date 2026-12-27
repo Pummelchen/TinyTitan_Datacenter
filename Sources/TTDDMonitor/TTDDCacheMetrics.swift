@@ -42,6 +42,9 @@ struct TTDDCacheMetricsFile: Codable, Sendable {
     let updatedAt: Double?
     let caches: [String: TTDDCacheStatFile]
     let kv: TTDDKVStatsFile?
+    /// Node-local age (`max(0, nodeClock - updatedAt)`) computed on the producing node so
+    /// remote freshness/LIVE-STALE checks never depend on cross-node NTP alignment (NB-150).
+    var observedAgeSeconds: Double? = nil
 
     func stat(for kindId: Int, fallbackID: String) -> TTDDCacheStatFile? {
         if let match = caches.values.first(where: { $0.kindId == kindId }) {
@@ -57,6 +60,10 @@ struct NanoKVDiskSample: Codable, Sendable {
 }
 
 enum NanoKVDiskScanner {
+    static let minimumScanIntervalSeconds: TimeInterval = 5.0
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedSamples: [Int: (sample: NanoKVDiskSample?, scannedAt: UInt64)] = [:]
+
     static func directory(rank: Int) -> URL {
         if let custom = ProcessInfo.processInfo.environment["TTDD_KV_DIR"], !custom.isEmpty {
             return URL(fileURLWithPath: custom, isDirectory: true)
@@ -65,8 +72,29 @@ enum NanoKVDiskScanner {
             .appending(path: "Downloads/TTDD/run/nano-kv-rank\(rank)", directoryHint: .isDirectory)
     }
 
-    static func scan(rank: Int) -> NanoKVDiskSample? {
+    static func scan(
+        rank: Int,
+        minIntervalSeconds: TimeInterval = NanoKVDiskScanner.minimumScanIntervalSeconds
+    ) -> NanoKVDiskSample? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let minNs = UInt64(max(0.0, minIntervalSeconds) * 1_000_000_000.0)
+        if minNs > 0 {
+            cacheLock.lock()
+            if let hit = cachedSamples[rank], nowNs >= hit.scannedAt, (nowNs - hit.scannedAt) < minNs {
+                cacheLock.unlock()
+                return hit.sample
+            }
+            cacheLock.unlock()
+        }
         let dir = directory(rank: rank)
+        let sample = scanDirectory(dir)
+        cacheLock.lock()
+        cachedSamples[rank] = (sample, nowNs)
+        cacheLock.unlock()
+        return sample
+    }
+
+    static func scanDirectory(_ dir: URL) -> NanoKVDiskSample? {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
             return nil
         }
@@ -85,11 +113,11 @@ enum NanoKVDiskScanner {
     }
 }
 
-final class TTDDCacheMetricsReader {
+final class TTDDCacheMetricsReader: @unchecked Sendable {
     private let explicitPath: URL?
     private let searchDirectories: [URL]
 
-    init(explicitPath: String?) {
+    init(explicitPath: String?, searchDirectoriesOverride: [URL]? = nil) {
         let env = ProcessInfo.processInfo.environment
         if let explicitPath, !explicitPath.isEmpty {
             self.explicitPath = URL(fileURLWithPath: explicitPath)
@@ -102,23 +130,63 @@ final class TTDDCacheMetricsReader {
         } else {
             self.explicitPath = nil
         }
-        var directories: [URL] = []
-        if let metricsDir = env["TTDD_METRICS_DIR"], !metricsDir.isEmpty {
-            directories.append(URL(fileURLWithPath: metricsDir, isDirectory: true))
+        if let searchDirectoriesOverride {
+            self.searchDirectories = searchDirectoriesOverride
+        } else {
+            var directories: [URL] = []
+            if let metricsDir = env["TTDD_METRICS_DIR"], !metricsDir.isEmpty {
+                directories.append(URL(fileURLWithPath: metricsDir, isDirectory: true))
+            }
+            directories.append(
+                FileManager.default.homeDirectoryForCurrentUser
+                    .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory))
+            directories.append(
+                URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appending(path: "run", directoryHint: .isDirectory))
+            self.searchDirectories = directories
         }
-        directories.append(
-            FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory))
-        directories.append(
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-                .appending(path: "run", directoryHint: .isDirectory))
-        self.searchDirectories = directories
     }
 
-    func current() -> TTDDCacheMetricsFile? {
-        let path = explicitPath ?? latestCacheFile()
-        guard let path,
-            let data = try? Data(contentsOf: path),
+    func current(nowEpoch: Double = Date().timeIntervalSince1970) -> TTDDCacheMetricsFile? {
+        if let explicitPath {
+            guard var file = decodeFile(at: explicitPath) else { return nil }
+            if let updated = file.updatedAt {
+                file.observedAgeSeconds = max(0.0, nowEpoch - updated)
+            }
+            return file
+        }
+        // NB-136: Evaluate all candidate directories and choose the freshest valid metrics file
+        // by decoded `updatedAt` (falling back to filesystem mtime) so an older stale metrics
+        // file in an earlier directory never shadows a newer live metrics file!
+        var best: (file: TTDDCacheMetricsFile, freshness: Double)?
+        var seenPaths = Set<String>()
+        for directory in searchDirectories {
+            let candidate = directory.appending(path: "ttdd-cache.metrics.json")
+            let canonical = candidate.standardizedFileURL.path
+            guard seenPaths.insert(canonical).inserted else { continue }
+            guard var file = decodeFile(at: candidate) else { continue }
+            let mtime = ((try? FileManager.default.attributesOfItem(atPath: candidate.path))?[
+                .modificationDate
+            ] as? Date)?.timeIntervalSince1970 ?? 0.0
+            let freshness = file.updatedAt ?? mtime
+            if let updated = file.updatedAt {
+                file.observedAgeSeconds = max(0.0, nowEpoch - updated)
+            } else if mtime > 0 {
+                file.observedAgeSeconds = max(0.0, nowEpoch - mtime)
+            }
+            if let currentBest = best {
+                if freshness > currentBest.freshness {
+                    best = (file, freshness)
+                }
+            } else {
+                best = (file, freshness)
+            }
+        }
+        return best?.file
+    }
+
+    private func decodeFile(at url: URL) -> TTDDCacheMetricsFile? {
+        guard let data = try? Data(contentsOf: url),
             let file = try? decoder().decode(TTDDCacheMetricsFile.self, from: data)
         else {
             return nil
@@ -130,15 +198,5 @@ final class TTDDCacheMetricsReader {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return decoder
-    }
-
-    private func latestCacheFile() -> URL? {
-        for directory in searchDirectories {
-            let candidate = directory.appending(path: "ttdd-cache.metrics.json")
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        return nil
     }
 }

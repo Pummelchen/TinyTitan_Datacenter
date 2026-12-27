@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Core
@@ -41,6 +42,11 @@ public struct PipelineStageManifest: Codable, Equatable, Sendable {
     public let expertSlotStride: Int
     public let experts: [PipelineStageExpertEntry]
     public let dense: [PipelineStageDenseEntry]
+    public let sourceManifestSHA256: String?
+    public let expertsSHA256: String?
+    public let expertsByteLength: UInt64?
+    public let denseSHA256: String?
+    public let denseByteLength: UInt64?
 
     public init(
         formatVersion: Int = 1,
@@ -49,7 +55,12 @@ public struct PipelineStageManifest: Codable, Equatable, Sendable {
         layerEnd: Int,
         expertSlotStride: Int,
         experts: [PipelineStageExpertEntry],
-        dense: [PipelineStageDenseEntry]
+        dense: [PipelineStageDenseEntry],
+        sourceManifestSHA256: String? = nil,
+        expertsSHA256: String? = nil,
+        expertsByteLength: UInt64? = nil,
+        denseSHA256: String? = nil,
+        denseByteLength: UInt64? = nil
     ) {
         self.formatVersion = formatVersion
         self.stage = stage
@@ -58,6 +69,11 @@ public struct PipelineStageManifest: Codable, Equatable, Sendable {
         self.expertSlotStride = expertSlotStride
         self.experts = experts
         self.dense = dense
+        self.sourceManifestSHA256 = sourceManifestSHA256
+        self.expertsSHA256 = expertsSHA256
+        self.expertsByteLength = expertsByteLength
+        self.denseSHA256 = denseSHA256
+        self.denseByteLength = denseByteLength
     }
 }
 
@@ -73,7 +89,8 @@ public enum PipelineQ3Packer {
         sourceDirectory: URL,
         outputDirectory: URL,
         stage: Int,
-        denseOnly: Bool = false
+        denseOnly: Bool = false,
+        verifySource: Bool = true
     ) throws -> PipelineStageManifest {
         guard (0..<4).contains(stage) else {
             throw V3PackerError.invalidRankCount(stage)
@@ -89,6 +106,12 @@ public enum PipelineQ3Packer {
         defer { try? FileManager.default.removeItem(at: stagingDirectory) }
 
         let reader = try SSDAIReader(rootDirectory: sourceDirectory)
+        let verifiedSourceDigest: String?
+        if verifySource {
+            verifiedSourceDigest = try reader.verifySource()
+        } else {
+            verifiedSourceDigest = nil
+        }
         let expertOutput = try StagedFile(directory: stagingDirectory, fileName: expertsFileName)
         let denseOutput = try StagedFile(directory: stagingDirectory, fileName: denseFileName)
 
@@ -190,16 +213,22 @@ public enum PipelineQ3Packer {
             denseOffset += UInt64(raw.count)
         }
 
+        try expertOutput.seal()
+        try denseOutput.seal()
+
         let manifest = PipelineStageManifest(
             stage: stage, layerStart: layerStart, layerEnd: layerEnd,
             expertSlotStride: wholeExpertQ3Stride,
-            experts: expertEntries, dense: denseEntries
+            experts: expertEntries, dense: denseEntries,
+            sourceManifestSHA256: verifiedSourceDigest,
+            expertsSHA256: expertOutput.finalizedSHA256Hex,
+            expertsByteLength: expOffset,
+            denseSHA256: denseOutput.finalizedSHA256Hex,
+            denseByteLength: denseOffset
         )
         let data = try JSONEncoder().encode(manifest)
         let manifestOutput = try StagedFile(directory: stagingDirectory, fileName: manifestFileName)
         try manifestOutput.write(data)
-        try expertOutput.seal()
-        try denseOutput.seal()
         try manifestOutput.seal()
         try expertOutput.publish()
         try denseOutput.publish()
@@ -237,6 +266,8 @@ public enum PipelineQ3Packer {
         let finalURL: URL
         let temporaryURL: URL
         private let fd: Int32
+        private var hasher = SHA256()
+        private(set) var finalizedSHA256Hex: String?
         private var isSealed = false
         private var isPublished = false
 
@@ -259,11 +290,12 @@ public enum PipelineQ3Packer {
                 throw V3PackerError.ioFailed("staged output is no longer writable: \(temporaryURL.path)")
             }
             try bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else {
+                    if bytes.isEmpty { return }
+                    throw V3PackerError.ioFailed("missing write buffer")
+                }
                 var written = 0
                 while written < bytes.count {
-                    guard let base = raw.baseAddress else {
-                        throw V3PackerError.ioFailed("missing write buffer")
-                    }
                     let n = Darwin.write(fd, base.advanced(by: written), bytes.count - written)
                     if n < 0, errno == EINTR { continue }
                     guard n > 0 else {
@@ -271,6 +303,7 @@ public enum PipelineQ3Packer {
                     }
                     written += n
                 }
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: bytes.count))
             }
         }
 
@@ -279,11 +312,12 @@ public enum PipelineQ3Packer {
                 throw V3PackerError.ioFailed("staged output is no longer writable: \(temporaryURL.path)")
             }
             try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else {
+                    if data.isEmpty { return }
+                    throw V3PackerError.ioFailed("missing write buffer")
+                }
                 var written = 0
                 while written < data.count {
-                    guard let base = raw.baseAddress else {
-                        throw V3PackerError.ioFailed("missing write buffer")
-                    }
                     let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
                     if n < 0, errno == EINTR { continue }
                     guard n > 0 else {
@@ -291,6 +325,7 @@ public enum PipelineQ3Packer {
                     }
                     written += n
                 }
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: data.count))
             }
         }
 
@@ -304,6 +339,7 @@ public enum PipelineQ3Packer {
             guard closeResult == 0 else {
                 throw V3PackerError.ioFailed("close failed for \(temporaryURL.path): errno=\(errno)")
             }
+            finalizedSHA256Hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         }
 
         func publish() throws {
@@ -385,7 +421,7 @@ public enum PipelineQ3Packer {
             for lane in 0..<8 {
                 var packed: UInt32 = 0
                 for j in 0..<8 {
-                    let q = UInt32(max(0, min(7, Int(((vals[lane * 8 + j] - minV) * invScale).rounded()))))
+                    let q = UInt32(max(0, min(7, Int(((vals[lane * 8 + j] - minV) * invScale).rounded(.toNearestOrEven)))))
                     packed |= (q << (j * 3))
                 }
                 outBytes[lane * 3] = UInt8(packed & 0xFF)

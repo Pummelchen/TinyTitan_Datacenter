@@ -70,6 +70,11 @@ public enum Mistral5NanoMXFP4 {
         return Mistral5NanoExpertWeights(w1: w1, w2: w2)
     }
 
+    /// Matches TTDD's GPU MXFP4 shader (`nano_e8m0_scale`: `as_type<float>(uint(exponent) << 23)`):
+    /// exponents `1...254` decode to exact IEEE-754 powers of two `2^(exponent - 127)`, and `0x00` decodes to `0.0`
+    /// (used for zeroed/padded blocks). Note: OCP MX E8M0 defines `0x00 -> 2^-127` and `0xFF -> NaN`;
+    /// `convert_mistral5nano.py` rejects `0x00` and `0xFF` in MXFP8 qscale inputs while CPU and Metal MXFP4
+    /// decoders intentionally share this exact `exponent << 23` bit pattern for 0.0-ULP parity.
     private static func scaleValue(_ exponent: UInt8) -> Float {
         Float(bitPattern: UInt32(exponent) << 23)
     }

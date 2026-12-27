@@ -59,11 +59,15 @@ public final class MTPDraftHead {
         self.placements = map
 
         let binURL = overlayDirectory.appending(path: "payloads/mtp.bin")
-        let fd = Darwin.open(binURL.path, O_RDONLY)
+        let fd = Darwin.open(binURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw MTPDraftHeadError.readFailed("open \(binURL.path) errno=\(errno)")
         }
-        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        if Darwin.fcntl(fd, F_NOCACHE, 1) == -1 {
+            let err = errno
+            Darwin.close(fd)
+            throw MTPDraftHeadError.readFailed("fcntl F_NOCACHE \(binURL.path) errno=\(err)")
+        }
         self.mtpBinFD = fd
     }
 
@@ -164,8 +168,12 @@ public final class MTPDraftHead {
         var done = 0
         while done < byteCount {
             let n = Darwin.pread(mtpBinFD, destination.advanced(by: done), byteCount - done, off_t(offset) + off_t(done))
-            if n <= 0 {
+            if n < 0 {
+                if errno == EINTR { continue }
                 throw MTPDraftHeadError.readFailed("pread offset=\(offset + UInt64(done)) errno=\(errno)")
+            }
+            if n == 0 {
+                throw MTPDraftHeadError.readFailed("short pread EOF offset=\(offset + UInt64(done))")
             }
             done += n
         }

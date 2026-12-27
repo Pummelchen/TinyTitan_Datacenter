@@ -40,17 +40,21 @@ struct OpenAIVectorStoreBatchRecord: Codable, Sendable {
 /// in OpenAIFileStore; only text chunks and their embeddings live here.
 final class OpenAIVectorStoreStore: @unchecked Sendable {
     private let lock = NSLock()
+    private let persistenceQueue = DispatchQueue(label: "ttdd.vector-store.persist", qos: .utility)
     private let directory: URL?
     private var stores: [String: OpenAIVectorStoreRecord] = [:]
     private var files: [String: OpenAIVectorStoreFileRecord] = [:]
     private var chunks: [OpenAIVectorChunk] = []
     private var batches: [String: OpenAIVectorStoreBatchRecord] = [:]
+    private var saveGeneration: UInt64 = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let limit = 256
-    private let maxChunks = 100_000
+    private let maxChunks: Int
+    private let maxBatches: Int
+    public static let defaultMaxChunksPerFile = 2_000
 
-    private struct Persisted: Codable {
+    private struct Persisted: Codable, Sendable {
         var stores: [OpenAIVectorStoreRecord]
         var files: [OpenAIVectorStoreFileRecord]
         var chunks: [OpenAIVectorChunk]
@@ -59,6 +63,10 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
 
     init(directory: URL? = nil) {
         let environment = ProcessInfo.processInfo.environment
+        self.maxChunks = max(
+            1, Int(environment["TTDD_VECTOR_STORE_MAX_CHUNKS"] ?? "") ?? 100_000)
+        self.maxBatches = max(
+            1, Int(environment["TTDD_VECTOR_STORE_MAX_BATCHES"] ?? "") ?? 1_024)
         self.directory = (directory ?? Self.resolveDirectory(environment)).flatMap(
             Self.prepareDirectory)
         encoder.dateEncodingStrategy = .iso8601
@@ -100,11 +108,29 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         }
     }
 
-    func createStore(name: String, metadata: [String: String]) -> OpenAIVectorStoreRecord {
+    func canAcceptFile(storeID: String, fileID: String, chunkCount: Int) -> Bool {
+        guard chunkCount > 0 else { return false }
         lock.lock()
         defer { lock.unlock() }
+        guard stores[storeID] != nil else { return false }
+        guard !files.values.contains(where: {
+            $0.vectorStoreID == storeID && $0.fileID == fileID
+        }) else { return false }
+        return chunks.count + chunkCount <= maxChunks
+    }
+
+    func remainingChunkCapacity() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return max(0, maxChunks - chunks.count)
+    }
+
+    func createStore(name: String, metadata: [String: String]) -> OpenAIVectorStoreRecord {
+        let snapshot: (Persisted, UInt64)?
+        let record: OpenAIVectorStoreRecord
+        lock.lock()
         let now = Date()
-        let record = OpenAIVectorStoreRecord(
+        record = OpenAIVectorStoreRecord(
             id: "vs_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
             name: name, createdAt: now, lastActiveAt: now, metadata: metadata,
             expiresAt: nil)
@@ -115,7 +141,9 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
                 removeStoreLocked(item.id)
             }
         }
-        save()
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
         return record
     }
 
@@ -134,29 +162,35 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
     func updateStore(
         _ id: String, name: String?, metadata: [String: String]?
     ) -> OpenAIVectorStoreRecord? {
+        let snapshot: (Persisted, UInt64)?
+        let updated: OpenAIVectorStoreRecord
         lock.lock()
-        defer { lock.unlock() }
-        guard var record = stores[id] else { return nil }
+        guard var record = stores[id] else {
+            lock.unlock()
+            return nil
+        }
         if let name { record.name = name }
         if let metadata { record.metadata = metadata }
         record.lastActiveAt = Date()
         stores[id] = record
-        save()
-        return record
+        updated = record
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
+        return updated
     }
 
     func deleteStore(_ id: String) -> Bool {
+        let snapshot: (Persisted, UInt64)?
         lock.lock()
-        defer { lock.unlock() }
-        guard stores.removeValue(forKey: id) != nil else { return false }
-        for file in files.values where file.vectorStoreID == id {
-            files.removeValue(forKey: file.id)
+        guard stores[id] != nil else {
+            lock.unlock()
+            return false
         }
-        for batch in batches.values where batch.vectorStoreID == id {
-            batches.removeValue(forKey: batch.id)
-        }
-        chunks.removeAll { $0.vectorStoreID == id }
-        save()
+        removeStoreLocked(id)
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
         return true
     }
 
@@ -209,15 +243,20 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         attributes: [String: SendableJSON] = [:],
         chunks newChunks: [(text: String, embedding: [Float])]
     ) -> OpenAIVectorStoreFileRecord? {
+        let snapshot: (Persisted, UInt64)?
+        let record: OpenAIVectorStoreFileRecord
         lock.lock()
-        defer { lock.unlock() }
-        guard stores[storeID] != nil else { return nil }
-        guard !files.values.contains(where: {
-            $0.vectorStoreID == storeID && $0.fileID == fileID
-        }) else { return nil }
-        guard chunks.count + newChunks.count <= maxChunks else { return nil }
+        guard stores[storeID] != nil,
+            !files.values.contains(where: {
+                $0.vectorStoreID == storeID && $0.fileID == fileID
+            }),
+            chunks.count + newChunks.count <= maxChunks
+        else {
+            lock.unlock()
+            return nil
+        }
         let id = "vsfile_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let record = OpenAIVectorStoreFileRecord(
+        record = OpenAIVectorStoreFileRecord(
             id: id, fileID: fileID, vectorStoreID: storeID, createdAt: Date(),
             status: "completed", usageBytes: usageBytes, attributes: attributes)
         files[id] = record
@@ -233,31 +272,47 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
             store.lastActiveAt = Date()
             stores[storeID] = store
         }
-        save()
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
         return record
     }
 
     func deleteFile(_ id: String, in storeID: String) -> Bool {
+        let snapshot: (Persisted, UInt64)?
         lock.lock()
-        defer { lock.unlock() }
-        guard let file = files[id], file.vectorStoreID == storeID else { return false }
+        guard let file = files[id], file.vectorStoreID == storeID else {
+            lock.unlock()
+            return false
+        }
         files.removeValue(forKey: id)
         chunks.removeAll { $0.vectorStoreID == storeID && $0.fileID == file.fileID }
-        save()
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
         return true
     }
 
     func createBatch(
         vectorStoreID: String, fileCounts: [String: Int]
     ) -> OpenAIVectorStoreBatchRecord {
+        let snapshot: (Persisted, UInt64)?
+        let record: OpenAIVectorStoreBatchRecord
         lock.lock()
-        defer { lock.unlock() }
-        let record = OpenAIVectorStoreBatchRecord(
+        record = OpenAIVectorStoreBatchRecord(
             id: "vsfb_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""),
             vectorStoreID: vectorStoreID, createdAt: Date(),
             status: "completed", fileCounts: fileCounts)
         batches[record.id] = record
-        save()
+        if batches.count > maxBatches {
+            let ordered = batches.values.sorted { $0.createdAt < $1.createdAt }
+            for item in ordered.prefix(batches.count - maxBatches) {
+                batches.removeValue(forKey: item.id)
+            }
+        }
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
         return record
     }
 
@@ -278,13 +333,20 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
     }
 
     func cancelBatch(_ id: String, in storeID: String) -> OpenAIVectorStoreBatchRecord? {
+        let snapshot: (Persisted, UInt64)?
+        let updated: OpenAIVectorStoreBatchRecord
         lock.lock()
-        defer { lock.unlock() }
-        guard var batch = batches[id], batch.vectorStoreID == storeID else { return nil }
+        guard var batch = batches[id], batch.vectorStoreID == storeID else {
+            lock.unlock()
+            return nil
+        }
         batch.status = "cancelled"
         batches[id] = batch
-        save()
-        return batch
+        updated = batch
+        snapshot = makePersistSnapshotLocked()
+        lock.unlock()
+        schedulePersist(snapshot)
+        return updated
     }
 
     func chunks(for storeID: String) -> [OpenAIVectorChunk] {
@@ -293,10 +355,17 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         return chunks.filter { $0.vectorStoreID == storeID }
     }
 
+    func flushPersistence() {
+        persistenceQueue.sync {}
+    }
+
     private func removeStoreLocked(_ id: String) {
         stores.removeValue(forKey: id)
         for file in files.values where file.vectorStoreID == id {
             files.removeValue(forKey: file.id)
+        }
+        for batch in batches.values where batch.vectorStoreID == id {
+            batches.removeValue(forKey: batch.id)
         }
         chunks.removeAll { $0.vectorStoreID == id }
     }
@@ -309,20 +378,45 @@ final class OpenAIVectorStoreStore: @unchecked Sendable {
         else { return }
         stores = Dictionary(uniqueKeysWithValues: persisted.stores.map { ($0.id, $0) })
         files = Dictionary(uniqueKeysWithValues: persisted.files.map { ($0.id, $0) })
-        chunks = persisted.chunks
-        batches = Dictionary(
-            uniqueKeysWithValues: (persisted.batches ?? []).map { ($0.id, $0) })
+        chunks = Array(persisted.chunks.suffix(maxChunks))
+        let loadedBatches = (persisted.batches ?? [])
+            .filter { stores[$0.vectorStoreID] != nil }
+            .sorted { $0.createdAt < $1.createdAt }
+            .suffix(maxBatches)
+        batches = Dictionary(uniqueKeysWithValues: loadedBatches.map { ($0.id, $0) })
     }
 
-    private func save() {
-        guard let directory else { return }
-        let persisted = Persisted(
-            stores: Array(stores.values), files: Array(files.values), chunks: chunks,
-            batches: Array(batches.values))
-        guard let data = try? encoder.encode(persisted) else { return }
-        let url = directory.appendingPathComponent("state.json")
-        try? data.write(to: url, options: [.atomic])
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600], ofItemAtPath: url.path)
+    private func makePersistSnapshotLocked() -> (Persisted, UInt64)? {
+        guard directory != nil else { return nil }
+        saveGeneration &+= 1
+        return (
+            Persisted(
+                stores: Array(stores.values),
+                files: Array(files.values),
+                chunks: chunks,
+                batches: Array(batches.values)),
+            saveGeneration
+        )
+    }
+
+    private func schedulePersist(_ item: (Persisted, UInt64)?) {
+        guard let item, let directory else { return }
+        let (persisted, generation) = item
+        persistenceQueue.async { [weak self] in
+            if let self {
+                self.lock.lock()
+                let latest = self.saveGeneration
+                self.lock.unlock()
+                // Coalesce burst mutations: skip superseded snapshots when a newer one is queued.
+                guard generation == latest else { return }
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(persisted) else { return }
+            let url = directory.appendingPathComponent("state.json")
+            try? data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 }

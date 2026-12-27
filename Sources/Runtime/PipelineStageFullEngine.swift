@@ -64,8 +64,8 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             return b
         }
         self.qsaPooledIndexKeys = try (0..<3).map { _ in
-            let b = try context.makeSharedBuffer(byteCount: max(1, initialSeq / 4) * 128 * 2)
-            memset(b.contents(), 0, max(1, initialSeq / 4) * 128 * 2)
+            let b = try context.makeSharedBuffer(byteCount: max(1, (initialSeq + 3) / 4) * 128 * 2)
+            memset(b.contents(), 0, max(1, (initialSeq + 3) / 4) * 128 * 2)
             return b
         }
         if stage == 0 {
@@ -88,11 +88,18 @@ public final class PipelineStageStreamState: @unchecked Sendable {
         newLen = min(maxSeqLen, max(newLen, requiredPositions))
         let newKVBytes = newLen * 2 * 256
         let newAffineBytes = newLen * 2 * 4 * 2
-        let newPooledBytes = max(1, newLen / 4) * 128 * 2
+        let newPooledBytes = max(1, (newLen + 3) / 4) * 128 * 2
+        var retired: [MTLBuffer] = []
+        retired.reserveCapacity(3 * 7)
         for i in 0..<3 {
             let grow: (MTLBuffer, Int) throws -> MTLBuffer = { old, targetBytes in
                 let fresh = try context.makeSharedBuffer(byteCount: targetBytes)
-                memcpy(fresh.contents(), old.contents(), min(old.length, targetBytes))
+                let copied = min(old.length, targetBytes)
+                memcpy(fresh.contents(), old.contents(), copied)
+                if targetBytes > copied {
+                    memset(fresh.contents().advanced(by: copied), 0, targetBytes - copied)
+                }
+                retired.append(old)
                 return fresh
             }
             qsaKCache[i] = try grow(qsaKCache[i], newKVBytes)
@@ -103,7 +110,9 @@ public final class PipelineStageStreamState: @unchecked Sendable {
             qsaVBiases[i] = try grow(qsaVBiases[i], newAffineBytes)
             qsaPooledIndexKeys[i] = try grow(qsaPooledIndexKeys[i], newPooledBytes)
         }
+        context.removeFromResidencySet(retired)
         allocatedSeqLen = newLen
+        context.commitResidencySet()
     }
 
     public func reset() {
@@ -125,7 +134,10 @@ public final class PipelineStageStreamState: @unchecked Sendable {
         let kvBytes = src.position * PipelineStageFullEngine.qsaKVHeads * PipelineStageFullEngine.qsaHeadDim
         let affineGroups = (PipelineStageFullEngine.qsaHeadDim + 63) / 64
         let sbBytes = src.position * PipelineStageFullEngine.qsaKVHeads * affineGroups * 2
-        let pooledBytes = (src.position / PipelineStageFullEngine.indexerCompressRatio + 1) * PipelineStageFullEngine.indexerHeadDim * 2
+        // `qsaPooledIndexKeys` stores `finalizedBlocks = src.position / ratio` finalized 4-token blocks
+        // (the ragged `src.position % ratio` tokens live in `qsaRawIndexKeys`), so exact finalized byte count is:
+        let finalizedPooledBlocks = src.position / PipelineStageFullEngine.indexerCompressRatio
+        let pooledBytes = finalizedPooledBlocks * PipelineStageFullEngine.indexerHeadDim * 2
         for i in 0..<qsaKCache.count {
             if kvBytes > 0 {
                 memcpy(qsaKCache[i].contents(), src.qsaKCache[i].contents(), min(kvBytes, qsaKCache[i].length))

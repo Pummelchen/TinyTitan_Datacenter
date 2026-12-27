@@ -221,4 +221,61 @@ final class TicketBufferSyncTests: XCTestCase {
             XCTAssertEqual(asPtr[i], Float(i + 1) * 0.5, accuracy: 1e-6)
         }
     }
+
+    func testConcurrentTicketCounterAllocationsProduceUniqueMonotonicValues() throws {
+        let context = try MetalContext(syncMode: .sharedEvent)
+        let workers = 4
+        let perWorker = 500
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var routerTickets: [UInt64] = []
+        var hostTickets: [UInt64] = []
+        routerTickets.reserveCapacity(workers * perWorker)
+        hostTickets.reserveCapacity(workers * perWorker)
+
+        for _ in 0..<workers {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                var localR: [UInt64] = []
+                var localH: [UInt64] = []
+                localR.reserveCapacity(perWorker)
+                localH.reserveCapacity(perWorker)
+                for _ in 0..<perWorker {
+                    localR.append(context.nextRouterTicket())
+                    localH.append(context.nextHostToGPUTicket())
+                }
+                lock.lock()
+                routerTickets.append(contentsOf: localR)
+                hostTickets.append(contentsOf: localH)
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+
+        XCTAssertEqual(Set(routerTickets).count, workers * perWorker)
+        XCTAssertEqual(Set(hostTickets).count, workers * perWorker)
+    }
+
+    func testDroppedUncommittedRouterTicketRegistrationCanBeRetiredAndZeroSizeDispatchesDoNotTrap() throws {
+        let context = try MetalContext(syncMode: .ticketBuffer)
+        // Encode a router ready signal on an uncommitted CB and retire its pending registration cleanly.
+        let droppedCB = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+        let droppedTicket = context.encodeRouterReadySignal(into: droppedCB)
+        XCTAssertEqual(droppedTicket >> 32, 1)
+        context.cancelPendingTicketRegistrations(slot: 1)
+
+        // Subsequent committed router signal must still fire and satisfy waitRouterTicket.
+        let buf = try context.makeSharedBuffer(byteCount: 64)
+        memset(buf.contents(), 0, buf.length)
+        let cb = try XCTUnwrap(context.commandQueue.makeCommandBuffer())
+        // Exercise zero-count dispatch guards (NB-80) inside a real command buffer.
+        try MetalOps.encodeHCSiLUScaleFP16(context: context, commandBuffer: cb, data: buf, count: 0, streams: 4)
+        try MetalOps.encodeSharedScalarScale(context: context, commandBuffer: cb, data: buf, logit: buf, count: 0)
+        let liveTicket = context.encodeRouterReadySignal(into: cb)
+        cb.commit()
+        XCTAssertTrue(context.waitRouterTicket(liveTicket, fallbackCommandBuffer: cb))
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+    }
 }

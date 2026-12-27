@@ -194,6 +194,7 @@ final class DistributedBackendAdditionalState {
     var decodeQSAHandles: [DecodeQSAHandles?] = Array(repeating: nil, count: 48)
     var decodePLEHandles: DecodePLEHandles?
     var pendingFusedPLEAndGDN1CB: MTLCommandBuffer?
+    var pendingFusedPLEStateAdvanced: Bool = false
     var pendingDecodeMegaChunk1: PreCommittedDecodeMegaChunk?
     var pendingPreCommittedLayer1: PreCommittedLayerAttnRouterCB?
     var attnInjectPrecomputedLayer: Int = -1
@@ -309,7 +310,12 @@ final class DistributedBackendAdditionalState {
         return created
     }
 
+    /// Single-thread confinement contract: must be called exclusively from the owning rank decode/prefill thread.
     func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
+        guard requiredPositions <= maxSeqLen else {
+            throw SessionStateError.sequenceCapacityExceeded(
+                required: requiredPositions, maximum: maxSeqLen)
+        }
         guard requiredPositions > allocatedSeqLen else { return }
         var newLen = max(allocatedSeqLen, 1024)
         while newLen < requiredPositions && newLen < maxSeqLen {
@@ -318,7 +324,9 @@ final class DistributedBackendAdditionalState {
         newLen = min(maxSeqLen, max(newLen, requiredPositions))
         let groups = (qsaHeadDim + 63) / 64
         let newAffineBytes = newLen * qsaKVHeads * groups * 2
-        let newPooledBytes = max(1, newLen / indexerBlockRatio) * indexerHeadDim * 2
+        let newPooledBytes = max(1, (newLen + indexerBlockRatio - 1) / indexerBlockRatio) * indexerHeadDim * 2
+        var retired: [MTLBuffer] = []
+        retired.reserveCapacity(12 * 5)
         func grow(_ arr: inout [MTLBuffer], newBytes: Int) throws {
             for i in 0..<arr.count {
                 let old = arr[i]
@@ -328,6 +336,7 @@ final class DistributedBackendAdditionalState {
                     memset(fresh.contents().advanced(by: old.length), 0, newBytes - old.length)
                 }
                 arr[i] = fresh
+                retired.append(old)
             }
         }
         try grow(&qsaKScales, newBytes: newAffineBytes)
@@ -335,6 +344,7 @@ final class DistributedBackendAdditionalState {
         try grow(&qsaVScales, newBytes: newAffineBytes)
         try grow(&qsaVBiases, newBytes: newAffineBytes)
         try grow(&qsaPooledIndexKeys, newBytes: newPooledBytes)
+        context.removeFromResidencySet(retired)
         allocatedSeqLen = newLen
         context.commitResidencySet()
     }
@@ -355,23 +365,35 @@ final class DistributedBackendAdditionalState {
             second = bytes(state.gdnConvStates[index])
         } else {
             let index = Self.qsaIndex(layer)
+            let kvCap = min(allocatedSeqLen, state.allocatedSeqLen)
             let cacheBuffers = [
                 state.qsaKCache[index], state.qsaVCache[index],
                 qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
             ]
-            let rowStrides = cacheBuffers.map { $0.length / allocatedSeqLen }
-            rows = zip(cacheBuffers, rowStrides).map { buffer, rowBytes in
-                guard position < allocatedSeqLen else { return [] }
-                return bytes(buffer, offset: position * rowBytes, count: rowBytes)
+            let rowStrides = [
+                state.qsaKCache[index].length / max(1, state.allocatedSeqLen),
+                state.qsaVCache[index].length / max(1, state.allocatedSeqLen),
+                qsaKScales[index].length / max(1, allocatedSeqLen),
+                qsaKBiases[index].length / max(1, allocatedSeqLen),
+                qsaVScales[index].length / max(1, allocatedSeqLen),
+                qsaVBiases[index].length / max(1, allocatedSeqLen)
+            ]
+            if position >= 0 && position < kvCap {
+                rows = zip(cacheBuffers, rowStrides).map { buffer, rowBytes in
+                    guard rowBytes > 0, (position + 1) * rowBytes <= buffer.length else { return [] }
+                    return bytes(buffer, offset: position * rowBytes, count: rowBytes)
+                }
             }
             let rawBytes = indexerHeadDim * 2
-            let rawOffset = (position % indexerBlockRatio) * rawBytes
-            if position < maxSeqLen, rawOffset >= 0, rawOffset + rawBytes <= qsaRawIndexKeys[index].length {
-                raw = bytes(qsaRawIndexKeys[index], offset: rawOffset, count: rawBytes)
-            }
-            let pooledOffset = (position / indexerBlockRatio) * rawBytes
-            if pooledOffset >= 0, pooledOffset + rawBytes <= qsaPooledIndexKeys[index].length {
-                pooled = bytes(qsaPooledIndexKeys[index], offset: pooledOffset, count: rawBytes)
+            if position >= 0 && position < maxSeqLen {
+                let rawOffset = (position % indexerBlockRatio) * rawBytes
+                if rawOffset >= 0, rawOffset + rawBytes <= qsaRawIndexKeys[index].length {
+                    raw = bytes(qsaRawIndexKeys[index], offset: rawOffset, count: rawBytes)
+                }
+                let pooledOffset = (position / indexerBlockRatio) * rawBytes
+                if pooledOffset >= 0, pooledOffset + rawBytes <= qsaPooledIndexKeys[index].length {
+                    pooled = bytes(qsaPooledIndexKeys[index], offset: pooledOffset, count: rawBytes)
+                }
             }
             qsaRowStrides = rowStrides
         }
@@ -390,14 +412,97 @@ final class DistributedBackendAdditionalState {
         )
     }
 
-    func restore(_ checkpoint: DistributedBackendCheckpoint, state: SessionState) {
+    func validateRestore(_ checkpoint: DistributedBackendCheckpoint, state: SessionState) throws {
+        guard checkpoint.currentPosition >= 0, checkpoint.currentPosition <= maxSeqLen else {
+            throw DistributedBackendError.invalidShape("checkpoint currentPosition out of bounds")
+        }
+        if let kind = checkpoint.kind {
+            guard checkpoint.layer >= 0, checkpoint.layer < 48 else {
+                throw DistributedBackendError.invalidShape("checkpoint layer out of bounds")
+            }
+            let expectedMask = (kind == .gdn) ? 2 : 1
+            guard DistributedBackend.gdnLayerMask[checkpoint.layer] == expectedMask else {
+                throw DistributedBackendError.invalidShape("checkpoint kind/layer mismatch")
+            }
+            guard checkpoint.position >= 0, checkpoint.position <= maxSeqLen else {
+                throw DistributedBackendError.invalidShape("checkpoint position out of bounds")
+            }
+            if kind == .gdn {
+                let index = Self.gdnIndex(checkpoint.layer)
+                guard index >= 0, index < state.gdnRecurrentStates.count,
+                    let first = checkpoint.first, first.count == state.gdnRecurrentStates[index].length,
+                    let second = checkpoint.second, second.count == state.gdnConvStates[index].length
+                else {
+                    throw DistributedBackendError.invalidShape("GDN checkpoint geometry mismatch")
+                }
+            } else {
+                let index = Self.qsaIndex(checkpoint.layer)
+                guard index >= 0, index < state.qsaKCache.count else {
+                    throw DistributedBackendError.invalidShape("QSA checkpoint index out of bounds")
+                }
+                let buffers = [
+                    state.qsaKCache[index], state.qsaVCache[index],
+                    qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
+                ]
+                let expectedStrides = [
+                    state.qsaKCache[index].length / max(1, state.allocatedSeqLen),
+                    state.qsaVCache[index].length / max(1, state.allocatedSeqLen),
+                    qsaKScales[index].length / max(1, allocatedSeqLen),
+                    qsaKBiases[index].length / max(1, allocatedSeqLen),
+                    qsaVScales[index].length / max(1, allocatedSeqLen),
+                    qsaVBiases[index].length / max(1, allocatedSeqLen)
+                ]
+                guard checkpoint.qsaRowStrides == expectedStrides else {
+                    throw DistributedBackendError.invalidShape("QSA checkpoint row stride mismatch")
+                }
+                let kvCap = min(allocatedSeqLen, state.allocatedSeqLen)
+                if checkpoint.position < kvCap {
+                    guard checkpoint.qsaRows.count == buffers.count else {
+                        throw DistributedBackendError.invalidShape("QSA checkpoint missing rows at active cursor")
+                    }
+                    for ((buffer, row), rowBytes) in zip(zip(buffers, checkpoint.qsaRows), expectedStrides) {
+                        guard row.count == rowBytes,
+                            let endOffset = (checkpoint.position + 1).multipliedFullWidth(by: rowBytes).high == 0
+                                ? Optional((checkpoint.position + 1) * rowBytes) : nil,
+                            endOffset <= buffer.length
+                        else {
+                            throw DistributedBackendError.invalidShape("QSA checkpoint row geometry/offset out of bounds")
+                        }
+                    }
+                    let rawBytes = indexerHeadDim * 2
+                    let rawOffset = (checkpoint.position % indexerBlockRatio) * rawBytes
+                    if let raw = checkpoint.rawIndexKey {
+                        guard raw.count == rawBytes, rawOffset >= 0, rawOffset + rawBytes <= qsaRawIndexKeys[index].length else {
+                            throw DistributedBackendError.invalidShape("QSA raw indexer key checkpoint mismatch")
+                        }
+                    }
+                    let pooledOffset = (checkpoint.position / indexerBlockRatio) * rawBytes
+                    if let pooled = checkpoint.pooledIndexKey {
+                        guard pooled.count == rawBytes, pooledOffset >= 0, pooledOffset + rawBytes <= qsaPooledIndexKeys[index].length else {
+                            throw DistributedBackendError.invalidShape("QSA pooled indexer key checkpoint mismatch")
+                        }
+                    }
+                } else if !checkpoint.qsaRows.isEmpty {
+                    throw DistributedBackendError.invalidShape("QSA checkpoint position exceeds allocated capacity")
+                }
+            }
+        }
+        if let history = checkpoint.pleHistory {
+            guard history.count == pleState.history.length else {
+                throw DistributedBackendError.invalidShape("PLE checkpoint history length mismatch")
+            }
+        }
+    }
+
+    func restoreValidated(_ checkpoint: DistributedBackendCheckpoint, state: SessionState) throws {
+        try validateRestore(checkpoint, state: state)
         state.currentPosition = checkpoint.currentPosition
         if let kind = checkpoint.kind {
             if kind == .gdn {
                 gdnPositions[checkpoint.layer] = checkpoint.position
                 let index = Self.gdnIndex(checkpoint.layer)
-                restore(checkpoint.first, to: state.gdnRecurrentStates[index])
-                restore(checkpoint.second, to: state.gdnConvStates[index])
+                try restoreChecked(checkpoint.first, to: state.gdnRecurrentStates[index])
+                try restoreChecked(checkpoint.second, to: state.gdnConvStates[index])
             } else {
                 qsaPositions[checkpoint.layer] = checkpoint.position
                 let index = Self.qsaIndex(checkpoint.layer)
@@ -405,19 +510,17 @@ final class DistributedBackendAdditionalState {
                     state.qsaKCache[index], state.qsaVCache[index],
                     qsaKScales[index], qsaKBiases[index], qsaVScales[index], qsaVBiases[index]
                 ]
-                for ((buffer, row), rowBytes) in zip(zip(buffers, checkpoint.qsaRows), checkpoint.qsaRowStrides)
-                where !row.isEmpty
-                {
-                    restore(row, to: buffer, offset: checkpoint.position * rowBytes)
+                for ((buffer, row), rowBytes) in zip(zip(buffers, checkpoint.qsaRows), checkpoint.qsaRowStrides) {
+                    try restoreChecked(row, to: buffer, offset: checkpoint.position * rowBytes)
                 }
                 if let raw = checkpoint.rawIndexKey {
-                    restore(
+                    try restoreChecked(
                         raw, to: qsaRawIndexKeys[index],
                         offset: (checkpoint.position % indexerBlockRatio) * indexerHeadDim * 2
                     )
                 }
                 if let pooled = checkpoint.pooledIndexKey {
-                    restore(
+                    try restoreChecked(
                         pooled, to: qsaPooledIndexKeys[index],
                         offset: (checkpoint.position / indexerBlockRatio) * indexerHeadDim * 2
                     )
@@ -426,8 +529,14 @@ final class DistributedBackendAdditionalState {
         }
         if let history = checkpoint.pleHistory {
             pleState.reset()
-            restore(history, to: pleState.history)
+            try restoreChecked(history, to: pleState.history)
         }
+    }
+
+    func restore(_ checkpoint: DistributedBackendCheckpoint, state: SessionState) {
+        // Fail closed on malformed/mismatched checkpoint geometry: never perform unchecked OOB copies
+        // or silently drop corrupt QSA rows while mutating cursors.
+        try? restoreValidated(checkpoint, state: state)
     }
 
     static func gdnIndex(_ layer: Int) -> Int {
@@ -442,14 +551,20 @@ final class DistributedBackendAdditionalState {
 
     private func bytes(_ buffer: MTLBuffer, offset: Int = 0, count: Int? = nil) -> [UInt8] {
         let count = count ?? buffer.length
+        guard offset >= 0, count >= 0, offset <= buffer.length, count <= buffer.length - offset else {
+            return []
+        }
         let pointer = buffer.contents().advanced(by: offset).assumingMemoryBound(to: UInt8.self)
         return Array(UnsafeBufferPointer(start: pointer, count: count))
     }
 
-    private func restore(_ data: [UInt8]?, to buffer: MTLBuffer, offset: Int = 0) {
+    private func restoreChecked(_ data: [UInt8]?, to buffer: MTLBuffer, offset: Int = 0) throws {
         guard let data else { return }
+        guard offset >= 0, offset <= buffer.length, data.count <= buffer.length - offset else {
+            throw DistributedBackendError.invalidShape("checkpoint buffer restore out of bounds")
+        }
         data.withUnsafeBytes { raw in
-            UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: offset), count: buffer.length - offset)
+            UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: offset), count: data.count)
                 .copyMemory(from: raw)
         }
     }
@@ -720,6 +835,7 @@ extension DistributedBackend: DistributedQSAObserving {
     public func consumePendingFusedPLEAndGDN1CB() -> MTLCommandBuffer? {
         let cb = additionalState.pendingFusedPLEAndGDN1CB
         additionalState.pendingFusedPLEAndGDN1CB = nil
+        additionalState.pendingFusedPLEStateAdvanced = false
         return cb
     }
 
@@ -842,6 +958,7 @@ extension DistributedBackend: DistributedQSAObserving {
                 additionalState.pleState.advance()
                 additionalState.lastPLEObservation = DistributedPLEObservation(rowIDs: rows)
                 additionalState.pendingFusedPLEAndGDN1CB = command
+                additionalState.pendingFusedPLEStateAdvanced = true
                 return
             }
         }

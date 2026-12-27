@@ -99,8 +99,22 @@ uint64_t wt_tb4_message_channel_bpf_spin_us(const wt_tb4_message_channel_t *chan
 int32_t wt_tb4_message_channel_inject_fault(wt_tb4_message_channel_t *channel, int32_t fault,
                                             uint32_t packet_index);
 
+typedef struct wt_tb4_message_channel_diagnostics {
+  int32_t terminal_status;
+  int32_t terminal_errno;
+  uint64_t timeout_poison_events;
+  uint64_t io_poison_events;
+  uint64_t protocol_poison_events;
+  uint64_t overlapping_start_packets;
+} wt_tb4_message_channel_diagnostics_t;
+
 int32_t wt_tb4_message_channel_get_stats(wt_tb4_message_channel_t *channel,
                                          wt_tb4_message_channel_stats_t *out_stats);
+
+/* Returns sticky terminal-poisoning state (e.g. WT_ERR_TIMEOUT after inline-TX
+ * deadline expiry, fail-closed until reopen) and overlapping-START counters. */
+int32_t wt_tb4_message_channel_get_diagnostics(wt_tb4_message_channel_t *channel,
+                                               wt_tb4_message_channel_diagnostics_t *out_diag);
 
 /* Calling thread's captured errno for the most recent WT_ERR_IO result. */
 int32_t wt_tb4_message_channel_last_error(void);

@@ -25,7 +25,7 @@ enum MTPSafetensorsReader {
         guard Set(decoded.tensors.keys) == Set(expectedShapes.keys) else {
             throw MTPIntegrationError.rejected("MTP tensor inventory has missing or extra entries")
         }
-        var positioned: [(tensor: SafetensorsTensor, name: String, shape: [UInt32])] = []
+        var positioned: [(tensor: SafetensorsTensor, name: String, shape: [UInt32], start: UInt64, end: UInt64)] = []
         for (name, tensor) in decoded.tensors {
             guard name.hasPrefix("mtp.") else { throw MTPIntegrationError.rejected("non-MTP tensor: \(name)") }
             guard tensor.dtype == "BF16" else { throw MTPIntegrationError.rejected("non-BF16 MTP tensor: \(name)") }
@@ -34,23 +34,20 @@ enum MTPSafetensorsReader {
             else {
                 throw MTPIntegrationError.rejected("wrong MTP shape: \(name)")
             }
-            positioned.append((tensor, name, tensor.shape))
+            guard tensor.dataOffsets.count == 2 else {
+                throw MTPIntegrationError.rejected("invalid data_offsets for \(name)")
+            }
+            positioned.append((tensor, name, tensor.shape, tensor.dataOffsets[0], tensor.dataOffsets[1]))
         }
         positioned.sort {
-            let lhs = $0.tensor.dataOffsets
-            let rhs = $1.tensor.dataOffsets
-            guard lhs.count == 2, rhs.count == 2, lhs[0] != rhs[0] else { return $0.name < $1.name }
-            return lhs[0] < rhs[0]
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.name < $1.name
         }
         var payloadCursor: UInt64 = 0
         var result: [MTPSourceTensor] = []
         for positionedTensor in positioned {
-            let tensor = positionedTensor.tensor
-            guard tensor.dataOffsets.count == 2 else {
-                throw MTPIntegrationError.rejected("invalid data_offsets for \(positionedTensor.name)")
-            }
-            let start = tensor.dataOffsets[0]
-            let end = tensor.dataOffsets[1]
+            let start = positionedTensor.start
+            let end = positionedTensor.end
             guard start == payloadCursor, end >= start else {
                 throw MTPIntegrationError.rejected("noncontiguous or overflowing offsets for \(positionedTensor.name)")
             }

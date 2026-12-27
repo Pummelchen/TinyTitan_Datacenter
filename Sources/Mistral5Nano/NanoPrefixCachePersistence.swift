@@ -12,8 +12,88 @@ enum NanoPrefixCachePersistence {
     private static let fileAlignment = 16_384
     private static let headerBytes = 20 // magic(8) + version(4) + payloadLength(8)
     private static let digestBytes = 32
-    private static let loadLock = NSLock()
-    private static let storeLock = NSLock()
+
+    private struct BlockCheckpointConfig {
+        let blockTokens: Int
+        let denseBlockTokens: Int?
+        let denseBlockLimitTokens: Int
+
+        static func resolve(
+            from env: [String: String] = ProcessInfo.processInfo.environment
+        ) -> BlockCheckpointConfig {
+            let rawBlock = env["TTDD_CACHE_BLOCK_TOKENS"] ?? "2048"
+            let parsedBlock = max(64, Int(rawBlock) ?? 2_048)
+            let resolvedBlock = (parsedBlock / 64) * 64
+
+            let rawLimit = env["TTDD_CACHE_DENSE_LIMIT_TOKENS"] ?? "32768"
+            let resolvedLimit = max(64, Int(rawLimit) ?? 32_768)
+
+            let resolvedDense: Int?
+            if let rawDense = env["TTDD_CACHE_DENSE_BLOCK_TOKENS"],
+                let parsedDense = Int(rawDense), parsedDense >= 64
+            {
+                let rounded = (parsedDense / 64) * 64
+                resolvedDense = (rounded > 0 && rounded < resolvedBlock) ? rounded : nil
+            } else {
+                resolvedDense = nil
+            }
+            return BlockCheckpointConfig(
+                blockTokens: resolvedBlock,
+                denseBlockTokens: resolvedDense,
+                denseBlockLimitTokens: resolvedLimit
+            )
+        }
+    }
+
+    private final class ConfigBox: @unchecked Sendable {
+        let lock = NSLock()
+        var snapshot = BlockCheckpointConfig.resolve()
+    }
+
+    private static let configBox = ConfigBox()
+
+    /// Snapshots `TTDD_CACHE_BLOCK_TOKENS`, `TTDD_CACHE_DENSE_BLOCK_TOKENS`, and
+    /// `TTDD_CACHE_DENSE_LIMIT_TOKENS` once at backend initialization so lockstep chunk scheduling
+    /// never re-reads `ProcessInfo.processInfo.environment` on every prefill chunk.
+    static func refreshEnvironmentSnapshot(
+        from env: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let resolved = BlockCheckpointConfig.resolve(from: env)
+        configBox.lock.lock()
+        configBox.snapshot = resolved
+        configBox.lock.unlock()
+    }
+
+    private static var currentConfig: BlockCheckpointConfig {
+        configBox.lock.lock()
+        let cfg = configBox.snapshot
+        configBox.lock.unlock()
+        return cfg
+    }
+
+    private final class InFlightKeySet: @unchecked Sendable {
+        let condition = NSCondition()
+        var active = Set<String>()
+
+        func begin(_ key: String) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            while active.contains(key) {
+                condition.wait()
+            }
+            active.insert(key)
+            return true
+        }
+
+        func end(_ key: String) {
+            condition.lock()
+            active.remove(key)
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    private static let inFlightStores = InFlightKeySet()
 
     struct LoadedSnapshot {
         let snapshot: NanoPrefixCacheSnapshot
@@ -60,23 +140,17 @@ enum NanoPrefixCachePersistence {
     }
 
     static var blockTokens: Int {
-        let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_BLOCK_TOKENS"] ?? "2048"
-        let parsed = max(64, Int(raw) ?? 2_048)
-        return (parsed / 64) * 64
+        currentConfig.blockTokens
     }
 
     /// Optional denser checkpoint stride for the first `denseBlockLimitTokens`
     /// (off by default; each checkpoint carries ~19 MiB of fixed GDP state).
     static var denseBlockTokens: Int? {
-        let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_DENSE_BLOCK_TOKENS"] ?? "0"
-        guard let parsed = Int(raw), parsed >= 64 else { return nil }
-        let rounded = (parsed / 64) * 64
-        return rounded > 0 && rounded < blockTokens ? rounded : nil
+        currentConfig.denseBlockTokens
     }
 
     static var denseBlockLimitTokens: Int {
-        let raw = ProcessInfo.processInfo.environment["TTDD_CACHE_DENSE_LIMIT_TOKENS"] ?? "32768"
-        return max(64, Int(raw) ?? 32_768)
+        currentConfig.denseBlockLimitTokens
     }
 
     static func isBlockCheckpointTokenCount(_ count: Int) -> Bool {
@@ -486,11 +560,14 @@ enum NanoPrefixCachePersistence {
         cache: TTDDCacheStore = .shared
     ) {
         guard snap.selfContainedSparse != nil, cache.enabled, cache.operational else { return }
-        storeLock.lock()
-        defer { storeLock.unlock() }
         let kind: TTDDCacheKind = snap.isPinned ? .prefixSnapshot : .prefixTrie
         let key = key(tokenIDs: snap.tokenIDs)
         let ttl = max(1, snap.ttlSeconds)
+        // Per-key single-flight guard instead of a global `storeLock`, so serializing, SHA-256 hashing,
+        // and `fsync` of a 20–60 MiB snapshot file never block unrelated prefix keys or readers.
+        let flightID = "\(cache.directory.standardizedFileURL.path)|\(kind.rawValue)|\(key)"
+        _ = inFlightStores.begin(flightID)
+        defer { inFlightStores.end(flightID) }
         if cache.contains(kind, key: key) {
             storeWarmMetadata(
                 expertWarmByBlock: expertWarmByBlock, key: key, ttl: ttl, cache: cache)
@@ -556,7 +633,7 @@ enum NanoPrefixCachePersistence {
             let warmData = try? JSONEncoder().encode(warm)
         else { return }
         // Expert-warm metadata shares the snapshot TTL and lifetime; no duplicate token_ids blob.
-        cache.putData(
+        _ = cache.putData(
             .expertWarm, key: key, data: warmData,
             ttlSeconds: ttl, tokenIDs: nil, recordEntryMetrics: true)
     }
@@ -572,11 +649,11 @@ enum NanoPrefixCachePersistence {
         maxTokenCount: Int? = nil,
         cache: TTDDCacheStore = .shared
     ) -> LoadedSnapshot? {
-        loadLock.lock()
-        defer { loadLock.unlock() }
         let floor = max(1, minTokenCount)
         let cap = maxTokenCount ?? Int.max
         guard cap >= floor else { return nil }
+        // `cache.longestPrefixMatch` reads blob files outside `cache.lock`, and `decode(_:)` verifies
+        // SHA-256 + parses purely on thread-local `Data` with no global `loadLock` serialization.
         while true {
             guard let match = cache.longestPrefixMatch(
                 kinds: [.prefixSnapshot, .prefixTrie], promptTokens: promptTokens,
@@ -641,20 +718,26 @@ enum NanoPrefixCachePersistence {
         }
         var remainingBudget = 32
         var staged = 0
+        var alreadyResident = 0
         let numericBlocks = warm.keys.compactMap { Int($0) }.sorted()
         for block in numericBlocks {
-            guard remainingBudget > 0, let ids = warm[String(block)], !ids.isEmpty else { continue }
+            guard let ids = warm[String(block)], !ids.isEmpty else { continue }
+            let candidateIDs = Array(ids.prefix(64))
+            for eid in candidateIDs where experts.isResidentInL1(block: block, expert: eid) {
+                alreadyResident += 1
+            }
+            guard remainingBudget > 0 else { continue }
             let budgetForBlock = min(remainingBudget, 8)
             let added = experts.enqueueLookaheadPrefetch(
                 targetBlock: block,
-                predictedIDs: Array(ids.prefix(64)),
+                predictedIDs: candidateIDs,
                 maxCount: budgetForBlock,
                 maxL2StageCount: budgetForBlock,
                 maxInFlightCap: budgetForBlock)
             staged += added
             remainingBudget -= added
         }
-        if staged > 0 {
+        if staged > 0 || alreadyResident > 0 {
             cache.recordHit(.expertWarm)
         } else {
             cache.recordMiss(.expertWarm)

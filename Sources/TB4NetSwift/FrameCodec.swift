@@ -32,9 +32,18 @@ public enum SwiftL2FrameCodec {
     private static let headerBytes = 32
     private static let magic: UInt32 = 0x34425457
 
-    public static func encode(_ frame: SwiftL2Frame) -> Data {
+    /// Encodes a `SwiftL2Frame`. By default `allowNonzeroReserved` is `false` to enforce the
+    /// standalone Swift probe invariant; set `allowNonzeroReserved: true` when interoperating
+    /// with C `TB4NetMessageChannel` control frames (NACK `reserved=count`, windowed FIN
+    /// `reserved=serial`, or INLINE piggyback-ACK `reserved=ackID`).
+    public static func encode(
+        _ frame: SwiftL2Frame,
+        allowNonzeroReserved: Bool = false
+    ) -> Data {
         precondition(frame.payload.count <= Int(UInt16.max))
-        precondition(frame.reserved == 0, "SwiftL2Frame reserved field must be zero")
+        if !allowNonzeroReserved {
+            precondition(frame.reserved == 0, "SwiftL2Frame reserved field must be zero")
+        }
         var data = Data(capacity: headerBytes + frame.payload.count)
         append(magic, to: &data)
         append(frame.transferID, to: &data)
@@ -51,7 +60,16 @@ public enum SwiftL2FrameCodec {
         return data
     }
 
-    public static func decode(_ data: Data) throws -> SwiftL2Frame {
+    /// Decodes a `SwiftL2Frame`.
+    /// - Parameters:
+    ///   - allowNonzeroReserved: When `true`, accepts C-protocol `reserved != 0` control frames.
+    ///   - requireZeroPadding: When `false`, ignores trailing Ethernet/BPF bytes past `32 + payloadLength`
+    ///     (matching C `TB4NetMessageChannel.c:1632` `declared <= body_length` truncation).
+    public static func decode(
+        _ data: Data,
+        allowNonzeroReserved: Bool = false,
+        requireZeroPadding: Bool = true
+    ) throws -> SwiftL2Frame {
         guard data.count >= headerBytes else { throw SwiftL2FrameError.invalidFrame }
         let transferID = readUInt32(at: 4, from: data)
         let packetIndex = readUInt32(at: 8, from: data)
@@ -61,13 +79,18 @@ public enum SwiftL2FrameCodec {
         let flags = readUInt32(at: 20, from: data)
         let checksum = readUInt32(at: 24, from: data)
         let reserved = readUInt32(at: 28, from: data)
-        guard readUInt32(at: 0, from: data) == magic, reserved == 0 else {
+        guard readUInt32(at: 0, from: data) == magic else {
+            throw SwiftL2FrameError.invalidFrame
+        }
+        if !allowNonzeroReserved && reserved != 0 {
             throw SwiftL2FrameError.invalidFrame
         }
         let declaredBytes = headerBytes + payloadLength
         guard declaredBytes <= data.count else { throw SwiftL2FrameError.invalidFrame }
-        guard data[declaredBytes...].allSatisfy({ $0 == 0 }) else {
-            throw SwiftL2FrameError.invalidFrame
+        if requireZeroPadding {
+            guard data[declaredBytes...].allSatisfy({ $0 == 0 }) else {
+                throw SwiftL2FrameError.invalidFrame
+            }
         }
         var checked = Data(data.prefix(declaredBytes))
         replace(UInt32(0), at: 24, in: &checked)
@@ -81,6 +104,12 @@ public enum SwiftL2FrameCodec {
             reserved: reserved,
             payload: Data(data[headerBytes..<declaredBytes])
         )
+    }
+
+    /// Convenience decoder compatible with C `TB4NetMessageChannel` wire frames
+    /// (`reserved != 0` permitted; trailing Ethernet/BPF capture bytes truncated cleanly).
+    public static func decodeCCompatible(_ data: Data) throws -> SwiftL2Frame {
+        try decode(data, allowNonzeroReserved: true, requireZeroPadding: false)
     }
 
     private static func append(_ value: UInt16, to data: inout Data) {

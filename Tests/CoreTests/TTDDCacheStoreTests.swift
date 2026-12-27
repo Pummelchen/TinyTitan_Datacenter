@@ -222,10 +222,150 @@ final class TTDDCacheStoreTests: XCTestCase {
         let reopened = TTDDCacheStore(
             directory: dir, metricsPath: root.appendingPathComponent("m.json"),
             quotaBytes: 1_000_000, rank: 0, enabled: true)
+        reopened.flushMetrics()
         metrics = reopened.snapshotMetrics()
         XCTAssertEqual(metrics.caches["tokenization"]?.hits, 1)
         XCTAssertEqual(metrics.subCaches?["tokseg"]?.hits, 1)
         XCTAssertEqual(metrics.subCaches?["tokseg"]?.misses, 1)
     }
 
+    func testZeroLengthAndSizeMismatchedBlobFilesAreRejectedAndPruned() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-zeroblob-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 32 * 1024 * 1024,
+            rank: 0,
+            enabled: true)
+        let payload = Data(repeating: 0xAB, count: 200_000)
+        XCTAssertTrue(store.putData(.tokenization, key: "blob-zero", data: payload))
+        let files = try FileManager.default.contentsOfDirectory(
+            at: store.blobDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertEqual(files.count, 1)
+        // Truncate backing blob to 0 bytes -> must reject and prune row (`NB-04`).
+        try Data().write(to: files[0])
+        XCTAssertNil(store.lookupData(.tokenization, key: "blob-zero"))
+        XCTAssertFalse(store.contains(.tokenization, key: "blob-zero"))
+
+        // Re-insert and corrupt backing blob length -> must reject before returning mismatched bytes (`NB-05`).
+        let tokens = Array(1...64)
+        let pKey = TTDDCacheKey.prefixHash(tokenIDs: tokens)
+        XCTAssertTrue(store.putData(.prefixTrie, key: pKey, data: payload, tokenIDs: tokens))
+        let pFiles = try FileManager.default.contentsOfDirectory(
+            at: store.blobDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertEqual(pFiles.count, 1)
+        try Data(repeating: 0xCD, count: 123).write(to: pFiles[0])
+        XCTAssertNil(store.longestPrefixMatch(kinds: [.prefixTrie], promptTokens: tokens + [999]))
+        XCTAssertFalse(store.contains(.prefixTrie, key: pKey))
+    }
+
+    func testPutDataReturnsFalseOnPostWriteQuotaEviction() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-putsurvival-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 1_024,
+            rank: 0,
+            enabled: true)
+        XCTAssertTrue(store.putData(.exactResponse, key: "fits", data: Data(repeating: 1, count: 256)))
+        XCTAssertFalse(store.putData(.exactResponse, key: "evicted", data: Data(repeating: 2, count: 4_096)))
+        XCTAssertNil(store.fetchData(.exactResponse, key: "evicted"))
+    }
+
+    func testFingerprintEarlyTouchBeforeConfigureRuntimeIdentityDoesNotFreezeDefault() {
+        let prevOverride = ProcessInfo.processInfo.environment["TTDD_CACHE_FINGERPRINT"]
+        _ = unsetenv("TTDD_CACHE_FINGERPRINT")
+        defer {
+            TTDDCacheKey.resetRuntimeIdentityForTesting()
+            if let prevOverride {
+                _ = setenv("TTDD_CACHE_FINGERPRINT", prevOverride, 1)
+            } else {
+                _ = unsetenv("TTDD_CACHE_FINGERPRINT")
+            }
+        }
+        TTDDCacheKey.resetRuntimeIdentityForTesting()
+        let before = TTDDCacheKey.fingerprint()
+        XCTAssertTrue(before.contains("manifest=none|binary=unknown"))
+
+        TTDDCacheKey.configureRuntimeIdentity(
+            modelManifestHash: "sha256-manifest-abc",
+            binaryTag: "bin-sha256-xyz",
+            tokenizerTag: "tok-v1",
+            templateTag: "tpl-v1",
+            engineProfileTag: "loss=0|kv=8"
+        )
+        let after = TTDDCacheKey.fingerprint()
+        XCTAssertNotEqual(before, after)
+        XCTAssertTrue(after.contains("manifest=sha256-manifest-abc|binary=bin-sha256-xyz"))
+        XCTAssertTrue(after.contains("|engine=loss=0|kv=8|"))
+    }
+
+    func testStatsFlushFailurePreservesPendingCountersAndOrphanSweepCleansYoungBlobsOnDemand() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-statsfail-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("cache")
+        let store = TTDDCacheStore(
+            directory: dir,
+            metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 8 * 1024 * 1024,
+            rank: 0,
+            enabled: true)
+        store.recordHits(.grammar, count: 5)
+        store.recordMisses(.grammar, count: 2)
+        store.recordSubKind("xgrammar", kind: .grammar, hit: true)
+
+        // Create a fresh unreferenced orphan blob (<60s old) and verify on-demand sweep removes it (`NB-117`).
+        let orphan = store.blobDirectory.appending(path: "orphan-crash.bin")
+        try Data([1, 2, 3, 4]).write(to: orphan)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+        store.sweepOrphanBlobs(minimumAgeSeconds: 60)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+        store.sweepOrphanBlobs(minimumAgeSeconds: 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+
+        // Verify pending stats are visible in snapshot before and after clean flush (`NB-112`).
+        XCTAssertEqual(store.snapshotMetrics().caches["grammar"]?.hits, 5)
+        XCTAssertEqual(store.snapshotMetrics().caches["grammar"]?.misses, 2)
+        store.flushMetrics()
+        let reopened = TTDDCacheStore(
+            directory: dir,
+            metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 8 * 1024 * 1024,
+            rank: 0,
+            enabled: true)
+        XCTAssertEqual(reopened.snapshotMetrics().caches["grammar"]?.hits, 5)
+        XCTAssertEqual(reopened.snapshotMetrics().caches["grammar"]?.misses, 2)
+        XCTAssertEqual(reopened.snapshotMetrics().subCaches?["xgrammar"]?.hits, 1)
+    }
+
+    func testDisabledStoreWritesExplicitDisabledMetricsReceipt() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-disabled-receipt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let metricsURL = root.appendingPathComponent("ttdd-cache.metrics.json")
+        _ = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: metricsURL,
+            quotaBytes: 8 * 1024 * 1024,
+            rank: 3,
+            enabled: false)
+        // Allow async metricsQueue write to land.
+        for _ in 0..<20 where !FileManager.default.fileExists(atPath: metricsURL.path) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let raw = try Data(contentsOf: metricsURL)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(TTDDCacheMetricsFile.self, from: raw)
+        XCTAssertEqual(decoded.rank, 3)
+        XCTAssertFalse(decoded.enabled)
+    }
 }

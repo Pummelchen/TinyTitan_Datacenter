@@ -1,6 +1,14 @@
 import Foundation
 import Metal
+import os
 
+/// Per-rank PLE 9-row causal convolution state.
+///
+/// Confinement & synchronization contract:
+/// - In production decode, a single rank thread mutates `PLEConvolutionState` only after prior GPU
+///   work consuming `history`/`nextHistory` has completed.
+/// - `lock` serializes `reset()`, `append(_:)`, and `advance()` so CPU state inspection/rollback
+///   cannot race buffer-index flips.
 public final class PLEConvolutionState {
     public static let historyRows = 9
     public static let kernelSize = 4
@@ -9,9 +17,21 @@ public final class PLEConvolutionState {
     public let channels: Int
     private var buffers: [MTLBuffer]
     private var index = 0
+    private var lock = os_unfair_lock()
 
-    public var history: MTLBuffer { buffers[index] }
-    public var nextHistory: MTLBuffer { buffers[1 - index] }
+    public var history: MTLBuffer {
+        os_unfair_lock_lock(&lock)
+        let b = buffers[index]
+        os_unfair_lock_unlock(&lock)
+        return b
+    }
+
+    public var nextHistory: MTLBuffer {
+        os_unfair_lock_lock(&lock)
+        let b = buffers[1 - index]
+        os_unfair_lock_unlock(&lock)
+        return b
+    }
 
     public init(context: MetalContext, channels: Int = 4 * 2560) throws {
         precondition(channels > 0)
@@ -23,27 +43,38 @@ public final class PLEConvolutionState {
     }
 
     public func reset() {
+        os_unfair_lock_lock(&lock)
         for buffer in buffers { memset(buffer.contents(), 0, buffer.length) }
         index = 0
+        os_unfair_lock_unlock(&lock)
     }
 
     public func append(_ normalized: [Float16]) {
         precondition(normalized.count == channels)
-        let pointer = nextHistory.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
-        let previous = history.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
+        os_unfair_lock_lock(&lock)
+        let curBuf = buffers[index]
+        let nextBuf = buffers[1 - index]
+        let pointer = nextBuf.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
+        let previous = curBuf.contents().bindMemory(to: Float.self, capacity: Self.historyRows * channels)
         for row in 0..<(Self.historyRows - 1) {
             for channel in 0..<channels { pointer[row * channels + channel] = previous[(row + 1) * channels + channel] }
         }
         for channel in 0..<channels { pointer[(Self.historyRows - 1) * channels + channel] = Float(normalized[channel]) }
-        advance()
+        index = 1 - index
+        os_unfair_lock_unlock(&lock)
     }
 
     public func advance() {
+        os_unfair_lock_lock(&lock)
         index = 1 - index
+        os_unfair_lock_unlock(&lock)
     }
 }
 
 extension MetalOps {
+    /// Standalone reference PLE encoder (used by `PLEKernelTests`).
+    /// Allocates transient scratch buffers with `pinResident: false` so repeated invocations
+    /// never leak permanent allocations into `MetalContext.residencySet`.
     public static func encodePLEBlock(
         context: MetalContext,
         commandBuffer: MTLCommandBuffer,
@@ -63,13 +94,13 @@ extension MetalOps {
         let embeddingDim = 16 * 160
         let channels = S * D
         precondition(S == 4 && state.channels == channels)
-        let embedding = try context.makeSharedBuffer(byteCount: embeddingDim * 4)
-        let key = try context.makeSharedBuffer(byteCount: channels * 4)
-        let value = try context.makeSharedBuffer(byteCount: D * 4)
-        let keyNormed = try context.makeSharedBuffer(byteCount: channels * 4)
-        let queryNormed = try context.makeSharedBuffer(byteCount: channels * 4)
-        let gated = try context.makeSharedBuffer(byteCount: channels * 4)
-        let normalized = try context.makeSharedBuffer(byteCount: channels * 4)
+        let embedding = try context.makeSharedBuffer(byteCount: embeddingDim * 4, pinResident: false, allowHeap: false)
+        let key = try context.makeSharedBuffer(byteCount: channels * 4, pinResident: false, allowHeap: false)
+        let value = try context.makeSharedBuffer(byteCount: D * 4, pinResident: false, allowHeap: false)
+        let keyNormed = try context.makeSharedBuffer(byteCount: channels * 4, pinResident: false, allowHeap: false)
+        let queryNormed = try context.makeSharedBuffer(byteCount: channels * 4, pinResident: false, allowHeap: false)
+        let gated = try context.makeSharedBuffer(byteCount: channels * 4, pinResident: false, allowHeap: false)
+        let normalized = try context.makeSharedBuffer(byteCount: channels * 4, pinResident: false, allowHeap: false)
 
         guard let convert = context.makeDecodeComputeEncoder(commandBuffer) else {
             throw MetalBackendError.encoderCreationFailed

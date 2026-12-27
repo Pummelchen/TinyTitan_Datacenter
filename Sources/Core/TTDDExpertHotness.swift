@@ -28,6 +28,11 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     private let flushQueue = DispatchQueue(label: "ttdd.expertHotness.flush", qos: .utility)
     private let maxExpertsPerBlock = 64
     private let halfLifeSeconds: Double = 30 * 60
+    /// Minimum elapsed seconds between full `counts` dictionary decay sweeps on the hot `record()`
+    /// inference path (`5 s` on a `1,800 s` half-life is `< 0.2%` decay delta, avoiding ~38 full
+    /// dictionary rebuilds/s across 480 decode MoE records/s!). `flush()` and `blockWeights()`
+    /// apply exact continuous decay on demand.
+    private static let minRecordDecayIntervalSeconds: TimeInterval = 5.0
 
     init() {}
 
@@ -35,13 +40,17 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         "hotness-v2|\(TTDDCacheKey.fingerprint())"
     }
 
-    private func decayLocked(now: Date = Date()) {
+    private func decayLocked(now: Date = Date(), force: Bool = false) {
         let elapsed = now.timeIntervalSince(lastDecay)
         guard elapsed > 0 else { return }
+        if !force, elapsed < Self.minRecordDecayIntervalSeconds {
+            return
+        }
         let factor = pow(0.5, elapsed / halfLifeSeconds)
         if factor < 0.999999 {
             for (block, map) in counts {
                 var updated: [Int: Double] = [:]
+                updated.reserveCapacity(map.count)
                 for (expert, value) in map {
                     let decayed = value * factor
                     if decayed >= 0.01 { updated[expert] = decayed }
@@ -106,7 +115,8 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     ) {
         guard !expertIDs.isEmpty else { return }
         lock.lock()
-        decayLocked()
+        let now = Date()
+        decayLocked(now: now, force: false)
         var hits: UInt64 = 0
         var misses: UInt64 = 0
         var map = counts[block] ?? [:]
@@ -131,7 +141,8 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         counts[block] = map
         pendingHits &+= hits
         pendingMisses &+= misses
-        if Date().timeIntervalSince(lastFlush) >= 2.0 {
+        if now.timeIntervalSince(lastFlush) >= 2.0 {
+            decayLocked(now: now, force: true)
             scheduleAsyncFlushLocked(cache: .shared)
         }
         lock.unlock()
@@ -147,7 +158,7 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     public func blockWeights() -> [Int: Double] {
         lock.lock()
         defer { lock.unlock() }
-        decayLocked()
+        decayLocked(force: true)
         var result: [Int: Double] = [:]
         for (block, map) in counts where !map.isEmpty {
             var total = 0.0
@@ -224,7 +235,7 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     }
 
     private func flushLocked(cache: TTDDCacheStore) {
-        decayLocked()
+        decayLocked(force: true)
         if pendingHits > 0 {
             cache.recordHits(.expertHotness, count: pendingHits)
             pendingHits = 0

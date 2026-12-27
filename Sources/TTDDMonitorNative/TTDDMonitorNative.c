@@ -2,6 +2,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>
@@ -53,6 +54,9 @@ typedef struct {
     uint64_t previous_disk_write;
     uint64_t previous_disk_ns;
     bool have_network;
+    char tb4_ifnames[2][IFNAMSIZ];
+    bool tb4_ifnames_resolved;
+    uint64_t last_tb4_probe_ns;
     uint32_t previous_rx[2];
     uint32_t previous_tx[2];
     uint64_t previous_network_ns;
@@ -292,19 +296,22 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     if (next == NULL) {
         return;
     }
-    CFDictionaryRef delta = IOReportCreateSamplesDelta(
-        sampler->previous_sample, next, NULL);
-    CFRelease(sampler->previous_sample);
+    /* Keep sampler->previous_sample retained until after all delta channels are
+     * read so borrowed/shallow CF references inside delta remain valid (NB-140). */
+    CFDictionaryRef prev = sampler->previous_sample;
+    CFDictionaryRef delta = IOReportCreateSamplesDelta(prev, next, NULL);
     sampler->previous_sample = next;
     double seconds = (double)(now - sampler->previous_ns) / 1000000000.0;
     sampler->previous_ns = now;
     if (delta == NULL) {
+        CFRelease(prev);
         return;
     }
     CFArrayRef channels = (CFArrayRef)CFDictionaryGetValue(
         delta, CFSTR("IOReportChannels"));
     if (channels == NULL || CFGetTypeID(channels) != CFArrayGetTypeID()) {
         CFRelease(delta);
+        CFRelease(prev);
         return;
     }
     double ecpu_usage = 0.0;
@@ -395,6 +402,7 @@ static void sample_io_report(IOReportSampler *sampler, TTDMonitorNativeSample *s
     }
     sample->io_report_available = true;
     CFRelease(delta);
+    CFRelease(prev);
 }
 
 static double sample_gpu_utilization(void) {
@@ -413,11 +421,17 @@ static double sample_gpu_utilization(void) {
         if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
             CFTypeRef utilization = CFDictionaryGetValue(
                 (CFDictionaryRef)value, CFSTR("Device Utilization %"));
-            double percent = number_as_double(utilization);
-            if (percent > maximum) {
-                maximum = percent;
+            if (utilization == NULL) {
+                utilization = CFDictionaryGetValue(
+                    (CFDictionaryRef)value, CFSTR("GPU Activity(%)"));
             }
-            found = true;
+            if (utilization != NULL && CFGetTypeID(utilization) == CFNumberGetTypeID()) {
+                double percent = number_as_double(utilization);
+                if (percent > maximum) {
+                    maximum = percent;
+                }
+                found = true;
+            }
         }
         if (value != NULL) {
             CFRelease(value);
@@ -437,8 +451,11 @@ static bool read_memory(TTDMonitorNativeSample *sample) {
     vm_statistics64_data_t stats;
     memset(&stats, 0, sizeof(stats));
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(
-            mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stats, &count) != KERN_SUCCESS) {
+    mach_port_t host_port = mach_host_self();
+    kern_return_t kr = host_statistics64(
+        host_port, HOST_VM_INFO64, (host_info64_t)&stats, &count);
+    (void)mach_port_deallocate(mach_task_self(), host_port);
+    if (kr != KERN_SUCCESS) {
         return false;
     }
     long page_size = sysconf(_SC_PAGESIZE);
@@ -517,7 +534,93 @@ static bool read_disk_totals(uint64_t *read_bytes, uint64_t *write_bytes) {
     return true;
 }
 
-static bool read_interface_totals(uint32_t rx[2], uint32_t tx[2]) {
+static bool resolve_tb4_interfaces(TTDMonitorNativeSampler *sampler, uint64_t now_ns) {
+    if (sampler->tb4_ifnames_resolved) {
+        return true;
+    }
+    /* Rate-limit SystemConfiguration discovery on hosts without TB4 ports. */
+    if (sampler->last_tb4_probe_ns != 0 && now_ns > sampler->last_tb4_probe_ns
+        && (now_ns - sampler->last_tb4_probe_ns) < 10000000000ULL) {
+        return false;
+    }
+    sampler->last_tb4_probe_ns = now_ns;
+    memset(sampler->tb4_ifnames, 0, sizeof(sampler->tb4_ifnames));
+
+    const char *env_override = getenv("TTDD_TB4_INTERFACES");
+    if (env_override != NULL && env_override[0] != '\0') {
+        const char *comma = strchr(env_override, ',');
+        if (comma != NULL) {
+            size_t len0 = (size_t)(comma - env_override);
+            size_t len1 = strlen(comma + 1);
+            if (len0 > 0 && len0 < IFNAMSIZ && len1 > 0 && len1 < IFNAMSIZ) {
+                memcpy(sampler->tb4_ifnames[0], env_override, len0);
+                sampler->tb4_ifnames[0][len0] = '\0';
+                memcpy(sampler->tb4_ifnames[1], comma + 1, len1);
+                sampler->tb4_ifnames[1][len1] = '\0';
+                sampler->tb4_ifnames_resolved = true;
+                return true;
+            }
+        }
+    }
+
+    CFArrayRef interfaces = SCNetworkInterfaceCopyAll();
+    if (interfaces == NULL) {
+        return false;
+    }
+    char candidates[8][IFNAMSIZ];
+    size_t candidate_count = 0;
+    CFIndex total = CFArrayGetCount(interfaces);
+    for (CFIndex i = 0; i < total && candidate_count < 8; i++) {
+        SCNetworkInterfaceRef iface =
+            (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(interfaces, i);
+        CFStringRef bsd = SCNetworkInterfaceGetBSDName(iface);
+        CFStringRef display = SCNetworkInterfaceGetLocalizedDisplayName(iface);
+        if (bsd == NULL || display == NULL) {
+            continue;
+        }
+        /* Skip Thunderbolt Bridge virtual interfaces; only count physical ports. */
+        if ((!cf_string_contains(display, "Thunderbolt")
+             && !cf_string_contains(display, "thunderbolt"))
+            || cf_string_contains(display, "Bridge")
+            || cf_string_contains(display, "bridge")) {
+            continue;
+        }
+        char name[IFNAMSIZ];
+        if (!CFStringGetCString(bsd, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8)) {
+            continue;
+        }
+        bool duplicate = false;
+        for (size_t j = 0; j < candidate_count; j++) {
+            if (strcmp(candidates[j], name) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            snprintf(candidates[candidate_count], IFNAMSIZ, "%s", name);
+            candidate_count++;
+        }
+    }
+    CFRelease(interfaces);
+    if (candidate_count != 2) {
+        return false;
+    }
+    if (strcmp(candidates[0], candidates[1]) > 0) {
+        snprintf(sampler->tb4_ifnames[0], IFNAMSIZ, "%s", candidates[1]);
+        snprintf(sampler->tb4_ifnames[1], IFNAMSIZ, "%s", candidates[0]);
+    } else {
+        snprintf(sampler->tb4_ifnames[0], IFNAMSIZ, "%s", candidates[0]);
+        snprintf(sampler->tb4_ifnames[1], IFNAMSIZ, "%s", candidates[1]);
+    }
+    sampler->tb4_ifnames_resolved = true;
+    return true;
+}
+
+static bool read_interface_totals(TTDMonitorNativeSampler *sampler, uint64_t now_ns,
+                                  uint32_t rx[2], uint32_t tx[2]) {
+    if (!resolve_tb4_interfaces(sampler, now_ns)) {
+        return false;
+    }
     struct ifaddrs *interfaces = NULL;
     if (getifaddrs(&interfaces) != 0) {
         return false;
@@ -533,9 +636,9 @@ static bool read_interface_totals(uint32_t rx[2], uint32_t tx[2]) {
             continue;
         }
         int index = -1;
-        if (strcmp(interface->ifa_name, "en2") == 0) {
+        if (strcmp(interface->ifa_name, sampler->tb4_ifnames[0]) == 0) {
             index = 0;
-        } else if (strcmp(interface->ifa_name, "en3") == 0) {
+        } else if (strcmp(interface->ifa_name, sampler->tb4_ifnames[1]) == 0) {
             index = 1;
         }
         if (index < 0) {
@@ -547,7 +650,10 @@ static bool read_interface_totals(uint32_t rx[2], uint32_t tx[2]) {
         seen[index] = true;
     }
     freeifaddrs(interfaces);
-    if (!seen[0] && !seen[1]) {
+    if (!seen[0] || !seen[1]) {
+        /* If an interface disappeared or renumbered, force re-resolution and report n/a. */
+        sampler->tb4_ifnames_resolved = false;
+        sampler->have_network = false;
         return false;
     }
     for (int i = 0; i < 2; i++) {
@@ -627,7 +733,7 @@ bool ttdd_monitor_native_sample(void *opaque, TTDMonitorNativeSample *sample) {
 
     uint32_t rx[2] = {0, 0};
     uint32_t tx[2] = {0, 0};
-    if (read_interface_totals(rx, tx)) {
+    if (read_interface_totals(sampler, now, rx, tx)) {
         if (sampler->have_network && now > sampler->previous_network_ns) {
             double seconds = (double)(now - sampler->previous_network_ns) / 1000000000.0;
             uint32_t rx_delta[2];

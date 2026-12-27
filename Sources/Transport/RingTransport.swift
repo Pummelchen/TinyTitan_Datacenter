@@ -106,17 +106,23 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             self.wSendNext = nil
             self.wSendPrev = nil
             self.wRecvNext = nil
-            self.qSendPrev.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4) }
+            self.qSendNext.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 2) }
+            self.qSendPrev.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 3) }
+            self.qRecvNext.async { AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4) }
         }
-        self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bNext = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        guard maxPayloadBytes >= 0 else {
+            preconditionFailure("BidirectionalRingTransport maxPayloadBytes must be non-negative")
+        }
+        let scratchBytes = max(1, maxPayloadBytes)
+        self.bPrev = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+        self.bNext = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+        self.bOpp = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
         self.bLocalFP16 = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 64)
         self.bAcc0 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
         self.bAcc1 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
-        self.bPrevB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bNextB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
-        self.bOppB = UnsafeMutableRawPointer.allocate(byteCount: maxPayloadBytes, alignment: 64)
+        self.bPrevB = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+        self.bNextB = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
+        self.bOppB = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 64)
         self.bLocalFP16B = UnsafeMutablePointer<Float16>.allocate(capacity: 2560 * 64)
         self.bAcc2 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
         self.bAcc3 = UnsafeMutablePointer<Float>.allocate(capacity: 2560 * 64)
@@ -179,7 +185,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if let wSendNext {
             wSendNext.async(work)
         } else {
-            qSendNext.async(execute: work)
+            qSendNext.async {
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 2)
+                work()
+            }
         }
     }
 
@@ -188,7 +197,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if let wSendPrev {
             wSendPrev.async(work)
         } else {
-            qSendPrev.async(execute: work)
+            qSendPrev.async {
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 3)
+                work()
+            }
         }
     }
 
@@ -197,7 +209,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         if let wRecvNext {
             wRecvNext.async(work)
         } else {
-            qRecvNext.async(execute: work)
+            qRecvNext.async {
+                AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4)
+                work()
+            }
         }
     }
 
@@ -263,6 +278,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     private func nextSeq() -> UInt64 {
         let s = sequenceID
         sequenceID &+= 1
+        if sequenceID == 0 { sequenceID = 1 }
         return s
     }
 
@@ -399,9 +415,9 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     /// inline limit, unlike concatenating both payloads into one bulk message.
     /// Whether two same-sized all-reduce payloads fit the inline paired path.
     public static func supportsPairedAllReduce(count: Int) -> Bool {
-        guard count > 0 else { return false }
-        let fp16Bytes = count * MemoryLayout<Float16>.size
-        return fp16Bytes <= inlinePayloadLimit
+        guard count > 0, count <= 2560 * 64 else { return false }
+        let (fp16Bytes, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float16>.size)
+        return !overflow && fp16Bytes <= inlinePayloadLimit
     }
 
     public func allReduceFP32Pair(
@@ -412,10 +428,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         causalPhaseFlags: UInt8 = CausalEventFlags.ringPhaseAttn
     ) throws {
         guard count > 0 else { throw TransportError.invalidElementCount(count) }
-        let fp16Bytes = count * MemoryLayout<Float16>.size
-        guard fp16Bytes <= Self.inlinePayloadLimit else {
+        let (fp16Bytes, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float16>.size)
+        guard !overflow else {
+            throw TransportError.invalidElementCount(count)
+        }
+        let pairCap = min(Self.inlinePayloadLimit, min(maxPayloadBytes, 2560 * 64 * MemoryLayout<Float16>.size))
+        guard fp16Bytes <= pairCap else {
             throw TransportError.bufferCapacityExceeded(
-                required: fp16Bytes, capacity: Self.inlinePayloadLimit)
+                required: fp16Bytes, capacity: pairCap)
         }
         let width = vImagePixelCount(count)
         var srcA = vImage_Buffer(
@@ -615,7 +635,6 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     /// Performs a 2-hop bidirectional all-gather into `(ptr, bPrev, bNext, bOpp)` and reduces
-    /// Performs a 2-hop bidirectional all-gather into `(ptr, bPrev, bNext, bOpp)` and reduces
     /// in fixed rank order `((p0 + p1) + (p2 + p3))` so all 4 ranks produce bit-identical FP32.
     public func allReduceFP32(
         inPlace ptr: UnsafeMutablePointer<Float>,
@@ -759,9 +778,14 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         guard reduceCount > 0, shardCount > 0 else {
             throw TransportError.invalidElementCount(min(reduceCount, shardCount))
         }
-        let fp16Bytes = reduceCount * MemoryLayout<Float16>.size
-        let shardWireBytes = shardCount * (compressShardToBF16 ? MemoryLayout<UInt16>.size : MemoryLayout<Float>.size)
-        let totalBytes = fp16Bytes + shardWireBytes
+        let (fp16Bytes, fp16Overflow) = reduceCount.multipliedReportingOverflow(by: MemoryLayout<Float16>.size)
+        let shardElemSize = compressShardToBF16 ? MemoryLayout<UInt16>.size : MemoryLayout<Float>.size
+        let (shardWireBytes, shardOverflow) = shardCount.multipliedReportingOverflow(by: shardElemSize)
+        let (shardFP32Bytes, shardFP32Overflow) = shardCount.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        let (totalBytes, totalOverflow) = fp16Bytes.addingReportingOverflow(shardWireBytes)
+        guard !fp16Overflow, !shardOverflow, !shardFP32Overflow, !totalOverflow else {
+            throw TransportError.invalidElementCount(max(reduceCount, shardCount))
+        }
         // Fall back to 2 separate sliced inline calls whenever `totalBytes > inlinePayloadLimit` (`8,800 B` — e.g.
         // `V >= 2` MTP verify or `D >= 2` multi-session where `V * 3072 * 2 + V * 192 * 4 = 13,824..27,648 B > 8,800 B`!)
         // so BOTH `allReduceFP32` and `allGather` stay 100% on the nonblocking synchronous `WTB4_FLAG_INLINE` L2 fast path!
@@ -775,7 +799,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             try allGather(
                 local: UnsafeRawPointer(localShardPtr),
                 output: UnsafeMutableRawPointer(gatheredOutPtr),
-                chunkBytes: shardCount * MemoryLayout<Float>.size,
+                chunkBytes: shardFP32Bytes,
                 layer: layer
             )
             return
@@ -1234,6 +1258,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     }
 
     /// Deterministic global greedy argmax over `(logit, token)` with smaller `token` tie-break.
+    /// Fails closed when no rank supplies a non-NaN candidate (e.g. all-NaN logits or sentinel `token == UInt32.max`).
     public func globalArgmax(
         localLogit: Float,
         localToken: UInt32
@@ -1255,17 +1280,23 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         }
         var bestLogit = -Float.infinity
         var bestToken = UInt32.max
+        var foundCandidate = false
         gathered.withUnsafeBytes { raw in
             for r in 0..<4 {
                 let off = r * 8
                 let bits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: off, as: UInt32.self))
                 let tok = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: off + 4, as: UInt32.self))
                 let logit = Float(bitPattern: bits)
-                if logit > bestLogit || (logit == bestLogit && tok < bestToken) {
+                guard !logit.isNaN, tok != UInt32.max else { continue }
+                if !foundCandidate || logit > bestLogit || (logit == bestLogit && tok < bestToken) {
                     bestLogit = logit
                     bestToken = tok
+                    foundCandidate = true
                 }
             }
+        }
+        guard foundCandidate, bestLogit.isFinite else {
+            throw TransportError.ioFailed(operation: "globalArgmax.nonFinite", errno: EINVAL)
         }
         return (bestLogit, bestToken)
     }
@@ -1494,6 +1525,8 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         let grp = DispatchGroup()
         let errBox = FirstErrorBox()
         let pLocal = SendableRawPtr(local)
+        let pBNext = SendableMutPtr(bNext)
+        let pBOpp = SendableMutPtr(bOpp)
         let expectedLength = UInt32(half)
 
         grp.enter()
@@ -1507,28 +1540,32 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
         grp.enter()
-        dispatchRecvNext { [self, sockNext, digestPrefix] in
+        dispatchRecvNext { [weak self, sockNext, digestPrefix, pBNext, pBOpp, rank] in
             defer { grp.leave() }
             do {
                 _ = try sockNext.recvFrame(
                     expectedType: expectedType, expectedSequenceID: firstHeader.sequenceID,
                     expectedDigestPrefix: digestPrefix, expectedLayer: firstHeader.layer,
                     expectedHop: firstHeader.hopIndex, expectedLength: firstHeader.payloadLength,
-                    payloadBuffer: bNext, expectedSenderRank: (self.rank.rawValue + 1) & 3
+                    payloadBuffer: pBNext.ptr, expectedSenderRank: (rank.rawValue + 1) & 3
                 )
-                let relay = SendableRawPtr(bNext.advanced(by: half))
-                grp.enter()
-                dispatchSendPrev { [sockPrev] in
-                    defer { grp.leave() }
-                    do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
+                let relay = SendableRawPtr(pBNext.ptr.advanced(by: half))
+                if let strongSelf = self {
+                    grp.enter()
+                    strongSelf.dispatchSendPrev { [sockPrev] in
+                        defer { grp.leave() }
+                        do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
+                    }
+                } else {
+                    throw TransportError.peerClosed
                 }
                 try errBox.throwIfPresent()
                 _ = try sockNext.recvFrame(
                     expectedType: expectedType, expectedSequenceID: secondHeader.sequenceID,
                     expectedDigestPrefix: digestPrefix, expectedLayer: secondHeader.layer,
                     expectedHop: secondHeader.hopIndex, expectedLength: expectedLength,
-                    payloadBuffer: bOpp.advanced(by: half),
-                    expectedSenderRank: (self.rank.rawValue + 1) & 3
+                    payloadBuffer: pBOpp.ptr.advanced(by: half),
+                    expectedSenderRank: (rank.rawValue + 1) & 3
                 )
             } catch { errBox.record(error) }
         }
@@ -1610,6 +1647,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             do { try sockPrev.sendFrame(header: hdrPrev, payload: pSPrev.ptr) } catch { errBox.record(error) }
             grp.leave()
         }
+        let expectedNextSender = (self.rank.rawValue + 1) & 3
         grp.enter()
         dispatchRecvNext { [sockNext, digestPrefix] in
             do {
@@ -1621,7 +1659,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                     expectedHop: hdrNext.hopIndex,
                     expectedLength: expectedLen,
                     payloadBuffer: pRNext.ptr,
-                    expectedSenderRank: (self.rank.rawValue + 1) & 3
+                    expectedSenderRank: expectedNextSender
                 )
             } catch { errBox.record(error) }
             grp.leave()

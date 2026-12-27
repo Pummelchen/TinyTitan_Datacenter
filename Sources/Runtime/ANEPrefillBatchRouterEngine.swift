@@ -33,6 +33,8 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
     private let logitsArray: MLMultiArray
     private let provider: MLDictionaryFeatureProvider
     private let options: MLPredictionOptions
+    private let executionSemaphore = DispatchSemaphore(value: 1)
+    private let preparedStateLock = NSLock()
     private var lock = os_unfair_lock()
     private var dispatchedLayers: UInt64 = 0
     private var hwActiveLayers: UInt64 = 0
@@ -131,6 +133,8 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
 
     /// Warm every per-layer fused model while the GPU is still idle.
     public func prewarmModels() throws {
+        executionSemaphore.wait()
+        defer { executionSemaphore.signal() }
         for layer in 0..<48 {
             guard let model = models[layer] else {
                 throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
@@ -215,6 +219,8 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, let model = models[layer] else {
             throw ANEPrefillError.invalidInput
         }
+        executionSemaphore.wait()
+        defer { executionSemaphore.signal() }
         // Transpose `[batchSize, C]` FP32 -> `[1, C, 1, B]` FP16 (zero-padded for `t >= batchSize`)
         actArray.withUnsafeMutableBytes { raw, strides in
             guard let base = raw.baseAddress else { return }
@@ -289,7 +295,11 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
 
     /// Fill the fixed-shape ANE input arrays for one token group without
     /// predicting. The caller may overlap GPU work with the following
-    /// `executePreparedBatch`.
+    /// `executePreparedBatch` on the same thread (or hand off to a background thread
+    /// before calling `executePreparedBatch`). Holds `executionSemaphore` until
+    /// `executePreparedBatch` completes or throws.
+    private var preparedLockHeld = false
+
     public func prepareBatch(
         layer: Int, batchSize: Int,
         downPtr: UnsafePointer<Float>, mlpNormPtr: UnsafePointer<Float>
@@ -298,6 +308,10 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, models[layer] != nil else {
             throw ANEPrefillError.invalidInput
         }
+        executionSemaphore.wait()
+        preparedStateLock.lock()
+        preparedLockHeld = true
+        preparedStateLock.unlock()
         actArray.withUnsafeMutableBytes { raw, strides in
             guard let base = raw.baseAddress else { return }
             let dst = base.assumingMemoryBound(to: Float16.self)
@@ -336,6 +350,17 @@ public final class ANEPrefillBatchRouterEngine: @unchecked Sendable {
         layer: Int, batchSize: Int,
         hcOutPtr: UnsafeMutablePointer<Float>, routerOutPtr: UnsafeMutablePointer<Float>
     ) throws {
+        preparedStateLock.lock()
+        if preparedLockHeld {
+            preparedLockHeld = false
+            preparedStateLock.unlock()
+        } else {
+            preparedStateLock.unlock()
+            executionSemaphore.wait()
+        }
+        defer {
+            executionSemaphore.signal()
+        }
         let B = Self.batchCapacity
         guard batchSize > 0, batchSize <= B, let model = models[layer] else {
             throw ANEPrefillError.invalidInput

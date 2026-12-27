@@ -17,7 +17,12 @@ import Package
 /// plus 2 UInt16 words holding the FP32 scale bit pattern (66 words used, remaining 62 zero),
 /// so q8 snapshots are bit-exact and cannot be confused with BF16 snapshots (the cache profile tag
 /// includes the indexer precision).
-public final class Mistral5NanoIndexerKeyStorage {
+///
+/// ### Thread-Confinement Contract (`NB-127`)
+/// Mutating and row-reading methods (`reserveSlot`, `append*`, `restore*`, `rewind`, `reset*`, `clonePrefix`)
+/// are confined to the owning rank's single inference thread (`assertOwnerThread()`). Only `allocatedBytes`
+/// is synchronized via `statsLock` for the background 2-second KV telemetry publisher.
+public final class Mistral5NanoIndexerKeyStorage: @unchecked Sendable {
     public enum Precision: Int, Sendable, Equatable {
         case bf16 = 16
         case q8 = 8
@@ -46,6 +51,27 @@ public final class Mistral5NanoIndexerKeyStorage {
     public private(set) var count = 0
     private let statsLock = NSLock()
     private var allocatedByteCount: Int = 0
+    private var ownerThread: ObjectIdentifier?
+
+    internal func assertOwnerThread(function: StaticString = #function) {
+        let current = ObjectIdentifier(Thread.current)
+        statsLock.lock()
+        if let existing = ownerThread {
+            statsLock.unlock()
+            precondition(
+                existing == current,
+                "Mistral5NanoIndexerKeyStorage cross-thread mutation in \(function)")
+        } else {
+            ownerThread = current
+            statsLock.unlock()
+        }
+    }
+
+    public func unbindOwnerThread() {
+        statsLock.lock()
+        ownerThread = nil
+        statsLock.unlock()
+    }
 
     public static let keyColumns = 128
 
@@ -117,6 +143,11 @@ public final class Mistral5NanoIndexerKeyStorage {
                 self.scaleBuffer = nil
             }
         }
+        if self.precision == .q8, let scales = self.scaleBuffer {
+            memset(self.buffer.contents(), 0, keysBytes)
+            let scalePtr = scales.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<self.capacity { scalePtr[i] = 1.0 }
+        }
         self.allocatedByteCount = self.capacity * (localKeysRowBytes + localScaleRowBytes)
     }
 
@@ -175,6 +206,7 @@ public final class Mistral5NanoIndexerKeyStorage {
     }
 
     public func reserveSlot() throws -> Int {
+        assertOwnerThread()
         guard count < maximumRows else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "indexer key cache reached its row limit")
@@ -186,10 +218,10 @@ public final class Mistral5NanoIndexerKeyStorage {
         let row = count
         count += 1
         if precision == .q8 {
-            // Zero the fresh row so a reserve-only caller never observes uninitialized keys.
+            // Zero the fresh row and set neutral scale `1.0` so a reserve-only caller never observes uninitialized keys.
             memset(buffer.contents().advanced(by: row * 128), 0, 128)
             if let scales = scaleBuffer {
-                scales.contents().advanced(by: row * 4).assumingMemoryBound(to: Float.self).pointee = 1
+                scales.contents().advanced(by: row * 4).assumingMemoryBound(to: Float.self).pointee = 1.0
             }
         }
         return row
@@ -197,7 +229,10 @@ public final class Mistral5NanoIndexerKeyStorage {
 
     /// Pre-grows buffers to `rows` without changing `count` (used by the shared-KV memory
     /// qualification hook so 4×1M indexer RAM can be measured without a 5.9-hour prefill).
+    /// Initializes unowned q8 key bytes to `0` and scales to `1.0` (`NB-89`), matching `reserveSlot()`
+    /// and `clearAllRows()`.
     public func preallocateRows(_ rows: Int) throws {
+        assertOwnerThread()
         let target = min(max(0, rows), maximumRows)
         guard target > 0 else { return }
         if target > capacity {
@@ -210,9 +245,10 @@ public final class Mistral5NanoIndexerKeyStorage {
                     buffer.contents().advanced(by: start * 128), 0,
                     (target - start) * 128)
                 if let scales = scaleBuffer {
-                    memset(
-                        scales.contents().advanced(by: start * 4), 0,
-                        (target - start) * 4)
+                    let scalePtr = scales.contents().assumingMemoryBound(to: Float.self)
+                    for idx in start..<target {
+                        scalePtr[idx] = 1.0
+                    }
                 }
             }
         }

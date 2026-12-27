@@ -1,4 +1,5 @@
 import Core
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -63,6 +64,13 @@ public enum Mistral5NanoLayout {
 public struct Mistral5NanoFileRecord: Decodable, Equatable, Sendable {
     public let path: String
     public let size: UInt64
+    public let sha256: String?
+
+    public init(path: String, size: UInt64, sha256: String? = nil) {
+        self.path = path
+        self.size = size
+        self.sha256 = sha256
+    }
 }
 
 public struct Mistral5NanoQuantization: Decodable, Equatable, Sendable {
@@ -164,6 +172,20 @@ public enum Mistral5NanoExpertKind: String, Sendable {
     case mtp
 }
 
+private final class MappedRegionOwner: @unchecked Sendable {
+    let pointer: UnsafeMutableRawPointer
+    let length: Int
+
+    init(pointer: UnsafeMutableRawPointer, length: Int) {
+        self.pointer = pointer
+        self.length = length
+    }
+
+    deinit {
+        munmap(pointer, length)
+    }
+}
+
 private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
     private struct BufferEntry {
         let pointer: UnsafeMutableRawPointer
@@ -173,7 +195,7 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
     private let lock = NSLock()
     private var descriptors: [String: Int32] = [:]
     private var buffers: [BufferEntry] = []
-    private var mappings: [String: (pointer: UnsafeMutableRawPointer, length: Int)] = [:]
+    private var mappings: [String: MappedRegionOwner] = [:]
     private let pageSize: Int
     private let maximumBuffers: Int
 
@@ -186,7 +208,6 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
         lock.lock()
         let openDescriptors = Array(descriptors.values)
         let pooledBuffers = buffers
-        let openMappings = Array(mappings.values)
         descriptors.removeAll()
         buffers.removeAll()
         mappings.removeAll()
@@ -196,9 +217,6 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
         }
         for buffer in pooledBuffers {
             free(buffer.pointer)
-        }
-        for mapping in openMappings {
-            munmap(mapping.pointer, mapping.length)
         }
     }
 
@@ -269,24 +287,32 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
                     "\(context): mmap failed")
             }
             lock.lock()
-            if mappings[key] == nil {
-                mappings[key] = (pointer, size)
-            } else {
+            if let existing = mappings[key] {
+                mapping = existing
+                lock.unlock()
                 munmap(pointer, size)
+            } else {
+                let owner = MappedRegionOwner(pointer: pointer, length: size)
+                mappings[key] = owner
+                mapping = owner
+                lock.unlock()
             }
-            mapping = mappings[key]
-            lock.unlock()
         }
         guard let mapping, offset <= UInt64(mapping.length),
             let start = Int(exactly: offset),
-            start + length <= mapping.length
+            let end = start.addingReportingOverflow(length).overflow ? nil : Optional(start + length),
+            end <= mapping.length
         else {
             throw Mistral5NanoPackageError.shortRead(
                 "\(context): mmap read out of range")
         }
+        // Retain `mapping` (`MappedRegionOwner`) until this `Data` slice is released so `munmap`
+        // cannot fire while a caller still holds an aliased slice after the reader is deallocated.
         return Data(
             bytesNoCopy: mapping.pointer.advanced(by: start), count: length,
-            deallocator: .none)
+            deallocator: .custom { _, _ in
+                withExtendedLifetime(mapping) {}
+            })
     }
 
     private func descriptor(for url: URL) throws -> Int32 {
@@ -297,7 +323,7 @@ private final class Mistral5NanoExpertFileReader: @unchecked Sendable {
             return descriptor
         }
         lock.unlock()
-        let descriptor = open(name, O_RDONLY)
+        let descriptor = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor >= 0,
             ProcessInfo.processInfo.environment[
                 "MISTRAL5NANO_F_NOCACHE"] == "1"
@@ -374,7 +400,12 @@ public struct Mistral5NanoPackageReader: Sendable {
     private let fileURLs: [String: URL]
     private let expertFileReader: Mistral5NanoExpertFileReader
 
-    public init(rootDirectory: URL, rank: Int) throws {
+    public init(
+        rootDirectory: URL,
+        rank: Int,
+        expectedManifestDigest: String? = ProcessInfo.processInfo.environment["TTDD_MISTRAL_EXPECTED_MANIFEST_SHA256"],
+        verifyFileDigests: Bool = true
+    ) throws {
         guard Mistral5NanoLayout.nodeNames.indices.contains(rank) else {
             throw Mistral5NanoPackageError.invalidNodeIdentity("rank \(rank) is outside 0...3")
         }
@@ -428,7 +459,11 @@ public struct Mistral5NanoPackageReader: Sendable {
             guard fileSizes[file.path] == nil else {
                 throw Mistral5NanoPackageError.invalidFile("duplicate file \(file.path)")
             }
-            let resolved = try Self.resolveFile(path, under: nodeDirectoryURL)
+            let resolved = try Self.resolveFile(
+                path,
+                under: nodeDirectoryURL,
+                expectedSHA256: verifyFileDigests ? file.sha256 : nil
+            )
             guard resolved.size == file.size else {
                 throw Mistral5NanoPackageError.invalidFile(
                     "\(file.path) size \(resolved.size) != manifest \(file.size)")
@@ -483,7 +518,12 @@ public struct Mistral5NanoPackageReader: Sendable {
         }
 
         for block in node.expertBlocks + node.mtpExpertBlocks {
-            let byteLength = UInt64(block.recordBytes) * UInt64(block.recordCount)
+            guard block.recordCount > 0 else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "expert block \(block.block) has non-positive record_count \(block.recordCount)")
+            }
+            let byteLength = try block.recordBytes.multiplied(
+                by: UInt64(block.recordCount), context: "expert block \(block.block)")
             guard let fileSize = fileSizes[block.file] else {
                 throw Mistral5NanoPackageError.invalidTensor(
                     "expert block references unknown file \(block.file)")
@@ -503,6 +543,18 @@ public struct Mistral5NanoPackageReader: Sendable {
             try Self.validateNoOverlap(ranges, file: file)
         }
 
+        var manifestBytes = clusterData
+        manifestBytes.append(nodeData)
+        let computedManifestDigest = Digest.sha256(
+            domain: "TTDD.mistral5nano.node-manifest.v1", content: manifestBytes
+        ).hex
+        if let pin = expectedManifestDigest?.trimmingCharacters(in: .whitespacesAndNewlines), !pin.isEmpty {
+            guard pin.count == 64, computedManifestDigest == pin.lowercased() else {
+                throw Mistral5NanoPackageError.invalidManifest(
+                    "manifest digest \(computedManifestDigest) != expected \(pin.lowercased())")
+            }
+        }
+
         self.cluster = cluster
         self.node = node
         self.rootURL = rootURL
@@ -510,11 +562,7 @@ public struct Mistral5NanoPackageReader: Sendable {
         self.nodeName = nodeName
         self.fileSizes = fileSizes
         self.tensorShards = tensorShards
-        var manifestBytes = clusterData
-        manifestBytes.append(nodeData)
-        self.manifestDigest = Digest.sha256(
-            domain: "TTDD.mistral5nano.node-manifest.v1", content: manifestBytes
-        ).hex
+        self.manifestDigest = computedManifestDigest
         self.fileURLs = fileURLs
         self.expertFileReader = Mistral5NanoExpertFileReader()
     }
@@ -864,8 +912,8 @@ public struct Mistral5NanoPackageReader: Sendable {
                     "\(shard.name) has invalid MXFP8 layout metadata")
             }
             let rowGroups = UInt64(shard.shape[1] / 32)
-            let groups = UInt64(shard.shape[0]) * rowGroups
-            expectedLength = groups * 33
+            let groups = try UInt64(shard.shape[0]).multiplied(by: rowGroups, context: shard.name)
+            expectedLength = try groups.multiplied(by: 33, context: shard.name)
         default:
             throw Mistral5NanoPackageError.unsupportedDtype(shard.outputDtype)
         }
@@ -902,7 +950,12 @@ public struct Mistral5NanoPackageReader: Sendable {
                 throw Mistral5NanoPackageError.invalidFile(
                     "\(kind.rawValue) block \(block.block) references unknown file \(block.file)")
             }
-            let length = block.recordBytes * UInt64(block.recordCount)
+            guard block.recordCount > 0 else {
+                throw Mistral5NanoPackageError.invalidGeometry(
+                    "\(kind.rawValue) block \(block.block) has non-positive record_count \(block.recordCount)")
+            }
+            let length = try block.recordBytes.multiplied(
+                by: UInt64(block.recordCount), context: "\(kind.rawValue) block \(block.block)")
             _ = try checkedRange(
                 offset: block.offset, length: length, fileSize: fileSize,
                 context: "\(kind.rawValue) block \(block.block)")
@@ -982,20 +1035,74 @@ public struct Mistral5NanoPackageReader: Sendable {
         relativePath: String, under root: URL, maximumBytes: UInt64
     ) throws -> Data {
         let path = try packagePath(relativePath, context: "metadata path")
-        return try PathContainment.withContainedFile(relativePath: path, under: root) { _, url, size in
-            guard size <= maximumBytes else {
+        return try PathContainment.withContainedFile(relativePath: path, under: root) { fd, _, size in
+            guard size <= maximumBytes, let count = Int(exactly: size) else {
                 throw Mistral5NanoPackageError.invalidManifest(
                     "\(relativePath) is too large (\(size) bytes)")
             }
-            return try Data(contentsOf: url)
+            var data = Data(count: count)
+            try data.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var done = 0
+                while done < count {
+                    let n = pread(fd, base.advanced(by: done), count - done, off_t(done))
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw Mistral5NanoPackageError.shortRead(
+                            "\(relativePath): pread failed errno \(errno)")
+                    }
+                    if n == 0 { break }
+                    done += n
+                }
+                guard done == count else {
+                    throw Mistral5NanoPackageError.shortRead(
+                        "\(relativePath): expected \(count) bytes, read \(done)")
+                }
+            }
+            return data
         }
     }
 
     private static func resolveFile(
-        _ path: PackagePath, under nodeDirectory: URL
+        _ path: PackagePath,
+        under nodeDirectory: URL,
+        expectedSHA256: String? = nil
     ) throws -> (url: URL, size: UInt64) {
-        try PathContainment.withContainedFile(relativePath: path, under: nodeDirectory) { _, url, size in
-            (url, size)
+        try PathContainment.withContainedFile(relativePath: path, under: nodeDirectory) { fd, url, size in
+            if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+                guard expected.count == 64 else {
+                    throw Mistral5NanoPackageError.invalidManifest(
+                        "invalid SHA-256 length for \(path.rawValue)")
+                }
+                var hasher = SHA256()
+                var buf = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
+                var pos: UInt64 = 0
+                while pos < size {
+                    let req = Int(min(UInt64(buf.count), size - pos))
+                    let n = buf.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return -1 }
+                        while true {
+                            let r = pread(fd, base, req, off_t(pos))
+                            if r < 0, errno == EINTR { continue }
+                            return r
+                        }
+                    }
+                    guard n > 0 else {
+                        throw Mistral5NanoPackageError.shortRead(
+                            "short read while hashing \(path.rawValue)")
+                    }
+                    buf.withUnsafeBytes { raw in
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+                    }
+                    pos += UInt64(n)
+                }
+                let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard actual == expected.lowercased() else {
+                    throw Mistral5NanoPackageError.invalidFile(
+                        "\(path.rawValue) SHA-256 \(actual) != manifest \(expected.lowercased())")
+                }
+            }
+            return (url, size)
         }
     }
 
@@ -1017,14 +1124,17 @@ public struct Mistral5NanoPackageReader: Sendable {
                 "\(context): length \(length) exceeds addressable memory")
         }
         if count == 0 { return Data() }
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
             throw Mistral5NanoPackageError.invalidFile(
-                "cannot open \(url.path): \(error)")
+                "cannot open \(url.path): errno \(errno)")
         }
-        defer { try? handle.close() }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0 else {
+            throw Mistral5NanoPackageError.invalidFile(
+                "\(url.path) is not a regular file")
+        }
         let pageSize = Int(getpagesize())
         if ProcessInfo.processInfo.environment[
             "MISTRAL5NANO_MMAP_WEIGHTS"] == "1", count >= 64 * 1024
@@ -1034,7 +1144,7 @@ public struct Mistral5NanoPackageReader: Sendable {
             let allocation = delta + count
             let mapped = mmap(
                 nil, allocation, PROT_READ, MAP_PRIVATE,
-                handle.fileDescriptor, off_t(pageOffset))
+                fd, off_t(pageOffset))
             guard let mapped,
                 mapped != UnsafeMutableRawPointer(bitPattern: -1)
             else {
@@ -1061,7 +1171,7 @@ public struct Mistral5NanoPackageReader: Sendable {
         var total = 0
         while total < count {
             let read = pread(
-                handle.fileDescriptor,
+                fd,
                 pointer.advanced(by: total),
                 count - total,
                 off_t(offset + UInt64(total)))

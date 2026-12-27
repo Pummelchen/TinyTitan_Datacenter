@@ -50,6 +50,7 @@ internal final class LookaheadStager: @unchecked Sendable {
     private var stagedKeys: Set<ExpertKey> = []
     private var inFlight = 0
     private var demandActive = false
+    private var closed = false
     private var statistics = LookaheadStats()
 
     init(
@@ -75,6 +76,10 @@ internal final class LookaheadStager: @unchecked Sendable {
 
     func submit(_ requests: [LookaheadRequest], generation: UInt64) {
         condition.lock()
+        if closed {
+            condition.unlock()
+            return
+        }
         sweepEvictedLocked()
         for request in requests {
             statistics.submitted += 1
@@ -228,11 +233,31 @@ internal final class LookaheadStager: @unchecked Sendable {
         finish(job)
     }
 
+    func shutdownAndDrain() {
+        condition.lock()
+        closed = true
+        for job in pending {
+            pendingKeys.remove(job.key)
+            statistics.cancelled += 1
+        }
+        pending.removeAll()
+        while inFlight > 0 {
+            condition.wait()
+        }
+        condition.unlock()
+    }
+
     private func finish(_ job: Job) {
         condition.lock()
         inFlightKeys.remove(job.key)
         inFlight = max(0, inFlight - 1)
+        if inFlight == 0 {
+            condition.broadcast()
+        }
+        let isClosed = closed
         condition.unlock()
-        pump()
+        if !isClosed {
+            pump()
+        }
     }
 }

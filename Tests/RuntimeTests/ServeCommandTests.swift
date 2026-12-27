@@ -493,4 +493,105 @@ final class ServeCommandTests: XCTestCase {
             ids: fullStreamIDs, tokenizer: tokenizer, final: true)
         XCTAssertEqual(emittedConcat, expectedFull)
     }
+
+    func testServeOptionsParseAuthFlagsAndEnforceRequireAuth() throws {
+        let withKey = try ServeOptions.parse([
+            "--rank", "0", "--packages", "/tmp/pkg",
+            "--api-key", "secret-token", "--require-auth"
+        ])
+        XCTAssertEqual(withKey.apiKey, "secret-token")
+        XCTAssertTrue(withKey.requireAuth)
+
+        let unauthOverride = try ServeOptions.parse([
+            "--rank", "0", "--packages", "/tmp/pkg",
+            "--api-key", "secret-token", "--require-auth", "--allow-unauthenticated"
+        ])
+        XCTAssertNil(unauthOverride.apiKey)
+        XCTAssertFalse(unauthOverride.requireAuth)
+
+        XCTAssertThrowsError(
+            try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--require-auth"])
+        )
+        XCTAssertThrowsError(
+            try ServeOptions.parse(["--rank", "0", "--packages", "/tmp/pkg", "--api-key", "   "])
+        )
+    }
+
+    func testExecutableBinaryTagUsesContentSHA256InsteadOfSizeMTimeOnly() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-bin-tag-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let binA = directory.appendingPathComponent("ttdd-a")
+        let binB = directory.appendingPathComponent("ttdd-b")
+        try Data("binary-payload-alpha-1234".utf8).write(to: binA)
+        try Data("binary-payload-bravo-5678".utf8).write(to: binB)
+        // Same byte count and forced identical mtime must still produce distinct digests!
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: binA.path)
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: binB.path)
+
+        let tagA = Mistral5NanoServeCommand.executableBinaryTag(atPath: binA.path)
+        let tagB = Mistral5NanoServeCommand.executableBinaryTag(atPath: binB.path)
+        XCTAssertTrue(tagA.hasPrefix("sha256-"), tagA)
+        XCTAssertTrue(tagB.hasPrefix("sha256-"), tagB)
+        XCTAssertNotEqual(tagA, tagB)
+    }
+
+    func testMistralPromptRAMCacheEnforcesByteBudgetLRUAndTTL() {
+        let ram = MistralPromptRAMCache(maxEntries: 4, maxStringBytes: 24, maxTokenBudget: 10)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        ram.setString("1234567890", forKey: "k1", ttlSeconds: 60, now: t0) // 10 B
+        ram.setString("abcdefghij", forKey: "k2", ttlSeconds: 60, now: t0) // 10 B (total 20 B)
+        // Touch k1 so k2 becomes LRU victim when k3 pushes over the 24-byte budget.
+        XCTAssertEqual(ram.string(forKey: "k1", now: t0.addingTimeInterval(1)), "1234567890")
+        ram.setString("zzzzzzzzzz", forKey: "k3", ttlSeconds: 60, now: t0.addingTimeInterval(2)) // 10 B -> evicts k2
+        XCTAssertNil(ram.string(forKey: "k2", now: t0.addingTimeInterval(3)))
+        XCTAssertEqual(ram.string(forKey: "k1", now: t0.addingTimeInterval(3)), "1234567890")
+        XCTAssertEqual(ram.string(forKey: "k3", now: t0.addingTimeInterval(3)), "zzzzzzzzzz")
+        XCTAssertLessThanOrEqual(ram.currentStringByteCount, 24)
+
+        // TTL expiry evicts stale RAM twins without touching SSD.
+        XCTAssertNil(ram.string(forKey: "k1", now: t0.addingTimeInterval(61)))
+        ram.removeString(forKey: "k3")
+        XCTAssertNil(ram.string(forKey: "k3", now: t0.addingTimeInterval(4)))
+        XCTAssertEqual(ram.currentStringByteCount, 0)
+    }
+
+    func testExactResponseFlightCoalescesWaitersAndSeparatesSamplingPenalties() {
+        let flight = MistralResponseCacheFlight()
+        let key = "flight-test-" + UUID().uuidString
+        XCTAssertTrue(flight.claim(key))
+
+        let waiterDone = expectation(description: "waiter unblocked after owner finish")
+        var waiterClaimedOwnership = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            waiterClaimedOwnership = flight.claim(key)
+            waiterDone.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        flight.finish(key)
+        wait(for: [waiterDone], timeout: 2.0)
+        XCTAssertFalse(waiterClaimedOwnership)
+
+        // Distinct presence/frequency/repetition penalties or logit_bias must produce distinct keys.
+        let svc = Mistral5NanoServeSampling(
+            temperature: 0, topK: nil, topP: 1.0, minP: 0, seed: 7)
+        let baseKey = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 2, 3], maxTokens: 32,
+            serviceSampling: svc,
+            requestedSampling: SamplingConfiguration(temperature: 0))
+        let penaltyKey = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 2, 3], maxTokens: 32,
+            serviceSampling: svc,
+            requestedSampling: SamplingConfiguration(temperature: 0, presencePenalty: 0.5))
+        let biasKey = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 2, 3], maxTokens: 32,
+            serviceSampling: svc,
+            requestedSampling: SamplingConfiguration(temperature: 0, logitBias: [42: 1.5]))
+        XCTAssertNotEqual(baseKey, penaltyKey)
+        XCTAssertNotEqual(baseKey, biasKey)
+        XCTAssertNotEqual(penaltyKey, biasKey)
+    }
 }

@@ -279,7 +279,7 @@ public enum MetalOps {
         enc.setBytes(&cU, length: 4, index: 4)
         enc.dispatchThreads(
             MTLSize(width: channels, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(256, max(1, channels)), height: 1, depth: 1)
         )
         enc.endEncoding()
     }
@@ -348,7 +348,7 @@ public enum MetalOps {
         enc.setBytes(&repU, length: 4, index: 10)
         enc.dispatchThreads(
             MTLSize(width: Dv, height: H, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(32, Dv), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(32, max(1, Dv)), height: 1, depth: 1)
         )
         enc.endEncoding()
     }
@@ -392,7 +392,7 @@ public enum MetalOps {
         enc.setBytes(&dkU, length: 4, index: 9)
         enc.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, threads), 32), height: 1, depth: 1)
         )
         enc.endEncoding()
     }
@@ -656,7 +656,7 @@ public enum MetalOps {
         enc.setBytes(&countU, length: 4, index: 1)
         enc.setBytes(&invS, length: 4, index: 2)
         enc.dispatchThreads(
-            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 64), height: 1, depth: 1))
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, count), 64), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -683,7 +683,7 @@ public enum MetalOps {
         enc.setBuffer(out, offset: outOffset, index: 2)
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&sU, length: 4, index: 4)
-        enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
+        enc.dispatchThreads(MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, D), 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -712,7 +712,7 @@ public enum MetalOps {
         enc.setBytes(&dU, length: 4, index: 3)
         enc.setBytes(&sU, length: 4, index: 4)
         enc.dispatchThreads(
-            MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+            MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, total), 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -734,7 +734,7 @@ public enum MetalOps {
         enc.setBuffer(out, offset: 0, index: 2)
         enc.setBytes(&nU, length: 4, index: 3)
         enc.dispatchThreads(
-            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -756,7 +756,7 @@ public enum MetalOps {
         enc.setBuffer(logit, offset: logitOffset, index: 1)
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(
-            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1))
         enc.endEncoding()
     }
 
@@ -921,7 +921,7 @@ public enum MetalOps {
             enc.setBuffer(mixed, offset: b * wBytes, index: 1)
             enc.setBuffer(out, offset: b * dBytes, index: 2)
             enc.dispatchThreads(
-                MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1))
+                MTLSize(width: D, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, D), 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -953,7 +953,7 @@ public enum MetalOps {
             enc.setBuffer(blockOut, offset: b * dBytes, index: 1)
             enc.setBuffer(logits, offset: b * sBytes, index: 2)
             enc.dispatchThreads(
-                MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1))
+                MTLSize(width: total, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, total), 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -984,7 +984,7 @@ public enum MetalOps {
             enc.setBuffer(out, offset: b * stride, index: 3)
             enc.dispatchThreads(
                 MTLSize(width: channels, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: min(256, max(1, channels)), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1025,7 +1025,7 @@ public enum MetalOps {
             enc.setBuffer(decay, offset: idx * valueHeads * 4, index: 5)
             enc.setBuffer(beta, offset: idx * valueHeads * 4, index: 6)
             enc.dispatchThreads(
-                MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1))
+                MTLSize(width: threads, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, threads), 32), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1072,7 +1072,7 @@ public enum MetalOps {
             enc.setBuffer(states[b], offset: 0, index: 5)
             enc.setBuffer(y, offset: vOff, index: 6)
             enc.dispatchThreads(
-                MTLSize(width: Dv, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: min(32, Dv), height: 1, depth: 1))
+                MTLSize(width: Dv, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: min(32, max(1, Dv)), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1133,7 +1133,7 @@ public enum MetalOps {
             enc.setBuffer(data, offset: b * dBytes, index: 0)
             enc.setBuffer(logit, offset: b * 4, index: 1)
             enc.dispatchThreads(
-                MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+                MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1))
         }
         enc.endEncoding()
     }
@@ -1614,7 +1614,7 @@ public enum MetalOps {
         enc.setBytes(&invS, length: 4, index: 2)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(count, 64), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, count), 64), height: 1, depth: 1)
         )
     }
 
@@ -1640,7 +1640,7 @@ public enum MetalOps {
         enc.setBytes(&sU, length: 4, index: 4)
         enc.dispatchThreads(
             MTLSize(width: D, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(D, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, D), 256), height: 1, depth: 1)
         )
     }
 
@@ -1701,7 +1701,7 @@ public enum MetalOps {
         enc.setBytes(&sU, length: 4, index: 4)
         enc.dispatchThreads(
             MTLSize(width: total, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(total, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, total), 256), height: 1, depth: 1)
         )
     }
 
@@ -1729,7 +1729,7 @@ public enum MetalOps {
         enc.setBytes(&roundFlag, length: 4, index: 5)
         enc.dispatchThreads(
             MTLSize(width: channels, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, channels), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(256, max(1, channels)), height: 1, depth: 1)
         )
     }
 
@@ -1769,7 +1769,7 @@ public enum MetalOps {
         enc.setBytes(&dkU, length: 4, index: 9)
         enc.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(threads, 32), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, threads), 32), height: 1, depth: 1)
         )
     }
 
@@ -1833,7 +1833,7 @@ public enum MetalOps {
         enc.setBytes(&repU, length: 4, index: 10)
         enc.dispatchThreads(
             MTLSize(width: Dv, height: H, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(32, Dv), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(32, max(1, Dv)), height: 1, depth: 1)
         )
     }
 
@@ -2248,7 +2248,7 @@ public enum MetalOps {
         enc.setBytes(&dimU, length: 4, index: 5)
         enc.dispatchThreads(
             MTLSize(width: outDim, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, outDim), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(256, max(1, outDim)), height: 1, depth: 1)
         )
     }
 
@@ -2270,7 +2270,7 @@ public enum MetalOps {
         enc.setBytes(&nU, length: 4, index: 3)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1)
         )
     }
 
@@ -2290,7 +2290,7 @@ public enum MetalOps {
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1)
         )
     }
 
@@ -2310,7 +2310,7 @@ public enum MetalOps {
         enc.setBytes(&nU, length: 4, index: 2)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1)
         )
     }
 
@@ -2331,7 +2331,7 @@ public enum MetalOps {
         enc.setBytes(&nU, length: 4, index: 3)
         enc.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(max(1, count), 256), height: 1, depth: 1)
         )
     }
 
@@ -2535,7 +2535,7 @@ public enum MetalOps {
         enc.setBytes(&dimU, length: 4, index: 6)
         enc.dispatchThreads(
             MTLSize(width: outDim, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, outDim), height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: min(256, max(1, outDim)), height: 1, depth: 1)
         )
     }
 

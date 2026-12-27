@@ -128,5 +128,21 @@ final class PackerTests: XCTestCase {
         corrupted[100] ^= 0x01
         try corrupted.write(to: payloadURL)
         XCTAssertThrowsError(try PackageLoader.loadVerifiedNodePackage(root: root))
+
+        // 4. Restore payload and verify external package identity / source digest pinning (NB-59)
+        try payloadData.write(to: payloadURL)
+        let expectedIdentityHex = try V3PackageIdentity.digest(
+            manifest: verifiedManifest, receipt: receipt
+        ).hex
+        _ = try PackageLoader.loadVerifiedNodePackage(
+            root: root,
+            expectedPackageIdentityHex: expectedIdentityHex,
+            expectedSourceDigestHex: receipt.sourceDigest.hex
+        )
+        XCTAssertThrowsError(
+            try PackageLoader.loadVerifiedNodePackage(
+                root: root,
+                expectedPackageIdentityHex: String(repeating: "f", count: 64)
+            ))
     }
 }

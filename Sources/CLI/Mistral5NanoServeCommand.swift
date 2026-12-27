@@ -1,4 +1,6 @@
 import Core
+import CryptoKit
+import Darwin
 import Foundation
 import MetalBackend
 import Mistral5Nano
@@ -39,7 +41,7 @@ private struct MistralCachedResponse: Codable {
 
 /// Coalesces concurrent identical exact-response cache misses: one request computes while
 /// duplicates wait and then replay the stored response instead of occupying extra slots.
-private final class MistralResponseCacheFlight: @unchecked Sendable {
+internal final class MistralResponseCacheFlight: @unchecked Sendable {
     static let shared = MistralResponseCacheFlight()
     private let condition = NSCondition()
     private var inFlight = Set<String>()
@@ -69,106 +71,233 @@ private final class MistralResponseCacheFlight: @unchecked Sendable {
 /// Process-local bounded RAM caches for hot prompt/tokenization artifacts. These sit ahead of
 /// SQLite so repeated chat segments, rendered chat wires and exact prompt tokenizations avoid
 /// SSD lookups, plist/base64/decode work and cache-metrics churn on the TTFT path.
-private final class MistralPromptRAMCache: @unchecked Sendable {
-    struct PromptResult {
+internal final class MistralPromptRAMCache: @unchecked Sendable {
+    struct PromptResult: Equatable {
         let tokens: [Int]
         let milestones: [Int]
     }
 
+    private struct StringEntry {
+        let value: String
+        let byteCount: Int
+        let expiresAt: Date
+    }
+
+    private struct TokenEntry {
+        let tokens: [Int]
+        let expiresAt: Date
+    }
+
+    private struct PromptEntry {
+        let result: PromptResult
+        let expiresAt: Date
+    }
+
     static let shared = MistralPromptRAMCache()
+    static let defaultTTLSeconds: TimeInterval = 7 * 24 * 3600
+    static let defaultMaxStringBytes = 32 * 1024 * 1024
+
     private let lock = NSLock()
-    private var strings: [String: String] = [:]
+    private var strings: [String: StringEntry] = [:]
     private var stringOrder: [String] = []
-    private var tokenArrays: [String: [Int]] = [:]
+    private var stringByteCount = 0
+    private var tokenArrays: [String: TokenEntry] = [:]
     private var tokenOrder: [String] = []
     private var tokenCount = 0
-    private var promptResults: [String: PromptResult] = [:]
+    private var promptResults: [String: PromptEntry] = [:]
     private var promptOrder: [String] = []
     private var promptTokenCount = 0
-    private let maxEntries = 512
-    private let maxTokenBudget = 2_000_000
+    private let maxEntries: Int
+    private let maxStringBytes: Int
+    private let maxTokenBudget: Int
 
-    private func trimStringOrder(_ order: inout [String], limit: Int) {
-        while order.count > limit {
-            let evicted = order.removeFirst()
-            strings.removeValue(forKey: evicted)
+    init(
+        maxEntries: Int = 512,
+        maxStringBytes: Int = MistralPromptRAMCache.defaultMaxStringBytes,
+        maxTokenBudget: Int = 2_000_000
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxStringBytes = max(1, maxStringBytes)
+        self.maxTokenBudget = max(1, maxTokenBudget)
+    }
+
+    var currentStringByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stringByteCount
+    }
+
+    private func touchOrder(_ key: String, in order: inout [String]) {
+        if let index = order.firstIndex(of: key) {
+            order.remove(at: index)
+        }
+        order.append(key)
+    }
+
+    private func removeOrder(_ key: String, from order: inout [String]) {
+        if let index = order.firstIndex(of: key) {
+            order.remove(at: index)
         }
     }
 
-    func string(forKey key: String) -> String? {
+    func string(forKey key: String, now: Date = Date()) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        return strings[key]
-    }
-
-    func setString(_ value: String, forKey key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if strings[key] == nil {
-            stringOrder.append(key)
+        guard let entry = strings[key] else { return nil }
+        if entry.expiresAt <= now {
+            strings.removeValue(forKey: key)
+            stringByteCount = max(0, stringByteCount - entry.byteCount)
+            removeOrder(key, from: &stringOrder)
+            return nil
         }
-        strings[key] = value
-        trimStringOrder(&stringOrder, limit: maxEntries)
+        touchOrder(key, in: &stringOrder)
+        return entry.value
     }
 
-    func tokens(forKey key: String) -> [Int]? {
+    func setString(
+        _ value: String, forKey key: String,
+        ttlSeconds: TimeInterval = MistralPromptRAMCache.defaultTTLSeconds,
+        now: Date = Date()
+    ) {
+        let bytes = value.utf8.count
         lock.lock()
         defer { lock.unlock() }
-        return tokenArrays[key]
-    }
-
-    func setTokens(_ tokens: [Int], forKey key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if let old = tokenArrays[key] {
-            tokenCount -= old.count
-        } else {
-            tokenOrder.append(key)
+        if let old = strings.removeValue(forKey: key) {
+            stringByteCount = max(0, stringByteCount - old.byteCount)
+            removeOrder(key, from: &stringOrder)
         }
-        tokenArrays[key] = tokens
+        guard bytes <= maxStringBytes, ttlSeconds > 0 else { return }
+        let expiresAt = now.addingTimeInterval(ttlSeconds)
+        strings[key] = StringEntry(value: value, byteCount: bytes, expiresAt: expiresAt)
+        stringByteCount += bytes
+        stringOrder.append(key)
+        while (stringByteCount > maxStringBytes || stringOrder.count > maxEntries),
+            !stringOrder.isEmpty
+        {
+            let evicted = stringOrder.removeFirst()
+            if let removed = strings.removeValue(forKey: evicted) {
+                stringByteCount = max(0, stringByteCount - removed.byteCount)
+            }
+        }
+    }
+
+    func removeString(forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let removed = strings.removeValue(forKey: key) {
+            stringByteCount = max(0, stringByteCount - removed.byteCount)
+        }
+        removeOrder(key, from: &stringOrder)
+    }
+
+    func tokens(forKey key: String, now: Date = Date()) -> [Int]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = tokenArrays[key] else { return nil }
+        if entry.expiresAt <= now {
+            tokenArrays.removeValue(forKey: key)
+            tokenCount = max(0, tokenCount - entry.tokens.count)
+            removeOrder(key, from: &tokenOrder)
+            return nil
+        }
+        touchOrder(key, in: &tokenOrder)
+        return entry.tokens
+    }
+
+    func setTokens(
+        _ tokens: [Int], forKey key: String,
+        ttlSeconds: TimeInterval = MistralPromptRAMCache.defaultTTLSeconds,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = tokenArrays.removeValue(forKey: key) {
+            tokenCount = max(0, tokenCount - old.tokens.count)
+            removeOrder(key, from: &tokenOrder)
+        }
+        guard tokens.count <= maxTokenBudget, ttlSeconds > 0 else { return }
+        tokenArrays[key] = TokenEntry(
+            tokens: tokens, expiresAt: now.addingTimeInterval(ttlSeconds))
         tokenCount += tokens.count
-        while tokenCount > maxTokenBudget, !tokenOrder.isEmpty {
+        tokenOrder.append(key)
+        while (tokenCount > maxTokenBudget || tokenOrder.count > maxEntries), !tokenOrder.isEmpty {
             let evicted = tokenOrder.removeFirst()
             if let removed = tokenArrays.removeValue(forKey: evicted) {
-                tokenCount -= removed.count
-            }
-        }
-        while tokenOrder.count > maxEntries {
-            let evicted = tokenOrder.removeFirst()
-            if let removed = tokenArrays.removeValue(forKey: evicted) {
-                tokenCount -= removed.count
+                tokenCount = max(0, tokenCount - removed.tokens.count)
             }
         }
     }
 
-    func prompt(forKey key: String) -> PromptResult? {
+    func removeTokens(forKey key: String) {
         lock.lock()
         defer { lock.unlock() }
-        return promptResults[key]
+        if let removed = tokenArrays.removeValue(forKey: key) {
+            tokenCount = max(0, tokenCount - removed.tokens.count)
+        }
+        removeOrder(key, from: &tokenOrder)
     }
 
-    func setPrompt(_ result: PromptResult, forKey key: String) {
+    func prompt(forKey key: String, now: Date = Date()) -> PromptResult? {
         lock.lock()
         defer { lock.unlock() }
-        if let old = promptResults[key] {
-            promptTokenCount -= old.tokens.count
-        } else {
-            promptOrder.append(key)
+        guard let entry = promptResults[key] else { return nil }
+        if entry.expiresAt <= now {
+            promptResults.removeValue(forKey: key)
+            promptTokenCount = max(0, promptTokenCount - entry.result.tokens.count)
+            removeOrder(key, from: &promptOrder)
+            return nil
         }
-        promptResults[key] = result
+        touchOrder(key, in: &promptOrder)
+        return entry.result
+    }
+
+    func setPrompt(
+        _ result: PromptResult, forKey key: String,
+        ttlSeconds: TimeInterval = MistralPromptRAMCache.defaultTTLSeconds,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = promptResults.removeValue(forKey: key) {
+            promptTokenCount = max(0, promptTokenCount - old.result.tokens.count)
+            removeOrder(key, from: &promptOrder)
+        }
+        guard result.tokens.count <= maxTokenBudget, ttlSeconds > 0 else { return }
+        promptResults[key] = PromptEntry(
+            result: result, expiresAt: now.addingTimeInterval(ttlSeconds))
         promptTokenCount += result.tokens.count
-        while promptTokenCount > maxTokenBudget, !promptOrder.isEmpty {
+        promptOrder.append(key)
+        while (promptTokenCount > maxTokenBudget || promptOrder.count > maxEntries),
+            !promptOrder.isEmpty
+        {
             let evicted = promptOrder.removeFirst()
             if let removed = promptResults.removeValue(forKey: evicted) {
-                promptTokenCount -= removed.tokens.count
+                promptTokenCount = max(0, promptTokenCount - removed.result.tokens.count)
             }
         }
-        while promptOrder.count > maxEntries {
-            let evicted = promptOrder.removeFirst()
-            if let removed = promptResults.removeValue(forKey: evicted) {
-                promptTokenCount -= removed.tokens.count
-            }
+    }
+
+    func removePrompt(forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let removed = promptResults.removeValue(forKey: key) {
+            promptTokenCount = max(0, promptTokenCount - removed.result.tokens.count)
         }
+        removeOrder(key, from: &promptOrder)
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        strings.removeAll()
+        stringOrder.removeAll()
+        stringByteCount = 0
+        tokenArrays.removeAll()
+        tokenOrder.removeAll()
+        tokenCount = 0
+        promptResults.removeAll()
+        promptOrder.removeAll()
+        promptTokenCount = 0
     }
 }
 
@@ -1464,6 +1593,110 @@ public enum Mistral5NanoServeCommand {
 
     internal static let chatPrefix = "MISTRAL_CHAT_WIRE_V1:"
 
+    internal static func resolvedExecutablePath() -> String? {
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buffer = [CChar](repeating: 0, count: Int(size))
+            if _NSGetExecutablePath(&buffer, &size) == 0 {
+                let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                let resolved = URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self))
+                    .resolvingSymlinksInPath().path
+                if !resolved.isEmpty {
+                    return resolved
+                }
+            }
+        }
+        guard let arg0 = ProcessInfo.processInfo.arguments.first, !arg0.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: arg0).resolvingSymlinksInPath().path
+    }
+
+    internal static func executableBinaryTag(atPath path: String?) -> String {
+        guard let path, !path.isEmpty else { return "unknown" }
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        if fd >= 0 {
+            defer { _ = Darwin.close(fd) }
+            var hasher = SHA256()
+            var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+            var failed = false
+            var totalBytes = 0
+            while true {
+                let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.read(fd, base, raw.count)
+                }
+                if n > 0 {
+                    totalBytes += n
+                    buffer.withUnsafeBytes { raw in
+                        hasher.update(
+                            bufferPointer: UnsafeRawBufferPointer(rebasing: raw.prefix(n)))
+                    }
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    failed = true
+                    break
+                }
+            }
+            if !failed, totalBytes > 0 {
+                let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                return "sha256-" + hex
+            }
+        }
+        let executableAttributes = try? FileManager.default.attributesOfItem(atPath: path)
+        let executableSize = (executableAttributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let executableMTime = (executableAttributes?[.modificationDate] as? Date)
+            .map { Int($0.timeIntervalSince1970) } ?? 0
+        guard executableSize > 0 || executableMTime > 0 else { return "unknown" }
+        return "\(executableSize)-\(executableMTime)"
+    }
+
+    internal static func configureCacheIdentity(
+        rank: Rank,
+        worldSize: Int = 4,
+        reader: Mistral5NanoPackageReader,
+        tokenizer: Mistral5NanoTokenizer,
+        templateTag: String,
+        executablePath: String? = nil
+    ) {
+        setenv("TTDD_CACHE_RANK", "\(rank.rawValue)", 1)
+        setenv("TTDD_CACHE_WORLD_SIZE", "\(worldSize)", 1)
+        let binaryPath = executablePath ?? resolvedExecutablePath()
+        TTDDCacheKey.configureRuntimeIdentity(
+            modelManifestHash: reader.manifestDigest,
+            binaryTag: executableBinaryTag(atPath: binaryPath),
+            tokenizerTag: "tekken-\(tokenizer.vocabularySize)-\(tokenizer.specialTokenCount)-"
+                + String(tokenizer.tokenizerDigest.prefix(16)),
+            templateTag: templateTag)
+    }
+
+    internal static func exactResponseCacheKey(
+        promptIDs: [Int],
+        maxTokens: Int,
+        serviceSampling: Mistral5NanoServeSampling,
+        requestedSampling: SamplingConfiguration
+    ) -> String {
+        let seed: UInt64 = serviceSampling.temperature == 0 ? 0 : serviceSampling.seed
+        let sortedBias = requestedSampling.logitBias
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value.bitPattern)" }
+            .joined(separator: ",")
+        return TTDDCacheKey.sha256Hex(
+            "resp-v2|\(TTDDCacheKey.fingerprint())|"
+                + "\(promptIDs.map(String.init).joined(separator: ","))|"
+                + "max=\(maxTokens)|t=\(serviceSampling.temperature.bitPattern)|"
+                + "k=\(serviceSampling.topK ?? -1)|p=\(serviceSampling.topP.bitPattern)|"
+                + "m=\(serviceSampling.minP.bitPattern)|s=\(seed)|"
+                + "pp=\(requestedSampling.presencePenalty.bitPattern)|"
+                + "fp=\(requestedSampling.frequencyPenalty.bitPattern)|"
+                + "rp=\(requestedSampling.repetitionPenalty.bitPattern)|"
+                + "lb=[\(sortedBias)]")
+    }
+
     public static func run(options: ServeOptions) async throws {
         AppleSiliconThreading.configureProcessThreading()
         let usePinnedInferenceThread =
@@ -1529,19 +1762,13 @@ public enum Mistral5NanoServeCommand {
         let tokenizer: Mistral5NanoTokenizer = try autoreleasepool {
             try Mistral5NanoTokenizer(reader: reader)
         }
-        setenv("TTDD_CACHE_RANK", "\(options.rank.rawValue)", 1)
-        setenv("TTDD_CACHE_WORLD_SIZE", "4", 1)
-        let executablePath = ProcessInfo.processInfo.arguments.first ?? ""
-        let executableAttributes = try? FileManager.default.attributesOfItem(atPath: executablePath)
-        let executableSize = (executableAttributes?[.size] as? NSNumber)?.int64Value ?? 0
-        let executableMTime = (executableAttributes?[.modificationDate] as? Date)
-            .map { Int($0.timeIntervalSince1970) } ?? 0
-        TTDDCacheKey.configureRuntimeIdentity(
-            modelManifestHash: reader.manifestDigest,
-            binaryTag: "\(executableSize)-\(executableMTime)",
-            tokenizerTag: "tekken-\(tokenizer.vocabularySize)-\(tokenizer.specialTokenCount)-"
-                + String(tokenizer.tokenizerDigest.prefix(16)),
-            templateTag: "mistral-chat-wire-v1")
+        Self.configureCacheIdentity(
+            rank: options.rank,
+            worldSize: 4,
+            reader: reader,
+            tokenizer: tokenizer,
+            templateTag: "mistral-chat-wire-v1"
+        )
 
         // Default single-stream serving uses ONE persistent `NanoDistributedBackend` (Qwen residency:
         // single trunkSlab + SynchronizedGlobalExpertCache + POSIXExpertVictimCache + F_NOCACHE NVMeSliceReader
@@ -1900,15 +2127,12 @@ public enum Mistral5NanoServeCommand {
                     && attachments.isEmpty
                     && preparedConstraint == nil && !serviceSampling.captureLogprobs
                     && (serviceSampling.temperature == 0 || responseCacheStochastic)
-                let responseCacheSeed: UInt64 =
-                    serviceSampling.temperature == 0 ? 0 : serviceSampling.seed
                 let responseCacheKey: String? = responseCacheEligible
-                    ? TTDDCacheKey.sha256Hex(
-                        "resp-v1|\(TTDDCacheKey.fingerprint())|"
-                            + "\(promptIDs.map(String.init).joined(separator: ","))|"
-                            + "max=\(limit)|t=\(serviceSampling.temperature)|"
-                            + "k=\(serviceSampling.topK ?? -1)|p=\(serviceSampling.topP)|"
-                            + "m=\(serviceSampling.minP)|s=\(responseCacheSeed)")
+                    ? Self.exactResponseCacheKey(
+                        promptIDs: promptIDs,
+                        maxTokens: limit,
+                        serviceSampling: serviceSampling,
+                        requestedSampling: sampling)
                     : nil
                 var ownsResponseCacheFlight = false
                 defer {
@@ -1940,14 +2164,12 @@ public enum Mistral5NanoServeCommand {
                                     cacheWriteTokens: 0)
                             }
                             responseCache.discard(.exactResponse, key: responseCacheKey)
-                            responseCache.recordMiss(.exactResponse)
-                        } else {
-                            responseCache.recordMiss(.exactResponse)
                         }
-                        // Single-flight identical misses: wait for the owner; after it finishes
-                        // loop re-checks the cache (hit) or claims ownership to compute.
+                        // Single-flight identical misses: only the flight owner records one logical
+                        // miss; concurrent waiters block and then replay as hits once stored.
                         if MistralResponseCacheFlight.shared.claim(responseCacheKey) {
                             ownsResponseCacheFlight = true
+                            responseCache.recordMiss(.exactResponse)
                             break
                         }
                         // Owner completed while we waited; loop re-checks the stored response. If
@@ -2152,7 +2374,8 @@ public enum Mistral5NanoServeCommand {
             liveMetrics: liveMetrics)
         let server = try OpenAIURLService.makeServer(
             host: options.host, port: options.port,
-            adapter: adapter, metricsDirectory: metricsDirectory).server
+            adapter: adapter, metricsDirectory: metricsDirectory,
+            apiKey: options.apiKey, requireAuth: options.requireAuth).server
         print(
             "TTDD Mistral 5 Nano server listening on http://\(options.host):\(server.port) [\(pathLabel)]")
         fflush(stdout)
@@ -2371,6 +2594,7 @@ public enum Mistral5NanoServeCommand {
                     return cached
                 }
                 cache.discard(.toolCatalog, key: cacheKey)
+                MistralPromptRAMCache.shared.removeString(forKey: cacheKey)
                 recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: false)
             } else if cacheKey != nil {
                 recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: false)
@@ -2486,6 +2710,7 @@ public enum Mistral5NanoServeCommand {
                     return cached
                 }
                 cache.discard(.tokenization, key: cacheKey)
+                ram.removeString(forKey: cacheKey)
                 recordSub(cache, kind: .tokenization, sub: "chatwire", hit: false)
             } else {
                 recordSub(cache, kind: .tokenization, sub: "chatwire", hit: false)
@@ -2797,6 +3022,7 @@ public enum Mistral5NanoServeCommand {
                 return cached
             }
             cache.discard(.tokenization, key: key)
+            ram.removeTokens(forKey: key)
             recordSub(cache, kind: .tokenization, sub: "tokseg", hit: false)
         } else {
             recordSub(cache, kind: .tokenization, sub: "tokseg", hit: false)
@@ -2842,19 +3068,23 @@ public enum Mistral5NanoServeCommand {
         }
         // Full chat prompts grow every turn (zero SSD hit rate, large plist rows); keep only
         // the bounded RAM cache for them and use SQLite tokseg segments for cross-turn reuse.
-        if !isChatWire, let data = cache.fetchData(.tokenization, key: key) {
-            if let cached = decodeCacheTokenization(data) {
-                recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
-                ram.setPrompt(
-                    MistralPromptRAMCache.PromptResult(
-                        tokens: cached.tokens, milestones: cached.milestones),
-                    forKey: key)
-                return (tokens: cached.tokens, milestones: cached.milestones)
+        // Deliberately skipping SQLite on chat-wire turns must not record a false SQLite miss.
+        if !isChatWire {
+            if let data = cache.fetchData(.tokenization, key: key) {
+                if let cached = decodeCacheTokenization(data) {
+                    recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
+                    ram.setPrompt(
+                        MistralPromptRAMCache.PromptResult(
+                            tokens: cached.tokens, milestones: cached.milestones),
+                        forKey: key)
+                    return (tokens: cached.tokens, milestones: cached.milestones)
+                }
+                cache.discard(.tokenization, key: key)
+                ram.removePrompt(forKey: key)
+                recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
+            } else {
+                recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
             }
-            cache.discard(.tokenization, key: key)
-            recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
-        } else {
-            recordSub(cache, kind: .tokenization, sub: "tok", hit: false)
         }
         let result = try tokenizePromptUncachedDetailed(
             prompt, tokenizer: tokenizer, mediaExpansions: mediaExpansions,

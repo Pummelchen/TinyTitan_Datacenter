@@ -83,9 +83,11 @@ let package = Package(
             name: "TTDDMonitorNative",
             path: "Sources/TTDDMonitorNative",
             publicHeadersPath: "include",
+            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("SystemConfiguration"),
                 .linkedLibrary("IOReport"),
             ]
         ),
@@ -153,6 +155,11 @@ let package = Package(
         .testTarget(
             name: "TB4NetSwiftTests",
             dependencies: ["TB4NetSwift"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TTDDMonitorTests",
+            dependencies: ["TTDDMonitor", "TTDDMonitorNative", "TB4Net", "TB4NetSwift"],
             swiftSettings: swiftSettings
         ),
         .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: swiftSettings),

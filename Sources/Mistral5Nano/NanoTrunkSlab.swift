@@ -1065,24 +1065,27 @@ public final class NanoTrunkSlab: @unchecked Sendable {
     }
 }
 
-/// Qwen-style `F_NOCACHE` `pread` vocab-parallel embedding streamer with a direct-mapped
-/// 1,024-row BF16 RAM cache (`~6 MiB`), saving `378 MiB/node` vs keeping `tok_embeddings.weight` resident.
+/// Qwen-style `F_NOCACHE` `pread` vocab-parallel embedding streamer with a synchronized
+/// direct-mapped 1,024-row BF16 RAM cache (`~6 MiB`), saving `378 MiB/node` vs keeping
+/// `tok_embeddings.weight` resident.
 public final class NanoEmbeddingStreamer: @unchecked Sendable {
     private static let cacheSlots = 1_024
-    private let fd: Int32
+    private let lock = NSLock()
+    private var fd: Int32
     private let baseOffset: UInt64
     private let localStart: Int
     private let localRows: Int
+    private let totalVocabularyRows: Int
     private let hiddenSize: Int
     private let rowBytes: Int
     private var cacheKeys: [Int]
     private var cacheBF16: [UInt16]
-    private var ioScratch: [UInt16]
 
     public init(reader: Mistral5NanoPackageReader) throws {
         let loc = try reader.tensorLocation(named: Mistral5NanoGlobalTensorNames.embedding)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
-        let localRows = Mistral5NanoModelGeometry.vocabularySize / Mistral5NanoModelGeometry.ranks
+        let totalVocab = Mistral5NanoModelGeometry.vocabularySize
+        let localRows = totalVocab / Mistral5NanoModelGeometry.ranks
         guard loc.length == localRows * hidden * 2 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "tok_embeddings shard has \(loc.length) bytes, expected \(localRows * hidden * 2)")
@@ -1097,25 +1100,40 @@ public final class NanoEmbeddingStreamer: @unchecked Sendable {
         self.baseOffset = loc.offset
         self.localStart = reader.rank * localRows
         self.localRows = localRows
+        self.totalVocabularyRows = totalVocab
         self.hiddenSize = hidden
         self.rowBytes = hidden * 2
         self.cacheKeys = [Int](repeating: -1, count: Self.cacheSlots)
         self.cacheBF16 = [UInt16](repeating: 0, count: Self.cacheSlots * hidden)
-        self.ioScratch = [UInt16](repeating: 0, count: hidden)
     }
 
     deinit {
-        if fd >= 0 {
-            Darwin.close(fd)
+        close()
+    }
+
+    /// Synchronously closes the underlying `tok_embeddings` file descriptor after any in-flight
+    /// `writeLocalEmbedding` completes (`NB-79`).
+    public func close() {
+        lock.lock()
+        let activeFD = fd
+        fd = -1
+        lock.unlock()
+        if activeFD >= 0 {
+            Darwin.close(activeFD)
         }
     }
 
     /// Writes `hiddenSize` FP32 local embedding values for `token` into `destination`
-    /// (zeros when `token` belongs to another rank's vocabulary shard).
+    /// (zeros when `token` belongs to another rank's vocabulary shard; throws if `token` is out
+    /// of `[0, totalVocabularyRows)`).
     public func writeLocalEmbedding(
         token: Int,
         into destination: UnsafeMutablePointer<Float>
     ) throws {
+        guard token >= 0, token < totalVocabularyRows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "token id \(token) out of vocabulary range 0..<\(totalVocabularyRows)")
+        }
         guard token >= localStart, token < localStart + localRows else {
             memset(destination, 0, hiddenSize * MemoryLayout<Float>.stride)
             return
@@ -1123,12 +1141,18 @@ public final class NanoEmbeddingStreamer: @unchecked Sendable {
         let localRow = token - localStart
         let slot = localRow & (Self.cacheSlots - 1)
         let slotBase = slot * hiddenSize
+        lock.lock()
+        defer { lock.unlock() }
+        guard fd >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("NanoEmbeddingStreamer is closed")
+        }
         if cacheKeys[slot] != localRow {
+            let activeFD = fd
             let fileOffset = baseOffset + UInt64(localRow) * UInt64(rowBytes)
             try cacheBF16.withUnsafeMutableBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 try NanoTrunkSlab.preadExact(
-                    fd: fd,
+                    fd: activeFD,
                     destination: base.advanced(by: slotBase * 2),
                     byteCount: rowBytes,
                     fileOffset: fileOffset

@@ -173,7 +173,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         defaultDemandPriority: Bool = true
     ) throws {
         precondition(workerCount >= 1 && workerCount <= 8)
-        let descriptor = Darwin.open(fileURL.path, O_RDONLY)
+        let descriptor = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else {
             throw NVMeReaderError.openFailed(path: fileURL.path, errno: errno)
         }
@@ -189,6 +189,10 @@ public final class NVMeSliceReader: @unchecked Sendable {
             let err = errno
             Darwin.close(descriptor)
             throw NVMeReaderError.statFailed(errno: err)
+        }
+        guard (fileStatus.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(descriptor)
+            throw NVMeReaderError.invalidRequest("not a regular file: \(fileURL.path)")
         }
         guard fileStatus.st_size >= 0 else {
             Darwin.close(descriptor)

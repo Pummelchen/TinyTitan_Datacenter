@@ -214,9 +214,9 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
         }
         let eosID = Int(rootHeader[3].bitPattern)
         let totalPrompt = Int(rootHeader[4].bitPattern)
-        guard totalPrompt > 0 else {
+        guard totalPrompt > 0, totalPrompt <= Mistral5NanoModelGeometry.contextLength * Self.maximumSequences else {
             throw Mistral5NanoMetalError.invalidBuffer(
-                "Mistral serve prompt is empty")
+                "Mistral serve prompt count \(totalPrompt) is out of bounds")
         }
         var promptCounts: [Int] = []
         var maxTokens: [Int] = []
@@ -426,8 +426,10 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             case let .capturePinnedSnapshot(slotID, ttlSeconds):
                 hdr[0] = 7
                 hdr[1] = UInt32(clamping: slotID)
-                // Explicit nil sentinel (low/high 32-bit sentinel) instead of colliding with 0.0.
-                let bits: UInt64 = ttlSeconds.map { $0 > 0 ? $0.bitPattern : 1.0.bitPattern } ?? 0xFFFF_FFFF
+                // Explicit nil sentinel (`0x7FFF_FFFF_FFFF_FFFF`, canonical quiet NaN never produced by
+                // positive finite `Double.bitPattern`) instead of `0xFFFF_FFFF` (`2.12e-314`).
+                let bits: UInt64 = ttlSeconds.map { ($0.isFinite && $0 > 0) ? $0.bitPattern : 1.0.bitPattern }
+                    ?? 0x7FFF_FFFF_FFFF_FFFF
                 hdr[2] = UInt32(truncatingIfNeeded: bits)
                 hdr[3] = UInt32(truncatingIfNeeded: bits >> 32)
             case let .restorePrefix(slotID, fullPromptTokens, proposedTokenCount):
@@ -470,12 +472,44 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             }
         }
 
+        return try Self.decodeContinuousHeader(
+            Array(gatheredHdr.prefix(Self.continuousHeaderWords)),
+            rank: rank,
+            worldSize: worldSize,
+            variableTokens: variableTokens,
+            gatherVariableSlice: { sendSlice, recvSlice, chunkBytes in
+                try sendSlice.withUnsafeBytes { sRaw in
+                    try recvSlice.withUnsafeMutableBytes { rRaw in
+                        guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
+                        try transport.allGather(local: sBase, output: rBase, chunkBytes: chunkBytes, layer: 0xFE)
+                    }
+                }
+            }
+        )
+    }
+
+    internal static let maxContinuousVariableTokens = Mistral5NanoModelGeometry.contextLength
+
+    internal static func decodeContinuousHeader(
+        _ gatheredHdr: [UInt32],
+        rank: Int,
+        worldSize: Int,
+        variableTokens: [Int32] = [],
+        gatherVariableSlice: (([Int32], inout [Int32], Int) throws -> Void)? = nil
+    ) throws -> ContinuousStepAction {
+        guard gatheredHdr.count >= Self.continuousHeaderWords else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "continuous control header truncated (\(gatheredHdr.count) < \(Self.continuousHeaderWords))")
+        }
         let op = gatheredHdr[0]
         switch op {
         case 0:
             return .shutdown
         case 1:
-            let slotID = Int(gatheredHdr[1])
+            let slotID = Int(Int32(bitPattern: gatheredHdr[1]))
+            guard slotID >= 0, slotID < Self.maxContinuousSlots else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous acquireSlot slotID \(slotID)")
+            }
             let reqID = Int(Int32(bitPattern: gatheredHdr[2]))
             let eosID = Int(Int32(bitPattern: gatheredHdr[3]))
             let flags = gatheredHdr[4]
@@ -484,7 +518,10 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             let topP = Float(bitPattern: gatheredHdr[7])
             let minP = Float(bitPattern: gatheredHdr[8])
             let seed = (UInt64(gatheredHdr[9]) << 32) | UInt64(gatheredHdr[10])
-            let topLP = Int(gatheredHdr[11])
+            let topLP = Int(Int32(bitPattern: gatheredHdr[11]))
+            guard topLP >= 0, topLP <= 64 else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous topLogprobs \(topLP)")
+            }
             let sampling = Mistral5NanoServeSampling(
                 temperature: temp,
                 topK: topKRaw < 0 ? nil : Int(topKRaw),
@@ -503,10 +540,25 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 sampling: sampling
             )
         case 2:
-            return .releaseSlot(slotID: Int(gatheredHdr[1]))
+            let slotID = Int(Int32(bitPattern: gatheredHdr[1]))
+            guard slotID >= 0, slotID < Self.maxContinuousSlots else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous releaseSlot slotID \(slotID)")
+            }
+            return .releaseSlot(slotID: slotID)
         case 3, 4:
-            let slotID = Int(gatheredHdr[1])
-            let count = Int(gatheredHdr[2])
+            let slotID = Int(Int32(bitPattern: gatheredHdr[1]))
+            guard slotID >= 0, slotID < Self.maxContinuousSlots else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous op \(op) slotID \(slotID)")
+            }
+            let rawCount = UInt64(gatheredHdr[2])
+            let maxCount: UInt64 = (op == 3)
+                ? UInt64(NanoSessionState.superPrefillTokens)
+                : UInt64(Self.maxContinuousVariableTokens)
+            guard rawCount > 0, rawCount <= maxCount else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "invalid continuous op \(op) token count \(rawCount) (max \(maxCount))")
+            }
+            let count = Int(rawCount)
             let flags = gatheredHdr[3]
             var decodedTokens: [Int] = []
             decodedTokens.reserveCapacity(count)
@@ -516,19 +568,27 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 let n = min(chunkCap, count - offset)
                 var sendSlice = [Int32](repeating: 0, count: n)
                 if rank == 0 {
+                    guard offset + n <= variableTokens.count else {
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "rank 0 variableTokens shorter than header count \(count)")
+                    }
                     for i in 0..<n { sendSlice[i] = variableTokens[offset + i] }
                 }
-                var recvSlice = [Int32](repeating: 0, count: worldSize * n)
-                try sendSlice.withUnsafeBytes { sRaw in
-                    try recvSlice.withUnsafeMutableBytes { rRaw in
-                        guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
-                        try transport.allGather(local: sBase, output: rBase, chunkBytes: n * 4, layer: 0xFE)
-                    }
+                var recvSlice = [Int32](repeating: 0, count: max(1, worldSize) * n)
+                if let gatherVariableSlice {
+                    try gatherVariableSlice(sendSlice, &recvSlice, n * 4)
+                } else {
+                    for i in 0..<n { recvSlice[i] = sendSlice[i] }
                 }
                 for i in 0..<n { decodedTokens.append(Int(recvSlice[i])) }
                 offset += n
             }
             if op == 3 {
+                let mediaStart = Int(Int32(bitPattern: gatheredHdr[4]))
+                guard mediaStart >= 0 else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "invalid continuous prefillChunk mediaStartIndex \(mediaStart)")
+                }
                 return .prefillChunk(
                     slotID: slotID,
                     tokens: decodedTokens,
@@ -536,23 +596,40 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                     captureSnapshotBeforeLastToken: (flags & 2) != 0,
                     promoteToDecodeLRU: (flags & 4) != 0,
                     hasMedia: (flags & 8) != 0,
-                    mediaStartIndex: op == 3 ? Int(gatheredHdr[4]) : 0
+                    mediaStartIndex: mediaStart
                 )
             } else {
+                let proposed = Int(Int32(bitPattern: gatheredHdr[3]))
+                guard proposed >= 0, proposed <= count else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "invalid continuous restorePrefix proposedTokenCount \(proposed) for prompt count \(count)")
+                }
                 return .restorePrefix(
                     slotID: slotID, fullPromptTokens: decodedTokens,
-                    proposedTokenCount: Int(gatheredHdr[3]))
+                    proposedTokenCount: proposed)
             }
         case 5:
+            let slotID = Int(Int32(bitPattern: gatheredHdr[1]))
+            guard slotID >= 0, slotID < Self.maxContinuousSlots else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous sampleInitial slotID \(slotID)")
+            }
             return .sampleInitial(
-                slotID: Int(gatheredHdr[1]),
-                stepIndex: Int(gatheredHdr[2]),
+                slotID: slotID,
+                stepIndex: Int(Int32(bitPattern: gatheredHdr[2])),
                 cancelSlot: gatheredHdr[3] != 0
             )
         case 6:
-            let d = Int(gatheredHdr[1])
+            let dRaw = UInt64(gatheredHdr[1])
+            guard dRaw >= 1, dRaw <= UInt64(Self.maxContinuousSlots) else {
+                throw Mistral5NanoMetalError.invalidBuffer(
+                    "invalid continuous decodeStep batch count \(dRaw) (expected 1...\(Self.maxContinuousSlots))")
+            }
+            let d = Int(dRaw)
             let cancelMask = UInt8(truncatingIfNeeded: gatheredHdr[2])
-            let mtpK = Int(gatheredHdr[3])
+            let mtpK = Int(Int32(bitPattern: gatheredHdr[3]))
+            guard mtpK >= 0, mtpK <= 8 else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous decodeStep mtpMaxDrafts \(mtpK)")
+            }
             var slots: [Int] = []
             var toks: [Int] = []
             var steps: [Int] = []
@@ -560,9 +637,14 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
             toks.reserveCapacity(d)
             steps.reserveCapacity(d)
             for i in 0..<d {
-                slots.append(Int(gatheredHdr[4 + i]))
+                let sID = Int(Int32(bitPattern: gatheredHdr[4 + i]))
+                guard sID >= 0, sID < Self.maxContinuousSlots else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "invalid continuous decodeStep slotID \(sID) at index \(i)")
+                }
+                slots.append(sID)
                 toks.append(Int(Int32(bitPattern: gatheredHdr[8 + i])))
-                steps.append(Int(gatheredHdr[12 + i]))
+                steps.append(Int(Int32(bitPattern: gatheredHdr[12 + i])))
             }
             return .decodeStep(
                 activeSlots: slots,
@@ -572,10 +654,25 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 mtpMaxDrafts: mtpK
             )
         case 7:
+            let slotID = Int(Int32(bitPattern: gatheredHdr[1]))
+            guard slotID >= 0, slotID < Self.maxContinuousSlots else {
+                throw Mistral5NanoMetalError.invalidBuffer("invalid continuous capturePinnedSnapshot slotID \(slotID)")
+            }
             let bits = (UInt64(gatheredHdr[3]) << 32) | UInt64(gatheredHdr[2])
+            let decodedTTL: Double?
+            if bits == 0x7FFF_FFFF_FFFF_FFFF || bits == 0xFFFF_FFFF {
+                decodedTTL = nil
+            } else {
+                let candidate = Double(bitPattern: bits)
+                guard candidate.isFinite, candidate > 0 else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "invalid continuous capturePinnedSnapshot ttlSeconds \(candidate)")
+                }
+                decodedTTL = candidate
+            }
             return .capturePinnedSnapshot(
-                slotID: Int(gatheredHdr[1]),
-                ttlSeconds: bits == 0xFFFF_FFFF ? nil : Double(bitPattern: bits)
+                slotID: slotID,
+                ttlSeconds: decodedTTL
             )
         default:
             throw Mistral5NanoMetalError.invalidBuffer("unknown continuous control op \(op)")

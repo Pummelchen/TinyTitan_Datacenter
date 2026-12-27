@@ -38,6 +38,110 @@ struct HardwareSample: Codable, Sendable {
     var tb4TotalBytesPerSecond: Double {
         tb4RxBytesPerSecond + tb4TxBytesPerSecond
     }
+
+    init(
+        pcpuUsage: Double = 0.0,
+        ecpuUsage: Double = 0.0,
+        pcpuPower: Double = 0.0,
+        ecpuPower: Double = 0.0,
+        gpuPower: Double = 0.0,
+        anePower: Double = 0.0,
+        aneUtilization: Double = 0.0,
+        aneBandwidthGBs: Double = 0.0,
+        socBandwidthGBs: Double? = nil,
+        gpuUtilization: Double = 0.0,
+        ramTotal: UInt64 = 0,
+        ramUsed: UInt64 = 0,
+        swapTotal: UInt64 = 0,
+        swapUsed: UInt64 = 0,
+        diskTotalBytes: UInt64? = nil,
+        diskFreeBytes: UInt64? = nil,
+        tb4RxBytesPerSecond: Double = 0.0,
+        tb4TxBytesPerSecond: Double = 0.0,
+        en2RxBytesPerSecond: Double = 0.0,
+        en2TxBytesPerSecond: Double = 0.0,
+        en3RxBytesPerSecond: Double = 0.0,
+        en3TxBytesPerSecond: Double = 0.0,
+        ssdReadBytesPerSecond: Double = 0.0,
+        ssdWriteBytesPerSecond: Double = 0.0,
+        ioReportAvailable: Bool = false,
+        aneUtilizationAvailable: Bool = false,
+        aneBandwidthAvailable: Bool = false,
+        socBandwidthAvailable: Bool? = nil,
+        gpuAvailable: Bool = false,
+        memoryAvailable: Bool = false,
+        diskAvailable: Bool = false,
+        networkAvailable: Bool = false
+    ) {
+        self.pcpuUsage = pcpuUsage
+        self.ecpuUsage = ecpuUsage
+        self.pcpuPower = pcpuPower
+        self.ecpuPower = ecpuPower
+        self.gpuPower = gpuPower
+        self.anePower = anePower
+        self.aneUtilization = aneUtilization
+        self.aneBandwidthGBs = aneBandwidthGBs
+        self.socBandwidthGBs = socBandwidthGBs
+        self.gpuUtilization = gpuUtilization
+        self.ramTotal = ramTotal
+        self.ramUsed = ramUsed
+        self.swapTotal = swapTotal
+        self.swapUsed = swapUsed
+        self.diskTotalBytes = diskTotalBytes
+        self.diskFreeBytes = diskFreeBytes
+        self.tb4RxBytesPerSecond = tb4RxBytesPerSecond
+        self.tb4TxBytesPerSecond = tb4TxBytesPerSecond
+        self.en2RxBytesPerSecond = en2RxBytesPerSecond
+        self.en2TxBytesPerSecond = en2TxBytesPerSecond
+        self.en3RxBytesPerSecond = en3RxBytesPerSecond
+        self.en3TxBytesPerSecond = en3TxBytesPerSecond
+        self.ssdReadBytesPerSecond = ssdReadBytesPerSecond
+        self.ssdWriteBytesPerSecond = ssdWriteBytesPerSecond
+        self.ioReportAvailable = ioReportAvailable
+        self.aneUtilizationAvailable = aneUtilizationAvailable
+        self.aneBandwidthAvailable = aneBandwidthAvailable
+        self.socBandwidthAvailable = socBandwidthAvailable
+        self.gpuAvailable = gpuAvailable
+        self.memoryAvailable = memoryAvailable
+        self.diskAvailable = diskAvailable
+        self.networkAvailable = networkAvailable
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pcpuUsage = try c.decodeIfPresent(Double.self, forKey: .pcpuUsage) ?? 0.0
+        ecpuUsage = try c.decodeIfPresent(Double.self, forKey: .ecpuUsage) ?? 0.0
+        pcpuPower = try c.decodeIfPresent(Double.self, forKey: .pcpuPower) ?? 0.0
+        ecpuPower = try c.decodeIfPresent(Double.self, forKey: .ecpuPower) ?? 0.0
+        gpuPower = try c.decodeIfPresent(Double.self, forKey: .gpuPower) ?? 0.0
+        anePower = try c.decodeIfPresent(Double.self, forKey: .anePower) ?? 0.0
+        aneUtilization = try c.decodeIfPresent(Double.self, forKey: .aneUtilization) ?? 0.0
+        aneBandwidthGBs = try c.decodeIfPresent(Double.self, forKey: .aneBandwidthGBs) ?? 0.0
+        socBandwidthGBs = try c.decodeIfPresent(Double.self, forKey: .socBandwidthGBs)
+        gpuUtilization = try c.decodeIfPresent(Double.self, forKey: .gpuUtilization) ?? 0.0
+        ramTotal = try c.decodeIfPresent(UInt64.self, forKey: .ramTotal) ?? 0
+        ramUsed = try c.decodeIfPresent(UInt64.self, forKey: .ramUsed) ?? 0
+        swapTotal = try c.decodeIfPresent(UInt64.self, forKey: .swapTotal) ?? 0
+        swapUsed = try c.decodeIfPresent(UInt64.self, forKey: .swapUsed) ?? 0
+        diskTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .diskTotalBytes)
+        diskFreeBytes = try c.decodeIfPresent(UInt64.self, forKey: .diskFreeBytes)
+        tb4RxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .tb4RxBytesPerSecond) ?? 0.0
+        tb4TxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .tb4TxBytesPerSecond) ?? 0.0
+        en2RxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .en2RxBytesPerSecond) ?? 0.0
+        en2TxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .en2TxBytesPerSecond) ?? 0.0
+        en3RxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .en3RxBytesPerSecond) ?? 0.0
+        en3TxBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .en3TxBytesPerSecond) ?? 0.0
+        ssdReadBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .ssdReadBytesPerSecond) ?? 0.0
+        ssdWriteBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .ssdWriteBytesPerSecond) ?? 0.0
+        ioReportAvailable = try c.decodeIfPresent(Bool.self, forKey: .ioReportAvailable) ?? false
+        aneUtilizationAvailable = try c.decodeIfPresent(Bool.self, forKey: .aneUtilizationAvailable) ?? false
+        aneBandwidthAvailable = try c.decodeIfPresent(Bool.self, forKey: .aneBandwidthAvailable) ?? false
+        socBandwidthAvailable = try c.decodeIfPresent(Bool.self, forKey: .socBandwidthAvailable)
+        gpuAvailable = try c.decodeIfPresent(Bool.self, forKey: .gpuAvailable) ?? false
+        memoryAvailable = try c.decodeIfPresent(Bool.self, forKey: .memoryAvailable) ?? false
+        diskAvailable = try c.decodeIfPresent(Bool.self, forKey: .diskAvailable) ?? false
+        networkAvailable = try c.decodeIfPresent(Bool.self, forKey: .networkAvailable) ?? false
+    }
 }
 
 final class HardwareSampler {

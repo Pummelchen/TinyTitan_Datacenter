@@ -50,6 +50,10 @@ public struct ServeOptions: Equatable, Sendable {
     public let anePrefillBatchMode: ANEPrefillBatchMode
     /// Optional UMA DCS bandwidth cap for shared ANE offload, in GB/s.
     public let anePrefillBandwidthCapGBs: Double?
+    /// Optional Bearer / `x-api-key` shared secret protecting non-health HTTP endpoints.
+    public let apiKey: String?
+    /// When true, fail startup unless an API key is configured.
+    public let requireAuth: Bool
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
@@ -60,6 +64,7 @@ public struct ServeOptions: Equatable, Sendable {
     public static let defaultHost = "100.121.201.101"
 
     public static func parse(_ args: [String]) throws -> ServeOptions {
+        let env = ProcessInfo.processInfo.environment
         var engine: ServeEngine = .qwen
         var mistralServingPath: MistralServingPath = .continuousFour
         var rank: Rank?
@@ -74,6 +79,13 @@ public struct ServeOptions: Equatable, Sendable {
         var anePrefillRoot: URL?
         var anePrefillBatchMode: ANEPrefillBatchMode = .off
         var anePrefillBandwidthCapGBs: Double?
+        var apiKey: String? = {
+            guard let raw = env["TTDD_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            else { return nil }
+            return raw
+        }()
+        var requireAuth = env["TTDD_REQUIRE_AUTH"] == "1"
 
         var index = 0
         while index < args.count {
@@ -164,6 +176,17 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected seconds, 0 disables")
                 }
                 timeoutSeconds = t
+            case "--api-key":
+                let v = try nextValue().trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !v.isEmpty else {
+                    throw RunModelCLIError.invalidOptionValue(arg, "expected non-empty API key")
+                }
+                apiKey = v
+            case "--require-auth":
+                requireAuth = true
+            case "--allow-unauthenticated":
+                requireAuth = false
+                apiKey = nil
             default:
                 throw RunModelCLIError.unknownOption(arg)
             }
@@ -171,6 +194,11 @@ public struct ServeOptions: Equatable, Sendable {
         }
         guard let rank else { throw RunModelCLIError.missingRequiredOption("--rank") }
         guard let packages else { throw RunModelCLIError.missingRequiredOption("--packages") }
+        if requireAuth, (apiKey == nil || apiKey?.isEmpty == true) {
+            throw RunModelCLIError.invalidOptionValue(
+                "--require-auth",
+                "authentication required (--require-auth or TTDD_REQUIRE_AUTH=1), but neither --api-key nor TTDD_API_KEY was provided")
+        }
         let contextLimit = engine == .mistral
             ? Mistral5NanoModelGeometry.contextLength
             : ServeCommand.maxPromptTokens
@@ -202,7 +230,9 @@ public struct ServeOptions: Equatable, Sendable {
             timeoutSeconds: timeoutSeconds,
             anePrefillRoot: anePrefillRoot,
             anePrefillBatchMode: anePrefillBatchMode,
-            anePrefillBandwidthCapGBs: anePrefillBandwidthCapGBs
+            anePrefillBandwidthCapGBs: anePrefillBandwidthCapGBs,
+            apiKey: apiKey,
+            requireAuth: requireAuth
         )
     }
 }
@@ -1712,7 +1742,8 @@ public enum ServeCommand {
                 )
                 server = try OpenAIURLService.makeServer(
                     host: options.host, port: options.port,
-                    adapter: adapter, metricsDirectory: metricsDirectory).server
+                    adapter: adapter, metricsDirectory: metricsDirectory,
+                    apiKey: options.apiKey, requireAuth: options.requireAuth).server
             } catch {
                 try lifecycle.fail(error)
             }

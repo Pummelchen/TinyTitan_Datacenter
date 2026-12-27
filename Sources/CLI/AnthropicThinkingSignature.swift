@@ -1,18 +1,14 @@
 import CryptoKit
 import Foundation
 
-/// HMAC signatures for Anthropic `thinking` blocks. The default key is derived
-/// from a fixed server label so signed thinking survives request turns and
-/// restarts; set `TTDD_ANTHROPIC_THINKING_KEY` to override it.
+/// HMAC signatures for Anthropic `thinking` blocks. Uses a local CSPRNG-managed
+/// server key (or `TTDD_ANTHROPIC_THINKING_KEY` / `TTDD_COMPACTION_SECRET` when
+/// explicitly configured) instead of a public constant.
 enum AnthropicThinkingSignature {
     private static let key: SymmetricKey = {
-        let environment = ProcessInfo.processInfo.environment
-        let material: Data
-        if let configured = environment["TTDD_ANTHROPIC_THINKING_KEY"], !configured.isEmpty {
-            material = Data(configured.utf8)
-        } else {
-            material = Data("TinyTitanDatacenter/anthropic-thinking/v1".utf8)
-        }
+        let material = TTDDLocalSigningSecret.derivedKeyData(
+            envVar: "TTDD_ANTHROPIC_THINKING_KEY",
+            domain: "TinyTitanDatacenter/anthropic-thinking/v2")
         return SymmetricKey(data: Data(SHA256.hash(data: material)))
     }()
 

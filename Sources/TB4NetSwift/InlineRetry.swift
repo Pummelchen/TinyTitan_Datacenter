@@ -26,7 +26,11 @@ public enum InlineRetry {
 
         let initialBudget = remainingMilliseconds()
         guard initialBudget > 0 else { throw BPFChannelError.timeout }
-        try send(initialBudget)
+        let writeLock = Mutex(())
+        try writeLock.withLock { _ in
+            try send(initialBudget)
+        }
+        firstWrite()
 
         let progress = Mutex(Progress())
         let queue = DispatchQueue(label: "TB4NetSwift.inline-retry")
@@ -36,13 +40,14 @@ public enum InlineRetry {
             let remaining = remainingMilliseconds()
             guard remaining > 0, progress.withLock({ $0.sendError == nil }) else { return }
             do {
-                try send(remaining)
+                try writeLock.withLock { _ in
+                    try send(remaining)
+                }
                 progress.withLock { $0.retransmissions += 1 }
             } catch {
                 progress.withLock { $0.sendError = error }
             }
         }
-        timer.activate()
 
         // Cancellation is asynchronous. Join any in-flight write before the next
         // exchange can reuse the channel or its caller can close the descriptor.
@@ -51,7 +56,7 @@ public enum InlineRetry {
                 timer.cancel()
                 queue.sync {}
             }
-            firstWrite()
+            timer.activate()
             while true {
                 if let error = progress.withLock({ $0.sendError }) { throw error }
                 let remaining = remainingMilliseconds()

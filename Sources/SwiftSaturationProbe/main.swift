@@ -3,6 +3,13 @@ import Darwin
 import Foundation
 import TB4NetSwift
 
+// Standalone raw-L2 link saturation probe (`ttdd-swift-saturation`).
+// NOTE (protocol scope): Both endpoints of a run MUST be `ttdd-swift-saturation`
+// (`sender` paired with `receiver`). This probe intentionally uses a minimal 8-byte
+// `(transferID: UInt32, payloadLength: UInt32)` DONE/FIN control payload to measure raw
+// single-link BPF throughput, whereas production `TB4NetC` (`TB4NetMessageChannel.c`) uses
+// 32-byte `wtb4_done_payload_t` and non-zero `reserved` fields for NACK/windowed-FIN/piggyback-ACK.
+// Do NOT point `ttdd-swift-saturation` at a `TB4NetC` endpoint.
 private let dataFlags: UInt32 = 0x80
 private let doneFlags: UInt32 = 0x20
 private let finishFlags: UInt32 = 0x40

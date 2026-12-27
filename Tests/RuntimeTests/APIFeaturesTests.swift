@@ -2026,4 +2026,110 @@ final class APIFeaturesTests: XCTestCase {
         XCTAssertEqual(String(data: parts[0].data, encoding: .utf8), "line1\r\nline2")
         XCTAssertEqual(String(data: parts[1].data, encoding: .utf8), "3600")
     }
+
+    func testBackgroundResponseQueueBoundsAndDeleteTombstonePreventsResurrection() {
+        let store = OpenAIBackgroundResponseStore(
+            maxJobs: 2, maxPendingBytes: 128, ttlSeconds: 60)
+        let c1 = OpenAIGenerationCancellation()
+        let c2 = OpenAIGenerationCancellation()
+        let c3 = OpenAIGenerationCancellation()
+        XCTAssertTrue(
+            store.create(
+                id: "resp_1", status: "queued", body: Data("{}".utf8),
+                cancellation: c1, retainedRequestBytes: 80))
+        // Exceeding pending byte budget fails closed even when job count < maxJobs.
+        XCTAssertFalse(
+            store.create(
+                id: "resp_2", status: "queued", body: Data("{}".utf8),
+                cancellation: c2, retainedRequestBytes: 80))
+        XCTAssertTrue(
+            store.create(
+                id: "resp_2", status: "queued", body: Data("{}".utf8),
+                cancellation: c2, retainedRequestBytes: 40))
+        // Exceeding maxJobs fails closed.
+        XCTAssertFalse(
+            store.create(
+                id: "resp_3", status: "queued", body: Data("{}".utf8),
+                cancellation: c3, retainedRequestBytes: 1))
+
+        // Deleting an in-flight job cancels its token and records a tombstone.
+        XCTAssertTrue(store.deleteAndTombstone("resp_1"))
+        XCTAssertTrue(c1.isCancelled)
+        XCTAssertTrue(store.isDeletedOrCancelled("resp_1"))
+        XCTAssertNil(store.snapshot("resp_1"))
+    }
+
+    func testAnthropicThreadStoreDeltaChainAndVectorStoreBatchEvictionAndFileStoreConcurrency() throws {
+        // 1) AnthropicThreadStore delta chain reconstructs turns without O(N^2) duplication.
+        let threadStore = AnthropicThreadStore(
+            maxChainMessages: 6, maxTotalBytes: 64 * 1024, maxThreadBytes: 16 * 1024)
+        let m1 = try XCTUnwrap(SendableJSON.parse(#"{"role":"user","content":"turn1"}"#))
+        let a1 = try XCTUnwrap(SendableJSON.parse(#"{"role":"assistant","content":"ans1"}"#))
+        let m2 = try XCTUnwrap(SendableJSON.parse(#"{"role":"user","content":"turn2"}"#))
+        let a2 = try XCTUnwrap(SendableJSON.parse(#"{"role":"assistant","content":"ans2"}"#))
+        XCTAssertTrue(
+            threadStore.store(
+                id: "msg_1", parentID: nil, messages: [m1, a1],
+                system: .string("sys"), tools: nil, toolChoice: nil))
+        XCTAssertTrue(
+            threadStore.store(
+                id: "msg_2", parentID: "msg_1", messages: [m2, a2],
+                system: nil, tools: nil, toolChoice: nil))
+        let continued = try XCTUnwrap(threadStore.continueThread("msg_2"))
+        XCTAssertEqual(continued.messages, [m1, a1, m2, a2])
+        XCTAssertEqual(continued.system, .string("sys"))
+
+        // 2) Vector store evicts batches when deleting a store.
+        let vsStore = OpenAIVectorStoreStore(directory: nil)
+        let vs = vsStore.createStore(name: "s1", metadata: [:])
+        let batch = vsStore.createBatch(vectorStoreID: vs.id, fileCounts: ["completed": 1])
+        XCTAssertNotNil(vsStore.retrieveBatch(batch.id, in: vs.id))
+        XCTAssertTrue(vsStore.deleteStore(vs.id))
+        XCTAssertNil(vsStore.retrieveBatch(batch.id, in: vs.id))
+
+        // 3) Memory-backed OpenAIFileStore concurrent create/read/delete is thread-safe.
+        let key = "TTDD_FILE_STORE_DIR"
+        let prev = getenv(key).map { String(cString: $0) }
+        setenv(key, "memory", 1)
+        defer {
+            if let prev { setenv(key, prev, 1) } else { unsetenv(key) }
+        }
+        let fileStore = OpenAIFileStore(directory: nil)
+        let group = DispatchGroup()
+        for idx in 0..<32 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                if let rec = fileStore.create(
+                    filename: "f\(idx).txt", mimeType: "text/plain",
+                    purpose: "assistants", data: Data("payload-\(idx)".utf8),
+                    expiresIn: 60)
+                {
+                    _ = fileStore.data(for: rec.id)
+                    if idx % 2 == 0 {
+                        _ = fileStore.delete(rec.id)
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+    }
+
+    func testUsageLedgerEnforcesMaxRecordsCap() {
+        let ledger = OpenAITokenUsageLedger(directory: nil, startTimer: false, maxRecords: 16)
+        let now = Int(Date().timeIntervalSince1970)
+        for idx in 1...25 {
+            _ = ledger.record(
+                OpenAITokenUsageDraft(
+                    id: "req-\(idx)", endpoint: "/v1/chat/completions",
+                    model: "qwen3.8-flash-next", createdAt: now + idx,
+                    inputTokens: 10, outputTokens: 5,
+                    cacheReadTokens: 0, cacheWriteTokens: 0))
+        }
+        let result = ledger.query(after: 0, limit: 100, since: nil, until: nil)
+        XCTAssertEqual(result.requestCount, 16)
+        XCTAssertEqual(result.records.first?.id, "req-10")
+        XCTAssertEqual(result.records.last?.id, "req-25")
+        XCTAssertEqual(result.totals.totalTokens, 16 * 15)
+    }
 }

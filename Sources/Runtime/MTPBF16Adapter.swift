@@ -63,16 +63,27 @@ public struct MTPBF16TensorDescriptor: Equatable, Sendable {
     }
 }
 
+import Foundation
+import os
+
 public struct MTPBF16Tensor: Equatable, Sendable {
     public let descriptor: MTPBF16TensorDescriptor
     public let bytes: Data
 }
 
+/// Reference/draft BF16 & Q4 tensor adapter for single-rank MTP execution.
+///
+/// Confinement & synchronization contract:
+/// - Designed for single-thread MTP drafting on the owning rank thread; parallel disk miss fills
+///   inside `expertGEMVBatch` write into distinct per-miss `MTLBuffer`s before cache publication.
+/// - `cacheLock` additionally guards `gpuWeightBuffers`, `cached1DValues`, `expertWeightCache`/`expertWeightLRU`,
+///   `q4ExpertCache`/`q4ExpertLRU`, and scratch buffers so concurrent draft calls cannot race dictionary/LRU state.
 public final class MTPBF16TensorAdapter {
     public static let defaultMaximumReadBytes = 8 * 1024 * 1024
 
     public let descriptors: [String: MTPBF16TensorDescriptor]
     public var metalContext: MetalContext?
+    private let cacheLock = NSRecursiveLock()
     private var gpuWeightBuffers: [String: MTLBuffer] = [:]
     private var cached1DValues: [String: [Float]] = [:]
     private var expertWeightCache: [String: MTLBuffer] = [:]
@@ -207,7 +218,12 @@ public final class MTPBF16TensorAdapter {
     }
 
     public func bf16Values(named name: String) throws -> [Float] {
-        if let cached = cached1DValues[name] { return cached }
+        cacheLock.lock()
+        if let cached = cached1DValues[name] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 1 else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
@@ -221,13 +237,17 @@ public final class MTPBF16TensorAdapter {
         guard values.count == descriptor.shape[0], values.allSatisfy(\.isFinite) else {
             throw MTPError.nonFiniteInput(name)
         }
+        cacheLock.lock()
         cached1DValues[name] = values
+        cacheLock.unlock()
         return values
     }
 
     public func gemvBatch(
         names: [String], input: [Float], precision: MTPProjectionPrecision = .fp16
     ) throws -> [[Float]] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         guard !names.isEmpty else { return [] }
         guard let context = metalContext else {
             return try names.map { try gemv(named: $0, input: input, precision: precision) }
@@ -300,6 +320,8 @@ public final class MTPBF16TensorAdapter {
     public func gemv(
         named name: String, input: [Float], precision: MTPProjectionPrecision = .fp16
     ) throws -> [Float] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 2, input.count == descriptor.shape[1] else {
             throw MTPBF16AdapterError.invalidDescriptor(name)
@@ -414,6 +436,8 @@ public final class MTPBF16TensorAdapter {
         named name: String, experts: [Int], inputs: [[Float]],
         precision: MTPProjectionPrecision = .fp16
     ) throws -> [[Float]] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         guard experts.count == inputs.count, !experts.isEmpty else { return [] }
         guard let context = metalContext else {
             return try zip(experts, inputs).map {
@@ -621,6 +645,8 @@ public final class MTPBF16TensorAdapter {
         named name: String, expert: Int, rowRange: Range<Int>? = nil, input: [Float],
         precision: MTPProjectionPrecision = .fp16
     ) throws -> [Float] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         let descriptor = try descriptor(named: name)
         guard descriptor.shape.count == 3, expert >= 0, expert < descriptor.shape[0],
             input.count == descriptor.shape[2], input.allSatisfy(\.isFinite)

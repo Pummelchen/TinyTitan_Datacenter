@@ -117,13 +117,15 @@ public final class NanoMTPDraftEngine: @unchecked Sendable {
         while resolvedHotCap < min(16_384, max(512, envHotRows)) {
             resolvedHotCap <<= 1
         }
+        let mtpBlockIndex = max(40, trunk.blocks.count)
         self.kvStore = try NanoSparseKVStore(
             device: context.device,
             directory: kvDirectory,
-            blockIndex: 40,
+            blockIndex: mtpBlockIndex,
             rank: rank,
             maximumOwnedRows: maxOwnedRows,
             hotCapacity: resolvedHotCap,
+            slotID: NanoSparseKVStore.mtpBackingSlotID,
             compressionMode: qualityProfile.kvMode,
             context: context
         )

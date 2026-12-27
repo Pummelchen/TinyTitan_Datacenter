@@ -71,8 +71,7 @@ public final class SSDAIReader: Sendable {
         }
         rootURL = rootDirectory.standardizedFileURL
 
-        let manifestURL = rootURL.appendingPathComponent("manifest.json")
-        let manifestData = try Self.readMetadata(at: manifestURL, maximumBytes: 16 * 1024 * 1024)
+        let manifestData = try Self.readMetadata(relativePath: "manifest.json", under: rootURL, maximumBytes: 16 * 1024 * 1024)
         do {
             manifest = try JSONDecoder().decode(SSDAISourceManifest.self, from: manifestData)
         } catch {
@@ -96,11 +95,10 @@ public final class SSDAIReader: Sendable {
             throw SSDAIReaderError.invalidManifest("unsupported identity or geometry")
         }
 
-        let pleURL = rootURL.appendingPathComponent("ple_constants.json")
         do {
             pleConstants = try JSONDecoder().decode(
                 SSDAIPLEConstants.self,
-                from: Self.readMetadata(at: pleURL, maximumBytes: 1024 * 1024)
+                from: Self.readMetadata(relativePath: "ple_constants.json", under: rootURL, maximumBytes: 1024 * 1024)
             )
         } catch {
             throw SSDAIReaderError.invalidManifest("invalid ple_constants.json: \(error)")
@@ -115,12 +113,11 @@ public final class SSDAIReader: Sendable {
             throw SSDAIReaderError.invalidManifest("invalid PLE table geometry")
         }
 
-        let layoutURL = rootURL.appendingPathComponent("packed_experts/layout.json")
         let layout: SSDAIPackedLayout
         do {
             layout = try JSONDecoder().decode(
                 SSDAIPackedLayout.self,
-                from: Self.readMetadata(at: layoutURL, maximumBytes: 128 * 1024 * 1024)
+                from: Self.readMetadata(relativePath: "packed_experts/layout.json", under: rootURL, maximumBytes: 128 * 1024 * 1024)
             )
         } catch {
             throw SSDAIReaderError.invalidLayout("\(error)")
@@ -128,10 +125,13 @@ public final class SSDAIReader: Sendable {
         packedLayers = try Self.validateLayout(layout, manifest: manifest, root: rootURL)
         tensors = try Self.parseResidentIndex(root: rootURL, manifest: manifest)
 
-        let ngramURL = rootURL.appendingPathComponent("ngram_table.bin")
-        if let size = try Self.regularFileSize(at: ngramURL) {
-            ngramTableURL = ngramURL
-            ngramTableBytes = size
+        if let ngramPath = try? PackagePath(rawValue: "ngram_table.bin"),
+            let resolvedNgram = try? PathContainment.withContainedFile(
+                relativePath: ngramPath, under: rootURL, { _, url, size in (url, size) }
+            )
+        {
+            ngramTableURL = resolvedNgram.0
+            ngramTableBytes = resolvedNgram.1
         } else {
             ngramTableURL = nil
             ngramTableBytes = 0
@@ -331,8 +331,12 @@ public final class SSDAIReader: Sendable {
         manifest: SSDAISourceManifest
     ) throws -> [String: SSDAITensorEntry] {
         let path = "model_weights.bin"
-        let url = root.appendingPathComponent(path)
-        guard let fileSize = try regularFileSize(at: url), fileSize >= 24 else {
+        guard let pkgPath = try? PackagePath(rawValue: path),
+            let fileSize = try? PathContainment.withContainedFile(
+                relativePath: pkgPath, under: root, { _, _, size in size }
+            ),
+            fileSize >= 24
+        else {
             throw SSDAIReaderError.invalidHeader("missing or truncated model_weights.bin")
         }
         let header = try readRange(path: path, offset: 0, length: 24, root: root)
@@ -451,14 +455,23 @@ public final class SSDAIReader: Sendable {
                 expertCount == layout.expertsPerLayer,
                 layer.experts.count == expertCount,
                 !layer.file.isEmpty,
+                layer.file != ".",
+                layer.file != "..",
+                !layer.file.contains("/"),
                 layer.file == URL(fileURLWithPath: layer.file).lastPathComponent
             else {
                 throw SSDAIReaderError.invalidLayout("invalid layer or expert count")
             }
             let filePath = "packed_experts/\(layer.file)"
+            guard let containedPath = try? PackagePath(rawValue: filePath) else {
+                throw SSDAIReaderError.invalidLayout("invalid packed expert path \(filePath)")
+            }
             let expectedSize = try checkedMultiply(UInt64(expertCount), layout.expertStride, field: "layer file size")
+            let actualFileSize = try? PathContainment.withContainedFile(
+                relativePath: containedPath, under: root
+            ) { _, _, size in size }
             guard manifest.files[filePath]?.size == expectedSize,
-                try regularFileSize(at: root.appendingPathComponent(filePath)) == expectedSize
+                actualFileSize == expectedSize
             else {
                 throw SSDAIReaderError.invalidLayout("wrong size for \(filePath)")
             }
@@ -531,24 +544,26 @@ public final class SSDAIReader: Sendable {
         }
     }
 
-    private static func readMetadata(at url: URL, maximumBytes: UInt64) throws -> Data {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw SSDAIReaderError.invalidHeader("metadata missing or unreadable at \(url.path)")
+    private static func readMetadata(relativePath: String, under root: URL, maximumBytes: UInt64) throws -> Data {
+        let pkgPath: PackagePath
+        do {
+            pkgPath = try PackagePath(rawValue: relativePath)
+        } catch {
+            throw SSDAIReaderError.invalidHeader("invalid metadata path \(relativePath): \(error)")
         }
-        defer { close(fd) }
-        var status = stat()
-        guard fstat(fd, &status) == 0 else {
-            throw SSDAIReaderError.readFailed(url.path, errno)
+        let targetURL = root.appendingPathComponent(relativePath)
+        do {
+            return try PathContainment.withContainedFile(relativePath: pkgPath, under: root) { fd, _, size in
+                guard size <= maximumBytes else {
+                    throw SSDAIReaderError.invalidHeader("metadata exceeds size cap at \(targetURL.path)")
+                }
+                return try readExact(fd: fd, offset: 0, length: size, label: targetURL.path)
+            }
+        } catch let err as SSDAIReaderError {
+            throw err
+        } catch {
+            throw SSDAIReaderError.invalidHeader("metadata missing or unreadable at \(targetURL.path): \(error)")
         }
-        guard (status.st_mode & S_IFMT) == S_IFREG, status.st_size >= 0 else {
-            throw SSDAIReaderError.invalidHeader("metadata is not a regular file at \(url.path)")
-        }
-        let size = UInt64(status.st_size)
-        guard size <= maximumBytes else {
-            throw SSDAIReaderError.invalidHeader("metadata exceeds size cap at \(url.path)")
-        }
-        return try readExact(fd: fd, offset: 0, length: size, label: url.path)
     }
 
     private static func readRange(of entry: SSDAITensorEntry, root: URL) throws -> Data {
@@ -556,11 +571,15 @@ public final class SSDAIReader: Sendable {
     }
 
     private static func readRange(path: String, offset: UInt64, length: UInt64, root: URL) throws -> Data {
-        let url = root.appendingPathComponent(path)
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
-        defer { close(fd) }
-        return try readExact(fd: fd, offset: offset, length: length, label: path)
+        let pkgPath: PackagePath
+        do {
+            pkgPath = try PackagePath(rawValue: path)
+        } catch {
+            throw SSDAIReaderError.invalidLayout("invalid relative path \(path): \(error)")
+        }
+        return try PathContainment.withContainedFile(relativePath: pkgPath, under: root) { fd, _, _ in
+            try readExact(fd: fd, offset: offset, length: length, label: path)
+        }
     }
 
     static func readExact(
@@ -588,16 +607,6 @@ public final class SSDAIReader: Sendable {
             }
         }
         return data
-    }
-
-    private static func regularFileSize(at url: URL) throws -> UInt64? {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var status = stat()
-        guard fstat(fd, &status) == 0 else { throw SSDAIReaderError.readFailed(url.path, errno) }
-        guard (status.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return UInt64(status.st_size)
     }
 
     private static func dataSlice(_ data: Data, offset: UInt64, length: UInt64) -> Data? {

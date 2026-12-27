@@ -363,10 +363,25 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         let pfK = min(10, max(1, Int(env["TTDD_NANO_PREFILL_TOP_K"] ?? "") ?? base.prefillActiveExperts))
         let pfMaxU = min(512, max(32, Int(env["TTDD_NANO_PREFILL_MAX_UNIQUE"] ?? "") ?? base.prefillMaxUniqueExpertsPerBlock))
         let pfChunk = min(256, max(16, ((Int(env["TTDD_NANO_PREFILL_CHUNK"] ?? "") ?? base.prefillChunkTokens) / 8) * 8))
-        let mass = min(1.0, max(0.50, Float(env["TTDD_NANO_ROUTER_MASS"] ?? "") ?? base.routerCumulativeMassCap))
+        let mass: Float = {
+            if let raw = env["TTDD_NANO_ROUTER_MASS"], let parsed = Float(raw), parsed.isFinite {
+                return min(1.0, max(0.50, parsed))
+            }
+            return base.routerCumulativeMassCap
+        }()
         let dsa = min(2_048, max(256, Int(env["TTDD_NANO_DSA_TOPK"] ?? "") ?? base.dsaWindowTokens))
-        let relax = max(0.0, Float(env["TTDD_NANO_MTP_RELAX_LOGIT"] ?? "") ?? base.mtpRelaxLogitTolerance)
-        let probRatio = min(1.0, max(0.01, Float(env["TTDD_NANO_MTP_PROB_RATIO"] ?? "") ?? base.mtpMinProbRatio))
+        let relax: Float = {
+            if let raw = env["TTDD_NANO_MTP_RELAX_LOGIT"], let parsed = Float(raw), parsed.isFinite {
+                return min(32.0, max(0.0, parsed))
+            }
+            return base.mtpRelaxLogitTolerance
+        }()
+        let probRatio: Float = {
+            if let raw = env["TTDD_NANO_MTP_PROB_RATIO"], let parsed = Float(raw), parsed.isFinite {
+                return min(1.0, max(0.01, parsed))
+            }
+            return base.mtpMinProbRatio
+        }()
         let maxDrafts = min(3, max(1, Int(env["TTDD_NANO_MTP_K"] ?? "") ?? base.mtpMaxDrafts))
         let mtpK = min(10, max(1, Int(env["TTDD_NANO_MTP_TOP_K"] ?? "") ?? base.mtpDraftActiveExperts))
         let skippedBlocks: Set<Int>
@@ -397,6 +412,14 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         )
     }
 
+    private static func exactFloatCacheToken(_ value: Float) -> String {
+        // Canonicalize -0.0 to +0.0 and any NaN payload to canonical quiet NaN, then emit exact
+        // 32-bit IEEE-754 hex bit pattern so distinct Float values never collide under decimal rounding.
+        let normalized: Float = (value == 0) ? 0.0 : (value.isNaN ? .nan : value)
+        let bits = normalized.isNaN ? UInt32(0x7FC0_0000) : normalized.bitPattern
+        return String(format: "%08x", bits)
+    }
+
     /// Canonical, sorted, human-auditable execution-profile tag used in every model-derived cache
     /// fingerprint. Includes every resolved profile field (including env overrides that change model
     /// math or KV/GDP/MTP state) plus shard and resolved MTP flags.
@@ -414,11 +437,11 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
             "pftopk=\(prefillActiveExperts)",
             "pfmaxu=\(prefillMaxUniqueExpertsPerBlock)",
             "pfchunk=\(prefillChunkTokens)",
-            String(format: "mass=%.6f", Double(routerCumulativeMassCap)),
+            "mass=0x\(Self.exactFloatCacheToken(routerCumulativeMassCap))",
             "kv=\(kvMode.rawValue)",
             "dsa=\(dsaWindowTokens)",
-            String(format: "mtprelax=%.6f", Double(mtpRelaxLogitTolerance)),
-            String(format: "mtpprob=%.6f", Double(mtpMinProbRatio)),
+            "mtprelax=0x\(Self.exactFloatCacheToken(mtpRelaxLogitTolerance))",
+            "mtpprob=0x\(Self.exactFloatCacheToken(mtpMinProbRatio))",
             "mtpk=\(mtpMaxDrafts)",
             "mtptopk=\(mtpDraftActiveExperts)",
             "skip=[\(skipped)]",

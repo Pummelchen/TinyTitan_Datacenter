@@ -111,6 +111,7 @@ public final class SessionState: @unchecked Sendable {
 
     /// Dynamically grows KV8 buffers on demand up to `config.maxSeqLen` (e.g. 256K),
     /// keeping physical memory minimal (~6 MiB) for short/medium prompts.
+    /// Single-thread confinement contract: must be called exclusively from the owning rank decode/prefill thread.
     public func ensureSeqCapacity(_ requiredPositions: Int, context: MetalContext) throws {
         guard requiredPositions <= config.maxSeqLen else {
             throw SessionStateError.sequenceCapacityExceeded(
@@ -123,16 +124,24 @@ public final class SessionState: @unchecked Sendable {
         }
         newLen = min(config.maxSeqLen, max(newLen, requiredPositions))
         let newKVBytes = newLen * config.qsaLocalKVHeads * config.qsaHeadDim
+        var retired: [MTLBuffer] = []
+        retired.reserveCapacity(qsaKCache.count + qsaVCache.count)
         func grow(_ arr: inout [MTLBuffer], newBytes: Int) throws {
             for i in 0..<arr.count {
                 let old = arr[i]
                 let fresh = try context.makeSharedBuffer(byteCount: newBytes, allowHeap: false)
-                memcpy(fresh.contents(), old.contents(), min(old.length, newBytes))
+                let copyBytes = min(old.length, newBytes)
+                memcpy(fresh.contents(), old.contents(), copyBytes)
+                if newBytes > copyBytes {
+                    memset(fresh.contents().advanced(by: copyBytes), 0, newBytes - copyBytes)
+                }
                 arr[i] = fresh
+                retired.append(old)
             }
         }
         try grow(&qsaKCache, newBytes: newKVBytes)
         try grow(&qsaVCache, newBytes: newKVBytes)
+        context.removeFromResidencySet(retired)
         allocatedSeqLen = newLen
         context.commitResidencySet()
     }

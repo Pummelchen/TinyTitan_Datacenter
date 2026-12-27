@@ -564,14 +564,15 @@ public final class NanoMetalPipelines: @unchecked Sendable {
             uint simd_id [[simdgroup_index_in_threadgroup]],
             uint simd_lane [[thread_index_in_simdgroup]])
         {
-            if (token >= tokens) return;
+            const bool activeToken = (token < tokens);
             threadgroup float rShared[3072];
             threadgroup float fShared[4];
-            if (tid < 3u) {
+            if (activeToken && tid < 3u) {
                 float logit = nano_bf16_to_f32(readLogit[tid]);
                 fShared[tid] = nano_round_bf16_f32(1.0f / (1.0f + exp(-logit)));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!activeToken) return;
             const float f0 = fShared[0];
             const float f1 = fShared[1];
             const float f2 = fShared[2];

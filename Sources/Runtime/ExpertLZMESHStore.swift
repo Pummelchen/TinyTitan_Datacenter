@@ -145,7 +145,6 @@ public final class ExpertLZMESHStore: @unchecked Sendable {
                 entry.physAlignedBytes == Int(slice.alignedRecordBytes),
                 entry.physAlignedBytes > 0,
                 entry.physAlignedBytes <= maxStagingBytes,
-                entry.compressedBytes >= 0,
                 entry.compressedBytes <= entry.physAlignedBytes,
                 entry.rawUnpaddedBytes > 0,
                 entry.fileOffset <= fileSize,

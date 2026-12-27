@@ -51,6 +51,7 @@ public enum ExpertQ3StoreError: Error, Sendable {
     case openFailed(String, Int32)
     case readFailed(String)
     case writeFailed(String)
+    case invalidManifest
 }
 
 /// Plan V4 Stage 2: Group-64 inline Q3 routed expert store (`28 B / 64 weights`, 8 levels, 1.29x smaller than Q4).
@@ -184,7 +185,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
         for lane in 0..<8 {
             var packed: UInt32 = 0
             for j in 0..<8 {
-                let q = UInt32(max(0, min(7, Int(((vals[lane * 8 + j] - minV) * invScale).rounded()))))
+                let q = UInt32(max(0, min(7, Int(((vals[lane * 8 + j] - minV) * invScale).rounded(.toNearestOrEven)))))
                 packed |= (q << (j * 3))
             }
             outBytes[lane * 3] = UInt8(packed & 0xFF)
@@ -333,9 +334,14 @@ public final class ExpertQ3Store: @unchecked Sendable {
             guard name.hasPrefix("routed.layer.") else { continue }
             let parts = name.split(separator: ".")
             guard parts.count == 5,
+                parts[0] == "routed",
+                parts[1] == "layer",
+                parts[3] == "expert",
                 let layer = UInt8(parts[2]),
                 let expert = UInt16(parts[4])
-            else { continue }
+            else {
+                throw ExpertQ3StoreError.invalidManifest
+            }
             guard p.payloadRange.length <= UInt64(Int.max) else {
                 throw ExpertQ3StoreError.readFailed(name)
             }
@@ -346,7 +352,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
             } else if q4Len == 835_584 {
                 channels = 192
             } else {
-                continue
+                throw ExpertQ3StoreError.invalidManifest
             }
 
             let payloadRel = p.payloadPath.rawValue
@@ -368,6 +374,11 @@ public final class ExpertQ3Store: @unchecked Sendable {
                     Darwin.close(fd)
                     throw ExpertQ3StoreError.readFailed(path)
                 }
+                if Darwin.fcntl(fd, F_NOCACHE, 1) == -1 {
+                    let err = errno
+                    Darwin.close(fd)
+                    throw ExpertQ3StoreError.openFailed(path, err)
+                }
                 openInFds[payloadRel] = fd
                 inputSizes[payloadRel] = UInt64(inputStatus.st_size)
                 inFd = fd
@@ -382,6 +393,7 @@ public final class ExpertQ3Store: @unchecked Sendable {
                 while done < q4Len {
                     guard let base = raw.baseAddress else { throw ExpertQ3StoreError.readFailed(name) }
                     let n = Darwin.pread(inFd, base.advanced(by: done), q4Len - done, off_t(p.payloadRange.offset) + off_t(done))
+                    if n < 0, errno == EINTR { continue }
                     guard n > 0 else { throw ExpertQ3StoreError.readFailed(name) }
                     done += n
                 }

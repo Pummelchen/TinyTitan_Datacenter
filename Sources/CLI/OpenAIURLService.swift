@@ -89,8 +89,11 @@ enum OpenAIURLService {
     static func makeRouter(
         adapter: OpenAIURLModelAdapter,
         metricsDirectory: URL,
-        enableCloudGateway: Bool = true
+        enableCloudGateway: Bool = true,
+        apiKey: String? = nil,
+        requireAuth: Bool? = nil
     ) -> OpenAIClusterRouter {
+        let env = ProcessInfo.processInfo.environment
         let baseFormatter = adapter.chatPromptFormatter
         let router = OpenAIClusterRouter(
             modelID: adapter.modelID,
@@ -101,6 +104,14 @@ enum OpenAIURLService {
             },
             applySampling: adapter.applySampling,
             generateTextWithEvents: adapter.generateTextWithEvents)
+        let resolvedKey = apiKey ?? {
+            guard let raw = env["TTDD_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            else { return nil }
+            return raw
+        }()
+        router.apiKey = resolvedKey
+        router.requireAuthentication = requireAuth ?? (env["TTDD_REQUIRE_AUTH"] == "1")
         if let applyConstraint = adapter.applyConstraint {
             router.applyConstraint = applyConstraint
         }
@@ -131,11 +142,24 @@ enum OpenAIURLService {
         port: UInt16,
         adapter: OpenAIURLModelAdapter,
         metricsDirectory: URL,
-        enableCloudGateway: Bool = true
+        enableCloudGateway: Bool = true,
+        apiKey: String? = nil,
+        requireAuth: Bool? = nil
     ) throws -> (router: OpenAIClusterRouter, server: OpenAIHTTPServer) {
         let router = makeRouter(
             adapter: adapter, metricsDirectory: metricsDirectory,
-            enableCloudGateway: enableCloudGateway)
+            enableCloudGateway: enableCloudGateway,
+            apiKey: apiKey, requireAuth: requireAuth)
+        if router.requireAuthentication, (router.apiKey == nil || router.apiKey?.isEmpty == true) {
+            throw OpenAIServerError.invalidRequest(
+                "authentication required, but no API key was configured")
+        }
+        if router.apiKey == nil, host != "127.0.0.1", host != "localhost", host != "::1" {
+            FileHandle.standardError.write(
+                Data(
+                    "WARNING: TTDD HTTP server binding on non-loopback host \(host) without --api-key / TTDD_API_KEY; set TTDD_API_KEY or --require-auth to enforce Bearer / x-api-key authentication.\n"
+                        .utf8))
+        }
         let server = try OpenAIHTTPServer(host: host, port: port, router: router)
         return (router, server)
     }

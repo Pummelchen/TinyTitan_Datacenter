@@ -56,14 +56,21 @@ public struct VerifiedNodePackage: Sendable {
 /// Rejects `.synthetic` and `.unverified` manifests, validates symlink-safe containment under `root`,
 /// and verifies SHA-256 digests of every payload and receipt-listed metadata file against `receipt.json`.
 public enum PackageLoader {
+    public static let maximumManifestBytes: UInt64 = 128 * 1024 * 1024
+    public static let maximumReceiptBytes: UInt64 = 16 * 1024 * 1024
+
     public static func loadVerifiedNodePackage(
         root: URL,
-        clusterManifests: [NodePackageManifest]? = nil
+        clusterManifests: [NodePackageManifest]? = nil,
+        expectedPackageIdentityHex: String? = ProcessInfo.processInfo.environment["TTDD_EXPECTED_PACKAGE_IDENTITY_SHA256"],
+        expectedSourceDigestHex: String? = ProcessInfo.processInfo.environment["TTDD_EXPECTED_SOURCE_DIGEST_SHA256"]
     ) throws -> VerifiedNodePackage {
         let manifestRel = try PackagePath(rawValue: "manifest.json")
         let receiptRel = try PackagePath(rawValue: "receipt.json")
-        let manifestResult = try readContainedData(manifestRel, under: root)
-        let receiptResult = try readContainedData(receiptRel, under: root)
+        let manifestResult = try readContainedData(
+            manifestRel, under: root, maximumBytes: maximumManifestBytes)
+        let receiptResult = try readContainedData(
+            receiptRel, under: root, maximumBytes: maximumReceiptBytes)
 
         let decoder = JSONDecoder()
         let manifest = try decoder.decode(NodePackageManifest.self, from: manifestResult.data)
@@ -81,6 +88,17 @@ public enum PackageLoader {
         }
 
         let receipt = try decoder.decode(PackageReceipt.self, from: receiptResult.data)
+        if let pinnedSource = expectedSourceDigestHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !pinnedSource.isEmpty
+        {
+            guard receipt.sourceDigest.hex == pinnedSource.lowercased() else {
+                throw PackerError.packageIdentityMismatch(
+                    node: manifest.node.name,
+                    expected: pinnedSource.lowercased(),
+                    actual: receipt.sourceDigest.hex
+                )
+            }
+        }
         let actualIdentity = try V3PackageIdentity.digest(manifest: manifest, receipt: receipt)
         guard let expectedIdentity = manifest.clusterIdentity.nodePackageDigests[manifest.node],
             expectedIdentity == actualIdentity
@@ -90,6 +108,17 @@ public enum PackageLoader {
                 expected: manifest.clusterIdentity.nodePackageDigests[manifest.node]?.hex ?? "missing",
                 actual: actualIdentity.hex
             )
+        }
+        if let pinnedIdentity = expectedPackageIdentityHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !pinnedIdentity.isEmpty
+        {
+            guard actualIdentity.hex == pinnedIdentity.lowercased() else {
+                throw PackerError.packageIdentityMismatch(
+                    node: manifest.node.name,
+                    expected: pinnedIdentity.lowercased(),
+                    actual: actualIdentity.hex
+                )
+            }
         }
         let uniquePaths = Set(manifest.placements.map(\.payloadPath))
         for path in uniquePaths where receipt.fileDigests[path] == nil {
@@ -124,11 +153,12 @@ public enum PackageLoader {
 
     private static func readContainedData(
         _ relativePath: PackagePath,
-        under root: URL
+        under root: URL,
+        maximumBytes: UInt64
     ) throws -> (data: Data, size: UInt64) {
         try PathContainment.withContainedFile(relativePath: relativePath, under: root) { fd, _, size in
-            guard size <= UInt64(Int.max) else {
-                throw V3PackerError.ioFailed("Package metadata is too large: \(relativePath.rawValue)")
+            guard size <= maximumBytes, size <= UInt64(Int.max) else {
+                throw V3PackerError.ioFailed("Package metadata exceeds size cap (\(size) > \(maximumBytes)): \(relativePath.rawValue)")
             }
             var data = Data(count: Int(size))
             try data.withUnsafeMutableBytes { raw in

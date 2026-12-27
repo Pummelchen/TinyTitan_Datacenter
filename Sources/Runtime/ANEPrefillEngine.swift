@@ -26,6 +26,11 @@ public enum ANEPrefillStage: String, CaseIterable, Codable, Sendable {
     public func tensorName(layer: Int) -> String {
         "model.language_model.layers.\(layer).\(rawValue)"
     }
+
+    /// Default Core ML output feature name emitted by TTDD's `export_ane_*.py` partition exporters.
+    public var defaultOutputFeatureName: String {
+        "query_gate"
+    }
 }
 
 /// Routed-expert gate/up stages are selected per `(layer, expert)` and are not
@@ -275,7 +280,8 @@ public enum ANEPrefillArtifactIndex {
         _ config: ANEPrefillLoadConfig,
         layers: [Int],
         skipStages: Set<ANEPrefillStage> = ANEPrefillLoadConfig.metalExemptStages,
-        batchSizeByStage: [ANEPrefillStage: Int] = [:]
+        batchSizeByStage: [ANEPrefillStage: Int] = [:],
+        outputFeatureNameByStage: [ANEPrefillStage: String] = [:]
     ) async throws -> ANEPrefillRegistry {
         let registry = ANEPrefillRegistry()
         let indexURL = config.artifactsRoot.appending(path: "rank\(config.rank).json")
@@ -287,6 +293,7 @@ public enum ANEPrefillArtifactIndex {
             let inputCols: Int
             let outputRows: Int
             let batchSize: Int?
+            let outputFeatureName: String?
         }
         let entries = try JSONDecoder().decode([Entry].self, from: data)
         let known = Dictionary(uniqueKeysWithValues: ANEPrefillStage.allCases.map { ($0.rawValue, $0) })
@@ -311,11 +318,15 @@ public enum ANEPrefillArtifactIndex {
                 batchSize: batch, inputCols: entry.inputCols, outputRows: entry.outputRows,
                 packageDigest: config.packageDigest
             )
+            let resolvedOutputName =
+                entry.outputFeatureName
+                ?? outputFeatureNameByStage[stage]
+                ?? stage.defaultOutputFeatureName
             do {
                 let partition = try await ANEPrefillPartition(
                     compiledModel: config.compiledModelURL(layer: entry.layer, stage: stage),
                     descriptor: descriptor,
-                    outputFeatureName: "query_gate"
+                    outputFeatureName: resolvedOutputName
                 )
                 registry.register(partition)
             } catch {

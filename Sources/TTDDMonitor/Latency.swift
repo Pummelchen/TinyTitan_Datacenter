@@ -8,8 +8,12 @@ import Foundation
 /// client address is probed with a TCP connect to the MacBook's SSH port. A
 /// closed port still produces an RST and therefore a valid network RTT; only
 /// a timeout has no latency to report.
-final class SSHLatencySampler {
+final class SSHLatencySampler: @unchecked Sendable {
     private let host: String?
+    private let queue = DispatchQueue(label: "ttdd.monitor.ssh-latency", qos: .utility)
+    private let lock = NSLock()
+    private var cachedMilliseconds: Double?
+    private var probeInFlight = false
 
     init() {
         let env = ProcessInfo.processInfo.environment
@@ -17,10 +21,42 @@ final class SSHLatencySampler {
         host = value.split(separator: " ").first.map(String.init)
     }
 
-    func sampleMilliseconds() -> Double? {
+    /// Returns the most recent measured SSH RTT immediately without stalling the
+    /// render loop, while refreshing the 3-sample TCP connect probe asynchronously.
+    func sampleMilliseconds(blockingFirstSample: Bool = false) -> Double? {
         guard let host, !host.isEmpty else {
             return nil
         }
+        lock.lock()
+        let current = cachedMilliseconds
+        let shouldStart = !probeInFlight
+        if shouldStart {
+            probeInFlight = true
+        }
+        lock.unlock()
+
+        if blockingFirstSample && current == nil && shouldStart {
+            let measured = Self.measureSync(host: host)
+            lock.lock()
+            cachedMilliseconds = measured
+            probeInFlight = false
+            lock.unlock()
+            return measured
+        }
+        if shouldStart {
+            queue.async { [weak self] in
+                let measured = Self.measureSync(host: host)
+                guard let self else { return }
+                self.lock.lock()
+                self.cachedMilliseconds = measured
+                self.probeInFlight = false
+                self.lock.unlock()
+            }
+        }
+        return current
+    }
+
+    private static func measureSync(host: String) -> Double? {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM

@@ -92,4 +92,58 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
             reasoningEffort: "max")
         XCTAssertEqual(defaultChat, maxChat)
     }
+
+    func testRejectsIncompleteByteVocabularyAndMismatchedModelVocabSize() throws {
+        // `NB-69`: Verify incomplete byte-level BPE vocabularies (missing 1 of 256 byte tokens)
+        // and mismatched model vocabulary sizes fail closed instead of silently dropping bytes!
+        var fullByteVocab: [[String: Any]] = []
+        for byte in 0..<256 {
+            fullByteVocab.append([
+                "rank": byte,
+                "token_bytes": Data([UInt8(byte)]).base64EncodedString(),
+            ])
+        }
+        let specials: [[String: Any]] = [
+            ["rank": 0, "token_str": "<unk>"],
+            ["rank": 1, "token_str": "<s>"],
+            ["rank": 2, "token_str": "</s>"],
+        ]
+        let validJSON = try JSONSerialization.data(withJSONObject: [
+            "config": [
+                "pattern": ".+",
+                "num_vocab_tokens": 256,
+                "default_vocab_size": 266,
+                "default_num_special_tokens": 10,
+            ],
+            "vocab": fullByteVocab,
+            "special_tokens": specials,
+        ])
+        let validTokenizer = try Mistral5NanoTokenizer(data: validJSON)
+        // Arbitrary high-bit UTF-8 / emoji bytes must round-trip with zero silent byte drops.
+        let tricky = "🚀 café \u{0000}\u{007F}"
+        XCTAssertEqual(try validTokenizer.decode(ids: validTokenizer.encode(tricky)), tricky)
+
+        // Expected vocabulary size mismatch fails closed:
+        XCTAssertThrowsError(
+            try Mistral5NanoTokenizer(data: validJSON, expectedVocabularySize: 262_144)
+        )
+
+        // Missing single-byte token 0xFF fails closed at init:
+        var missingByteVocab = Array(fullByteVocab.dropLast())
+        missingByteVocab.append([
+            "rank": 255,
+            "token_bytes": Data([0x41, 0x42]).base64EncodedString(),
+        ])
+        let incompleteJSON = try JSONSerialization.data(withJSONObject: [
+            "config": [
+                "pattern": ".+",
+                "num_vocab_tokens": 256,
+                "default_vocab_size": 266,
+                "default_num_special_tokens": 10,
+            ],
+            "vocab": missingByteVocab,
+            "special_tokens": specials,
+        ])
+        XCTAssertThrowsError(try Mistral5NanoTokenizer(data: incompleteJSON))
+    }
 }

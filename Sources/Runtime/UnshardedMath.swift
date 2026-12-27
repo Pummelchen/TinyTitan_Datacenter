@@ -119,11 +119,19 @@ public enum UnshardedMath {
         }
     }
 
+    public static let maxTopExpertCandidates = 32
+
+    /// Selects up to `topK` (`1...32`) finite top expert IDs in descending logit order without heap allocation.
+    /// Preconditions: `topK <= maxTopExpertCandidates` (`32`).
     public static func topExpertIDsFromPointer(
         _ logits: UnsafePointer<Float>, count: Int, topK: Int, into out: inout [Int]
     ) {
+        precondition(
+            topK <= Self.maxTopExpertCandidates,
+            "topExpertIDsFromPointer supports topK <= \(Self.maxTopExpertCandidates), got \(topK)"
+        )
         out.removeAll(keepingCapacity: true)
-        let k = min(max(0, topK), min(32, count))
+        let k = min(max(0, topK), min(Self.maxTopExpertCandidates, count))
         guard k > 0 else { return }
         var bestIdx = (
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -180,7 +188,9 @@ public enum UnshardedMath {
 
     public static func greedyArgmax(_ logits: [Float]) throws -> Int {
         guard !logits.isEmpty else { throw UnshardedMathError.invalidShape }
-        guard logits.allSatisfy({ !$0.isNaN }) else { throw UnshardedMathError.nonFiniteInput }
+        guard logits.allSatisfy({ !$0.isNaN && $0 != .infinity }) else {
+            throw UnshardedMathError.nonFiniteInput
+        }
         var best = 0
         for index in logits.indices.dropFirst() where logits[index] > logits[best] { best = index }
         return best

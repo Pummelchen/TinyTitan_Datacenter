@@ -244,15 +244,50 @@ extension OpenAIClusterRouter {
             attributes: vectorStoreAttributes(object["attributes"]))
     }
 
+    private func isCloudSpendAuthorized() -> Bool {
+        if ProcessInfo.processInfo.environment["TTDD_CLOUD_REQUIRE_AUTH"] == "1" {
+            return !(apiKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        return true
+    }
+
+    private func maxVectorStoreFileBytes() -> Int {
+        max(
+            4_096,
+            Int(ProcessInfo.processInfo.environment["TTDD_VECTOR_STORE_MAX_FILE_BYTES"] ?? "")
+                ?? (4 * 1024 * 1024))
+    }
+
+    private func maxVectorStoreChunksPerFile() -> Int {
+        max(
+            1,
+            Int(ProcessInfo.processInfo.environment["TTDD_VECTOR_STORE_MAX_FILE_CHUNKS"] ?? "")
+                ?? OpenAIVectorStoreStore.defaultMaxChunksPerFile)
+    }
+
     private func addVectorStoreFile(
         _ storeID: String, fileID: String,
         attributes: [String: SendableJSON] = [:]
     ) -> OpenAIHTTPResponse {
+        guard isCloudSpendAuthorized() else {
+            return vectorStoreError(
+                "cloud-backed vector store ingestion requires server API key authentication",
+                status: 403, type: "permission_error", code: "cloud_auth_required")
+        }
         guard vectorStoreStore.retrieveStore(storeID) != nil else {
             return vectorStoreError("vector store not found", status: 404, code: "not_found")
         }
-        guard fileStore.retrieve(fileID) != nil, let data = fileStore.data(for: fileID) else {
+        guard let fileRecord = fileStore.retrieve(fileID) else {
             return vectorStoreError("file not found", status: 404, code: "file_not_found")
+        }
+        let maxFileBytes = maxVectorStoreFileBytes()
+        guard fileRecord.sizeBytes <= maxFileBytes else {
+            return vectorStoreError(
+                "file size (\(fileRecord.sizeBytes) bytes) exceeds vector-store ingestion limit of \(maxFileBytes) bytes",
+                status: 413, code: "file_too_large")
+        }
+        guard let data = fileStore.data(for: fileID), data.count <= maxFileBytes else {
+            return vectorStoreError("file not found or exceeds vector-store ingestion limit", status: 404, code: "file_not_found")
         }
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
             return vectorStoreError("vector store ingestion requires UTF-8 text files")
@@ -260,6 +295,19 @@ extension OpenAIClusterRouter {
         let pieces = vectorStoreChunks(text)
         guard !pieces.isEmpty else {
             return vectorStoreError("file contains no embeddable text")
+        }
+        let maxPerFile = maxVectorStoreChunksPerFile()
+        guard pieces.count <= maxPerFile else {
+            return vectorStoreError(
+                "file produced \(pieces.count) chunks, exceeding per-file limit of \(maxPerFile)",
+                status: 413, code: "too_many_chunks")
+        }
+        // Validate duplicate attachment and store chunk capacity BEFORE spending cloud quota!
+        guard vectorStoreStore.canAcceptFile(
+            storeID: storeID, fileID: fileID, chunkCount: pieces.count)
+        else {
+            return vectorStoreError(
+                "file is already attached or the vector store chunk quota is full", status: 409)
         }
         guard let gateway = qwenCloudGateway else {
             return vectorStoreError(
@@ -419,6 +467,9 @@ extension OpenAIClusterRouter {
             let fileIDs = object["file_ids"] as? [String], !fileIDs.isEmpty
         else {
             return vectorStoreError("file_ids is required")
+        }
+        guard fileIDs.count <= 100 else {
+            return vectorStoreError("file_ids exceeds maximum batch size of 100")
         }
         var completed = 0
         var failed = 0
@@ -624,9 +675,11 @@ extension OpenAIClusterRouter {
             ?? Data()
         let statusText: String
         switch status {
+        case 403: statusText = "Forbidden"
         case 404: statusText = "Not Found"
         case 405: statusText = "Method Not Allowed"
         case 409: statusText = "Conflict"
+        case 413: statusText = "Payload Too Large"
         case 502: statusText = "Bad Gateway"
         case 503: statusText = "Service Unavailable"
         default: statusText = "Bad Request"

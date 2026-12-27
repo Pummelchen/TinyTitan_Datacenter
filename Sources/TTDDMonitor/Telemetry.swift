@@ -14,21 +14,49 @@ struct TelemetryFrame: Sendable {
     static let headerLength = 16
     static let version: UInt8 = 1
     static let magic: [UInt8] = [0x54, 0x54, 0x4D, 0x31]
+    /// Maximum single Ethernet/TB4 jumbo telemetry payload (`9000 - 16 == 8984` bytes, `< UInt16.max`).
+    static let maxPayloadBytes: Int = 9_000 - headerLength
 
     let kind: Kind
     let ttl: UInt8
     let originRank: UInt8
     let sequence: UInt32
     let payload: Data
+    let sourceMAC: [UInt8]?
+
+    init(
+        kind: Kind,
+        ttl: UInt8,
+        originRank: UInt8,
+        sequence: UInt32,
+        payload: Data,
+        sourceMAC: [UInt8]? = nil
+    ) {
+        self.kind = kind
+        self.ttl = ttl
+        self.originRank = originRank
+        self.sequence = sequence
+        self.payload = payload
+        self.sourceMAC = sourceMAC
+    }
 
     func withTTL(_ ttl: UInt8) -> TelemetryFrame {
         TelemetryFrame(
             kind: kind, ttl: ttl, originRank: originRank,
-            sequence: sequence, payload: payload)
+            sequence: sequence, payload: payload, sourceMAC: sourceMAC)
     }
 
-    func encode(sourceMAC: [UInt8]) -> Data {
+    /// Encodes the telemetry frame or returns `nil` when `payload.count > maxPayloadBytes` (`NB-142`),
+    /// refusing silent truncation that would produce undecodable JSON on the receiver.
+    func encodeChecked(sourceMAC: [UInt8]) -> Data? {
+        guard sourceMAC.count == 6,
+            payload.count <= Self.maxPayloadBytes,
+            payload.count <= Int(UInt16.max)
+        else {
+            return nil
+        }
         var frame = Data()
+        frame.reserveCapacity(max(60, Self.ethernetHeaderLength + Self.headerLength + payload.count))
         frame.append(contentsOf: [UInt8](repeating: 0xFF, count: 6))
         frame.append(contentsOf: sourceMAC)
         frame.append(UInt8(Self.etherType >> 8))
@@ -39,16 +67,20 @@ struct TelemetryFrame: Sendable {
         frame.append(ttl)
         frame.append(originRank)
         Self.appendUInt32(&frame, sequence)
-        let payloadLength = UInt16(min(payload.count, Int(UInt16.max)))
+        let payloadLength = UInt16(payload.count)
         frame.append(UInt8(payloadLength & 0xFF))
         frame.append(UInt8(payloadLength >> 8))
         frame.append(0)
         frame.append(0)
-        frame.append(payload.prefix(Int(payloadLength)))
+        frame.append(payload)
         if frame.count < 60 {
             frame.append(contentsOf: [UInt8](repeating: 0, count: 60 - frame.count))
         }
         return frame
+    }
+
+    func encode(sourceMAC: [UInt8]) -> Data {
+        encodeChecked(sourceMAC: sourceMAC) ?? Data()
     }
 
     static func decode(_ frame: Data) -> TelemetryFrame? {
@@ -75,14 +107,62 @@ struct TelemetryFrame: Sendable {
         let origin = bytes[dataOffset + 7]
         let sequence = readUInt32(bytes, offset: dataOffset + 8)
         let payloadLength = Int(bytes[dataOffset + 12]) | Int(bytes[dataOffset + 13]) << 8
-        guard totalHeader + payloadLength <= bytes.count else {
+        guard payloadLength <= maxPayloadBytes, totalHeader + payloadLength <= bytes.count else {
             return nil
         }
+        let srcMAC = Array(bytes[6..<12])
         let payloadStart = totalHeader
         let payload = Data(bytes[payloadStart..<payloadStart + payloadLength])
         return TelemetryFrame(
             kind: kind, ttl: ttl, originRank: origin,
-            sequence: sequence, payload: payload)
+            sequence: sequence, payload: payload, sourceMAC: srcMAC)
+    }
+
+    /// Validates that an inbound telemetry frame came from the permanent Thunderbolt ring neighbor
+    /// connected to `localRank`'s `endpointIndex` (`0 == ccw`, `1 == cw`) and that `originRank` is
+    /// reachable at the frame's remaining `ttl` (`NB-150`).
+    static func isAuthorizedRingFrame(
+        _ frame: TelemetryFrame,
+        localRank: Int,
+        endpointIndex: Int
+    ) -> Bool {
+        guard (0...3).contains(localRank),
+            (0...3).contains(Int(frame.originRank)),
+            Int(frame.originRank) != localRank,
+            frame.ttl <= 2,
+            let srcMAC = frame.sourceMAC,
+            srcMAC.count == 6
+        else {
+            return false
+        }
+        if ProcessInfo.processInfo.environment["TTDD_TB4_ALLOW_UNLISTED_MAC"] == "1" {
+            return true
+        }
+        guard let localNode = WebTransportTB4RingNode.find(nodeID: UInt8(localRank + 1)) else {
+            return false
+        }
+        let expectedPeerNodeID: UInt8
+        switch endpointIndex {
+        case 0: expectedPeerNodeID = localNode.ccwPeerID
+        case 1: expectedPeerNodeID = localNode.cwPeerID
+        default: return false
+        }
+        let srcText = srcMAC.map { String(format: "%02x", $0) }.joined(separator: ":")
+        guard let peerNode = WebTransportTB4RingNode.find(mac: srcText),
+            peerNode.nodeID == expectedPeerNodeID
+        else {
+            return false
+        }
+        // Direct neighbor frames start at ttl==2; 2-hop relayed frames arrive with ttl==1.
+        let directPeerRank = Int(expectedPeerNodeID) - 1
+        let oppositeRank = (localRank + 2) & 3
+        if Int(frame.originRank) == directPeerRank {
+            return frame.ttl == 2
+        }
+        if Int(frame.originRank) == oppositeRank {
+            return frame.ttl <= 1
+        }
+        return false
     }
 
     private static func appendUInt32(_ data: inout Data, _ value: UInt32) {
@@ -181,7 +261,13 @@ final class TelemetryL2: @unchecked Sendable {
     }
 
     private func send(_ frame: TelemetryFrame, sourceMAC: [UInt8], endpoint: Endpoint) {
-        let data = frame.encode(sourceMAC: sourceMAC)
+        guard let data = frame.encodeChecked(sourceMAC: sourceMAC) else {
+            FileHandle.standardError.write(
+                Data(
+                    "ttdd-monitor: dropping oversized telemetry frame (\(frame.payload.count) B > \(TelemetryFrame.maxPayloadBytes) B)\n"
+                        .utf8))
+            return
+        }
         try? endpoint.channel.send(frame: data)
     }
 
@@ -225,6 +311,9 @@ struct NodeTelemetry: Codable, Sendable {
     let capturedAt: Double
     let hardware: HardwareSample
     let ttdd: TTDDMetricsFile?
+    /// Node-local age (`max(0, remoteNow - ttdd.updatedAt)`) computed on the producing rank
+    /// so `node1` never compares remote `updatedAt` against `node1` wall clock (`NB-150`).
+    var ttddAgeSeconds: Double? = nil
     let cache: TTDDCacheMetricsFile?
     let kvDisk: NanoKVDiskSample?
 }
@@ -237,16 +326,27 @@ final class TelemetryAgent: @unchecked Sendable {
     private let metricsReader: TTDDMetricsReader
     private let cacheReader = TTDDCacheMetricsReader(explicitPath: nil)
     private let hostname: String
-    private let hardwareLock = NSLock()
-    private var latestHardware = HardwareSample()
+    private let stateLock = NSLock()
+    private var latestTelemetry: NodeTelemetry
     private var readers: [Thread] = []
 
     init(rank: Int) throws {
         self.rank = rank
+        let host = ProcessInfo.processInfo.hostName
         self.transport = try TelemetryL2(rank: rank)
         self.sampler = HardwareSampler()
         self.metricsReader = TTDDMetricsReader(explicitPath: nil)
-        self.hostname = ProcessInfo.processInfo.hostName
+        self.hostname = host
+        self.latestTelemetry = NodeTelemetry(
+            rank: rank,
+            hostname: host,
+            capturedAt: Date().timeIntervalSince1970,
+            hardware: HardwareSample(),
+            ttdd: nil,
+            ttddAgeSeconds: nil,
+            cache: nil,
+            kvDisk: nil
+        )
     }
 
     func run() {
@@ -294,7 +394,7 @@ final class TelemetryAgent: @unchecked Sendable {
     }
 
     private func handle(_ frame: TelemetryFrame, ingress: Int) {
-        if frame.originRank == UInt8(rank) {
+        guard TelemetryFrame.isAuthorizedRingFrame(frame, localRank: rank, endpointIndex: ingress) else {
             return
         }
         guard seen.claim(
@@ -315,29 +415,35 @@ final class TelemetryAgent: @unchecked Sendable {
     private func sampleLoop() {
         while true {
             autoreleasepool {
-                let sample = sampler?.sample() ?? HardwareSample()
-                hardwareLock.lock()
-                latestHardware = sample
-                hardwareLock.unlock()
+                let nowEpoch = Date().timeIntervalSince1970
+                let hardware = sampler?.sample() ?? HardwareSample()
+                let metricsSnap = metricsReader.current(nowEpoch: nowEpoch)
+                let cacheSnap = cacheReader.current(nowEpoch: nowEpoch)
+                let kvDiskSnap = NanoKVDiskScanner.scan(rank: rank)
+                let next = NodeTelemetry(
+                    rank: rank,
+                    hostname: hostname,
+                    capturedAt: nowEpoch,
+                    hardware: hardware,
+                    ttdd: metricsSnap?.file,
+                    ttddAgeSeconds: metricsSnap?.ageSeconds,
+                    cache: cacheSnap,
+                    kvDisk: kvDiskSnap
+                )
+                stateLock.lock()
+                latestTelemetry = next
+                stateLock.unlock()
             }
             Thread.sleep(forTimeInterval: 1.0)
         }
     }
 
     private func respond(to sequence: UInt32) {
-        let metrics = metricsReader.current()?.file
-        hardwareLock.lock()
-        let hardware = latestHardware
-        hardwareLock.unlock()
-        let telemetry = NodeTelemetry(
-            rank: rank,
-            hostname: hostname,
-            capturedAt: Date().timeIntervalSince1970,
-            hardware: hardware,
-            ttdd: metrics,
-            cache: cacheReader.current(),
-            kvDisk: NanoKVDiskScanner.scan(rank: rank)
-        )
+        // NB-138: Serve pre-sampled in-memory telemetry directly without synchronous
+        // file reads or KV directory `stat` scans on the BPF read/relay thread!
+        stateLock.lock()
+        let telemetry = latestTelemetry
+        stateLock.unlock()
         guard let payload = try? JSONEncoder().encode(telemetry) else {
             return
         }
@@ -364,16 +470,19 @@ final class TelemetryAgent: @unchecked Sendable {
 }
 
 final class TelemetryCollector: @unchecked Sendable {
+    private let localRank: Int
     private let transport: TelemetryL2
     private let seen = TelemetrySeenCache()
     private let lock = NSLock()
-    private var latest: [Int: (telemetry: NodeTelemetry, receivedAt: Date)] = [:]
+    private var latest: [Int: (telemetry: NodeTelemetry, receivedAtNs: UInt64)] = [:]
     private var pollSentAt: [UInt32: UInt64] = [:]
     private var latencyNanos: [Int: UInt64] = [:]
+    private var decodeFailureCount: UInt64 = 0
     private var readers: [Thread] = []
     private var running = true
 
     init(rank: Int = 0) throws {
+        self.localRank = rank
         self.transport = try TelemetryL2(rank: rank)
     }
 
@@ -392,7 +501,7 @@ final class TelemetryCollector: @unchecked Sendable {
         let frame = TelemetryFrame(
             kind: .poll,
             ttl: 2,
-            originRank: 0,
+            originRank: UInt8(localRank),
             sequence: sequence,
             payload: Data()
         )
@@ -417,13 +526,15 @@ final class TelemetryCollector: @unchecked Sendable {
     }
 
     func latest(rank: Int) -> (telemetry: NodeTelemetry, age: TimeInterval)? {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let value = latest[rank]
         lock.unlock()
         guard let value else {
             return nil
         }
-        return (value.telemetry, Date().timeIntervalSince(value.receivedAt))
+        let elapsedNs = nowNs >= value.receivedAtNs ? (nowNs - value.receivedAtNs) : 0
+        return (value.telemetry, Double(elapsedNs) / 1_000_000_000.0)
     }
 
     func stop() {
@@ -446,7 +557,7 @@ final class TelemetryCollector: @unchecked Sendable {
                     if let frame = try transport.receive(
                         on: index, timeoutMilliseconds: 250)
                     {
-                        handle(frame)
+                        handle(frame, ingress: index)
                     }
                 } catch BPFChannelError.timeout {
                     return false
@@ -461,8 +572,10 @@ final class TelemetryCollector: @unchecked Sendable {
         }
     }
 
-    private func handle(_ frame: TelemetryFrame) {
-        guard (1...3).contains(Int(frame.originRank)) else {
+    private func handle(_ frame: TelemetryFrame, ingress: Int) {
+        guard TelemetryFrame.isAuthorizedRingFrame(frame, localRank: localRank, endpointIndex: ingress),
+            (1...3).contains(Int(frame.originRank))
+        else {
             return
         }
         guard seen.claim(
@@ -482,14 +595,28 @@ final class TelemetryCollector: @unchecked Sendable {
         guard frame.kind == .sample else {
             return
         }
-        guard let decoded = try? JSONDecoder().decode(NodeTelemetry.self, from: frame.payload) else {
+        let decoded: NodeTelemetry
+        do {
+            decoded = try JSONDecoder().decode(NodeTelemetry.self, from: frame.payload)
+        } catch {
+            lock.lock()
+            decodeFailureCount &+= 1
+            let failures = decodeFailureCount
+            lock.unlock()
+            // Rate-limit decode error logging so build-skew or corrupt payloads are diagnosable without flooding stderr.
+            if failures == 1 || failures % 60 == 0 {
+                FileHandle.standardError.write(
+                    Data(
+                        "ttdd-monitor: failed to decode rank \(frame.originRank) telemetry (\(frame.payload.count) B, failures=\(failures)): \(error)\n"
+                            .utf8))
+            }
             return
         }
         guard decoded.rank == Int(frame.originRank) else {
             return
         }
         lock.lock()
-        latest[decoded.rank] = (decoded, Date())
+        latest[decoded.rank] = (decoded, receivedAt)
         lock.unlock()
     }
 }

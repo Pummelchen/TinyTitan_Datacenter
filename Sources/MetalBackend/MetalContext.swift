@@ -176,15 +176,23 @@ public final class MetalContext: @unchecked Sendable {
     public let gpuTicketBuffer: MTLBuffer
     private let ticketNotifyQueue: DispatchQueue
     private let ticketEventListener: MTLSharedEventListener
-    private var completionCounter: UInt64 = 0
-    private var preCommitAttnDoneCounter: UInt64 = 0
-    private var asyncMainEventCounter: UInt64 = 0
-    private var asyncSpecEventCounter: UInt64 = 0
-    private var routerCounter: UInt64 = 0
-    private var preCommitRouterDoneCounter: UInt64 = 0
-    private var hitMoECounter: UInt64 = 0
-    private var ticketSignalCounters: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-    private var slotTicketCounters: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0)
+    private static let fallbackHardTimeoutNanoseconds: UInt64 = 30_000_000_000
+
+    private let completionCounter = Atomic<UInt64>(0)
+    private let preCommitAttnDoneCounter = Atomic<UInt64>(0)
+    private let asyncMainEventCounter = Atomic<UInt64>(0)
+    private let asyncSpecEventCounter = Atomic<UInt64>(0)
+    private let routerCounter = Atomic<UInt64>(0)
+    private let preCommitRouterDoneCounter = Atomic<UInt64>(0)
+    private let hitMoECounter = Atomic<UInt64>(0)
+    private let ticketSignalCounter0 = Atomic<UInt64>(0)
+    private let ticketSignalCounter1 = Atomic<UInt64>(0)
+    private let ticketSignalCounter2 = Atomic<UInt64>(0)
+    private let ticketSignalCounter3 = Atomic<UInt64>(0)
+    private let slotTicketCounter0 = Atomic<UInt32>(0)
+    private let slotTicketCounter1 = Atomic<UInt32>(0)
+    private let slotTicketCounter2 = Atomic<UInt32>(0)
+    private let slotTicketCounter3 = Atomic<UInt32>(0)
     private let ticketBufferWaitCount = Atomic<UInt64>(0)
     private let sharedEventWaitCount = Atomic<UInt64>(0)
     private let statusSpinWaitCount = Atomic<UInt64>(0)
@@ -581,10 +589,10 @@ public final class MetalContext: @unchecked Sendable {
     internal func seedTicketSlotForTesting(slot: Int, value: UInt32) {
         precondition(slot >= 0 && slot < Self.ticketSlotCount)
         switch slot {
-        case 0: slotTicketCounters.0 = value
-        case 1: slotTicketCounters.1 = value
-        case 2: slotTicketCounters.2 = value
-        default: slotTicketCounters.3 = value
+        case 0: slotTicketCounter0.store(value, ordering: .relaxed)
+        case 1: slotTicketCounter1.store(value, ordering: .relaxed)
+        case 2: slotTicketCounter2.store(value, ordering: .relaxed)
+        default: slotTicketCounter3.store(value, ordering: .relaxed)
         }
         gpuTicketBuffer.contents()
             .advanced(by: slot * Self.ticketSlotStride)
@@ -597,17 +605,13 @@ public final class MetalContext: @unchecked Sendable {
     private func nextSlotTicket(slot: Int) -> UInt32 {
         switch slot {
         case 0:
-            slotTicketCounters.0 &+= 1
-            return slotTicketCounters.0
+            return slotTicketCounter0.wrappingAdd(1, ordering: .relaxed).newValue
         case 1:
-            slotTicketCounters.1 &+= 1
-            return slotTicketCounters.1
+            return slotTicketCounter1.wrappingAdd(1, ordering: .relaxed).newValue
         case 2:
-            slotTicketCounters.2 &+= 1
-            return slotTicketCounters.2
+            return slotTicketCounter2.wrappingAdd(1, ordering: .relaxed).newValue
         default:
-            slotTicketCounters.3 &+= 1
-            return slotTicketCounters.3
+            return slotTicketCounter3.wrappingAdd(1, ordering: .relaxed).newValue
         }
     }
 
@@ -644,17 +648,13 @@ public final class MetalContext: @unchecked Sendable {
     private func nextTicketEventValue(slot: Int) -> UInt64 {
         switch slot {
         case 0:
-            ticketSignalCounters.0 &+= 1
-            return ticketSignalCounters.0
+            return ticketSignalCounter0.wrappingAdd(1, ordering: .relaxed).newValue
         case 1:
-            ticketSignalCounters.1 &+= 1
-            return ticketSignalCounters.1
+            return ticketSignalCounter1.wrappingAdd(1, ordering: .relaxed).newValue
         case 2:
-            ticketSignalCounters.2 &+= 1
-            return ticketSignalCounters.2
+            return ticketSignalCounter2.wrappingAdd(1, ordering: .relaxed).newValue
         default:
-            ticketSignalCounters.3 &+= 1
-            return ticketSignalCounters.3
+            return ticketSignalCounter3.wrappingAdd(1, ordering: .relaxed).newValue
         }
     }
 
@@ -697,6 +697,31 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     @inline(__always)
+    private static func logFallbackHardTimeout(_ label: String, status: MTLCommandBufferStatus) {
+        fputs("[MetalContext] GPU wait hard-timeout (\(label), cb.status=\(status.rawValue))\n", stderr)
+    }
+
+    /// Retires an uncommitted command buffer whose `encodeTicketWrite` / `encodeRouterReadySignal`
+    /// registered an `MTLSharedEvent.notify` listener so the listener fires and releases its closure
+    /// instead of remaining queued on `ticketEventListener` when a CB is dropped before commit.
+    public func cancelPendingTicketRegistrations(slot: Int? = nil) {
+        let slots: Range<Int> = slot.map { $0..<($0 + 1) } ?? (0..<Self.ticketSlotCount)
+        for s in slots where s >= 0 && s < Self.ticketSlotCount {
+            let ev = ticketBackingEvent(slot: s)
+            let pending: UInt64
+            switch s {
+            case 0: pending = ticketSignalCounter0.load(ordering: .relaxed)
+            case 1: pending = ticketSignalCounter1.load(ordering: .relaxed)
+            case 2: pending = ticketSignalCounter2.load(ordering: .relaxed)
+            default: pending = ticketSignalCounter3.load(ordering: .relaxed)
+            }
+            if ev.signaledValue < pending {
+                ev.signaledValue = pending
+            }
+        }
+    }
+
+    @inline(__always)
     private func spinWaitOnTicketSlot(
         slot: Int,
         target: UInt32,
@@ -707,45 +732,65 @@ public final class MetalContext: @unchecked Sendable {
         ticketBufferWaitCount.wrappingAdd(1, ordering: .relaxed)
         if Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
             _ = readTicketSlotSeqCst(slot: slot)
-            return true
+            return fallbackCommandBuffer.status != .error
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
             if allowCBWaitFallback {
                 fallbackCommandBuffer.waitUntilCompleted()
+                return fallbackCommandBuffer.status == .completed
+                    && Self.isTicketReached(observed: readTicketSlotSeqCst(slot: slot), target: target)
             } else {
+                let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                 while !Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
                     if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                        Self.logFallbackHardTimeout("ticketSlot.\(slot)", status: fallbackCommandBuffer.status)
+                        return false
+                    }
                     usleep(10)
                 }
+                _ = readTicketSlotSeqCst(slot: slot)
+                return fallbackCommandBuffer.status != .error
+                    && Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target)
             }
-            return false
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while !Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
+            if fallbackCommandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 if allowCBWaitFallback {
                     fallbackCommandBuffer.waitUntilCompleted()
+                    return fallbackCommandBuffer.status == .completed
+                        && Self.isTicketReached(observed: readTicketSlotSeqCst(slot: slot), target: target)
                 } else {
+                    let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                     while !Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target) {
                         if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                        if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                            Self.logFallbackHardTimeout("ticketSlot.\(slot)", status: fallbackCommandBuffer.status)
+                            return false
+                        }
                         usleep(10)
                     }
+                    _ = readTicketSlotSeqCst(slot: slot)
+                    return fallbackCommandBuffer.status != .error
+                        && Self.isTicketReached(observed: readTicketSlotAcquire(slot: slot), target: target)
                 }
-                return false
             }
         }
         _ = readTicketSlotSeqCst(slot: slot)
-        return true
+        return fallbackCommandBuffer.status != .error
     }
 
     @inline(__always)
     public func nextRouterTicket() -> UInt64 {
-        routerCounter &+= 1
-        return routerCounter
+        routerCounter.wrappingAdd(1, ordering: .relaxed).newValue
     }
 
     /// Encodes a mid-command-buffer router readiness signal right after the router encoder ends
@@ -765,18 +810,18 @@ public final class MetalContext: @unchecked Sendable {
 
     @inline(__always)
     public func encodeHitMoEReadySignal(into commandBuffer: MTLCommandBuffer) -> UInt64 {
-        hitMoECounter &+= 1
-        let hTicket = hitMoECounter
+        let hTicket = hitMoECounter.wrappingAdd(1, ordering: .relaxed).newValue
         commandBuffer.encodeSignalEvent(hitMoEReadyEvent, value: hTicket)
         return hTicket
     }
 
+    @discardableResult
     @inline(__always)
     public func waitHitMoETicket(
         _ ticket: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000
-    ) {
+    ) -> Bool {
         let cp = CausalProfiler.shared
         let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
         if prof {
@@ -790,24 +835,28 @@ public final class MetalContext: @unchecked Sendable {
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
         if hitMoEReadyEvent.signaledValue >= ticket {
             memoryAcquireFence()
-            return
+            return fallbackCommandBuffer.status != .error
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
             fallbackCommandBuffer.waitUntilCompleted()
-            return
+            return fallbackCommandBuffer.status == .completed && hitMoEReadyEvent.signaledValue >= ticket
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while hitMoEReadyEvent.signaledValue < ticket {
+            if fallbackCommandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 fallbackCommandBuffer.waitUntilCompleted()
-                return
+                return fallbackCommandBuffer.status == .completed && hitMoEReadyEvent.signaledValue >= ticket
             }
         }
         memoryAcquireFence()
+        return fallbackCommandBuffer.status != .error
     }
 
     /// When causal profiling (`TTDD_CAUSAL_PROFILE=1`) is enabled, attaches a non-blocking completion handler
@@ -843,13 +892,14 @@ public final class MetalContext: @unchecked Sendable {
         return cbID
     }
 
+    @discardableResult
     @inline(__always)
     public func waitRouterTicket(
         _ ticket: UInt64,
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 8_000_000,
         isMidMegaCB: Bool = false
-    ) {
+    ) -> Bool {
         let cp = CausalProfiler.shared
         let prof = cp.enabled && cp.currentDecodeToken != 0xFFFF_FFFF
         if prof {
@@ -862,52 +912,67 @@ public final class MetalContext: @unchecked Sendable {
         }
         if (syncMode == .ticketBuffer || Self.useRouterTicketSync) && (ticket >> 32) == 1 {
             let target32 = UInt32(truncatingIfNeeded: ticket)
-            _ = spinWaitOnTicketSlot(
+            return spinWaitOnTicketSlot(
                 slot: 1,
                 target: target32,
                 fallbackCommandBuffer: fallbackCommandBuffer,
                 spinNanoseconds: spinNanoseconds,
                 allowCBWaitFallback: !isMidMegaCB
             )
-            return
         }
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
         if routerReadyEvent.signaledValue >= ticket {
             memoryAcquireFence()
-            return
+            return fallbackCommandBuffer.status != .error
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
             if !isMidMegaCB {
                 fallbackCommandBuffer.waitUntilCompleted()
+                return fallbackCommandBuffer.status == .completed && routerReadyEvent.signaledValue >= ticket
             } else {
+                let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                 while routerReadyEvent.signaledValue < ticket {
                     if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                    if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                        Self.logFallbackHardTimeout("routerTicket", status: fallbackCommandBuffer.status)
+                        return false
+                    }
                     usleep(10)
                 }
                 memoryAcquireFence()
+                return fallbackCommandBuffer.status != .error && routerReadyEvent.signaledValue >= ticket
             }
-            return
         }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while routerReadyEvent.signaledValue < ticket {
+            if fallbackCommandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 if !isMidMegaCB {
                     fallbackCommandBuffer.waitUntilCompleted()
+                    return fallbackCommandBuffer.status == .completed && routerReadyEvent.signaledValue >= ticket
                 } else {
+                    let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                     while routerReadyEvent.signaledValue < ticket {
                         if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed { break }
+                        if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                            Self.logFallbackHardTimeout("routerTicket", status: fallbackCommandBuffer.status)
+                            return false
+                        }
                         usleep(10)
                     }
                     memoryAcquireFence()
+                    return fallbackCommandBuffer.status != .error && routerReadyEvent.signaledValue >= ticket
                 }
-                return
             }
         }
         memoryAcquireFence()
+        return fallbackCommandBuffer.status != .error
     }
 
     @inline(__always)
@@ -930,14 +995,12 @@ public final class MetalContext: @unchecked Sendable {
             break
         }
         if onSeparateSpecQueue {
-            asyncSpecEventCounter &+= 1
-            let ticket = asyncSpecEventCounter
+            let ticket = asyncSpecEventCounter.wrappingAdd(1, ordering: .relaxed).newValue
             commandBuffer.encodeSignalEvent(specCompletionEvent, value: ticket)
             commandBuffer.commit()
             return (UInt64(0xFE) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
         } else {
-            asyncMainEventCounter &+= 1
-            let ticket = asyncMainEventCounter
+            let ticket = asyncMainEventCounter.wrappingAdd(1, ordering: .relaxed).newValue
             commandBuffer.encodeSignalEvent(asyncMainCompletionEvent, value: ticket)
             commandBuffer.commit()
             return (UInt64(0xFD) << 56) | (ticket & 0x00FF_FFFF_FFFF_FFFF)
@@ -1043,6 +1106,16 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Fast Nano completion wait: spins on `asyncMainCompletionEvent` / `specCompletionEvent` with an ARM64
     /// acquire fence and returns immediately without calling `waitUntilCompleted()` unless an error or timeout occurs.
+    ///
+    /// Ordering contract (NB-58):
+    /// 1. `ticket` MUST have been produced by `commitAsyncWithTicket(_:onSeparateSpecQueue:)`, which encodes
+    ///    `encodeSignalEvent` as the final command in `fallbackCommandBuffer` immediately before `commit()`.
+    ///    Because AGX flushes prior encoder writes in `fallbackCommandBuffer` before updating `signaledValue`,
+    ///    observing `ev.signaledValue >= rawTicket` plus `memoryAcquireFence()` guarantees unified-memory visibility
+    ///    for all outputs written by `fallbackCommandBuffer` even before the Metal driver transitions `status` to `.completed`.
+    /// 2. Do NOT pass mid-command-buffer tickets (such as `encodeRouterReadySignal` or `encodeHitMoEReadySignal`)
+    ///    to this method; mid-CB tickets carry tag `0x00`/`0x01` (not `0xFD`/`0xFE`), which are validated and rejected
+    ///    into the full `waitCompletionTicket` barrier path.
     @discardableResult
     @inline(__always)
     public func waitCompletionTicketFast(
@@ -1050,17 +1123,21 @@ public final class MetalContext: @unchecked Sendable {
         fallbackCommandBuffer: MTLCommandBuffer,
         spinNanoseconds: UInt64 = 16_000_000
     ) -> Bool {
-        if syncMode == .statusSpin || (ticket >> 56) == 0 {
+        let tag = ticket >> 56
+        if syncMode == .statusSpin || (tag != 0xFD && tag != 0xFE) {
             return waitCompletionTicket(
                 ticket,
                 fallbackCommandBuffer: fallbackCommandBuffer,
                 spinNanoseconds: spinNanoseconds
             )
         }
+        assert(
+            fallbackCommandBuffer.status != .notEnqueued,
+            "waitCompletionTicketFast requires a committed command buffer"
+        )
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-        let tag = ticket >> 56
         let ev: MTLSharedEvent = (tag == 0xFD) ? asyncMainCompletionEvent : specCompletionEvent
-        let rawTicket = (tag == 0xFD || tag == 0xFE) ? (ticket & 0x00FF_FFFF_FFFF_FFFF) : ticket
+        let rawTicket = ticket & 0x00FF_FFFF_FFFF_FFFF
         if ev.signaledValue >= rawTicket {
             memoryAcquireFence()
             return fallbackCommandBuffer.status != .error
@@ -1145,15 +1222,14 @@ public final class MetalContext: @unchecked Sendable {
             break
         }
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-        completionCounter &+= 1
-        let ticket = completionCounter
+        let ticket = completionCounter.wrappingAdd(1, ordering: .relaxed).newValue
         commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
         if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
         commandBuffer.commit()
         if prof { cp.record(op: .cpuSyncWait, flags: CausalEventFlags.start, auxID: 0) }
         if gpuCompletionEvent.signaledValue >= ticket {
             memoryAcquireFence()
-            return true
+            return commandBuffer.status != .error
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
@@ -1163,6 +1239,9 @@ public final class MetalContext: @unchecked Sendable {
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while gpuCompletionEvent.signaledValue < ticket {
+            if commandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
@@ -1171,7 +1250,7 @@ public final class MetalContext: @unchecked Sendable {
             }
         }
         memoryAcquireFence()
-        return true
+        return commandBuffer.status != .error
     }
 
     /// Commits `commandBuffer`, runs `whileWaiting` on the CPU while the GPU executes, and spin-waits.
@@ -1242,8 +1321,7 @@ public final class MetalContext: @unchecked Sendable {
             break
         }
         sharedEventWaitCount.wrappingAdd(1, ordering: .relaxed)
-        completionCounter &+= 1
-        let ticket = completionCounter
+        let ticket = completionCounter.wrappingAdd(1, ordering: .relaxed).newValue
         commandBuffer.encodeSignalEvent(gpuCompletionEvent, value: ticket)
         if prof { cp.record(op: .cpuGPUSubmit, flags: CausalEventFlags.instant) }
         commandBuffer.commit()
@@ -1254,7 +1332,7 @@ public final class MetalContext: @unchecked Sendable {
         }
         if gpuCompletionEvent.signaledValue >= ticket {
             memoryAcquireFence()
-            return true
+            return commandBuffer.status != .error
         }
         if spinNanoseconds == 0 {
             timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
@@ -1264,6 +1342,9 @@ public final class MetalContext: @unchecked Sendable {
         let deadline = DispatchTime.now().uptimeNanoseconds &+ spinNanoseconds
         var iter = 0
         while gpuCompletionEvent.signaledValue < ticket {
+            if commandBuffer.status == .error {
+                return false
+            }
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
@@ -1272,33 +1353,29 @@ public final class MetalContext: @unchecked Sendable {
             }
         }
         memoryAcquireFence()
-        return true
+        return commandBuffer.status != .error
     }
 
-    private var hostToGPUCounter: UInt64 = 0
+    private let hostToGPUCounter = Atomic<UInt64>(0)
 
     @inline(__always)
     public func nextHostToGPUTicket() -> UInt64 {
-        hostToGPUCounter &+= 1
-        return hostToGPUCounter
+        hostToGPUCounter.wrappingAdd(1, ordering: .relaxed).newValue
     }
 
     @inline(__always)
     public func nextGPUCompletionTicket() -> UInt64 {
-        completionCounter &+= 1
-        return completionCounter
+        completionCounter.wrappingAdd(1, ordering: .relaxed).newValue
     }
 
     @inline(__always)
     public func nextPreCommitAttnDoneTicket() -> UInt64 {
-        preCommitAttnDoneCounter &+= 1
-        return preCommitAttnDoneCounter
+        preCommitAttnDoneCounter.wrappingAdd(1, ordering: .relaxed).newValue
     }
 
     @inline(__always)
     public func encodePreCommitRouterReadySignal(into commandBuffer: MTLCommandBuffer) -> UInt64 {
-        preCommitRouterDoneCounter &+= 1
-        let t = preCommitRouterDoneCounter
+        let t = preCommitRouterDoneCounter.wrappingAdd(1, ordering: .relaxed).newValue
         commandBuffer.encodeSignalEvent(preCommitRouterDoneEvent, value: t)
         return t
     }
@@ -1320,10 +1397,15 @@ public final class MetalContext: @unchecked Sendable {
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                 while preCommitAttnDoneEvent.signaledValue < target {
                     if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed {
                         memoryAcquireFence()
                         return fallbackCommandBuffer.status == .completed && preCommitAttnDoneEvent.signaledValue >= target
+                    }
+                    if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                        Self.logFallbackHardTimeout("preCommitAttnDone", status: fallbackCommandBuffer.status)
+                        return false
                     }
                     usleep(10)
                 }
@@ -1353,12 +1435,17 @@ public final class MetalContext: @unchecked Sendable {
             iter &+= 1
             if (iter & 31) == 0 && DispatchTime.now().uptimeNanoseconds >= deadline {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
+                let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                 while preCommitRouterDoneEvent.signaledValue < target {
                     if fallbackCommandBuffer.status == .error {
                         memoryAcquireFence()
                         return false
                     }
                     if fallbackCommandBuffer.status == .completed { break }
+                    if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                        Self.logFallbackHardTimeout("preCommitRouter", status: fallbackCommandBuffer.status)
+                        return false
+                    }
                     usleep(10)
                 }
                 memoryAcquireFence()
@@ -1393,10 +1480,15 @@ public final class MetalContext: @unchecked Sendable {
                 timeoutFallbackCount.wrappingAdd(1, ordering: .relaxed)
                 // NEVER call `fallbackCommandBuffer.waitUntilCompleted()` mid-Mega-CB:
                 // later stages in `fallbackCommandBuffer` are waiting on `hostToGPUEvent` from THIS CPU thread!
+                let hardDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.fallbackHardTimeoutNanoseconds
                 while gpuCompletionEvent.signaledValue < target {
                     if fallbackCommandBuffer.status == .error || fallbackCommandBuffer.status == .completed {
                         memoryAcquireFence()
                         return fallbackCommandBuffer.status == .completed && gpuCompletionEvent.signaledValue >= target
+                    }
+                    if DispatchTime.now().uptimeNanoseconds >= hardDeadline {
+                        Self.logFallbackHardTimeout("gpuCompletionEvent", status: fallbackCommandBuffer.status)
+                        return false
                     }
                     usleep(10)
                 }

@@ -151,6 +151,35 @@ final class Mistral5NanoPackageReaderTests: XCTestCase {
                 geometry: geometry, tensorShards: missing))
     }
 
+    func testRejectsNegativeRecordCountAndPinnedDigestMismatch() throws {
+        let fixture = try makeFixture()
+        let reader = try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0)
+        // Matching external manifest pin succeeds:
+        _ = try Mistral5NanoPackageReader(
+            rootDirectory: fixture.root,
+            rank: 0,
+            expectedManifestDigest: reader.manifestDigest
+        )
+        // Mismatched external manifest pin fails closed:
+        XCTAssertThrowsError(
+            try Mistral5NanoPackageReader(
+                rootDirectory: fixture.root,
+                rank: 0,
+                expectedManifestDigest: String(repeating: "0", count: 64)
+            ))
+
+        // Negative record_count fails closed without trapping:
+        let manifestURL = fixture.root.appendingPathComponent("node1/manifest.json")
+        try mutateJSON(at: manifestURL) { object in
+            var blocks = (object["expert_blocks"] as? [[String: Any]]) ?? []
+            if !blocks.isEmpty {
+                blocks[0]["record_count"] = -1
+            }
+            object["expert_blocks"] = blocks
+        }
+        XCTAssertThrowsError(try Mistral5NanoPackageReader(rootDirectory: fixture.root, rank: 0))
+    }
+
     private struct Fixture {
         let root: URL
         let trunkData: Data

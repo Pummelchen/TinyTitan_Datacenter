@@ -25,6 +25,14 @@ extension OpenAIClusterRouter {
         default:
             return nil
         }
+        if ProcessInfo.processInfo.environment["TTDD_CLOUD_REQUIRE_AUTH"] == "1",
+            (apiKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        {
+            return providerError(
+                403, "Forbidden",
+                "cloud provider calls require server API key authentication (--api-key or TTDD_API_KEY)",
+                type: "permission_error", code: "cloud_auth_required")
+        }
         guard let gateway = qwenCloudGateway else {
             return providerError(
                 503, "Service Unavailable",
@@ -36,6 +44,18 @@ extension OpenAIClusterRouter {
             return providerError(
                 400, "Bad Request", "invalid provider request JSON",
                 type: "invalid_request_error", code: "invalid_json")
+        }
+        if path == "/v1/embeddings" {
+            let maxEmbedInputs = max(
+                1,
+                Int(ProcessInfo.processInfo.environment["TTDD_CLOUD_MAX_EMBED_INPUTS"] ?? "")
+                    ?? OpenAIVectorStoreStore.defaultMaxChunksPerFile)
+            if let list = object["input"] as? [Any], list.count > maxEmbedInputs {
+                return providerError(
+                    413, "Payload Too Large",
+                    "embeddings input array (\(list.count)) exceeds maximum of \(maxEmbedInputs)",
+                    type: "invalid_request_error", code: "too_many_inputs")
+            }
         }
         object["model"] = model
         guard JSONSerialization.isValidJSONObject(object),

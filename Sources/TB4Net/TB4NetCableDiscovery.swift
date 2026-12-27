@@ -21,6 +21,7 @@ public enum TB4CableDiscoveryError: Error, CustomStringConvertible, Sendable {
     case discoveryFailed(Int32)
     case timeout(String)
     case unlikelyPeer(String)
+    case hardwareIdentityMismatch(String)
 
     public var description: String {
         switch self {
@@ -32,6 +33,8 @@ public enum TB4CableDiscoveryError: Error, CustomStringConvertible, Sendable {
             "TB4 cable peer discovery timed out: \(detail)"
         case .unlikelyPeer(let detail):
             "TB4 cable topology is not a rank-order ring: \(detail)"
+        case .hardwareIdentityMismatch(let detail):
+            "TB4 cable hardware MAC/rank validation failed: \(detail)"
         }
     }
 }
@@ -48,6 +51,51 @@ private func wtDiscoverPeers(
 
 public enum TB4CableDiscovery {
     public static let defaultTimeoutMilliseconds: UInt32 = 15_000
+
+    private static func formatMAC(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
+    }
+
+    public static func validateHardwareIdentity(
+        rank: Rank,
+        link: TB4DiscoveredLink,
+        requirePermanentTable: Bool = ProcessInfo.processInfo.environment["TTDD_TB4_ALLOW_UNLISTED_MAC"] != "1"
+    ) throws {
+        guard link.localMAC.count == 6, link.peerMAC.count == 6 else {
+            throw TB4CableDiscoveryError.hardwareIdentityMismatch(
+                "\(link.interfaceName) invalid MAC byte length")
+        }
+        guard link.peerRank <= 3, link.peerRank != rank.rawValue else {
+            throw TB4CableDiscoveryError.hardwareIdentityMismatch(
+                "\(link.interfaceName) invalid peer rank \(link.peerRank) for local rank \(rank.rawValue)")
+        }
+        let allZero = [UInt8](repeating: 0, count: 6)
+        guard link.localMAC != link.peerMAC,
+            link.peerMAC != allZero,
+            (link.peerMAC[0] & 1) == 0
+        else {
+            throw TB4CableDiscoveryError.hardwareIdentityMismatch(
+                "\(link.interfaceName) invalid/multicast/self peer MAC \(formatMAC(link.peerMAC))")
+        }
+        if requirePermanentTable {
+            let localMACText = formatMAC(link.localMAC)
+            let peerMACText = formatMAC(link.peerMAC)
+            let expectedLocalNodeID = rank.rawValue &+ 1
+            let expectedPeerNodeID = link.peerRank &+ 1
+            guard let localNode = WebTransportTB4RingNode.find(mac: localMACText),
+                localNode.nodeID == expectedLocalNodeID
+            else {
+                throw TB4CableDiscoveryError.hardwareIdentityMismatch(
+                    "\(link.interfaceName) local MAC \(localMACText) is not authorized for rank \(rank.rawValue)")
+            }
+            guard let peerNode = WebTransportTB4RingNode.find(mac: peerMACText),
+                peerNode.nodeID == expectedPeerNodeID
+            else {
+                throw TB4CableDiscoveryError.hardwareIdentityMismatch(
+                    "\(link.interfaceName) peer MAC \(peerMACText) is not authorized for peer rank \(link.peerRank)")
+            }
+        }
+    }
 
     public static func discover(
         rank: Rank,
@@ -82,31 +130,46 @@ public enum TB4CableDiscovery {
         links.reserveCapacity(hardware.count)
         for (index, item) in hardware.enumerated() {
             let start = index * 6
-            links.append(
-                TB4DiscoveredLink(
-                    interfaceName: item.name,
-                    localMAC: item.macAddress,
-                    peerRank: peerRanks[index],
-                    peerMAC: Array(peerMACs[start..<(start + 6)])
-                ))
+            let link = TB4DiscoveredLink(
+                interfaceName: item.name,
+                localMAC: item.macAddress,
+                peerRank: peerRanks[index],
+                peerMAC: Array(peerMACs[start..<(start + 6)])
+            )
+            try validateHardwareIdentity(rank: rank, link: link)
+            links.append(link)
         }
         return links
     }
 
     public static func nextAndPreviousLinks(
-        rank: Rank, links: [TB4DiscoveredLink]
+        rank: Rank,
+        links: [TB4DiscoveredLink],
+        requirePermanentTable: Bool = ProcessInfo.processInfo.environment["TTDD_TB4_ALLOW_UNLISTED_MAC"] != "1"
     ) throws -> (next: TB4DiscoveredLink, previous: TB4DiscoveredLink) {
+        for link in links {
+            try validateHardwareIdentity(
+                rank: rank,
+                link: link,
+                requirePermanentTable: requirePermanentTable
+            )
+        }
         let current = Int(rank.rawValue)
         let nextRank = UInt8((current + 1) & 3)
         let previousRank = UInt8((current + 3) & 3)
-        guard
-            let next = links.first(where: { $0.peerRank == nextRank }),
-            let previous = links.first(where: { $0.peerRank == previousRank })
+        let nextMatches = links.filter { $0.peerRank == nextRank }
+        let prevMatches = links.filter { $0.peerRank == previousRank }
+        guard nextMatches.count == 1,
+            prevMatches.count == 1,
+            let next = nextMatches.first,
+            let previous = prevMatches.first,
+            next.interfaceName != previous.interfaceName,
+            next.peerMAC != previous.peerMAC
         else {
             let observed = links.map { "\($0.interfaceName)->rank\($0.peerRank)" }
                 .joined(separator: ", ")
             throw TB4CableDiscoveryError.unlikelyPeer(
-                "rank \(current) expected next=\(nextRank) previous=\(previousRank), observed \(observed)")
+                "rank \(current) expected distinct next=\(nextRank) previous=\(previousRank), observed \(observed)")
         }
         return (next, previous)
     }

@@ -614,46 +614,65 @@ struct QwenCloudGateway: Sendable {
         return (answer, sources)
     }
 
-    /// Calls Qwen Cloud's OpenAI-compatible embeddings endpoint and returns
-    /// vectors in the same order as the supplied input strings.
+    /// Calls Qwen Cloud's OpenAI-compatible embeddings endpoint in bounded
+    /// batches (DashScope / OpenAI-compatible embedding providers cap batch sizes)
+    /// and returns vectors in the exact order of the supplied input strings.
     func embed(inputs: [String]) throws -> [[Float]] {
         guard !inputs.isEmpty else { return [] }
-        guard
-            let body = try? JSONSerialization.data(
-                withJSONObject: [
-                    "model": configuration.embeddingModel, "input": inputs
-                ], options: [.sortedKeys])
-        else {
+        let maxTotalInputs = max(
+            1,
+            Int(ProcessInfo.processInfo.environment["TTDD_CLOUD_MAX_EMBED_INPUTS"] ?? "")
+                ?? OpenAIVectorStoreStore.defaultMaxChunksPerFile)
+        guard inputs.count <= maxTotalInputs else {
             throw QwenCloudGatewayError.invalidRequest(
-                "unable to encode embedding input")
+                "embedding request count (\(inputs.count)) exceeds maximum of \(maxTotalInputs)")
         }
-        let response = try forwardProvider(
-            pathComponents: ["embeddings"], body: body)
-        guard (200..<300).contains(response.statusCode) else {
-            let detail = String(data: response.body, encoding: .utf8) ?? "unknown error"
-            throw QwenCloudGatewayError.invalidRequest(
-                "embeddings request failed: \(detail)")
+        let batchSize = 25
+        var allVectors: [[Float]] = []
+        allVectors.reserveCapacity(inputs.count)
+        var start = 0
+        while start < inputs.count {
+            let end = min(start + batchSize, inputs.count)
+            let batch = Array(inputs[start..<end])
+            guard
+                let body = try? JSONSerialization.data(
+                    withJSONObject: [
+                        "model": configuration.embeddingModel, "input": batch
+                    ], options: [.sortedKeys])
+            else {
+                throw QwenCloudGatewayError.invalidRequest(
+                    "unable to encode embedding input")
+            }
+            let response = try forwardProvider(
+                pathComponents: ["embeddings"], body: body)
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = String(data: response.body, encoding: .utf8) ?? "unknown error"
+                throw QwenCloudGatewayError.invalidRequest(
+                    "embeddings request failed: \(detail)")
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: response.body)
+                as? [String: Any],
+                let data = object["data"] as? [[String: Any]]
+            else {
+                throw QwenCloudGatewayError.invalidRequest(
+                    "invalid embeddings response")
+            }
+            let ordered = data.sorted {
+                ($0["index"] as? Int ?? 0) < ($1["index"] as? Int ?? 0)
+            }
+            let vectors = ordered.compactMap { entry -> [Float]? in
+                guard let raw = entry["embedding"] as? [Any] else { return nil }
+                let values = raw.compactMap { ($0 as? NSNumber).map { Float(truncating: $0) } }
+                return values.count == raw.count ? values : nil
+            }
+            guard vectors.count == batch.count else {
+                throw QwenCloudGatewayError.invalidRequest(
+                    "embeddings response count mismatch")
+            }
+            allVectors.append(contentsOf: vectors)
+            start = end
         }
-        guard let object = try? JSONSerialization.jsonObject(with: response.body)
-            as? [String: Any],
-            let data = object["data"] as? [[String: Any]]
-        else {
-            throw QwenCloudGatewayError.invalidRequest(
-                "invalid embeddings response")
-        }
-        let ordered = data.sorted {
-            ($0["index"] as? Int ?? 0) < ($1["index"] as? Int ?? 0)
-        }
-        let vectors = ordered.compactMap { entry -> [Float]? in
-            guard let raw = entry["embedding"] as? [Any] else { return nil }
-            let values = raw.compactMap { ($0 as? NSNumber).map { Float(truncating: $0) } }
-            return values.count == raw.count ? values : nil
-        }
-        guard vectors.count == inputs.count else {
-            throw QwenCloudGatewayError.invalidRequest(
-                "embeddings response count mismatch")
-        }
-        return vectors
+        return allVectors
     }
 
 }

@@ -66,9 +66,16 @@ final class V3PackageWriter {
         replicas: [Rank] = []
     ) throws {
         let range = try reserve(byteCount: byteCount, payloadPath: payloadPath)
-        let sourceFD = open(source.path, O_RDONLY)
+        let sourceFD = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard sourceFD >= 0 else { throw V3PackerError.ioFailed("Cannot open \(source.path)") }
         defer { close(sourceFD) }
+        var sourceStat = stat()
+        guard fstat(sourceFD, &sourceStat) == 0,
+            (sourceStat.st_mode & S_IFMT) == S_IFREG,
+            sourceStat.st_size >= 0
+        else {
+            throw V3PackerError.ioFailed("Source is not a regular file: \(source.path)")
+        }
         guard let destinationFD = handles[payloadPath] else {
             throw V3PackerError.ioFailed("Missing staged payload descriptor")
         }
@@ -118,8 +125,16 @@ final class V3PackageWriter {
     private func reserve(byteCount: UInt64, payloadPath: String) throws -> ByteRange {
         guard byteCount > 0 else { throw V3PackerError.ioFailed("Cannot write empty payload record") }
         if handles[payloadPath] == nil {
-            let url = root.appendingPathComponent(payloadPath)
-            let handle = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            let pkgPath: PackagePath
+            do {
+                pkgPath = try PackagePath(rawValue: payloadPath)
+            } catch {
+                throw V3PackerError.ioFailed("Invalid payload path \(payloadPath): \(error)")
+            }
+            let url = try PathContainment.resolveContainedOutputFile(
+                root.appendingPathComponent(pkgPath.rawValue), under: root
+            )
+            let handle = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard handle >= 0 else { throw V3PackerError.ioFailed("Cannot create \(url.path)") }
             handles[payloadPath] = handle
             offsets[payloadPath] = 0

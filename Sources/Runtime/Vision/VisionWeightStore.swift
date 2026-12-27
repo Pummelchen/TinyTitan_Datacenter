@@ -15,6 +15,8 @@ package final class VisionWeightStore: @unchecked Sendable {
     /// tensor layout and offsets, so derived artifacts (ANE MLP models) can bind
     /// to the sidecar they were exported from without hashing the whole file.
     package let headerSHA256: String
+    /// Lowercase hex SHA-256 of the entire safetensors file when full-content verification was requested or computed.
+    package let fileSHA256: String?
     private let descriptor: Int32
     private let base: UnsafeMutableRawPointer
     private let length: Int
@@ -28,18 +30,25 @@ package final class VisionWeightStore: @unchecked Sendable {
         let end: Int
     }
 
-    package init(path: URL) throws {
+    package init(
+        path: URL,
+        expectedHeaderSHA256: String? = ProcessInfo.processInfo.environment["TTDD_VISION_EXPECTED_HEADER_SHA256"],
+        expectedFileSHA256: String? = ProcessInfo.processInfo.environment["TTDD_VISION_EXPECTED_SHA256"]
+    ) throws {
         self.path = path
-        let fd = open(path.path, O_RDONLY)
+        let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw VisionTowerError.io("cannot open \(path.path)")
         }
         var status = stat()
-        guard fstat(fd, &status) == 0, status.st_size > 8 else {
+        guard fstat(fd, &status) == 0,
+            (status.st_mode & S_IFMT) == S_IFREG,
+            status.st_size > 8,
+            let size = Int(exactly: status.st_size)
+        else {
             close(fd)
-            throw VisionTowerError.io("cannot stat \(path.path)")
+            throw VisionTowerError.io("cannot stat regular file \(path.path)")
         }
-        let size = Int(status.st_size)
         guard
             let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0),
             mapped != MAP_FAILED
@@ -62,8 +71,55 @@ package final class VisionWeightStore: @unchecked Sendable {
         }
         let dataStart = 8 + headerBytes
         let headerData = Data(bytes: mapped.advanced(by: 8), count: headerBytes)
-        self.headerSHA256 = SHA256.hash(data: headerData)
+        let computedHeaderSHA = SHA256.hash(data: headerData)
             .map { String(format: "%02x", $0) }.joined()
+        self.headerSHA256 = computedHeaderSHA
+        if let pinHeader = expectedHeaderSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !pinHeader.isEmpty
+        {
+            guard pinHeader.count == 64, computedHeaderSHA == pinHeader.lowercased() else {
+                throw VisionTowerError.io(
+                    "vision header SHA-256 mismatch for \(path.path): expected \(pinHeader.lowercased()), got \(computedHeaderSHA)"
+                )
+            }
+        }
+
+        // Resolve optional adjacent sidecar `.sha256` receipt (`<file>.sha256`) or explicit `expectedFileSHA256` pin.
+        let sidecarDigestURL = URL(fileURLWithPath: path.path + ".sha256")
+        let sidecarPinnedSHA: String?
+        if let explicitPin = expectedFileSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitPin.isEmpty {
+            sidecarPinnedSHA = explicitPin.lowercased()
+        } else if FileManager.default.fileExists(atPath: sidecarDigestURL.path),
+            let rawText = try? String(contentsOf: sidecarDigestURL, encoding: .utf8),
+            let firstToken = rawText.split(whereSeparator: { $0.isWhitespace }).first
+        {
+            sidecarPinnedSHA = String(firstToken).lowercased()
+        } else {
+            sidecarPinnedSHA = nil
+        }
+
+        if let expectedFull = sidecarPinnedSHA {
+            guard expectedFull.count == 64 else {
+                throw VisionTowerError.io("invalid expected vision sidecar SHA-256 '\(expectedFull)'")
+            }
+            var hasher = SHA256()
+            let chunk = 4 * 1024 * 1024
+            var off = 0
+            while off < size {
+                let len = min(chunk, size - off)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: mapped.advanced(by: off), count: len))
+                off += len
+            }
+            let actualFull = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actualFull == expectedFull else {
+                throw VisionTowerError.io(
+                    "vision sidecar SHA-256 mismatch for \(path.path): expected \(expectedFull), got \(actualFull)"
+                )
+            }
+            self.fileSHA256 = actualFull
+        } else {
+            self.fileSHA256 = nil
+        }
         guard let object = try JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
             throw VisionTowerError.io("safetensors header is not a JSON object")
         }

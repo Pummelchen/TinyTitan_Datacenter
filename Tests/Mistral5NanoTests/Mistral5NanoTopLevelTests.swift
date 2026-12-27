@@ -27,6 +27,13 @@ final class Mistral5NanoTopLevelTests: XCTestCase {
         let outside = try Mistral5NanoEmbedding.localEmbedding(
             token: 7, weights: weights)
         XCTAssertEqual(outside, [Float](repeating: 0, count: hidden))
+        XCTAssertThrowsError(
+            try Mistral5NanoEmbedding.localEmbedding(token: -1, weights: weights)
+        )
+        XCTAssertThrowsError(
+            try Mistral5NanoEmbedding.localEmbedding(
+                token: Mistral5NanoModelGeometry.vocabularySize, weights: weights)
+        )
 
         let rowBits = Array(weightBits[hidden * 2..<(hidden * 3)])
         let embeddingData = rowBits.withUnsafeBytes { Data($0) }

@@ -265,27 +265,32 @@ extension TTDDMonthlyUsage {
 }
 
 final class TTDDUsageReader {
+    static let resetPendingTimeoutSeconds: TimeInterval = 5.0
     private let explicitPath: URL?
     private let searchDirectories: [URL]
     private var recordsCache: [String: (signature: String, records: [TTDDUsageRecord])] = [:]
 
-    init(explicitPath: String?) {
+    init(explicitPath: String?, searchDirectoriesOverride: [URL]? = nil) {
         if let explicitPath, !explicitPath.isEmpty {
             self.explicitPath = URL(fileURLWithPath: explicitPath)
         } else {
             self.explicitPath = nil
         }
-        var directories: [URL] = []
-        if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"], !env.isEmpty {
-            directories.append(URL(fileURLWithPath: env, isDirectory: true))
+        if let searchDirectoriesOverride {
+            self.searchDirectories = searchDirectoriesOverride
+        } else {
+            var directories: [URL] = []
+            if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"], !env.isEmpty {
+                directories.append(URL(fileURLWithPath: env, isDirectory: true))
+            }
+            directories.append(
+                FileManager.default.homeDirectoryForCurrentUser
+                    .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory))
+            directories.append(
+                URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    .appending(path: "run", directoryHint: .isDirectory))
+            self.searchDirectories = directories
         }
-        directories.append(
-            FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory))
-        directories.append(
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-                .appending(path: "run", directoryHint: .isDirectory))
-        self.searchDirectories = directories
     }
 
     func current() -> TTDDMonthlyUsage? {
@@ -298,34 +303,83 @@ final class TTDDUsageReader {
         return usage
     }
 
-    /// Writes a local reset request consumed by TTDD rank 0 within its
-    /// one-second usage-summary tick.
-    func requestReset() {
-        guard let directory = usageDirectory() else { return }
-        let request = directory.appendingPathComponent("ttdd-usage-reset.request")
-        try? Data().write(to: request, options: [.atomic])
-    }
-
-    func isResetPending() -> Bool {
-        guard let directory = usageDirectory() else { return false }
-        return FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("ttdd-usage-reset.request").path)
-    }
-
-    private func usageDirectory() -> URL? {
-        let directory: URL
-        if let explicitPath {
-            directory = explicitPath.deletingLastPathComponent()
-        } else if let summary = latestSummaryFile() {
-            directory = summary.deletingLastPathComponent()
-        } else if let first = searchDirectories.first {
-            directory = first
-        } else {
-            return nil
+    /// Requests a usage reset (`NB-147`):
+    /// - When `serveIsLive == true` and an existing usage directory is present, writes
+    ///   `ttdd-usage-reset.request` for TTDD rank 0 to consume within its 1 s tick.
+    /// - When TTDD rank 0 is NOT running (`serveIsLive == false`), never leaves an unconsumed
+    ///   `.request` file wedging the display and never creates a missing `run/` directory; instead,
+    ///   resets existing `ttdd-usage.jsonl` / `ttdd-usage-monthly.json` files directly in place if present.
+    @discardableResult
+    func requestReset(serveIsLive: Bool = true, now: Date = Date()) -> Bool {
+        guard let directory = existingUsageDirectory() else { return false }
+        let requestURL = directory.appendingPathComponent("ttdd-usage-reset.request")
+        if serveIsLive {
+            return (try? Data().write(to: requestURL, options: [.atomic])) != nil
         }
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        return directory
+        // Offline direct reset: clear existing ledger files if present, remove any stale request file.
+        try? FileManager.default.removeItem(at: requestURL)
+        let summaryURL = explicitPath ?? directory.appendingPathComponent("ttdd-usage-monthly.json")
+        let recordsURL = summaryURL.deletingLastPathComponent().appendingPathComponent("ttdd-usage.jsonl")
+        var touched = false
+        if FileManager.default.fileExists(atPath: recordsURL.path) {
+            try? Data().write(to: recordsURL, options: [.atomic])
+            recordsCache.removeValue(forKey: recordsURL.path)
+            touched = true
+        }
+        if FileManager.default.fileExists(atPath: summaryURL.path) {
+            let zeroSummary = TTDDMonthlyUsage.zero(at: now.timeIntervalSince1970)
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            if let encoded = try? encoder.encode(zeroSummary) {
+                try? encoded.write(to: summaryURL, options: [.atomic])
+                touched = true
+            }
+        }
+        return touched
+    }
+
+    /// Read-only check for an active reset request; never creates directories (`NB-147`) and
+    /// expires/cleans up stale `.request` files older than `resetPendingTimeoutSeconds` (or when
+    /// `serveIsLive == false`) so the monitor display can never wedge at zero forever.
+    func isResetPending(serveIsLive: Bool = true, now: Date = Date()) -> Bool {
+        guard let directory = existingUsageDirectory() else { return false }
+        let requestURL = directory.appendingPathComponent("ttdd-usage-reset.request")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: requestURL.path) else {
+            return false
+        }
+        if !serveIsLive {
+            _ = requestReset(serveIsLive: false, now: now)
+            return false
+        }
+        if let modified = attrs[.modificationDate] as? Date,
+            now.timeIntervalSince(modified) > Self.resetPendingTimeoutSeconds
+        {
+            try? FileManager.default.removeItem(at: requestURL)
+            return false
+        }
+        return true
+    }
+
+    private func existingUsageDirectory() -> URL? {
+        if let explicitPath {
+            let dir = explicitPath.deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+                ? dir
+                : nil
+        }
+        if let summary = latestSummaryFile() {
+            return summary.deletingLastPathComponent()
+        }
+        for candidate in searchDirectories {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir),
+                isDir.boolValue
+            {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private func decoder() -> JSONDecoder {

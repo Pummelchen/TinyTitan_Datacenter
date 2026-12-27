@@ -580,6 +580,67 @@ final class DistributedBackendAttentionTests: XCTestCase {
         XCTAssertEqual(Self.halves(additional.qsaPooledIndexKeys[index], offset: 0, count: dim), originalPooled)
         XCTAssertEqual(additional.qsaPositions[3], 1)
         XCTAssertEqual(backend.state.currentPosition, 1)
+
+        // Malformed checkpoint geometry (empty/truncated QSA row or out-of-bounds position) must fail closed without mutating cursors:
+        let malformedEmptyRows = DistributedBackendCheckpoint(
+            layer: 3, kind: .qsa, position: 1, currentPosition: 1,
+            first: nil, second: nil, qsaRows: [[], [], [], [], [], []],
+            qsaRowStrides: checkpoint.qsaRowStrides,
+            rawIndexKey: checkpoint.rawIndexKey,
+            pooledIndexKey: checkpoint.pooledIndexKey,
+            pleHistory: nil
+        )
+        XCTAssertThrowsError(try additional.restoreValidated(malformedEmptyRows, state: backend.state))
+        additional.qsaPositions[3] = 4
+        additional.restore(malformedEmptyRows, state: backend.state)
+        XCTAssertEqual(additional.qsaPositions[3], 4, "Invalid checkpoint restore must not clobber qsaPositions")
+    }
+
+    func testTinyCacheFastReservationRollbackAndPOSIXProtectedVictimInvariants() throws {
+        // NB-21 & NB-22: tiny cache fast reservation must roll back cleanly if unique IDs exceed capacity.
+        let tiny = SynchronizedGlobalExpertCache(capacity: 3)
+        let okIDs = [1, 2, 3]
+        var lookups = [CacheLookupResult](repeating: CacheLookupResult(slotIndex: -1, isHit: false), count: 3)
+        let ok = okIDs.withUnsafeBufferPointer { ids in
+            lookups.withUnsafeMutableBufferPointer { out in
+                tiny.reserveTopKFast(layer: 0, expertIDs: ids, into: out)
+            }
+        }
+        XCTAssertTrue(ok)
+        let beforeSnap = tiny.snapshot
+        let beforeHits = tiny.hits
+        let beforeMisses = tiny.misses
+
+        // 4 unique IDs on capacity=3 fails closed with 0 partial mutation:
+        let badUnion = tiny.reserveDecodeUnionIDs(layer: 0, uniqueExpertIDs: [1, 4, 5, 6])
+        XCTAssertNil(badUnion)
+        XCTAssertEqual(tiny.snapshot, beforeSnap)
+        XCTAssertEqual(tiny.hits, beforeHits)
+        XCTAssertEqual(tiny.misses, beforeMisses)
+
+        // NB-27: protected key in POSIXExpertVictimCache survives default tryTakeAndCopy(keepProtected: false) and insert replacement.
+        let l2 = try XCTUnwrap(
+            POSIXExpertVictimCache(
+                narrowCapacity: 2, wideCapacity: 0,
+                narrowByteStride: 4096, wideByteStride: 4096,
+                pretouchPages: false
+            ))
+        let pKey = ExpertKey(layer: 255, expert: 7)
+        let src = [UInt8](repeating: 0x42, count: 4096)
+        src.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                l2.insert(key: pKey, source: base, byteCount: 4096)
+            }
+        }
+        l2.protectKey(pKey)
+        var dst = [UInt8](repeating: 0, count: 4096)
+        let copied = dst.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return l2.tryTakeAndCopy(key: pKey, destination: base, expectedBytes: 4096)
+        }
+        XCTAssertTrue(copied)
+        XCTAssertEqual(dst.first, 0x42)
+        XCTAssertTrue(l2.contains(pKey), "Protected L2 slice must remain resident across default tryTakeAndCopy")
     }
 
     func testPLEMultipleStepsMatchIndependentFixedFP16ResidualAndHistory() throws {

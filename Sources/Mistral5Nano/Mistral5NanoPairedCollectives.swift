@@ -33,19 +33,71 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
         case integer(Int)
     }
 
-    private let transport: BidirectionalRingTransport
-    private let underlying: Mistral5NanoRingCollectives
+    public static let defaultWaitTimeoutSeconds: TimeInterval = 30.0
+
+    private let transport: BidirectionalRingTransport?
+    private let underlying: any Mistral5NanoCollectives
+    private let waitTimeoutSeconds: TimeInterval
     private let condition = NSCondition()
     private var pending: [Request?] = [nil, nil]
     private var results: [Response?] = [nil, nil]
     private var errors: [Error?] = [nil, nil]
+    private var terminalError: Error?
+    private var abandonedSlots: [Bool] = [false, false]
 
     public var rank: Int { underlying.rank }
     public var worldSize: Int { underlying.worldSize }
 
-    public init(transport: BidirectionalRingTransport) {
+    public init(
+        transport: BidirectionalRingTransport,
+        timeoutSeconds: TimeInterval = Mistral5NanoPairedCoordinator.defaultWaitTimeoutSeconds
+    ) {
         self.transport = transport
         self.underlying = Mistral5NanoRingCollectives(transport: transport)
+        self.waitTimeoutSeconds = max(0.001, timeoutSeconds)
+    }
+
+    internal init(
+        underlying: any Mistral5NanoCollectives,
+        timeoutSeconds: TimeInterval = Mistral5NanoPairedCoordinator.defaultWaitTimeoutSeconds
+    ) {
+        self.transport = nil
+        self.underlying = underlying
+        self.waitTimeoutSeconds = max(0.001, timeoutSeconds)
+    }
+
+    /// Cancels any waiting or future paired collective operations on both views with `reason`
+    /// (for example when one request thread throws before entering the next collective).
+    public func cancel(reason: String = "paired collective cancelled") {
+        failAll(with: Mistral5NanoMetalError.invalidBuffer(reason))
+    }
+
+    /// Marks `slot` (`0` or `1`) as abandoned when its worker thread exits early so the surviving
+    /// peer slot immediately wakes and fails closed instead of hanging forever in `condition.wait()`.
+    public func abandon(slot: Int, error: Error? = nil) {
+        guard slot == 0 || slot == 1 else { return }
+        let terminal = error ?? Mistral5NanoMetalError.invalidBuffer(
+            "paired collective peer slot \(slot) abandoned")
+        condition.lock()
+        abandonedSlots[slot] = true
+        if terminalError == nil {
+            terminalError = terminal
+        }
+        pending[0] = nil
+        pending[1] = nil
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func failAll(with error: Error) {
+        condition.lock()
+        if terminalError == nil {
+            terminalError = error
+        }
+        pending[0] = nil
+        pending[1] = nil
+        condition.broadcast()
+        condition.unlock()
     }
 
     public func makeView(slot: Int) -> Mistral5NanoCollectives {
@@ -55,6 +107,17 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
 
     fileprivate func execute(slot: Int, request: Request) throws -> Response {
         condition.lock()
+        if let terminalError {
+            condition.unlock()
+            throw terminalError
+        }
+        if abandonedSlots[slot] || abandonedSlots[1 - slot] {
+            let err = Mistral5NanoMetalError.invalidBuffer(
+                "paired collective slot \(abandonedSlots[slot] ? slot : (1 - slot)) was abandoned")
+            terminalError = err
+            condition.unlock()
+            throw err
+        }
         if let other = pending[1 - slot] {
             let requests: [Request] = slot == 0 ? [request, other] : [other, request]
             pending[slot] = nil
@@ -73,6 +136,9 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
                 return responses[slot]
             } catch {
                 condition.lock()
+                if terminalError == nil {
+                    terminalError = error
+                }
                 errors[0] = error
                 errors[1] = error
                 errors[slot] = nil
@@ -83,11 +149,23 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
         } else {
             pending[slot] = request
             condition.broadcast()
-            while results[slot] == nil && errors[slot] == nil {
-                condition.wait()
+            let deadline = Date().addingTimeInterval(waitTimeoutSeconds)
+            while results[slot] == nil && errors[slot] == nil && terminalError == nil {
+                if !condition.wait(until: deadline) {
+                    if results[slot] == nil && errors[slot] == nil && terminalError == nil {
+                        let timeoutErr = Mistral5NanoMetalError.invalidBuffer(
+                            "paired collective timed out after \(waitTimeoutSeconds)s waiting for peer slot \(1 - slot)")
+                        terminalError = timeoutErr
+                        pending[slot] = nil
+                        condition.broadcast()
+                        condition.unlock()
+                        throw timeoutErr
+                    }
+                    break
+                }
             }
             let result = results[slot]
-            let error = errors[slot]
+            let error = errors[slot] ?? terminalError
             results[slot] = nil
             errors[slot] = nil
             condition.unlock()
@@ -129,6 +207,7 @@ public final class Mistral5NanoPairedCoordinator: @unchecked Sendable {
             let pairDisabled = ProcessInfo.processInfo.environment[
                 "MISTRAL5NANO_DISABLE_PAIR"] == "1"
             if !pairDisabled,
+                let transport,
                 BidirectionalRingTransport.supportsPairedAllReduce(count: a.count)
             {
                 var first = a
@@ -225,6 +304,10 @@ private final class Mistral5NanoPairedView: Mistral5NanoCollectives {
     init(coordinator: Mistral5NanoPairedCoordinator, slot: Int) {
         self.coordinator = coordinator
         self.slot = slot
+    }
+
+    deinit {
+        coordinator.abandon(slot: slot)
     }
 
     var rank: Int { coordinator.rank }

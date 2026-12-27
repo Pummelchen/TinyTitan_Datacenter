@@ -28,7 +28,12 @@ final class OpenAIConversationStore: @unchecked Sendable {
     private let directory: URL?
     private let ttl: TimeInterval
     private let limit: Int
+    private let maxRAMBytes: Int
+    private let maxConversationBytes: Int
     private var cache: [String: OpenAIStoredConversation] = [:]
+    private var cacheOrder: [String] = []
+    private var cacheBytesByID: [String: Int] = [:]
+    private var cacheBytesTotal = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -36,6 +41,12 @@ final class OpenAIConversationStore: @unchecked Sendable {
         let environment = ProcessInfo.processInfo.environment
         self.ttl = max(1, Double(environment["TTDD_CONVERSATION_STORE_TTL_SECONDS"] ?? "") ?? 604_800)
         self.limit = max(1, Int(environment["TTDD_CONVERSATION_STORE_LIMIT"] ?? "") ?? 512)
+        self.maxRAMBytes = max(
+            1024 * 1024,
+            Int(environment["TTDD_CONVERSATION_STORE_RAM_MAX_BYTES"] ?? "") ?? (64 * 1024 * 1024))
+        self.maxConversationBytes = max(
+            256 * 1024,
+            Int(environment["TTDD_CONVERSATION_MAX_BYTES"] ?? "") ?? (16 * 1024 * 1024))
         let requested: URL?
         if let directory {
             requested = directory
@@ -79,17 +90,79 @@ final class OpenAIConversationStore: @unchecked Sendable {
         }
     }
 
+    private static func estimatedJSONBytes(_ value: SendableJSON, depth: Int = 0) -> Int {
+        guard depth < 64 else { return 16 }
+        switch value {
+        case .string(let s): return s.utf8.count + 8
+        case .number, .bool, .null: return 16
+        case .array(let arr):
+            return 16 + arr.reduce(0) { $0 + estimatedJSONBytes($1, depth: depth + 1) }
+        case .object(let obj):
+            return 16 + obj.reduce(0) {
+                $0 + $1.key.utf8.count + estimatedJSONBytes($1.value, depth: depth + 1)
+            }
+        }
+    }
+
+    private static func estimatedBytes(of conversation: OpenAIStoredConversation) -> Int {
+        var total = 128
+        for (k, v) in conversation.metadata {
+            total += k.utf8.count + v.utf8.count + 8
+        }
+        for item in conversation.items {
+            total += estimatedJSONBytes(item)
+        }
+        return total
+    }
+
+    private func trimItemsToByteBudget(_ items: inout [SendableJSON]) {
+        if items.count > 10_000 {
+            items.removeFirst(items.count - 10_000)
+        }
+        var total = items.reduce(0) { $0 + Self.estimatedJSONBytes($1) }
+        while total > maxConversationBytes, items.count > 1 {
+            let dropped = items.removeFirst()
+            total = max(0, total - Self.estimatedJSONBytes(dropped))
+        }
+    }
+
+    private func removeRAMLocked(_ id: String) {
+        cache.removeValue(forKey: id)
+        if let bytes = cacheBytesByID.removeValue(forKey: id) {
+            cacheBytesTotal = max(0, cacheBytesTotal - bytes)
+        }
+        if let idx = cacheOrder.firstIndex(of: id) {
+            cacheOrder.remove(at: idx)
+        }
+    }
+
+    private func insertRAMLocked(_ conversation: OpenAIStoredConversation, byteSize: Int) {
+        removeRAMLocked(conversation.id)
+        guard byteSize <= maxRAMBytes else { return }
+        while cacheBytesTotal + byteSize > maxRAMBytes, !cacheOrder.isEmpty {
+            let evicted = cacheOrder.removeFirst()
+            removeRAMLocked(evicted)
+        }
+        cache[conversation.id] = conversation
+        cacheOrder.append(conversation.id)
+        cacheBytesByID[conversation.id] = byteSize
+        cacheBytesTotal += byteSize
+    }
+
     func create(metadata: [String: String], items: [SendableJSON]) -> OpenAIStoredConversation? {
         let now = Date()
         let id = "conv_" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        let identified = Self.assignIDs(items, conversationID: id)
+        var identified = Self.assignIDs(items, conversationID: id)
+        trimItemsToByteBudget(&identified)
         let conversation = OpenAIStoredConversation(
             id: id, createdAt: now, metadata: metadata, items: identified)
+        let approx = Self.estimatedBytes(of: conversation)
+        guard approx <= maxConversationBytes * 2 else { return nil }
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: now)
-        cache[id] = conversation
-        writeLocked(conversation)
+        let written = writeLocked(conversation) ?? approx
+        insertRAMLocked(conversation, byteSize: max(approx, written))
         pruneLocked(now: now)
         return conversation
     }
@@ -120,7 +193,7 @@ final class OpenAIConversationStore: @unchecked Sendable {
         let existed = cache[id] != nil || fileURL(id).map {
             FileManager.default.fileExists(atPath: $0.path)
         } == true
-        cache.removeValue(forKey: id)
+        removeRAMLocked(id)
         if let url = fileURL(id) { try? FileManager.default.removeItem(at: url) }
         return existed
     }
@@ -132,11 +205,10 @@ final class OpenAIConversationStore: @unchecked Sendable {
         guard var conversation = entryLocked(id) else { return nil }
         let identified = Self.assignIDs(items, conversationID: id)
         conversation.items.append(contentsOf: identified)
-        if conversation.items.count > 10_000 {
-            conversation.items.removeFirst(conversation.items.count - 10_000)
-        }
-        cache[id] = conversation
-        writeLocked(conversation)
+        trimItemsToByteBudget(&conversation.items)
+        let approx = Self.estimatedBytes(of: conversation)
+        let written = writeLocked(conversation) ?? approx
+        insertRAMLocked(conversation, byteSize: max(approx, written))
         return identified
     }
 
@@ -158,8 +230,9 @@ final class OpenAIConversationStore: @unchecked Sendable {
         conversation.items.removeAll {
             $0.objectValue?["id"]?.stringValue == itemID
         }
-        cache[id] = conversation
-        writeLocked(conversation)
+        let approx = Self.estimatedBytes(of: conversation)
+        let written = writeLocked(conversation) ?? approx
+        insertRAMLocked(conversation, byteSize: max(approx, written))
         return conversation
     }
 
@@ -195,33 +268,41 @@ final class OpenAIConversationStore: @unchecked Sendable {
     }
 
     private func entryLocked(_ id: String) -> OpenAIStoredConversation? {
-        if let cached = cache[id] { return cached }
+        if let cached = cache[id] {
+            if let idx = cacheOrder.firstIndex(of: id) {
+                cacheOrder.remove(at: idx)
+                cacheOrder.append(id)
+            }
+            return cached
+        }
         guard let url = fileURL(id), let data = try? Data(contentsOf: url),
             let entry = try? decoder.decode(OpenAIStoredConversation.self, from: data)
         else { return nil }
-        cache[id] = entry
+        insertRAMLocked(entry, byteSize: max(data.count, Self.estimatedBytes(of: entry)))
         return entry
     }
 
-    private func writeLocked(_ conversation: OpenAIStoredConversation) {
+    @discardableResult
+    private func writeLocked(_ conversation: OpenAIStoredConversation) -> Int? {
         guard let url = fileURL(conversation.id), let data = try? encoder.encode(conversation)
-        else { return }
+        else { return nil }
         try? data.write(to: url, options: [.atomic])
         try? FileManager.default.setAttributes(
             [.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return data.count
     }
 
     private func pruneLocked(now: Date) {
         let expiry = now.addingTimeInterval(-ttl)
         let expired = cache.values.filter { $0.createdAt < expiry }.map(\.id)
         for id in expired {
-            cache.removeValue(forKey: id)
+            removeRAMLocked(id)
             if let url = fileURL(id) { try? FileManager.default.removeItem(at: url) }
         }
         if cache.count > limit {
             let ordered = cache.values.sorted { $0.createdAt < $1.createdAt }
             for conversation in ordered.prefix(cache.count - limit) {
-                cache.removeValue(forKey: conversation.id)
+                removeRAMLocked(conversation.id)
                 if let url = fileURL(conversation.id) {
                     try? FileManager.default.removeItem(at: url)
                 }

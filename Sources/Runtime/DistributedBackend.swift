@@ -106,9 +106,15 @@ struct DistributedBackendConfiguration: Sendable {
             let url = package.resolvedPayloads[placement.payloadPath]
         else { throw DistributedBackendError.missingPlacement(name) }
         let pleData: Data = try {
-            let fd = open(url.path, O_RDONLY)
+            let verified = try PathContainment.resolveContainedFile(
+                relativePath: placement.payloadPath, under: package.root
+            )
+            guard verified == url else {
+                throw DistributedBackendError.invalidPlacement(placement.payloadPath.rawValue)
+            }
+            let fd = open(verified.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else {
-                throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+                throw DistributedBackendError.invalidPlacement("failed to open \(verified.path): errno \(errno)")
             }
             defer { close(fd) }
             let logicalLength = placement.shape.dimensions.first.map(Int.init)
@@ -120,8 +126,12 @@ struct DistributedBackendConfiguration: Sendable {
                 while readSoFar < count {
                     let n = pread(
                         fd, base.advanced(by: readSoFar), count - readSoFar, off_t(placement.payloadRange.offset) + off_t(readSoFar))
-                    if n <= 0 {
-                        throw DistributedBackendError.invalidPlacement("short read on \(name): errno \(errno)")
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw DistributedBackendError.invalidPlacement("pread failed on \(name): errno \(errno)")
+                    }
+                    if n == 0 {
+                        throw DistributedBackendError.invalidPlacement("short read on \(name): EOF at \(readSoFar)/\(count)")
                     }
                     readSoFar += n
                 }
@@ -680,22 +690,30 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         transport: any DistributedRunnerTransporting, shardSize: Int
     ) throws -> [UInt32]? {
         guard distributedTokenMaskActive else { return nil }
+        guard shardSize > 0 else {
+            throw DistributedBackendError.invalidShape("invalid vocabulary shardSize \(shardSize)")
+        }
         guard let rootRank = Rank(rawValue: 0) else {
             throw DistributedBackendError.invalidShape("missing root rank")
         }
         let vocabularySize = shardSize * 4
         let wordCount = (vocabularySize + 31) / 32
-        var payload = [Float](repeating: 0, count: wordCount)
+        // Add 1 status word (`1.0` = valid mask geometry, `0.0` = mismatched mask count) so all 4 ranks fail closed in lockstep.
+        var payload = [Float](repeating: 0, count: wordCount + 1)
         if rank == rootRank, let source = distributedTokenMaskSource {
             let words = source.nextTokenMask()
             if words.count == wordCount {
                 for index in 0..<wordCount {
                     payload[index] = Float(bitPattern: words[index])
                 }
+                payload[wordCount] = 1.0
             }
         }
         try transport.broadcastFP32(&payload, root: rootRank)
-        return payload.map { $0.bitPattern }
+        guard payload[wordCount] == 1.0 else {
+            throw DistributedBackendError.invalidShape("distributed token mask word count mismatch (expected \(wordCount))")
+        }
+        return payload.prefix(wordCount).map { $0.bitPattern }
     }
 
     internal var activeLZMESHStore: ExpertLZMESHStore? {
@@ -739,6 +757,26 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     private var decodeLookaheadProbes: UInt64 = 0
     private var decodeLookaheadHarvests: UInt64 = 0
     private var decodeLookaheadSubmitted: UInt64 = 0
+
+    private let specCBLock = NSLock()
+    private var inFlightSpecCBs: [MTLCommandBuffer] = []
+
+    internal func trackInFlightSpecCommandBuffer(_ cb: MTLCommandBuffer) {
+        specCBLock.lock()
+        inFlightSpecCBs.removeAll { $0.status == .completed || $0.status == .error }
+        inFlightSpecCBs.append(cb)
+        specCBLock.unlock()
+    }
+
+    internal func drainInFlightSpecCommandBuffers() {
+        specCBLock.lock()
+        let active = inFlightSpecCBs
+        inFlightSpecCBs.removeAll(keepingCapacity: true)
+        specCBLock.unlock()
+        for cb in active where cb.status != .notEnqueued {
+            cb.waitUntilCompleted()
+        }
+    }
 
     internal func resetPrefillLoadStats() {
         prefillLoadStats = PrefillLoadStats()
@@ -1238,9 +1276,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     }
 
     deinit {
+        lookaheadStager?.shutdownAndDrain()
+        aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
-        prefetchPool.clearAll()
+        prefetchPool.closeAndDrain()
         discardPendingPrecommittedCommandBuffers()
         for reader in readers.values { reader.close() }
         expertLZMESHStore?.reader.close()
@@ -2001,10 +2042,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         hiddenDim: Int
     ) {
         guard topK > 0, targetLayer >= 0, targetLayer < 48 else { return }
-        let baseScanK = max(topK, min(32, Self.specRouterScanTopK))
+        let baseScanK = min(UnshardedMath.maxTopExpertCandidates, max(topK, min(32, Self.specRouterScanTopK)))
         // When L2 POSIX victim cache is present, scan top-18 candidates for RAM-only zero-NVMe L2->L1 staging
         // (`tryStageFromL2`) while keeping NVMe prefetches strictly bounded to `baseScanK` / `topK`!
-        let scanK = l2VictimCache != nil ? max(baseScanK, 18) : baseScanK
+        let scanK = min(UnshardedMath.maxTopExpertCandidates, l2VictimCache != nil ? max(baseScanK, 18) : baseScanK)
         var candIDs: [Int] = []
         candIDs.reserveCapacity(scanK)
         UnshardedMath.topExpertIDsFromPointer(logitsPtr, count: 512, topK: scanK, into: &candIDs)
@@ -2145,6 +2186,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
             try encodeSpeculativeRouterProbe(targetLayer: layer + 2, routerOutOffset: 512 * 4, encoder: enc)
         }
         enc.endEncoding()
+        trackInFlightSpecCommandBuffer(cb)
         if Self.gpuProfilingEnabled {
             cb.commit()
             return (cb, 0)
@@ -2158,7 +2200,8 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         maxInFlight: Int, cache: SynchronizedGlobalExpertCache
     ) {
         guard topK > 0, targetLayer >= 0, targetLayer < 48 else { return }
-        UnshardedMath.topExpertIDsFromPointer(logitsPtr, count: 512, topK: topK, into: &specCandidateIDs)
+        let boundedTopK = min(topK, UnshardedMath.maxTopExpertCandidates)
+        UnshardedMath.topExpertIDsFromPointer(logitsPtr, count: 512, topK: boundedTopK, into: &specCandidateIDs)
         guard !specCandidateIDs.isEmpty else { return }
         let layerU8 = UInt8(targetLayer)
         var items: [PrefetchEnqueueItem] = []
@@ -3925,6 +3968,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
 
     public func clearPrefetchPool() {
         aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
     }
@@ -3932,16 +3976,22 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
     /// Cancels/drains every pre-committed speculative command buffer held by
     /// the backend. Metal has no command-buffer cancel API, so any committed
     /// buffer is released by satisfying its remaining host tickets and then
-    /// awaited; uncommitted buffers are simply dropped. Pending claimed I/O is
+    /// awaited; uncommitted buffers are simply dropped (rolling back any
+    /// encode-time PLE history index flip). Pending claimed I/O is
     /// also drained so no reader can outlive a reset/restore.
     public func discardPendingPrecommittedCommandBuffers() {
         _ = try? drainPendingClaimedIO()
         let pendingFused = additionalState.pendingFusedPLEAndGDN1CB
+        let fusedPLEAdvanced = additionalState.pendingFusedPLEStateAdvanced
         let pendingLayer = additionalState.pendingPreCommittedLayer1
         let pendingChunk = additionalState.pendingDecodeMegaChunk1
         additionalState.pendingFusedPLEAndGDN1CB = nil
+        additionalState.pendingFusedPLEStateAdvanced = false
         additionalState.pendingPreCommittedLayer1 = nil
         additionalState.pendingDecodeMegaChunk1 = nil
+        if fusedPLEAdvanced, let pendingFused, pendingFused.status == .notEnqueued {
+            additionalState.pleState.advance()
+        }
 
         var maxHostTicket: UInt64 = 0
         if let pendingLayer, pendingLayer.commandBuffer.status != .notEnqueued {
@@ -4215,8 +4265,10 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         }
                     }
                 }
+                trackInFlightSpecCommandBuffer(command)
                 command.commit()
             } else {
+                trackInFlightSpecCommandBuffer(command)
                 let t = context.commitAsyncWithTicket(command)
                 outAsyncSpecProbe = (command, t)
             }
@@ -4351,6 +4403,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                                     }
                                 }
                             }
+                            trackInFlightSpecCommandBuffer(scb)
                             scb.commit()
                         } else {
                             let cpSpec = CausalProfiler.shared
@@ -4360,6 +4413,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             if cpSpec.enabled && cpSpec.currentDecodeToken != 0xFFFF_FFFF {
                                 cpSpec.record(op: .gpuSpecSubmit, flags: CausalEventFlags.instant, layer: specLayerU8, cbID: specCBID)
                             }
+                            trackInFlightSpecCommandBuffer(scb)
                             let t = context.commitAsyncWithTicket(
                                 scb,
                                 onSeparateSpecQueue: MetalContext.useSeparateSpecQueue
@@ -5696,8 +5750,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
         decodeLookaheadHarvests &+= 1
         decodeLookaheadCounterLock.unlock()
         var expertIDs: [Int] = []
+        let boundedTopK = min(topK, UnshardedMath.maxTopExpertCandidates)
         UnshardedMath.topExpertIDsFromPointer(
-            logitsPtr, count: 512, topK: topK, into: &expertIDs)
+            logitsPtr, count: 512, topK: boundedTopK, into: &expertIDs)
         var requests: [LookaheadRequest] = []
         requests.reserveCapacity(min(maxNewReads, expertIDs.count))
         for expertID in expertIDs {
@@ -5838,7 +5893,11 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         throw DistributedBackendError.invalidCacheSlot(slot)
                     }
                     let placement = try expertPlacement(routed: routed)
-                    let layerVal = UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement))
+                    let placementLayer = try Self.expertLayer(placement: placement)
+                    if let activeLayer = activeExpertLayer, activeLayer != placementLayer {
+                        throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+                    }
+                    let layerVal = UInt8(placementLayer)
                     let expertVal = UInt16(routed.route.expertID)
                     guard let entry = q3Store.entry(layer: layerVal, expert: expertVal) else {
                         throw DistributedBackendError.missingPlacement("q3_l\(layerVal)_e\(expertVal)")
@@ -5875,8 +5934,12 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 guard placement.payloadRange.length == UInt64(expected) else {
                     throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
                 }
+                let placementLayer = try Self.expertLayer(placement: placement)
+                if let activeLayer = activeExpertLayer, activeLayer != placementLayer {
+                    throw DistributedBackendError.invalidPlacement(placement.tensor.rawValue)
+                }
                 let key = ExpertKey(
-                    layer: UInt8(try activeExpertLayer ?? Self.expertLayer(placement: placement)),
+                    layer: UInt8(placementLayer),
                     expert: UInt16(routed.route.expertID)
                 )
                 let prevPhys = logicalToPhysicalSlot[slot]
@@ -5930,6 +5993,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                     }
                 }
                 let dest = expertSlab.contents().advanced(by: slabOffset(forLogicalSlot: slot))
+                let slotCap = slotCapacityBytes(forLogicalSlot: slot)
                 if let lz = activeLZMESHStore, let entry = lz.entry(layer: Int(key.layer), expert: Int(key.expert)) {
                     diskRequests.append(
                         (
@@ -5938,6 +6002,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                                 fileOffset: entry.fileOffset,
                                 byteCount: entry.physAlignedBytes,
                                 destination: dest,
+                                destinationCapacityBytes: slotCap,
                                 lzmeshCompressedBytes: entry.compressedBytes,
                                 lzmeshRawOutputBytes: entry.rawUnpaddedBytes
                             ), slot, key
@@ -5952,7 +6017,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                             reader,
                             SliceReadRequest(
                                 fileOffset: placement.payloadRange.offset,
-                                byteCount: expected, destination: dest
+                                byteCount: expected,
+                                destination: dest,
+                                destinationCapacityBytes: slotCap
                             ), slot, key
                         ))
                 }
@@ -6002,6 +6069,7 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         fileOffset: entry.fileOffset,
                         byteCount: entry.physAlignedBytes,
                         destination: staging.contents(),
+                        destinationCapacityBytes: staging.length,
                         lzmeshCompressedBytes: entry.compressedBytes,
                         lzmeshRawOutputBytes: entry.rawUnpaddedBytes
                     ), slot, staging, expected, key
@@ -6015,7 +6083,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                 reader,
                 SliceReadRequest(
                     fileOffset: placement.payloadRange.offset,
-                    byteCount: expected, destination: staging.contents()
+                    byteCount: expected,
+                    destination: staging.contents(),
+                    destinationCapacityBytes: staging.length
                 ), slot, staging, expected, key
             )
         }
@@ -7147,11 +7217,30 @@ extension DistributedBackend {
             if let cachedFd = embedFdCache[url] {
                 fd = cachedFd
             } else {
-                let opened = open(url.path, O_RDONLY)
-                guard opened >= 0 else {
-                    throw DistributedBackendError.invalidPlacement("failed to open \(url.path): errno \(errno)")
+                let verified = try PathContainment.resolveContainedFile(
+                    relativePath: block.payloadPath, under: packageRoot
+                )
+                guard verified == url else {
+                    throw DistributedBackendError.invalidPlacement(block.payloadPath.rawValue)
                 }
-                _ = Darwin.fcntl(opened, F_NOCACHE, 1)
+                let opened = open(verified.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard opened >= 0 else {
+                    throw DistributedBackendError.invalidPlacement("failed to open \(verified.path): errno \(errno)")
+                }
+                var st = stat()
+                guard Darwin.fstat(opened, &st) == 0,
+                    (st.st_mode & S_IFMT) == S_IFREG,
+                    st.st_size >= 0,
+                    block.payloadRange.end <= UInt64(st.st_size)
+                else {
+                    Darwin.close(opened)
+                    throw DistributedBackendError.invalidPlacement("invalid embedding payload file \(verified.path)")
+                }
+                if Darwin.fcntl(opened, F_NOCACHE, 1) == -1 {
+                    let err = errno
+                    Darwin.close(opened)
+                    throw DistributedBackendError.invalidPlacement("fcntl F_NOCACHE failed on \(verified.path): errno \(err)")
+                }
                 embedFdCache[url] = opened
                 fd = opened
             }
@@ -7161,8 +7250,12 @@ extension DistributedBackend {
                 var readSoFar = 0
                 while readSoFar < rowBytes {
                     let n = pread(fd, base.advanced(by: readSoFar), rowBytes - readSoFar, fileOffset + off_t(readSoFar))
-                    if n <= 0 {
-                        throw DistributedBackendError.invalidPlacement("short read on \(name): errno \(errno)")
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw DistributedBackendError.invalidPlacement("pread failed on \(name): errno \(errno)")
+                    }
+                    if n == 0 {
+                        throw DistributedBackendError.invalidPlacement("short read on \(name): EOF at \(readSoFar)/\(rowBytes)")
                     }
                     readSoFar += n
                 }
@@ -7986,6 +8079,8 @@ extension DistributedBackend {
     /// serving request while keeping all dense weights and the expert cache warm in RAM.
     public func resetForNewRequest() {
         timingLedger.removeAll(keepingCapacity: true)
+        aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
@@ -8070,6 +8165,8 @@ extension DistributedBackend {
         }
         let snap = cachedPrefixes[index]
         timingLedger.removeAll(keepingCapacity: true)
+        aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
@@ -8111,6 +8208,8 @@ extension DistributedBackend {
     }
 
     public func restoreSpeculativeSnapshot(_ snapshot: SpeculativeSnapshot) {
+        aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         _ = try? drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         prefetchPool.clearAll()
@@ -8164,6 +8263,8 @@ extension DistributedBackend {
 
     public func restoreFullState(from data: Data) throws {
         try validateFullState(data)
+        aneSpecRouter?.waitUntilIdle()
+        drainInFlightSpecCommandBuffers()
         _ = try drainPendingClaimedIO()
         prefetchLaunchQueue.sync {}
         discardPendingPrecommittedCommandBuffers()

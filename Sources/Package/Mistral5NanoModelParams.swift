@@ -187,8 +187,8 @@ public struct Mistral5NanoModelParams: Decodable, Equatable, Sendable {
         } else {
             var expected = Array(repeating: "off", count: nLayers)
             for block in blocks where block.mixer == "sparse" {
-                guard let first = block.sublayers.first, first < nLayers else {
-                    failures.append("sparse block \(block.block) has no sublayer")
+                guard let first = block.sublayers.first, first >= 0, first < nLayers else {
+                    failures.append("sparse block \(block.block) has invalid or missing sublayer")
                     continue
                 }
                 expected[first] = "full"

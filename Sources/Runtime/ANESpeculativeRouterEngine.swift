@@ -47,6 +47,8 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
     private let options: MLPredictionOptions
     private let logitsScratch: UnsafeMutablePointer<Float>
     private let queue = DispatchQueue(label: "ttdd.ane.spec.router", qos: .userInteractive)
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private static let queueKeyValue: UInt8 = 1
     private var lock = os_unfair_lock()
     private var busy = false
     private var dispatchedLayers: UInt64 = 0
@@ -162,6 +164,7 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
         self.provider = prov
         self.options = opts
         self.logitsScratch = scratch
+        self.queue.setSpecific(key: self.queueKey, value: Self.queueKeyValue)
         self.queue.async {
             AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 4)
         }
@@ -224,7 +227,9 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
     }
 
     deinit {
-        queue.sync {}
+        if DispatchQueue.getSpecific(key: queueKey) != Self.queueKeyValue {
+            queue.sync {}
+        }
         logitsScratch.deallocate()
     }
 
@@ -242,7 +247,9 @@ public final class ANESpeculativeRouterEngine: @unchecked Sendable {
     }
 
     public func waitUntilIdle() {
-        queue.sync {}
+        if DispatchQueue.getSpecific(key: queueKey) != Self.queueKeyValue {
+            queue.sync {}
+        }
     }
 
     /// Non-blocking launch: converts `wideResidual` (`10,240` FP32 -> FP16) in ~1.2 µs

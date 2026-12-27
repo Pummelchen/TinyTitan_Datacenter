@@ -81,10 +81,25 @@ private struct RawTB4NetMessageChannelStats {
     var lastSHA256OK: Int32 = 0
 }
 
+private struct RawTB4NetMessageChannelDiagnostics {
+    var terminalStatus: Int32 = 0
+    var terminalErrno: Int32 = 0
+    var timeoutPoisonEvents: UInt64 = 0
+    var ioPoisonEvents: UInt64 = 0
+    var protocolPoisonEvents: UInt64 = 0
+    var overlappingStartPackets: UInt64 = 0
+}
+
 @_silgen_name("wt_tb4_message_channel_get_stats")
 private func wtGetStats(
     _ channel: OpaquePointer,
     _ outStats: UnsafeMutablePointer<RawTB4NetMessageChannelStats>
+) -> Int32
+
+@_silgen_name("wt_tb4_message_channel_get_diagnostics")
+private func wtGetDiagnostics(
+    _ channel: OpaquePointer,
+    _ outDiagnostics: UnsafeMutablePointer<RawTB4NetMessageChannelDiagnostics>
 ) -> Int32
 
 @_silgen_name("wt_tb4_message_channel_last_error")
@@ -143,8 +158,24 @@ public struct TB4NetMessageChannelStats: Equatable, Sendable {
     public let lastSHA256OK: Bool
 }
 
+public struct TB4NetMessageChannelDiagnostics: Equatable, Sendable {
+    public let terminalStatus: Int32
+    public let terminalErrno: Int32
+    public let timeoutPoisonEvents: UInt64
+    public let ioPoisonEvents: UInt64
+    public let protocolPoisonEvents: UInt64
+    public let overlappingStartPackets: UInt64
+
+    public var isPoisoned: Bool { terminalStatus != 0 }
+}
+
 public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     public static let defaultMaxQueuedMessages: UInt32 = 32
+    private static let asyncDeinitQueue = DispatchQueue(
+        label: "ttdd.tb4net.async-deinit",
+        qos: .utility,
+        attributes: .concurrent
+    )
     private let channel: OpaquePointer
     private let maxMessageBytes: UInt32
     private let closeLock = NSLock()
@@ -168,9 +199,12 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
         wtIsL2InlineCapable(channel) != 0
     }
 
-    public var statistics: TB4NetMessageChannelStats {
+    public func readStatistics() throws -> TB4NetMessageChannelStats {
         var raw = RawTB4NetMessageChannelStats()
-        _ = wtGetStats(channel, &raw)
+        let status = wtGetStats(channel, &raw)
+        guard status == 0 else {
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
+        }
         return TB4NetMessageChannelStats(
             messagesSent: raw.messagesSent,
             messagesReceived: raw.messagesReceived,
@@ -185,6 +219,43 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             queueHighWatermark: raw.queueHighWatermark,
             lastPacketsTotal: raw.lastPacketsTotal,
             lastSHA256OK: raw.lastSHA256OK != 0
+        )
+    }
+
+    public var statistics: TB4NetMessageChannelStats {
+        (try? readStatistics()) ?? TB4NetMessageChannelStats(
+            messagesSent: 0,
+            messagesReceived: 0,
+            retransmissions: 0,
+            fecRecovered: 0,
+            duplicatePackets: 0,
+            malformedPackets: 0,
+            wrongTransferPackets: 0,
+            flowControlWaits: 0,
+            windowCredits: 0,
+            lastFinDelayMicroseconds: 0,
+            queueHighWatermark: 0,
+            lastPacketsTotal: 0,
+            lastSHA256OK: false
+        )
+    }
+
+    /// Sticky channel-poisoning and overlapping-START diagnostics.
+    /// Note: An inline-TX timeout permanently poisons the C channel (`terminalStatus == -3`, fail-closed by design)
+    /// until the caller closes and reopens a fresh channel.
+    public func readDiagnostics() throws -> TB4NetMessageChannelDiagnostics {
+        var raw = RawTB4NetMessageChannelDiagnostics()
+        let status = wtGetDiagnostics(channel, &raw)
+        guard status == 0 else {
+            throw Self.mapError(status, systemError: wtLastError(), requiredLength: nil)
+        }
+        return TB4NetMessageChannelDiagnostics(
+            terminalStatus: raw.terminalStatus,
+            terminalErrno: raw.terminalErrno,
+            timeoutPoisonEvents: raw.timeoutPoisonEvents,
+            ioPoisonEvents: raw.ioPoisonEvents,
+            protocolPoisonEvents: raw.protocolPoisonEvents,
+            overlappingStartPackets: raw.overlappingStartPackets
         )
     }
 
@@ -260,9 +331,28 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
     }
 
     deinit {
-        wtClose(channel)
-        wtDestroy(channel)
-        sendScratch.deallocate()
+        closeLock.lock()
+        let alreadyClosed = closed
+        closed = true
+        closeLock.unlock()
+        if alreadyClosed {
+            wtDestroy(channel)
+            sendScratch.deallocate()
+        } else {
+            // Defer unclosed C channel teardown off the ARC release thread so dropping the last
+            // reference on a latency-sensitive thread never inherits a mid-transfer send_mutex join.
+            let rawChannelAddr = UInt(bitPattern: UnsafeRawPointer(channel))
+            let rawScratchAddr = UInt(bitPattern: sendScratch)
+            Self.asyncDeinitQueue.async {
+                if let ch = OpaquePointer(bitPattern: rawChannelAddr) {
+                    wtClose(ch)
+                    wtDestroy(ch)
+                }
+                if let scratch = UnsafeMutablePointer<UInt8>(bitPattern: rawScratchAddr) {
+                    scratch.deallocate()
+                }
+            }
+        }
     }
 
     public func injectPacketFault(_ fault: TB4NetPacketFault, packetIndex: UInt32) throws {
@@ -282,9 +372,9 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
             throw TB4NetFrameChannelError.messageTooLarge
         }
         sendLock.lock()
-        nextTransferID &+= 1
-        if nextTransferID == 0 { nextTransferID = 1 }
-        let tid = nextTransferID
+        var candidateID = nextTransferID &+ 1
+        if candidateID == 0 { candidateID = 1 }
+        let tid = candidateID
         let status: Int32
         if messageLength <= 8_832 && wtIsL2InlineCapable(channel) != 0 {
             var hdrBuf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
@@ -300,7 +390,13 @@ public final class TB4NetFrameChannel: FrameChannel, @unchecked Sendable {
                     payloadLength
                 )
             }
+            if status == 0 {
+                nextTransferID = candidateID
+            }
         } else {
+            // Bulk transfers transmit START/DATA packets on the wire before returning, so commit
+            // candidateID up front to avoid reusing a partially transmitted bulk transfer_id.
+            nextTransferID = candidateID
             let rawSend = UnsafeMutableRawPointer(sendScratch)
             header.encode(into: rawSend)
             if payloadLength > 0, let payload {

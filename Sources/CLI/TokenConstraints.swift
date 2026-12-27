@@ -500,6 +500,10 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
         guard !calls.isEmpty else {
             throw TokenConstraintError.invalidToolSchema("")
         }
+        guard calls.count <= OpenAIToolCatalogBuilder.maxToolDefinitions else {
+            throw TokenConstraintError.unsupportedSchema(
+                "too many tool definitions (\(calls.count)); maximum is \(OpenAIToolCatalogBuilder.maxToolDefinitions)")
+        }
         for call in calls {
             try XGrammarSchemaPreflight.validate(
                 call.parameters, path: "tool \(call.name)")

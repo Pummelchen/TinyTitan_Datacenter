@@ -6,17 +6,24 @@ public struct Mistral5NanoEmbeddingWeights: Sendable {
     public let weightBF16: Data
     public let localStart: Int
     public let localRows: Int
+    public let totalVocabularyRows: Int
 
-    public init(weightBF16: Data, localStart: Int, localRows: Int) {
+    public init(
+        weightBF16: Data,
+        localStart: Int,
+        localRows: Int,
+        totalVocabularyRows: Int = Mistral5NanoModelGeometry.vocabularySize
+    ) {
         self.weightBF16 = weightBF16
         self.localStart = localStart
         self.localRows = localRows
+        self.totalVocabularyRows = max(localStart + localRows, totalVocabularyRows)
     }
 }
 
-/// Vocab-parallel embedding lookup for one rank. Tokens outside the local
-/// vocabulary produce a zero vector; the caller must all-reduce embedding
-/// vectors across ranks.
+/// Vocab-parallel embedding lookup for one rank. Valid tokens outside the local
+/// vocabulary shard produce a zero vector (for cross-rank all-reduce); negative or
+/// out-of-vocabulary tokens (`>= totalVocabularyRows`) fail closed.
 public enum Mistral5NanoEmbedding {
     public static func localEmbedding(
         token: Int, weights: Mistral5NanoEmbeddingWeights
@@ -26,6 +33,10 @@ public enum Mistral5NanoEmbedding {
             weights.localRows > 0
         else {
             throw Mistral5NanoMetalError.invalidBuffer("invalid embedding weight buffer")
+        }
+        guard token >= 0, token < weights.totalVocabularyRows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "token id \(token) out of vocabulary range 0..<\(weights.totalVocabularyRows)")
         }
         guard token >= weights.localStart,
             token < weights.localStart + weights.localRows

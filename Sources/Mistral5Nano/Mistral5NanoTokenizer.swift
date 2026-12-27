@@ -112,17 +112,26 @@ public final class Mistral5NanoTokenizer {
     private var cachedChatSpecials: ChatTemplateSpecials?
     private var settingsTokensCache: [String: [Int]] = [:]
 
-    public convenience init(contentsOf url: URL) throws {
-        try self.init(data: Data(contentsOf: url))
+    public convenience init(
+        contentsOf url: URL,
+        expectedVocabularySize: Int? = Mistral5NanoModelGeometry.vocabularySize
+    ) throws {
+        try self.init(data: Data(contentsOf: url), expectedVocabularySize: expectedVocabularySize)
     }
 
     public convenience init(reader: Mistral5NanoPackageReader) throws {
         let data = try reader.readMetadataFile(
             named: "tekken.json", maximumBytes: 64 * 1024 * 1024)
-        try self.init(data: data)
+        try self.init(
+            data: data,
+            expectedVocabularySize: Mistral5NanoModelGeometry.vocabularySize)
     }
 
-    public init(data: Data) throws {
+    public init(data: Data, expectedVocabularySize: Int? = nil) throws {
+        if let expectedVocabularySize, expectedVocabularySize <= 0 {
+            throw Mistral5NanoTokenizerError.invalidFile(
+                "expected vocabulary size must be positive (\(expectedVocabularySize))")
+        }
         var parsedPattern = ""
         var parsedVocabSize = 0
         var parsedSpecialCount = 0
@@ -151,6 +160,10 @@ public final class Mistral5NanoTokenizer {
                 file.config.numVocabTokens >= innerVocab
             else {
                 throw Mistral5NanoTokenizerError.invalidFile("inconsistent vocabulary geometry")
+            }
+            if let expectedVocabularySize, file.config.defaultVocabSize != expectedVocabularySize {
+                throw Mistral5NanoTokenizerError.invalidFile(
+                    "tokenizer default_vocab_size (\(file.config.defaultVocabSize)) != model embedding vocabulary (\(expectedVocabularySize))")
             }
 
             // Stage decoded byte lengths/slices by rank inside this autoreleasepool, then flatten into 2 arrays.
@@ -223,6 +236,31 @@ public final class Mistral5NanoTokenizer {
             }
             guard let bos = reverse["<s>"], let eos = reverse["</s>"] else {
                 throw Mistral5NanoTokenizerError.invalidFile("missing <s> or </s>")
+            }
+
+            // Byte-level BPE completeness invariant (`NB-69`): verify all 256 single-byte UTF-8 values
+            // `0x00...0xFF` exist in the active inner vocabulary so `encodeChunk` can never silently drop
+            // an unmergeable byte!
+            for rawByte in 0..<256 {
+                let single = [UInt8(rawByte)]
+                let h = Self.fnv1a(single, start: 0, count: 1)
+                var idx = Int(truncatingIfNeeded: h) & mask
+                var found = false
+                while true {
+                    let existing = Int(slots[idx])
+                    if existing < 0 { break }
+                    let exStart = Int(offsets[existing])
+                    let exLen = Int(offsets[existing + 1]) - exStart
+                    if exLen == 1 && flatBytes[exStart] == UInt8(rawByte) {
+                        found = true
+                        break
+                    }
+                    idx = (idx + 1) & mask
+                }
+                guard found else {
+                    throw Mistral5NanoTokenizerError.invalidFile(
+                        String(format: "incomplete byte-level vocabulary: missing single-byte token 0x%02x", rawByte))
+                }
             }
 
             parsedPattern = file.config.pattern
@@ -515,10 +553,10 @@ public final class Mistral5NanoTokenizer {
         let utf8 = Array(chunk.utf8)
         if utf8.isEmpty { return [] }
         if utf8.count == 1 {
-            if let r = lookupRank(bytes: utf8, start: 0, count: 1) {
-                return [r + specialTokenCount]
+            guard let r = lookupRank(bytes: utf8, start: 0, count: 1) else {
+                preconditionFailure("Tekken byte-level vocabulary invariant violated for single byte")
             }
-            return []
+            return [r + specialTokenCount]
         }
 
         // Represent contiguous UTF-8 byte spans `(start, len)` into `utf8` with zero heap `Data` allocations!
@@ -551,6 +589,13 @@ public final class Mistral5NanoTokenizer {
         for span in spans {
             if let rank = lookupRank(bytes: utf8, start: span.start, count: span.count) {
                 ids.append(rank + specialTokenCount)
+            } else {
+                for offset in 0..<span.count {
+                    guard let byteRank = lookupRank(bytes: utf8, start: span.start + offset, count: 1) else {
+                        preconditionFailure("Tekken byte-level vocabulary invariant violated during fallback")
+                    }
+                    ids.append(byteRank + specialTokenCount)
+                }
             }
         }
         return ids

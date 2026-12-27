@@ -577,6 +577,20 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
+        let oldHits = hits
+        let oldMisses = misses
+        var undoOps: [CacheUndoOp] = []
+        var hitCountBackups: [(Int32, UInt8)] = []
+        func rollBackFast() -> Bool {
+            for (s, c) in hitCountBackups.reversed() { slotHitCount[Int(s)] = c }
+            rollbackLocked(
+                CacheReservation(
+                    lookups: [], failure: nil, undoOps: undoOps,
+                    oldHits: oldHits, oldMisses: oldMisses
+                ))
+            return false
+        }
+
         // Inline stack pin table (`<= 16` slots -> zero `Set<Int32>` heap allocation!).
         var pinned: (
             Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32,
@@ -592,15 +606,34 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
 
         return withUnsafeMutablePointer(to: &pinned) { tupPtr in
             let pinBase = UnsafeMutableRawPointer(tupPtr).assumingMemoryBound(to: Int32.self)
-            for idx in 0..<count {
-                let eid = expertIDs[idx]
-                guard eid >= 0, eid <= Int(UInt16.max) else { return false }
-                let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
-                if existing >= 0 && !isPinned(existing, pinBase, pinnedCount) {
-                    pinBase[pinnedCount] = existing
-                    pinnedCount += 1
+            var uniqueRequested = 0
+            var seenIDs: (
+                Int, Int, Int, Int, Int, Int, Int, Int,
+                Int, Int, Int, Int, Int, Int, Int, Int
+            ) = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+            let okPrecheck = withUnsafeMutablePointer(to: &seenIDs) { seenPtr -> Bool in
+                let seenBase = UnsafeMutableRawPointer(seenPtr).assumingMemoryBound(to: Int.self)
+                for idx in 0..<count {
+                    let eid = expertIDs[idx]
+                    guard eid >= 0, eid <= Int(UInt16.max) else { return false }
+                    var alreadySeen = false
+                    for s in 0..<uniqueRequested where seenBase[s] == eid {
+                        alreadySeen = true
+                        break
+                    }
+                    if !alreadySeen {
+                        seenBase[uniqueRequested] = eid
+                        uniqueRequested += 1
+                    }
+                    let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
+                    if existing >= 0 && !isPinned(existing, pinBase, pinnedCount) {
+                        pinBase[pinnedCount] = existing
+                        pinnedCount += 1
+                    }
                 }
+                return uniqueRequested <= capacity
             }
+            guard okPrecheck else { return false }
 
             for idx in 0..<count {
                 let key = ExpertKey(layer: layer, expert: UInt16(expertIDs[idx]))
@@ -608,11 +641,15 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 if existing >= 0 {
                     hits &+= 1
                     if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                        hitCountBackups.append((existing, slotHitCount[Int(existing)]))
                         slotHitCount[Int(existing)] &+= 1
                     }
                     if existing != getTail(0) {
+                        let oldP = lruPrev[Int(existing)]
+                        let oldN = lruNext[Int(existing)]
                         unlink(existing, pool: 0)
                         appendTail(existing, pool: 0)
+                        undoOps.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
                     }
                     outLookups[idx] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
                     if !isPinned(existing, pinBase, pinnedCount) && pinnedCount < 16 {
@@ -627,6 +664,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 if let free = popFreeSlot(0) {
                     slot = free
                     occupiedCount += 1
+                    hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 } else {
                     var victim: Int32 = -1
                     let head = getHead(0)
@@ -650,6 +689,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                                     victim = scanned >= 16 ? firstMatch : cur
                                     break
                                 }
+                                hitCountBackups.append((cur, slotHitCount[Int(cur)]))
                                 slotHitCount[Int(cur)] &-= 1
                                 scanned += 1
                             }
@@ -657,13 +697,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                         }
                         if victim < 0 { victim = firstMatch }
                     }
-                    guard victim >= 0 else { return false }
+                    guard victim >= 0 else { return rollBackFast() }
                     slot = victim
+                    hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                     unlink(slot, pool: 0)
                     if let evicted = slotToKey[Int(slot)] {
                         setLookup(evicted, slot: -1)
+                        undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                     } else {
                         occupiedCount += 1
+                        undoOps.append(.missFromFree(slot: slot, key: key))
                     }
                 }
                 slotHitCount[Int(slot)] = 0
@@ -733,6 +776,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                 if occupiedCount < maxResidentLogicalCount && hasFreeInTarget {
                     let free = physPool == 0 ? freeSlots0.removeLast() : freeSlots1.removeLast()
                     occupiedCount += 1
+                    slotHitCount[Int(free)] = 0
                     slotToKey[Int(free)] = key
                     setLookup(key, slot: free)
                     appendTail(free, pool: 0)
@@ -759,6 +803,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     evictCursors.0 = cur
                     unlink(victim, pool: 0)
                     let vPool = poolForSlot(victim)
+                    slotHitCount[Int(victim)] = 0
                     let slot: Int32
                     if let evicted = slotToKey[Int(victim)] {
                         setLookup(evicted, slot: -1)
@@ -776,6 +821,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                         slot = victim
                         log?.append(.missFromFree(slot: slot, key: key))
                     }
+                    slotHitCount[Int(slot)] = 0
                     slotToKey[Int(slot)] = key
                     setLookup(key, slot: slot)
                     insertAt(slot, prev: -1, next: getHead(0), pool: 0)
@@ -797,6 +843,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                         occupiedCount += 1
                         log?.append(.missFromFree(slot: victim, key: key))
                     }
+                    slotHitCount[Int(victim)] = 0
                     slotToKey[Int(victim)] = key
                     setLookup(key, slot: victim)
                     insertAt(victim, prev: -1, next: getHead(0), pool: 0)
@@ -807,6 +854,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             }
             if let free = popFreeSlot(physPool) {
                 occupiedCount += 1
+                slotHitCount[Int(free)] = 0
                 slotToKey[Int(free)] = key
                 setLookup(key, slot: free)
                 appendTail(free, pool: lruPool)
@@ -904,16 +952,36 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
 
         var layerPinnedSlots = Set<Int32>()
+        var uniqueIDs = Set<Int>()
         layerPinnedSlots.reserveCapacity(totalUnique)
+        uniqueIDs.reserveCapacity(totalUnique)
         for eid in guaranteedIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 { layerPinnedSlots.insert(existing) }
         }
         for eid in speculativeOnlyIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 { layerPinnedSlots.insert(existing) }
+        }
+        guard uniqueIDs.count <= capacity else { return nil }
+
+        let oldHits = hits
+        let oldMisses = misses
+        var undoOps: [CacheUndoOp] = []
+        undoOps.reserveCapacity(uniqueIDs.count)
+        var hitCountBackups: [(Int32, UInt8)] = []
+        func rollBackSpec() -> [Int: CacheLookupResult]? {
+            for (s, c) in hitCountBackups.reversed() { slotHitCount[Int(s)] = c }
+            rollbackLocked(
+                CacheReservation(
+                    lookups: [], failure: nil, undoOps: undoOps,
+                    oldHits: oldHits, oldMisses: oldMisses
+                ))
+            return nil
         }
 
         var result: [Int: CacheLookupResult] = [:]
@@ -926,11 +994,15 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if existing >= 0 {
                 hits &+= 1
                 if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                    hitCountBackups.append((existing, slotHitCount[Int(existing)]))
                     slotHitCount[Int(existing)] &+= 1
                 }
                 if existing != getTail(0) {
+                    let oldP = lruPrev[Int(existing)]
+                    let oldN = lruNext[Int(existing)]
                     unlink(existing, pool: 0)
                     appendTail(existing, pool: 0)
+                    undoOps.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
                 }
                 layerPinnedSlots.insert(existing)
                 result[eid] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
@@ -941,6 +1013,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if let free = popFreeSlot(0) {
                 slot = free
                 occupiedCount += 1
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                undoOps.append(.missFromFree(slot: slot, key: key))
             } else {
                 var victim: Int32 = -1
                 var cur = getHead(0)
@@ -957,19 +1031,23 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                             victim = scanned >= 24 ? firstMatch : cur
                             break
                         }
+                        hitCountBackups.append((cur, slotHitCount[Int(cur)]))
                         slotHitCount[Int(cur)] &-= 1
                         scanned += 1
                     }
                     cur = lruNext[Int(cur)]
                 }
                 if victim < 0 { victim = firstMatch }
-                guard victim >= 0 else { return nil }
+                guard victim >= 0 else { return rollBackSpec() }
                 slot = victim
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
                     setLookup(evicted, slot: -1)
+                    undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                 } else {
                     occupiedCount += 1
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 }
             }
             slotHitCount[Int(slot)] = 0
@@ -1001,6 +1079,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if let free = popFreeSlot(0) {
                 slot = free
                 occupiedCount += 1
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                undoOps.append(.missFromFree(slot: slot, key: key))
             } else {
                 var victim: Int32 = -1
                 var cur = specEvictCursor >= 0 ? specEvictCursor : getHead(0)
@@ -1029,13 +1109,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     victim = firstUnpinned
                     if victim >= 0 { specEvictCursor = lruNext[Int(victim)] }
                 }
-                guard victim >= 0 else { return nil }
+                guard victim >= 0 else { return rollBackSpec() }
                 slot = victim
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
                     setLookup(evicted, slot: -1)
+                    undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                 } else {
                     occupiedCount += 1
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 }
             }
             slotHitCount[Int(slot)] = 0
@@ -1086,13 +1169,32 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
 
         var layerPinnedSlots = Set<Int32>()
+        var uniqueIDs = Set<Int>()
         layerPinnedSlots.reserveCapacity(uniqueExpertIDs.count)
+        uniqueIDs.reserveCapacity(uniqueExpertIDs.count)
         for eid in uniqueExpertIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 {
                 layerPinnedSlots.insert(existing)
             }
+        }
+        guard uniqueIDs.count <= capacity else { return nil }
+
+        let oldHits = hits
+        let oldMisses = misses
+        var undoOps: [CacheUndoOp] = []
+        undoOps.reserveCapacity(uniqueIDs.count)
+        var hitCountBackups: [(Int32, UInt8)] = []
+        func rollBackUnion() -> [CacheLookupResult]? {
+            for (s, c) in hitCountBackups.reversed() { slotHitCount[Int(s)] = c }
+            rollbackLocked(
+                CacheReservation(
+                    lookups: [], failure: nil, undoOps: undoOps,
+                    oldHits: oldHits, oldMisses: oldMisses
+                ))
+            return nil
         }
 
         var lookups: [CacheLookupResult] = []
@@ -1103,11 +1205,15 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if existing >= 0 {
                 hits &+= 1
                 if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 3 {
+                    hitCountBackups.append((existing, slotHitCount[Int(existing)]))
                     slotHitCount[Int(existing)] &+= 1
                 }
                 if existing != getTail(0) {
+                    let oldP = lruPrev[Int(existing)]
+                    let oldN = lruNext[Int(existing)]
                     unlink(existing, pool: 0)
                     appendTail(existing, pool: 0)
+                    undoOps.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
                 }
                 layerPinnedSlots.insert(existing)
                 lookups.append(CacheLookupResult(slotIndex: Int(existing), isHit: true))
@@ -1119,6 +1225,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if let free = popFreeSlot(0) {
                 slot = free
                 occupiedCount += 1
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                undoOps.append(.missFromFree(slot: slot, key: key))
             } else {
                 var victim: Int32 = -1
                 let head = getHead(0)
@@ -1142,6 +1250,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                                 victim = scanned >= 24 ? firstMatch : cur
                                 break
                             }
+                            hitCountBackups.append((cur, slotHitCount[Int(cur)]))
                             slotHitCount[Int(cur)] &-= 1
                             scanned += 1
                         }
@@ -1149,13 +1258,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     }
                     if victim < 0 { victim = firstMatch }
                 }
-                guard victim >= 0 else { return nil }
+                guard victim >= 0 else { return rollBackUnion() }
                 slot = victim
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
                     setLookup(evicted, slot: -1)
+                    undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                 } else {
                     occupiedCount += 1
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 }
             }
             slotHitCount[Int(slot)] = 0
@@ -1185,13 +1297,32 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
 
         var layerPinnedSlots = Set<Int32>()
+        var uniqueIDs = Set<Int>()
         layerPinnedSlots.reserveCapacity(uniqueExpertIDs.count)
+        uniqueIDs.reserveCapacity(uniqueExpertIDs.count)
         for eid in uniqueExpertIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 {
                 layerPinnedSlots.insert(existing)
             }
+        }
+        guard uniqueIDs.count <= capacity else { return nil }
+
+        let oldHits = hits
+        let oldMisses = misses
+        var undoOps: [CacheUndoOp] = []
+        undoOps.reserveCapacity(uniqueIDs.count)
+        var hitCountBackups: [(Int32, UInt8)] = []
+        func rollBackTail() -> [CacheLookupResult]? {
+            for (s, c) in hitCountBackups.reversed() { slotHitCount[Int(s)] = c }
+            rollbackLocked(
+                CacheReservation(
+                    lookups: [], failure: nil, undoOps: undoOps,
+                    oldHits: oldHits, oldMisses: oldMisses
+                ))
+            return nil
         }
 
         var lookups: [CacheLookupResult] = []
@@ -1209,10 +1340,13 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             misses &+= 1
             if let free = popFreeSlot(0) {
                 occupiedCount += 1
+                hitCountBackups.append((free, slotHitCount[Int(free)]))
+                slotHitCount[Int(free)] = 0
                 slotToKey[Int(free)] = key
                 setLookup(key, slot: free)
                 appendTail(free, pool: 0)
                 layerPinnedSlots.insert(free)
+                undoOps.append(.missFromFree(slot: free, key: key))
                 lookups.append(CacheLookupResult(slotIndex: Int(free), isHit: false))
                 continue
             }
@@ -1251,16 +1385,19 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     }
                     evictCursor = scan
                 }
-                guard evictCursor >= 0 else { return nil }
+                guard evictCursor >= 0 else { return rollBackTail() }
                 chosenVictim = evictCursor
                 evictCursor = lruNext[Int(evictCursor)]
             }
             let victim = chosenVictim
+            hitCountBackups.append((victim, slotHitCount[Int(victim)]))
             unlink(victim, pool: 0)
             if let evicted = slotToKey[Int(victim)] {
                 setLookup(evicted, slot: -1)
+                undoOps.append(.missEvicted(slot: victim, newKey: key, evictedKey: evicted))
             } else {
                 occupiedCount += 1
+                undoOps.append(.missFromFree(slot: victim, key: key))
             }
             slotHitCount[Int(victim)] = 0
             slotToKey[Int(victim)] = key
@@ -1297,16 +1434,36 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
 
         var layerPinnedSlots = Set<Int32>()
+        var uniqueIDs = Set<Int>()
         layerPinnedSlots.reserveCapacity(totalUnique)
+        uniqueIDs.reserveCapacity(totalUnique)
         for eid in shieldedIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 { layerPinnedSlots.insert(existing) }
         }
         for eid in transientIDs {
             guard eid >= 0, eid <= Int(UInt16.max) else { return nil }
+            uniqueIDs.insert(eid)
             let existing = lookupSlot(ExpertKey(layer: layer, expert: UInt16(eid)))
             if existing >= 0 { layerPinnedSlots.insert(existing) }
+        }
+        guard uniqueIDs.count <= capacity else { return nil }
+
+        let oldHits = hits
+        let oldMisses = misses
+        var undoOps: [CacheUndoOp] = []
+        undoOps.reserveCapacity(uniqueIDs.count)
+        var hitCountBackups: [(Int32, UInt8)] = []
+        func rollBackBalanced() -> [Int: CacheLookupResult]? {
+            for (s, c) in hitCountBackups.reversed() { slotHitCount[Int(s)] = c }
+            rollbackLocked(
+                CacheReservation(
+                    lookups: [], failure: nil, undoOps: undoOps,
+                    oldHits: oldHits, oldMisses: oldMisses
+                ))
+            return nil
         }
 
         var result: [Int: CacheLookupResult] = [:]
@@ -1319,11 +1476,15 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if existing >= 0 {
                 hits &+= 1
                 if Self.lfuShieldEnabled && slotHitCount[Int(existing)] < 2 {
+                    hitCountBackups.append((existing, slotHitCount[Int(existing)]))
                     slotHitCount[Int(existing)] = 2
                 }
                 if existing != getTail(0) {
+                    let oldP = lruPrev[Int(existing)]
+                    let oldN = lruNext[Int(existing)]
                     unlink(existing, pool: 0)
                     appendTail(existing, pool: 0)
+                    undoOps.append(.hit(slot: existing, oldPrev: oldP, oldNext: oldN))
                 }
                 layerPinnedSlots.insert(existing)
                 result[eid] = CacheLookupResult(slotIndex: Int(existing), isHit: true)
@@ -1335,6 +1496,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if let free = popFreeSlot(0) {
                 slot = free
                 occupiedCount += 1
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                undoOps.append(.missFromFree(slot: slot, key: key))
             } else {
                 var victim: Int32 = -1
                 var cur = getHead(0)
@@ -1362,6 +1525,7 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                                 victim = scanned >= 24 ? firstUnpinned : decayCur
                                 break
                             }
+                            hitCountBackups.append((decayCur, slotHitCount[Int(decayCur)]))
                             slotHitCount[Int(decayCur)] &-= 1
                             scanned += 1
                         }
@@ -1369,13 +1533,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     }
                     if victim < 0 { victim = firstUnpinned }
                 }
-                guard victim >= 0 else { return nil }
+                guard victim >= 0 else { return rollBackBalanced() }
                 slot = victim
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
                     setLookup(evicted, slot: -1)
+                    undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                 } else {
                     occupiedCount += 1
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 }
             }
             slotHitCount[Int(slot)] = Self.lfuShieldEnabled ? 2 : 0
@@ -1403,6 +1570,8 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
             if let free = popFreeSlot(0) {
                 slot = free
                 occupiedCount += 1
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
+                undoOps.append(.missFromFree(slot: slot, key: key))
             } else {
                 var victim: Int32 = -1
                 var cur = evictCursor >= 0 ? evictCursor : getHead(0)
@@ -1431,13 +1600,16 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
                     victim = firstUnpinned
                     if victim >= 0 { evictCursor = lruNext[Int(victim)] }
                 }
-                guard victim >= 0 else { return nil }
+                guard victim >= 0 else { return rollBackBalanced() }
                 slot = victim
+                hitCountBackups.append((slot, slotHitCount[Int(slot)]))
                 unlink(slot, pool: 0)
                 if let evicted = slotToKey[Int(slot)] {
                     setLookup(evicted, slot: -1)
+                    undoOps.append(.missEvicted(slot: slot, newKey: key, evictedKey: evicted))
                 } else {
                     occupiedCount += 1
+                    undoOps.append(.missFromFree(slot: slot, key: key))
                 }
             }
             slotHitCount[Int(slot)] = 0
@@ -1609,7 +1781,12 @@ public final class SynchronizedGlobalExpertCache: @unchecked Sendable {
     }
 
     /// Deterministic snapshot of `(slotIndex, key)` for cross-rank drift verification in tests.
-    public var snapshot: [ExpertKey?] { slotToKey }
+    public var snapshot: [ExpertKey?] {
+        os_unfair_lock_lock(&lock)
+        let copy = slotToKey
+        os_unfair_lock_unlock(&lock)
+        return copy
+    }
 }
 
 /// Anonymous RAM (`mmap(MAP_ANON | MAP_PRIVATE)`) second-level victim/extension cache for Plan V3
@@ -2003,6 +2180,15 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             os_unfair_lock_unlock(&lock)
             return
         }
+        if existing >= 0, protectedKeys.contains(key) {
+            // Never replace or unlink a protected slice (e.g. permanent RAM-resident MTP slices).
+            if existing != getTail(lruPool) {
+                unlink(existing, pool: lruPool)
+                appendTail(existing, pool: lruPool)
+            }
+            os_unfair_lock_unlock(&lock)
+            return
+        }
         if existing >= 0, slotBusyCount[Int(existing)] == 0 {
             let oldPhysPool = Int(existing) < narrowCapacity ? 0 : 1
             let oldLruPool = unifiedDualLRU ? 0 : oldPhysPool
@@ -2119,7 +2305,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
         }
         let idx = Int(slot)
         guard slotBusyCount[idx] == 0 else {
-            if keepProtected && protectedKeys.contains(key) {
+            if protectedKeys.contains(key) {
                 // Safe concurrent read of an immutable protected L2 slice!
                 slotBusyCount[idx] &+= 1
                 hits &+= 1
@@ -2135,7 +2321,7 @@ public final class POSIXExpertVictimCache: @unchecked Sendable {
             os_unfair_lock_unlock(&lock)
             return false
         }
-        let isStickyProtected = keepProtected && protectedKeys.contains(key)
+        let isStickyProtected = protectedKeys.contains(key)
         if isStickyProtected {
             slotBusyCount[idx] &+= 1
             hits &+= 1

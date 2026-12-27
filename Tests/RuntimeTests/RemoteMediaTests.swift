@@ -76,6 +76,36 @@ final class RemoteMediaTests: XCTestCase {
         XCTAssertEqual(fetched.data, body)
     }
 
+    func testRemoteMediaStreamingCapAndCompleteIPv6Filters() throws {
+        // Streaming cap rejects oversized body before buffering whole payload.
+        let large = Data(repeating: 0xAB, count: 8_192)
+        let server = try OneShotHTTPServer(body: large, contentType: "image/png")
+        XCTAssertThrowsError(
+            try RemoteMediaFetcher.fetch(
+                server.url, defaultMime: "image/png", maxBytes: 1_024, allowPrivate: true)
+        ) { error in
+            XCTAssertEqual(error as? RemoteMediaFetchError, .tooLarge)
+        }
+
+        // Complete IPv6 SSRF filter rejects NAT64/6to4/Teredo/documentation/zone-scoped addresses.
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("64:ff9b::127.0.0.1"))
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("64:ff9b::10.0.0.1"))
+        XCTAssertTrue(RemoteMediaFetcher.isPublicIPString("64:ff9b::8.8.8.8"))
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("2002:7f00:0001::1")) // 6to4 -> 127.0.0.1
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("2001:0000:4136:e378:8000:63bf:3fff:fdd2")) // Teredo
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("2001:db8::1")) // RFC 3849 doc
+        XCTAssertFalse(RemoteMediaFetcher.isPublicIPString("fe80::1%en0")) // zone-scoped link-local
+        XCTAssertTrue(RemoteMediaFetcher.isPublicIPString("2606:4700:4700::1111"))
+
+        // Token-counting thread guard blocks remote media SSRF fetches.
+        XCTAssertThrowsError(
+            try RemoteMediaFetcher.withDisabled(true) {
+                try RemoteMediaFetcher.fetch(
+                    "http://93.184.216.34/image.png", defaultMime: "image/png", allowPrivate: true)
+            }
+        )
+    }
+
     func testRemoteMediaRejectsNonPublicAddressesByDefault() throws {
         let server = try OneShotHTTPServer(body: Data([0xFF]), contentType: "image/png")
         XCTAssertThrowsError(

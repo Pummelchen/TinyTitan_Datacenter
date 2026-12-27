@@ -99,6 +99,8 @@ public final class NanoExpertResidency: @unchecked Sendable {
     private let orderedMoEBlocks: [Int]
     private let nextMoEBlockMap: [Int: Int]
     private let lookaheadQueue = DispatchQueue(label: "ttdd.nano.lookahead.stage", qos: .userInitiated)
+    private let teardownLock = NSLock()
+    private var isShuttingDown: Bool = false
     private var logicalToPhysicalSlot: [Int]
     private var expertSlotKeys: [ExpertKey?]
     private let mtpPhysicalBase: Int
@@ -281,6 +283,35 @@ public final class NanoExpertResidency: @unchecked Sendable {
         self.demandRequestsScratch.reserveCapacity(16)
         self.claimedSlotsScratch.reserveCapacity(16)
         self.l2CopyJobsScratch.reserveCapacity(16)
+    }
+
+    deinit {
+        shutdownAndDrain()
+    }
+
+    /// Drains `lookaheadQueue`, cancels queued speculative prefetches, and closes `reader` /
+    /// `mtpReader` (which wait for all active `F_NOCACHE` `pread` and `MTLIOCommandBuffer` DMAs)
+    /// BEFORE `expertSlab` or `l2VictimCache` can be released (`NB-16`).
+    public func shutdownAndDrain() {
+        teardownLock.lock()
+        if isShuttingDown {
+            teardownLock.unlock()
+            return
+        }
+        isShuttingDown = true
+        teardownLock.unlock()
+
+        lookaheadQueue.sync {}
+        prefetchPool.cancelUnclaimedQueuedUpTo(layer: UInt8.max, wrapFromLayer: nil)
+        reader.close()
+        mtpReader?.close()
+    }
+
+    private var shuttingDownState: Bool {
+        teardownLock.lock()
+        let v = isShuttingDown
+        teardownLock.unlock()
+        return v
     }
 
     public func resetTelemetry() {
@@ -1495,8 +1526,9 @@ public final class NanoExpertResidency: @unchecked Sendable {
         maxNVMeCount: Int = 8,
         maxL2StageCount: Int = 12
     ) {
+        guard !shuttingDownState else { return }
         lookaheadQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.shuttingDownState else { return }
             let topIDs = logitsCopy.withUnsafeBufferPointer { buf -> [Int] in
                 guard let base = buf.baseAddress else { return [] }
                 return Mistral5NanoRouterCPU.topCandidateIDsFromPointer(
@@ -1525,7 +1557,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
         maxL2StageCount: Int = 0,
         maxInFlightCap: Int? = nil
     ) -> Int {
-        guard !predictedIDs.isEmpty, !residentPrewarmComplete else { return 0 }
+        guard !predictedIDs.isEmpty, !residentPrewarmComplete, !shuttingDownState else { return 0 }
         let activeReader = sliceReader(forBlock: targetBlock)
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         var l2Staged = 0
@@ -1565,7 +1597,7 @@ public final class NanoExpertResidency: @unchecked Sendable {
         maxInFlightCap: Int = 16,
         maxL2StagePerBlock: Int = 8
     ) {
-        guard !blockPredictions.isEmpty, !residentPrewarmComplete else { return }
+        guard !blockPredictions.isEmpty, !residentPrewarmComplete, !shuttingDownState else { return }
         var requests: [(key: ExpertKey, reader: NVMeSliceReader, fileOffset: UInt64, byteCount: Int)] = []
         requests.reserveCapacity(min(maxTotalEnqueue, 32))
         for entry in blockPredictions {

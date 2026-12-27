@@ -965,11 +965,18 @@ public struct OpenAIHTTPResponse: Equatable, Sendable {
 public final class OpenAIClusterRouter: @unchecked Sendable {
     public static let maxRequestBytes = 64 * 1024 * 1024
     public static let maxGenerationTokens = 262_144
+    public static let defaultGenerationTokens = 32_768
+    public static let maxJSONNestingDepth = 128
+    public static let maxCapturedStreamBodyBytes = 4 * 1024 * 1024
 
     let sessionLock = NSLock()
     /// When false, concurrent HTTP requests may enter generation at once.
     /// Mistral serving uses this to let its own scheduler batch requests.
     public var serializeGeneration = true
+    /// Optional shared secret required on non-health routes via `Authorization: Bearer` or `x-api-key`.
+    public var apiKey: String?
+    /// When true, fail every non-health request if `apiKey` is missing or invalid.
+    public var requireAuthentication = false
     let readinessCheck: () -> Bool
     let generateText:
         (
@@ -1131,6 +1138,112 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         self.generateTextWithEvents = generateTextWithEvents
     }
 
+    static func exceedsJSONNestingLimit(_ data: Data, limit: Int = maxJSONNestingDepth) -> Bool {
+        guard !data.isEmpty else { return false }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        return data.withUnsafeBytes { raw in
+            for byte in raw {
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if byte == 0x5C { // '\\'
+                        escaped = true
+                    } else if byte == 0x22 { // '"'
+                        inString = false
+                    }
+                    continue
+                }
+                switch byte {
+                case 0x22: // '"'
+                    inString = true
+                case 0x7B, 0x5B: // '{', '['
+                    depth += 1
+                    if depth > limit { return true }
+                case 0x7D, 0x5D: // '}', ']'
+                    if depth > 0 { depth -= 1 }
+                default:
+                    break
+                }
+            }
+            return false
+        }
+    }
+
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        let maxCount = max(left.count, right.count)
+        var diff = UInt8(truncatingIfNeeded: left.count ^ right.count)
+        for index in 0..<maxCount {
+            let a = index < left.count ? left[index] : 0
+            let b = index < right.count ? right[index] : 0
+            diff |= (a ^ b)
+        }
+        return diff == 0 && left.count == right.count
+    }
+
+    private func authenticateRequest(
+        method: String, path: String, headers: [String: String]
+    ) -> OpenAIHTTPResponse? {
+        let upperMethod = method.uppercased()
+        if upperMethod == "GET", path == "/health" || path == "/ready" {
+            return nil
+        }
+        let expected = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let expected, !expected.isEmpty else {
+            if requireAuthentication {
+                return unauthorizedResponse(
+                    headers: headers, path: path,
+                    message: "server authentication is required, but no API key is configured")
+            }
+            return nil
+        }
+        var candidates: [String] = []
+        for (rawName, rawValue) in headers {
+            let name = rawName.lowercased()
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name == "authorization" {
+                if trimmed.count >= 7, trimmed.prefix(7).lowercased() == "bearer " {
+                    let token = String(trimmed.dropFirst(7))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !token.isEmpty { candidates.append(token) }
+                }
+            } else if name == "x-api-key" {
+                if !trimmed.isEmpty { candidates.append(trimmed) }
+            }
+        }
+        for candidate in candidates where Self.constantTimeEquals(candidate, expected) {
+            return nil
+        }
+        return unauthorizedResponse(
+            headers: headers, path: path,
+            message: "invalid or missing API key; supply Authorization: Bearer <key> or x-api-key")
+    }
+
+    private func unauthorizedResponse(
+        headers: [String: String], path: String, message: String
+    ) -> OpenAIHTTPResponse {
+        if path == "/v1/messages" || path.hasPrefix("/v1/messages/") || isAnthropicSurface(headers) {
+            let code = APIErrorFeedback.code(status: 401, legacy: "invalid_api_key")
+            let object: [String: Any] = [
+                "type": "error",
+                "error": [
+                    "type": "authentication_error",
+                    "message": message,
+                    "code": code,
+                    "legacy_code": "invalid_api_key",
+                ],
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+                ?? Data("{}".utf8)
+            return OpenAIHTTPResponse(statusCode: 401, statusText: "Unauthorized", body: data)
+        }
+        return errorResponse(
+            401, "Unauthorized", message, type: "authentication_error", code: "invalid_api_key")
+    }
+
     public func handle(
         method: String,
         path: String,
@@ -1138,9 +1251,13 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         query: String = "",
         headers: [String: String] = [:],
         streamEventWriter: ((Data) throws -> Void)? = nil,
-        streamPrefillOpenHandler: (() throws -> Void)? = nil
+        streamPrefillOpenHandler: (() throws -> Void)? = nil,
+        retainStreamBody: Bool = true
     ) -> OpenAIHTTPResponse {
         let path = path.routePath
+        if let authFailure = authenticateRequest(method: method, path: path, headers: headers) {
+            return authFailure
+        }
         if let allowed = knownMethods(for: path),
             !allowed.contains(method.uppercased())
         {
@@ -1152,6 +1269,32 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
         if body.count > Self.maxRequestBytes {
             return errorResponse(413, "Payload Too Large", "request body exceeds \(Self.maxRequestBytes) bytes")
         }
+        let isMultipart = (headers["content-type"] ?? headers["Content-Type"] ?? "")
+            .lowercased().contains("multipart/form-data")
+        if !isMultipart, Self.exceedsJSONNestingLimit(body) {
+            if path == "/v1/messages" || path.hasPrefix("/v1/messages/") || isAnthropicSurface(headers) {
+                let code = APIErrorFeedback.code(status: 400, legacy: "invalid_json_depth")
+                let object: [String: Any] = [
+                    "type": "error",
+                    "error": [
+                        "type": "invalid_request_error",
+                        "message": "JSON nesting depth exceeds maximum of \(Self.maxJSONNestingDepth)",
+                        "code": code,
+                        "legacy_code": "invalid_json_depth",
+                    ],
+                ]
+                let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+                    ?? Data("{}".utf8)
+                return OpenAIHTTPResponse(statusCode: 400, statusText: "Bad Request", body: data)
+            }
+            return errorResponse(
+                400, "Bad Request",
+                "JSON nesting depth exceeds maximum of \(Self.maxJSONNestingDepth)",
+                code: "invalid_json_depth")
+        }
+        let previousRetainFlag = OpenAIStreamBodyRetentionTLS.current()
+        OpenAIStreamBodyRetentionTLS.set(retainStreamBody)
+        defer { OpenAIStreamBodyRetentionTLS.set(previousRetainFlag) }
         let usageSession = OpenAITokenUsageSession(endpoint: path)
         let previousUsageSession = installOpenAIUsageSession(usageSession)
         defer {
@@ -1597,27 +1740,16 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 "logprobs is not supported together with stream=true by this router")
         }
         var streamBody = Data()
+        let shouldRetainStreamBody = OpenAIStreamBodyRetentionTLS.current()
         var streamStarted = false
-        defer { applySampling(.greedy) }
-        applyPromptCache?(promptCache)
-        applyPromptCacheTTL?(promptCacheTTL)
-        PromptCacheInMemoryTLS.set(promptCacheInMemory)
-        defer { applyPromptCache?(nil) }
-        defer { applyPromptCacheTTL?(nil) }
-        defer { applyPromptCacheBreakpoints?(nil) }
-        defer { applyPromptCacheBreakpointTTLs?(nil) }
-        defer { PromptCacheInMemoryTLS.set(false) }
+        var computedPlacements: [PromptCacheBreakpointPlacement] = []
         if !promptCacheBreakpoints.isEmpty, let tokenizePrompt {
-            let placements = Self.promptCacheBreakpointPlacements(
+            computedPlacements = Self.promptCacheBreakpointPlacements(
                 prompt: prompt,
                 messages: chatMessagesForCache ?? [],
                 templateOptions: chatTemplateOptionsForCache ?? ChatTemplateOptions(),
                 specs: promptCacheBreakpoints, defaultTTL: promptCacheTTL,
                 formatter: chatPromptFormatter, tokenize: tokenizePrompt)
-            let positions = placements.map(\.position)
-            let ttls = placements.map(\.ttlSeconds)
-            applyPromptCacheBreakpoints?(positions.isEmpty ? nil : positions)
-            applyPromptCacheBreakpointTTLs?(ttls.isEmpty ? nil : ttls)
         }
         let promptOpensScratchpad = QwenReasoningSplitter.opensScratchpad(prompt)
         var choicePayloads: [String] = []
@@ -1629,7 +1761,11 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
 
         func send(_ event: String) throws {
             let data = Data(event.utf8)
-            streamBody.append(data)
+            if shouldRetainStreamBody,
+                streamBody.count + data.count <= Self.maxCapturedStreamBodyBytes
+            {
+                streamBody.append(data)
+            }
             try streamEventWriter?(data)
         }
 
@@ -1669,11 +1805,40 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 return streamFailure(error, body: streamBody, send: send)
             }
         }
-        if lockHeld { sessionLock.lock() }
-        defer { if lockHeld { sessionLock.unlock() } }
-        applyConstraint(constraint)
-        defer { applyConstraint(nil) }
+
+        struct RawChoiceGeneration {
+            let index: Int
+            let result: OpenAIGenerationResult
+            let buffered: Bool
+            let streamingTools: Bool
+            let split: QwenReasoningSplit
+            let streamedContent: String
+            let streamedToolCalls: [ParsedToolCall]
+            let stopTriggered: Bool
+        }
+
+        var rawChoices: [RawChoiceGeneration] = []
+        rawChoices.reserveCapacity(choiceCount)
+
         do {
+            if lockHeld { sessionLock.lock() }
+            defer { if lockHeld { sessionLock.unlock() } }
+            defer { applySampling(.greedy) }
+            applyPromptCache?(promptCache)
+            applyPromptCacheTTL?(promptCacheTTL)
+            PromptCacheInMemoryTLS.set(promptCacheInMemory)
+            let positions = computedPlacements.map(\.position)
+            let ttls = computedPlacements.map(\.ttlSeconds)
+            applyPromptCacheBreakpoints?(positions.isEmpty ? nil : positions)
+            applyPromptCacheBreakpointTTLs?(ttls.isEmpty ? nil : ttls)
+            defer { applyPromptCache?(nil) }
+            defer { applyPromptCacheTTL?(nil) }
+            defer { applyPromptCacheBreakpoints?(nil) }
+            defer { applyPromptCacheBreakpointTTLs?(nil) }
+            defer { PromptCacheInMemoryTLS.set(false) }
+            applyConstraint(constraint)
+            defer { applyConstraint(nil) }
+
             for index in 0..<choiceCount {
                 var choiceSampling = sampling
                 if choiceCount > 1 {
@@ -1837,7 +2002,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                         (toolCallPrefill ?? "") + result.text,
                         startsInScratchpad: promptOpensScratchpad)
                 }
-                var content = split.content
+                var streamedContent = split.content
                 if !stopSequences.isEmpty {
                     if stream, !buffered {
                         let tail = stopFilter.finish()
@@ -1845,16 +2010,49 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                             try emitContent(tail)
                         }
                     } else {
-                        content = stopFilter.feed(split.content) + stopFilter.finish()
+                        streamedContent = stopFilter.feed(split.content) + stopFilter.finish()
                     }
                 }
                 if streamingTools {
                     try handleStreamToolEvents(streamToolParser.finish())
                 }
+                rawChoices.append(
+                    RawChoiceGeneration(
+                        index: index,
+                        result: result,
+                        buffered: buffered,
+                        streamingTools: streamingTools,
+                        split: split,
+                        streamedContent: streamedContent,
+                        streamedToolCalls: streamedToolCalls,
+                        stopTriggered: stopFilter.stopped
+                    ))
+            }
+        } catch let error as OpenAIServerError {
+            if stream, streamStarted {
+                return streamFailure(error, body: streamBody, send: send)
+            }
+            return generationError(error)
+        } catch {
+            if stream, streamStarted {
+                return streamFailure(error, body: streamBody, send: send)
+            }
+            return errorResponse(500, "Internal Server Error", "generation failed", type: "server_error")
+        }
 
+        // Post-generation parsing, custom regex grammar checks, strict JSON Schema
+        // checks, and chat-store/usage writes run OUTSIDE `sessionLock`!
+        do {
+            for rawChoice in rawChoices {
+                let index = rawChoice.index
+                let result = rawChoice.result
+                let buffered = rawChoice.buffered
+                let streamingTools = rawChoice.streamingTools
+                let split = rawChoice.split
+                var content = rawChoice.streamedContent
                 var toolCalls: [ParsedToolCall] = []
                 if streamingTools {
-                    toolCalls = streamedToolCalls
+                    toolCalls = rawChoice.streamedToolCalls
                 } else if toolsProvided {
                     let parsed = QwenToolCallParser.parse(content, tools: toolDefinitions)
                     content = parsed.content
@@ -1939,7 +2137,7 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
                 }
                 let finish: OpenAIFinishReason =
                     toolCalls.isEmpty
-                    ? (stopFilter.stopped ? .stop : result.finishReason)
+                    ? (rawChoice.stopTriggered ? .stop : result.finishReason)
                     : (legacyFunctionCalling ? .functionCall : .toolCalls)
                 totalPromptTokens = result.promptTokens
                 totalCompletionTokens += result.completionTokens
@@ -2297,7 +2495,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
     }
 
     private func validatedMaxTokens(_ value: Int?) -> Int? {
-        let maxTokens = value ?? Self.maxGenerationTokens
+        let configuredDefault: Int = {
+            if let raw = ProcessInfo.processInfo.environment["TTDD_DEFAULT_MAX_TOKENS"],
+                let parsed = Int(raw), (1...Self.maxGenerationTokens).contains(parsed)
+            {
+                return parsed
+            }
+            return Self.defaultGenerationTokens
+        }()
+        let maxTokens = value ?? configuredDefault
         guard (1...Self.maxGenerationTokens).contains(maxTokens) else { return nil }
         return maxTokens
     }
@@ -2633,32 +2839,69 @@ private final class OpenAIClientDisconnectWatcher: @unchecked Sendable {
     }
 }
 
+internal enum OpenAIStreamBodyRetentionTLS {
+    private static let key = "ttdd.openai.retainStreamBody"
+
+    static func set(_ retain: Bool) {
+        if retain {
+            Thread.current.threadDictionary.removeObject(forKey: key)
+        } else {
+            Thread.current.threadDictionary[key] = false
+        }
+    }
+
+    static func current() -> Bool {
+        (Thread.current.threadDictionary[key] as? Bool) ?? true
+    }
+}
+
 public final class OpenAIHTTPServer: @unchecked Sendable {
     private static let maxHeaderBytes = 128 * 1024
+    public static let defaultMaxConcurrentConnections = 128
+    public static let defaultWriteTimeoutSeconds: Double = 30
+    public static let defaultTotalReadTimeoutSeconds: Double = 300
+
     private let router: OpenAIClusterRouter
     private let listenFD: Int32
     private let readTimeoutSeconds: Double
+    private let totalReadTimeoutSeconds: Double
+    private let writeTimeoutSeconds: Double
     private let sseKeepaliveIntervalSeconds: Double
+    private let maxConcurrentConnections: Int
     public let port: UInt16
     private let lock = NSLock()
     private var stopped = false
+    private var activeConnections = 0
 
     public init(
         host: String = "127.0.0.1",
         port: UInt16 = 0,
         router: OpenAIClusterRouter,
         readTimeoutSeconds: Double = 30,
-        sseKeepaliveIntervalSeconds: Double = 5.0
+        sseKeepaliveIntervalSeconds: Double = 5.0,
+        writeTimeoutSeconds: Double = OpenAIHTTPServer.defaultWriteTimeoutSeconds,
+        totalReadTimeoutSeconds: Double? = nil,
+        maxConcurrentConnections: Int = OpenAIHTTPServer.defaultMaxConcurrentConnections
     ) throws {
         guard readTimeoutSeconds.isFinite, readTimeoutSeconds > 0, readTimeoutSeconds <= 3_600 else {
             throw OpenAIServerError.invalidRequest("read timeout must be in (0...3600] seconds")
         }
+        guard writeTimeoutSeconds.isFinite, writeTimeoutSeconds > 0, writeTimeoutSeconds <= 3_600 else {
+            throw OpenAIServerError.invalidRequest("write timeout must be in (0...3600] seconds")
+        }
         guard sseKeepaliveIntervalSeconds.isFinite, sseKeepaliveIntervalSeconds > 0 else {
             throw OpenAIServerError.invalidRequest("SSE keepalive interval must be > 0 seconds")
         }
+        let resolvedTotalRead = totalReadTimeoutSeconds ?? max(readTimeoutSeconds * 4, Self.defaultTotalReadTimeoutSeconds)
+        guard resolvedTotalRead.isFinite, resolvedTotalRead >= readTimeoutSeconds else {
+            throw OpenAIServerError.invalidRequest("total read timeout must be >= idle read timeout")
+        }
         self.router = router
         self.readTimeoutSeconds = readTimeoutSeconds
+        self.totalReadTimeoutSeconds = resolvedTotalRead
+        self.writeTimeoutSeconds = writeTimeoutSeconds
         self.sseKeepaliveIntervalSeconds = sseKeepaliveIntervalSeconds
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenAIServerError.socketFailed("socket", errno) }
         var yes: Int32 = 1
@@ -2728,13 +2971,34 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     }
 
     /// Production accept loop: accepts connections while generation is in
-    /// progress and serves each one on its own thread. The model state itself
-    /// remains serialized by `OpenAIClusterRouter.sessionLock`, but status
+    /// progress and serves each one on its own thread, bounded by
+    /// `maxConcurrentConnections`. The model state itself remains serialized by
+    /// `OpenAIClusterRouter.sessionLock` (or the 4-slot scheduler), while status
     /// probes stay responsive and queued clients can cancel when they leave.
     public func acceptConnections() throws {
         while true {
             let client = try acceptClient()
+            lock.lock()
+            let admitted = activeConnections < maxConcurrentConnections
+            if admitted { activeConnections += 1 }
+            lock.unlock()
+            if !admitted {
+                let code = APIErrorFeedback.code(status: 503, legacy: "server_busy")
+                let body = Data(
+                    "{\"error\":{\"message\":\"server connection limit reached\",\"type\":\"service_unavailable\",\"code\":\(Self.jsonString(code)),\"legacy_code\":\"server_busy\"}}"
+                        .utf8)
+                let response = OpenAIHTTPResponse(
+                    statusCode: 503, statusText: "Service Unavailable", body: body)
+                Self.writeBestEffort(to: client, data: response.serialize(), timeoutSeconds: 2.0)
+                _ = Darwin.close(client)
+                continue
+            }
             Thread.detachNewThread { [self] in
+                defer {
+                    self.lock.lock()
+                    self.activeConnections = max(0, self.activeConnections - 1)
+                    self.lock.unlock()
+                }
                 handleClient(client)
             }
         }
@@ -2753,12 +3017,23 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         var tcpKeepIdle: Int32 = 15
         _ = setsockopt(client, IPPROTO_TCP, TCP_KEEPALIVE, &tcpKeepIdle, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let wholeSec = Int(writeTimeoutSeconds)
+        let microSec = Int32((writeTimeoutSeconds - Double(wholeSec)) * 1_000_000)
+        var sndTimeout = timeval(tv_sec: wholeSec, tv_usec: max(0, microSec))
+        _ = setsockopt(
+            client, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout,
+            socklen_t(MemoryLayout<timeval>.size))
 
         let request: OpenAIHTTPRequest
         do {
-            request = try Self.readRequest(client, readTimeoutSeconds: readTimeoutSeconds)
+            request = try Self.readRequest(
+                client,
+                readTimeoutSeconds: readTimeoutSeconds,
+                totalTimeoutSeconds: totalReadTimeoutSeconds)
         } catch let error as OpenAIHTTPRequestError {
-            Self.writeBestEffort(to: client, data: Self.response(for: error).serialize())
+            Self.writeBestEffort(
+                to: client, data: Self.response(for: error).serialize(),
+                timeoutSeconds: min(5.0, writeTimeoutSeconds))
             return
         } catch OpenAIServerError.readTimeout {
             let code = APIErrorFeedback.code(status: 408)
@@ -2766,7 +3041,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 "{\"error\":{\"message\":\"request read timed out\",\"type\":\"invalid_request_error\",\"code\":\(Self.jsonString(code))}}"
                     .utf8)
             let response = OpenAIHTTPResponse(statusCode: 408, statusText: "Request Timeout", body: body)
-            Self.writeBestEffort(to: client, data: response.serialize())
+            Self.writeBestEffort(
+                to: client, data: response.serialize(),
+                timeoutSeconds: min(5.0, writeTimeoutSeconds))
             return
         } catch OpenAIServerError.socketFailed(_, _) {
             // A peer that resets while sending a request ends only its own connection.
@@ -2788,6 +3065,7 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
             client: client,
             cancellation: cancellation,
             intervalSeconds: sseKeepaliveIntervalSeconds,
+            writeTimeoutSeconds: writeTimeoutSeconds,
             useAnthropicPingEvent: isAnthropicMessages
         )
         defer { keepalive.stop() }
@@ -2803,16 +3081,17 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 },
                 streamPrefillOpenHandler: {
                     try keepalive.beginIfStreaming(true)
-                }
+                },
+                retainStreamBody: false
             )
             if !keepalive.hasStartedStreaming {
                 try keepalive.writeRawResponse(response.serialize())
             }
         } catch OpenAIServerError.socketFailed(let operation, let code)
-            where code == EPIPE || code == ECONNRESET || code == ENOTCONN
+            where code == EPIPE || code == ECONNRESET || code == ENOTCONN || code == ETIMEDOUT || code == EAGAIN || code == EWOULDBLOCK
         {
-            // The client is gone. Abort the active request so the single
-            // generation slot returns to the next caller.
+            // The client is gone or stalled beyond `writeTimeoutSeconds`. Abort the
+            // active request so the generation slot returns to the next caller.
             cancellation.cancel()
             _ = operation
             return
@@ -2823,15 +3102,23 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    static func readRequest(_ client: Int32, readTimeoutSeconds: Double) throws -> OpenAIHTTPRequest {
+    static func readRequest(
+        _ client: Int32,
+        readTimeoutSeconds: Double,
+        totalTimeoutSeconds: Double? = nil
+    ) throws -> OpenAIHTTPRequest {
         let timeoutNs = UInt64(readTimeoutSeconds * 1_000_000_000)
-        var idleDeadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
+        let totalCapSeconds = totalTimeoutSeconds ?? max(readTimeoutSeconds * 4, defaultTotalReadTimeoutSeconds)
+        let totalTimeoutNs = UInt64(max(readTimeoutSeconds, totalCapSeconds) * 1_000_000_000)
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let absoluteDeadline = startNs + totalTimeoutNs
+        var idleDeadline = min(absoluteDeadline, startNs + timeoutNs)
         var raw = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         var expectedCount: Int?
         while true {
             if let expectedCount, raw.count >= expectedCount { break }
-            try waitReadable(client, deadline: idleDeadline)
+            try waitReadable(client, deadline: min(idleDeadline, absoluteDeadline))
             let count = Darwin.read(client, &buffer, buffer.count)
             if count < 0 {
                 if errno == EINTR { continue }
@@ -2839,10 +3126,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                 throw OpenAIServerError.socketFailed("read", errno)
             }
             if count == 0 { throw OpenAIHTTPRequestError.incompleteBody }
-            // Refresh the idle read deadline whenever forward byte progress occurs
-            // so multi-megabyte 76k-1M context histories or base64 media payloads
-            // never hit a fixed 30s wall-clock upload cap while actively streaming.
-            idleDeadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
+            // Refresh the idle read deadline on forward progress, bounded by `absoluteDeadline`
+            // so a 1-byte/29s slow-loris trickster cannot hold a connection thread forever.
+            idleDeadline = min(absoluteDeadline, DispatchTime.now().uptimeNanoseconds + timeoutNs)
             raw.append(buffer, count: count)
             if raw.count > OpenAIClusterRouter.maxRequestBytes + Self.maxHeaderBytes {
                 throw OpenAIHTTPRequestError.payloadTooLarge
@@ -2909,15 +3195,52 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         return OpenAIHTTPResponse(statusCode: status, statusText: text, body: Data(payload.utf8))
     }
 
-    static func writeAll(to client: Int32, data: Data) throws {
+    private static func waitWritable(_ client: Int32, deadline: UInt64) throws {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw OpenAIServerError.socketFailed("write", ETIMEDOUT) }
+            let remainingMilliseconds = Int32(
+                min(
+                    UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000
+                ))
+            var descriptor = pollfd(
+                fd: client, events: Int16(POLLOUT | POLLHUP | POLLERR), revents: 0)
+            let result = Darwin.poll(&descriptor, 1, remainingMilliseconds)
+            if result > 0 {
+                if descriptor.revents & Int16(POLLHUP | POLLERR) != 0,
+                    descriptor.revents & Int16(POLLOUT) == 0
+                {
+                    throw OpenAIServerError.socketFailed("write", EPIPE)
+                }
+                return
+            }
+            if result == 0 { throw OpenAIServerError.socketFailed("write", ETIMEDOUT) }
+            if errno != EINTR { throw OpenAIServerError.socketFailed("poll", errno) }
+        }
+    }
+
+    static func writeAll(
+        to client: Int32,
+        data: Data,
+        timeoutSeconds: Double = OpenAIHTTPServer.defaultWriteTimeoutSeconds
+    ) throws {
+        let timeoutNs = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
         try data.withUnsafeBytes { pointer in
             guard let base = pointer.baseAddress else { return }
             var sent = 0
+            var deadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
             while sent < data.count {
+                try waitWritable(client, deadline: deadline)
                 let written = Darwin.write(client, base.advanced(by: sent), data.count - sent)
                 if written > 0 {
                     sent += written
+                    deadline = DispatchTime.now().uptimeNanoseconds + timeoutNs
                 } else if written < 0, errno == EINTR {
+                    continue
+                } else if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    if DispatchTime.now().uptimeNanoseconds >= deadline {
+                        throw OpenAIServerError.socketFailed("write", ETIMEDOUT)
+                    }
                     continue
                 } else {
                     throw OpenAIServerError.socketFailed("write", written == 0 ? EPIPE : errno)
@@ -2926,9 +3249,13 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         }
     }
 
-    private static func writeBestEffort(to client: Int32, data: Data) {
+    private static func writeBestEffort(
+        to client: Int32,
+        data: Data,
+        timeoutSeconds: Double = 5.0
+    ) {
         do {
-            try Self.writeAll(to: client, data: data)
+            try Self.writeAll(to: client, data: data, timeoutSeconds: timeoutSeconds)
         } catch OpenAIServerError.socketFailed(_, _) {
             // The peer is already gone; the request error response needs no further handling.
         } catch {
@@ -2957,6 +3284,7 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
     private let client: Int32
     private let cancellation: OpenAIGenerationCancellation
     private let intervalSeconds: Double
+    private let writeTimeoutSeconds: Double
     private let quietThresholdNs: UInt64
     private let useAnthropicPingEvent: Bool
     private let lock = NSLock()
@@ -2971,11 +3299,13 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
         client: Int32,
         cancellation: OpenAIGenerationCancellation,
         intervalSeconds: Double = 5.0,
+        writeTimeoutSeconds: Double = OpenAIHTTPServer.defaultWriteTimeoutSeconds,
         useAnthropicPingEvent: Bool = false
     ) {
         self.client = client
         self.cancellation = cancellation
         self.intervalSeconds = intervalSeconds
+        self.writeTimeoutSeconds = writeTimeoutSeconds
         self.quietThresholdNs = UInt64(max(0.05, intervalSeconds * 0.8) * 1_000_000_000)
         self.useAnthropicPingEvent = useAnthropicPingEvent
     }
@@ -2994,8 +3324,9 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
         let header = OpenAIHTTPResponse(
             statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
         ).serializeStreamingHeaders()
-        try OpenAIHTTPServer.writeAll(to: client, data: header)
-        try OpenAIHTTPServer.writeAll(to: client, data: Self.keepaliveComment)
+        try OpenAIHTTPServer.writeAll(to: client, data: header, timeoutSeconds: writeTimeoutSeconds)
+        try OpenAIHTTPServer.writeAll(
+            to: client, data: Self.keepaliveComment, timeoutSeconds: writeTimeoutSeconds)
         streamStarted = true
         lastWriteNs = DispatchTime.now().uptimeNanoseconds
         startTimerLocked()
@@ -3009,11 +3340,13 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
             let header = OpenAIHTTPResponse(
                 statusCode: 200, statusText: "OK", contentType: "text/event-stream", body: Data()
             ).serializeStreamingHeaders()
-            try OpenAIHTTPServer.writeAll(to: client, data: header)
+            try OpenAIHTTPServer.writeAll(
+                to: client, data: header, timeoutSeconds: writeTimeoutSeconds)
             streamStarted = true
             startTimerLocked()
         }
-        try OpenAIHTTPServer.writeAll(to: client, data: event)
+        try OpenAIHTTPServer.writeAll(
+            to: client, data: event, timeoutSeconds: writeTimeoutSeconds)
         firstEventSent = true
         lastWriteNs = DispatchTime.now().uptimeNanoseconds
     }
@@ -3022,7 +3355,8 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped, !streamStarted else { return }
-        try OpenAIHTTPServer.writeAll(to: client, data: payload)
+        try OpenAIHTTPServer.writeAll(
+            to: client, data: payload, timeoutSeconds: writeTimeoutSeconds)
         lastWriteNs = DispatchTime.now().uptimeNanoseconds
     }
 
@@ -3066,7 +3400,8 @@ private final class OpenAISSEKeepaliveWriter: @unchecked Sendable {
             ? Self.anthropicPingFrame
             : Self.keepaliveComment
         do {
-            try OpenAIHTTPServer.writeAll(to: client, data: heartbeat)
+            try OpenAIHTTPServer.writeAll(
+                to: client, data: heartbeat, timeoutSeconds: writeTimeoutSeconds)
             lastWriteNs = now
             lock.unlock()
         } catch {

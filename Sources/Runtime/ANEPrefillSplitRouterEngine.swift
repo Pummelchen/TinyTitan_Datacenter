@@ -24,6 +24,8 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
     private let upOptions: MLPredictionOptions
     private let routerProvider: MLDictionaryFeatureProvider
     private let routerOptions: MLPredictionOptions
+    private let upExecutionLock = NSLock()
+    private let routerExecutionLock = NSLock()
     private var lock = os_unfair_lock()
     private var dispatchedLayers: UInt64 = 0
     private var hwActiveLayers: UInt64 = 0
@@ -142,6 +144,12 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
     /// the GPU weights. The GPU prewarm can evict ANE model pages; a warmup
     /// here keeps the first real prefill off the cold path.
     public func prewarmModels() throws {
+        upExecutionLock.lock()
+        routerExecutionLock.lock()
+        defer {
+            routerExecutionLock.unlock()
+            upExecutionLock.unlock()
+        }
         for layer in 0..<48 {
             guard let up = self.upModels[layer], let router = self.routerModels[layer] else {
                 throw ANEPrefillError.invalidModel("missing prewarm model layer \(layer)")
@@ -244,6 +252,8 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, let model = upModels[layer] else {
             throw ANEPrefillError.invalidInput
         }
+        upExecutionLock.lock()
+        defer { upExecutionLock.unlock() }
         let profiling = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
         let e0 = DispatchTime.now().uptimeNanoseconds
         actArray.withUnsafeMutableBytes { raw, strides in
@@ -307,6 +317,8 @@ public final class ANEPrefillSplitRouterEngine: @unchecked Sendable {
         guard batchSize > 0, batchSize <= B, let model = routerModels[layer] else {
             throw ANEPrefillError.invalidInput
         }
+        routerExecutionLock.lock()
+        defer { routerExecutionLock.unlock() }
         let profiling = ProcessInfo.processInfo.environment["TTDD_ANE_SPLIT_PROFILE"] == "1"
         let e0 = DispatchTime.now().uptimeNanoseconds
         hcOutArray.withUnsafeMutableBytes { raw, strides in

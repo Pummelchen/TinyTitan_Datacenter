@@ -114,8 +114,15 @@ final class OpenAIResponseStore: @unchecked Sendable {
     private let directory: URL?
     private let limit: Int
     private let ttl: TimeInterval
+    private let maxRAMCacheBytes: Int
+    private let maxDiskStoreBytes: Int
     private var cache: [String: OpenAIStoredResponse] = [:]
+    private var cacheOrder: [String] = []
+    private var cacheByteSizes: [String: Int] = [:]
+    private var cacheBytesTotal = 0
     private var index: [String: OpenAIStoredIndexEntry] = [:]
+    private var diskByteSizes: [String: Int] = [:]
+    private var diskBytesTotal = 0
 
     init(directory: URL? = nil) {
         let environment = ProcessInfo.processInfo.environment
@@ -123,6 +130,12 @@ final class OpenAIResponseStore: @unchecked Sendable {
         self.limit = max(1, configuredLimit)
         let configuredTTL = Double(environment["TTDD_RESPONSE_STORE_TTL_SECONDS"] ?? "") ?? 86_400
         self.ttl = max(1, configuredTTL)
+        self.maxRAMCacheBytes = max(
+            1024 * 1024,
+            Int(environment["TTDD_RESPONSE_STORE_RAM_MAX_BYTES"] ?? "") ?? (64 * 1024 * 1024))
+        self.maxDiskStoreBytes = max(
+            maxRAMCacheBytes,
+            Int(environment["TTDD_RESPONSE_STORE_DISK_MAX_BYTES"] ?? "") ?? (512 * 1024 * 1024))
 
         let requested = directory ?? Self.configuredDirectory(environment: environment)
         if let requested, Self.prepareDirectory(requested) {
@@ -135,6 +148,51 @@ final class OpenAIResponseStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func estimatedBytes(of entry: OpenAIStoredResponse) -> Int {
+        var total = 256
+        for msg in entry.inputMessages + entry.outputMessages {
+            total += msg.content.utf8.count + (msg.reasoningContent?.utf8.count ?? 0) + 64
+            for att in msg.attachments {
+                total += att.data.count + 32
+            }
+        }
+        return total
+    }
+
+    private func insertRAMCacheLocked(_ entry: OpenAIStoredResponse, id: String, byteSize: Int) {
+        removeRAMCacheLocked(id)
+        guard byteSize <= maxRAMCacheBytes else { return }
+        while cacheBytesTotal + byteSize > maxRAMCacheBytes, !cacheOrder.isEmpty {
+            let evicted = cacheOrder.removeFirst()
+            if directory != nil {
+                removeRAMCacheLocked(evicted)
+            } else {
+                removeLocked(ids: [evicted])
+            }
+        }
+        cache[id] = entry
+        cacheOrder.append(id)
+        cacheByteSizes[id] = byteSize
+        cacheBytesTotal += byteSize
+    }
+
+    private func touchRAMCacheLocked(_ id: String) {
+        if let idx = cacheOrder.firstIndex(of: id) {
+            cacheOrder.remove(at: idx)
+            cacheOrder.append(id)
+        }
+    }
+
+    private func removeRAMCacheLocked(_ id: String) {
+        cache.removeValue(forKey: id)
+        if let bytes = cacheByteSizes.removeValue(forKey: id) {
+            cacheBytesTotal = max(0, cacheBytesTotal - bytes)
+        }
+        if let idx = cacheOrder.firstIndex(of: id) {
+            cacheOrder.remove(at: idx)
+        }
+    }
+
     func store(
         id: String, previousID: String?, inputMessages: [OpenAIChatMessage],
         outputMessages: [OpenAIChatMessage],
@@ -144,15 +202,24 @@ final class OpenAIResponseStore: @unchecked Sendable {
             previousID: previousID, inputMessages: inputMessages,
             outputMessages: outputMessages, createdAt: Date(),
             rawResponse: rawResponse, inputItems: inputItems)
+        let approxBytes = Self.estimatedBytes(of: entry)
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: entry.createdAt)
-        cache[id] = entry
         index[id] = OpenAIStoredIndexEntry(
             id: id, previousID: previousID, createdAt: entry.createdAt)
+        var serializedBytes = approxBytes
         if directory != nil {
-            writeEntryLocked(entry, id: id)
+            if let written = writeEntryLocked(entry, id: id), written <= maxDiskStoreBytes {
+                serializedBytes = max(approxBytes, written)
+                if let oldDisk = diskByteSizes[id] {
+                    diskBytesTotal = max(0, diskBytesTotal - oldDisk)
+                }
+                diskByteSizes[id] = written
+                diskBytesTotal += written
+            }
         }
+        insertRAMCacheLocked(entry, id: id, byteSize: serializedBytes)
         pruneLocked(now: entry.createdAt)
         saveIndexLocked()
     }
@@ -274,30 +341,38 @@ final class OpenAIResponseStore: @unchecked Sendable {
     }
 
     private func entryLocked(_ id: String) -> OpenAIStoredResponse? {
-        if let cached = cache[id] { return cached }
+        if let cached = cache[id] {
+            touchRAMCacheLocked(id)
+            return cached
+        }
         guard let url = fileURL(for: id) else { return nil }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: url), data.count <= maxDiskStoreBytes else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let entry = try? decoder.decode(OpenAIStoredResponse.self, from: data) else {
             return nil
         }
-        cache[id] = entry
+        insertRAMCacheLocked(entry, id: id, byteSize: max(data.count, Self.estimatedBytes(of: entry)))
         return entry
     }
 
-    private func writeEntryLocked(_ entry: OpenAIStoredResponse, id: String) {
-        guard let url = fileURL(for: id) else { return }
+    @discardableResult
+    private func writeEntryLocked(_ entry: OpenAIStoredResponse, id: String) -> Int? {
+        guard let url = fileURL(for: id) else { return nil }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(entry) else { return }
+        guard let data = try? encoder.encode(entry), data.count <= maxDiskStoreBytes else {
+            return nil
+        }
         do {
             try data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return data.count
         } catch {
             // The in-memory entry still serves this process; persistence is best effort.
+            return nil
         }
     }
 
@@ -311,8 +386,21 @@ final class OpenAIResponseStore: @unchecked Sendable {
             return
         }
         var loaded: [String: OpenAIStoredIndexEntry] = [:]
-        for entry in entries { loaded[entry.id] = entry }
+        var sizes: [String: Int] = [:]
+        var total = 0
+        for entry in entries {
+            loaded[entry.id] = entry
+            if let file = fileURL(for: entry.id),
+                let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                let size = (attrs[.size] as? NSNumber)?.intValue, size > 0
+            {
+                sizes[entry.id] = size
+                total += size
+            }
+        }
         index = loaded
+        diskByteSizes = sizes
+        diskBytesTotal = total
     }
 
     private func saveIndexLocked() {
@@ -344,19 +432,32 @@ final class OpenAIResponseStore: @unchecked Sendable {
         let cutoff = now.addingTimeInterval(-ttl)
         let expired = index.filter { $0.value.createdAt < cutoff }
         removeLocked(ids: Set(expired.keys))
-        guard index.count > limit else { return }
-        let ordered = index.values.sorted {
-            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-            return $0.id < $1.id
+        if index.count > limit {
+            let ordered = index.values.sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id < $1.id
+            }
+            let excess = ordered.prefix(index.count - limit).map(\.id)
+            removeLocked(ids: Set(excess))
         }
-        let excess = ordered.prefix(index.count - limit).map(\.id)
-        removeLocked(ids: Set(excess))
+        if directory != nil, diskBytesTotal > maxDiskStoreBytes {
+            let ordered = index.values.sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id < $1.id
+            }
+            for item in ordered where diskBytesTotal > maxDiskStoreBytes {
+                removeLocked(ids: [item.id])
+            }
+        }
     }
 
     private func removeLocked(ids: Set<String>) {
         for id in ids {
-            cache.removeValue(forKey: id)
+            removeRAMCacheLocked(id)
             index.removeValue(forKey: id)
+            if let diskBytes = diskByteSizes.removeValue(forKey: id) {
+                diskBytesTotal = max(0, diskBytesTotal - diskBytes)
+            }
             if let url = fileURL(for: id) {
                 try? FileManager.default.removeItem(at: url)
             }

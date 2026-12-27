@@ -35,7 +35,11 @@ final class OpenAIChatStore: @unchecked Sendable {
     private let directory: URL?
     private let ttl: TimeInterval
     private let limit: Int
+    private let maxRAMBytes: Int
     private var cache: [String: OpenAIChatStoredCompletion] = [:]
+    private var cacheOrder: [String] = []
+    private var cacheBytesByID: [String: Int] = [:]
+    private var cacheBytesTotal = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -43,6 +47,9 @@ final class OpenAIChatStore: @unchecked Sendable {
         let environment = ProcessInfo.processInfo.environment
         self.ttl = max(1, Double(environment["TTDD_CHAT_STORE_TTL_SECONDS"] ?? "") ?? 604_800)
         self.limit = max(1, Int(environment["TTDD_CHAT_STORE_LIMIT"] ?? "") ?? 512)
+        self.maxRAMBytes = max(
+            1024 * 1024,
+            Int(environment["TTDD_CHAT_STORE_RAM_MAX_BYTES"] ?? "") ?? (32 * 1024 * 1024))
         let requested: URL?
         if let directory {
             requested = directory
@@ -86,14 +93,50 @@ final class OpenAIChatStore: @unchecked Sendable {
         }
     }
 
+    private static func estimatedBytes(of entry: OpenAIChatStoredCompletion) -> Int {
+        var total = 128
+        for msg in entry.messages {
+            total += msg.content.utf8.count + (msg.name?.utf8.count ?? 0) + 64
+        }
+        return total
+    }
+
+    private func removeRAMLocked(_ id: String) {
+        cache.removeValue(forKey: id)
+        if let bytes = cacheBytesByID.removeValue(forKey: id) {
+            cacheBytesTotal = max(0, cacheBytesTotal - bytes)
+        }
+        if let idx = cacheOrder.firstIndex(of: id) {
+            cacheOrder.remove(at: idx)
+        }
+    }
+
+    private func insertRAMLocked(_ entry: OpenAIChatStoredCompletion, byteSize: Int) {
+        removeRAMLocked(entry.id)
+        guard byteSize <= maxRAMBytes else { return }
+        while cacheBytesTotal + byteSize > maxRAMBytes, !cacheOrder.isEmpty {
+            let evicted = cacheOrder.removeFirst()
+            if directory != nil {
+                removeRAMLocked(evicted)
+            } else {
+                removeRAMLocked(evicted)
+            }
+        }
+        cache[entry.id] = entry
+        cacheOrder.append(entry.id)
+        cacheBytesByID[entry.id] = byteSize
+        cacheBytesTotal += byteSize
+    }
+
     func store(id: String, messages: [OpenAIChatStoreMessage]) {
         let entry = OpenAIChatStoredCompletion(
             id: id, createdAt: Date(), messages: messages)
+        let bytes = Self.estimatedBytes(of: entry)
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: entry.createdAt)
-        cache[id] = entry
-        writeLocked(entry)
+        let writtenBytes = writeLocked(entry) ?? bytes
+        insertRAMLocked(entry, byteSize: max(bytes, writtenBytes))
         pruneLocked(now: entry.createdAt)
     }
 
@@ -105,32 +148,42 @@ final class OpenAIChatStore: @unchecked Sendable {
     }
 
     private func entryLocked(_ id: String) -> OpenAIChatStoredCompletion? {
-        if let cached = cache[id] { return cached }
+        if let cached = cache[id] {
+            if let idx = cacheOrder.firstIndex(of: id) {
+                cacheOrder.remove(at: idx)
+                cacheOrder.append(id)
+            }
+            return cached
+        }
         guard let url = fileURL(id), let data = try? Data(contentsOf: url),
             let entry = try? decoder.decode(OpenAIChatStoredCompletion.self, from: data)
         else { return nil }
-        cache[id] = entry
+        insertRAMLocked(entry, byteSize: max(data.count, Self.estimatedBytes(of: entry)))
         return entry
     }
 
-    private func writeLocked(_ entry: OpenAIChatStoredCompletion) {
-        guard let url = fileURL(entry.id), let data = try? encoder.encode(entry) else { return }
+    @discardableResult
+    private func writeLocked(_ entry: OpenAIChatStoredCompletion) -> Int? {
+        guard let url = fileURL(entry.id), let data = try? encoder.encode(entry) else {
+            return nil
+        }
         try? data.write(to: url, options: [.atomic])
         try? FileManager.default.setAttributes(
             [.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return data.count
     }
 
     private func pruneLocked(now: Date) {
         let expiry = now.addingTimeInterval(-ttl)
         let expired = cache.values.filter { $0.createdAt < expiry }.map(\.id)
         for id in expired {
-            cache.removeValue(forKey: id)
+            removeRAMLocked(id)
             if let url = fileURL(id) { try? FileManager.default.removeItem(at: url) }
         }
         if cache.count > limit {
             let ordered = cache.values.sorted { $0.createdAt < $1.createdAt }
             for entry in ordered.prefix(cache.count - limit) {
-                cache.removeValue(forKey: entry.id)
+                removeRAMLocked(entry.id)
                 if let url = fileURL(entry.id) {
                     try? FileManager.default.removeItem(at: url)
                 }

@@ -64,10 +64,16 @@ public struct SamplingConfiguration: Equatable, Sendable {
         !(temperature > 0) && minP <= 0 && !appliesPenalties
     }
 
-    /// Candidates each rank contributes to the all-gather.
+    /// Candidates each rank contributes to the all-gather (`<= maxCandidates` = 64).
+    /// Note: distributed `topK` across 4 vocabulary shards is exact up to `maxCandidates` (`64`),
+    /// and merges up to `4 * maxCandidates` (`256`) gathered candidates when `topK > 64`.
     public var effectiveLocalTopK: Int {
         let requested = topK > 0 ? topK : Self.defaultCandidates
         return min(max(requested, 1), Self.maxCandidates)
+    }
+
+    public var exceedsGuaranteedExactDistributedTopK: Bool {
+        topK > Self.maxCandidates
     }
 
     /// The all-gather payload is `4 ranks × k × 8 B`; keep it bounded.

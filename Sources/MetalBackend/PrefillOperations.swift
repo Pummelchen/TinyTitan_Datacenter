@@ -199,7 +199,7 @@ extension MetalOps {
             encoder.setBytes(&columns, length: 4, index: 4)
             encoder.dispatchThreads(
                 MTLSize(width: K, height: plan.tokenCount, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(256, K), height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: min(256, max(1, K)), height: 1, depth: 1)
             )
             encoder.endEncoding()
             return

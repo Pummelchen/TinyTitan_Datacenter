@@ -3521,4 +3521,142 @@ final class OpenAIServerTests: XCTestCase {
         wait(for: [exp], timeout: 5.0)
         return response
     }
+
+    func testBearerAndXAPIKeyAuthenticationProtectRoutesWhileKeepingHealthOpen() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        router.apiKey = "ttdd-secret-key"
+
+        // `/health` and `/ready` remain unauthenticated for local probes.
+        XCTAssertEqual(
+            router.handle(method: "GET", path: "/health", body: Data()).statusCode, 200)
+        XCTAssertEqual(
+            router.handle(method: "GET", path: "/ready", body: Data()).statusCode, 200)
+
+        // Unauthenticated or wrong-key calls to `/v1/*` fail closed with 401.
+        XCTAssertEqual(
+            router.handle(method: "GET", path: "/v1/models", body: Data()).statusCode, 401)
+        XCTAssertEqual(
+            router.handle(
+                method: "GET", path: "/v1/models", body: Data(),
+                headers: ["authorization": "Bearer wrong-key"]
+            ).statusCode, 401)
+        let anthropicUnauth = router.handle(
+            method: "POST", path: "/v1/messages",
+            body: Data(#"{"model":"qwen3.8-flash-next","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#.utf8),
+            headers: ["anthropic-version": "2026-10-21", "x-api-key": "wrong"])
+        XCTAssertEqual(anthropicUnauth.statusCode, 401)
+
+        // Valid Bearer or x-api-key succeeds.
+        XCTAssertEqual(
+            router.handle(
+                method: "GET", path: "/v1/models", body: Data(),
+                headers: ["Authorization": "Bearer ttdd-secret-key"]
+            ).statusCode, 200)
+        XCTAssertEqual(
+            router.handle(
+                method: "GET", path: "/v1/models", body: Data(),
+                headers: ["x-api-key": "ttdd-secret-key"]
+            ).statusCode, 200)
+    }
+
+    func testOmittedMaxTokensDefaultsTo32768WhileExplicitHigherLimitStillWorks() throws {
+        var seenMaxTokens: [Int] = []
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, maxTokens in
+                seenMaxTokens.append(maxTokens)
+                return ("ok", 2, 1)
+            }
+        )
+        let omittedChat = Data(
+            #"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: omittedChat).statusCode,
+            200)
+        XCTAssertEqual(seenMaxTokens.last, OpenAIClusterRouter.defaultGenerationTokens)
+        XCTAssertEqual(OpenAIClusterRouter.defaultGenerationTokens, 32_768)
+
+        let explicitLarge = Data(
+            #"{"model":"qwen3.8-flash-next","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: explicitLarge).statusCode,
+            200)
+        XCTAssertEqual(seenMaxTokens.last, 65_536)
+    }
+
+    func testDeeplyNestedJSONAndUnsafeRegexAndOversizedToolCatalogFailClosed() throws {
+        let router = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let depth = OpenAIClusterRouter.maxJSONNestingDepth + 16
+        let nestedJSON = Data(
+            (String(repeating: "[", count: depth) + "1" + String(repeating: "]", count: depth)).utf8)
+        let nestedResp = router.handle(
+            method: "POST", path: "/v1/chat/completions", body: nestedJSON)
+        XCTAssertEqual(nestedResp.statusCode, 400)
+
+        // Catastrophic backtracking nested-quantifier regex grammar is rejected at catalog build.
+        XCTAssertFalse(BoundedClientRegex.isSafePattern("(a+)+$"))
+        XCTAssertFalse(BoundedClientRegex.isSafePattern("([a-zA-Z0-9]*)*"))
+        XCTAssertFalse(BoundedClientRegex.isSafePattern("(a|aa)+"))
+        XCTAssertTrue(BoundedClientRegex.isSafePattern("[a-z0-9_-]{1,64}"))
+
+        let evilRegexBody = Data(
+            """
+            {"model":"qwen3.8-flash-next","max_tokens":8,
+             "messages":[{"role":"user","content":"hi"}],
+             "tools":[{"type":"custom","custom":{"name":"bad","format":{"type":"grammar","syntax":"regex","definition":"(a+)+"}}}]}
+            """.utf8)
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: evilRegexBody).statusCode,
+            400)
+
+        // Oversized tool catalog (> 256 tools) is rejected cleanly with 400.
+        let tooManyTools: [[String: Any]] = (0..<(OpenAIToolCatalogBuilder.maxToolDefinitions + 1)).map { i in
+            [
+                "type": "function",
+                "function": ["name": "fn_\(i)", "parameters": ["type": "object"]],
+            ]
+        }
+        let oversizedToolsBody = try JSONSerialization.data(withJSONObject: [
+            "model": "qwen3.8-flash-next",
+            "max_tokens": 8,
+            "messages": [["role": "user", "content": "hi"]],
+            "tools": tooManyTools,
+        ])
+        XCTAssertEqual(
+            router.handle(method: "POST", path: "/v1/chat/completions", body: oversizedToolsBody).statusCode,
+            400)
+    }
+
+    func testCountTokensEnforcesReadinessAndModelIdentity() {
+        let notReadyRouter = OpenAIClusterRouter(
+            readinessCheck: { false },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let validMsg = Data(
+            #"{"model":"qwen3.8-flash-next","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        let validResp = Data(
+            #"{"model":"qwen3.8-flash-next","input":"hi"}"#.utf8)
+        XCTAssertEqual(
+            notReadyRouter.handle(method: "POST", path: "/v1/messages/count_tokens", body: validMsg).statusCode,
+            503)
+        XCTAssertEqual(
+            notReadyRouter.handle(method: "POST", path: "/v1/responses/input_tokens", body: validResp).statusCode,
+            503)
+
+        let readyRouter = OpenAIClusterRouter(
+            readinessCheck: { true },
+            generateText: { _, _ in ("ok", 1, 1) }
+        )
+        let wrongModelMsg = Data(
+            #"{"model":"wrong-model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        XCTAssertEqual(
+            readyRouter.handle(method: "POST", path: "/v1/messages/count_tokens", body: wrongModelMsg).statusCode,
+            404)
+    }
 }

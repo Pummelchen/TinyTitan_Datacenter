@@ -315,7 +315,7 @@ enum JSONSchemaValidator {
                 return "\(path): string is too long"
             }
             if let pattern = object["pattern"], case .string(let regex) = pattern,
-                string.range(of: regex, options: .regularExpression) == nil
+                !BoundedClientRegex.matches(string, pattern: regex, anchored: false)
             {
                 return "\(path): string does not match pattern"
             }

@@ -388,7 +388,17 @@ public enum Mistral5NanoRunCommand {
             rank: Int(rank.rawValue))
         let geometry = try Mistral5NanoModelGeometry(reader: reader)
         let loader = Mistral5NanoModelLoader(reader: reader)
-        let initialTokenizer: Mistral5NanoTokenizer? = (rank == .zero) ? try Mistral5NanoTokenizer(reader: reader) : nil
+        let tokenizer: Mistral5NanoTokenizer = try autoreleasepool {
+            try Mistral5NanoTokenizer(reader: reader)
+        }
+        let initialTokenizer: Mistral5NanoTokenizer? = (rank == .zero) ? tokenizer : nil
+        Mistral5NanoServeCommand.configureCacheIdentity(
+            rank: rank,
+            worldSize: 4,
+            reader: reader,
+            tokenizer: tokenizer,
+            templateTag: "mistral-run-chat-v1"
+        )
         let fixturePromptTokens: [Int]? = {
             guard auditSeedPosition == nil,
                 let path = ProcessInfo.processInfo.environment[
@@ -590,7 +600,7 @@ public enum Mistral5NanoRunCommand {
             return
         }
 
-        let tokenizer = try initialTokenizer ?? Mistral5NanoTokenizer(reader: reader)
+        _ = initialTokenizer
         let promptTokens: [Int]
         if auditSeedPosition != nil {
             promptTokens = []

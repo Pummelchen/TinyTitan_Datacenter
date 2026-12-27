@@ -131,6 +131,10 @@ public final class Mistral5NanoSparseAttention {
         try file.setRowsForAudit(rows)
     }
 
+    internal func truncateRowsOnFailure(to rowCount: Int) throws {
+        try storage.truncate(to: rowCount)
+    }
+
     public func appendAndAttend(
         input: [Float], topKIndices: [Int],
         weights: Mistral5NanoSparseAttentionWeights

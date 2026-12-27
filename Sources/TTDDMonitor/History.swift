@@ -2,21 +2,41 @@ import Foundation
 
 struct MetricHistory {
     let capacity: Int
+    let windowSeconds: Double?
     private(set) var values: [Double] = []
+    private var timestamps: [Double] = []
 
-    init(capacity: Int) {
+    init(capacity: Int, windowSeconds: Double? = nil) {
         self.capacity = max(2, capacity)
+        self.windowSeconds = windowSeconds
     }
 
-    mutating func append(_ value: Double) {
+    mutating func append(_ value: Double, at timestamp: Double? = nil) {
+        let now = timestamp ?? (Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0)
         values.append(value)
+        timestamps.append(now)
+        if let windowSeconds, windowSeconds > 0 {
+            let cutoff = now - windowSeconds
+            var dropCount = 0
+            // Always retain at least the 2 most recent samples.
+            while dropCount + 2 < timestamps.count && timestamps[dropCount] < cutoff {
+                dropCount += 1
+            }
+            if dropCount > 0 {
+                values.removeFirst(dropCount)
+                timestamps.removeFirst(dropCount)
+            }
+        }
         if values.count > capacity {
-            values.removeFirst(values.count - capacity)
+            let excess = values.count - capacity
+            values.removeFirst(excess)
+            timestamps.removeFirst(min(excess, timestamps.count))
         }
     }
 
     mutating func reset() {
         values.removeAll(keepingCapacity: true)
+        timestamps.removeAll(keepingCapacity: true)
     }
 }
 

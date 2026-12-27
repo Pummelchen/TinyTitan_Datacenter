@@ -10,10 +10,21 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
     }
 
     func testFileBackedDCPShardedSparseMQAMatchesFullSequence() throws {
-        try runDCPIntegration(fileBacked: true)
+        try runDCPIntegration(fileBacked: true, tokenCount: 4, topK: 2)
     }
 
-    private func runDCPIntegration(fileBacked: Bool) throws {
+    func testFileBackedDCPLongSequenceSnapshotRestoreAndRollback() throws {
+        // `NB-12` & `NB-90`: Exercise multi-rank file-backed DCP beyond short 4-token all-visible window,
+        // full snapshot/restore across 4 ranks, and out-of-order stage error rollback without cursor corruption.
+        try runDCPIntegration(fileBacked: true, tokenCount: 16, topK: 4, verifySnapshotRestoreAt: 8)
+    }
+
+    private func runDCPIntegration(
+        fileBacked: Bool,
+        tokenCount: Int = 4,
+        topK: Int = 2,
+        verifySnapshotRestoreAt: Int? = nil
+    ) throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         if fileBacked {
@@ -26,7 +37,7 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
             }
         }
         let context: MetalContext
-        let ranks: [Mistral5NanoSparseMQADCP]
+        var ranks: [Mistral5NanoSparseMQADCP]
         do {
             context = try MetalContext()
             ranks = try (0..<4).map { rank in
@@ -49,7 +60,22 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
         }
         let weights = (0..<4).map { makeWeights(rank: $0) }
         let full = try Mistral5NanoSparseAttention(context: context)
-        for token in 0..<4 {
+        for token in 0..<tokenCount {
+            if let checkpointPos = verifySnapshotRestoreAt, token == checkpointPos {
+                // Inject a deliberate invalid-topK stage call and verify `nextPosition` is not poisoned (`NB-90`).
+                let dummyInput = makeValues(count: 3072, multiplier: 17, modulus: 103, divisor: 51, offset: 51)
+                XCTAssertThrowsError(
+                    try ranks[0].stage(input: dummyInput, position: token, topK: 0, weights: weights[0])
+                )
+                let snaps = try ranks.map { try $0.snapshotFullState() }
+                let freshRanks: [Mistral5NanoSparseMQADCP] = try (0..<4).map { r in
+                    try Mistral5NanoSparseMQADCP(rank: r, worldSize: 4, context: context, kvStorage: nil)
+                }
+                for r in 0..<4 {
+                    try freshRanks[r].restoreFullState(snaps[r])
+                }
+                ranks = freshRanks
+            }
             let input = makeValues(
                 count: 3072, multiplier: 29 + token, modulus: 103,
                 divisor: 51, offset: 51)
@@ -60,16 +86,16 @@ final class Mistral5NanoDCPIntegrationTests: XCTestCase {
             var stages: [Mistral5NanoSparseMQADCPStage] = []
             for (index, rank) in ranks.enumerated() {
                 stages.append(try rank.stage(
-                    input: input, position: token, topK: 2,
+                    input: input, position: token, topK: topK,
                     weights: weights[index],
-                    allVisible: token + 1 <= 2))
+                    allVisible: token + 1 <= topK))
             }
             let merged: [Int]
-            if token + 1 <= 2 {
+            if token + 1 <= topK {
                 merged = Array(0...token)
             } else {
                 merged = try Mistral5NanoTopKMerge.merge(
-                    stages.map(\.candidates), topK: 2)
+                    stages.map(\.candidates), topK: topK)
             }
             let allQueries = stages.flatMap(\.attentionQuery)
             let partials = try zip(ranks, stages).map { rank, stage in

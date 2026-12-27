@@ -3,13 +3,9 @@ import Foundation
 
 enum AnthropicCompactionSignature {
     private static let key: SymmetricKey = {
-        let environment = ProcessInfo.processInfo.environment
-        let material: Data
-        if let configured = environment["TTDD_ANTHROPIC_COMPACTION_KEY"], !configured.isEmpty {
-            material = Data(configured.utf8)
-        } else {
-            material = Data("TinyTitanDatacenter/anthropic-compaction/v1".utf8)
-        }
+        let material = TTDDLocalSigningSecret.derivedKeyData(
+            envVar: "TTDD_ANTHROPIC_COMPACTION_KEY",
+            domain: "TinyTitanDatacenter/anthropic-compaction/v2")
         return SymmetricKey(data: Data(SHA256.hash(data: material)))
     }()
 

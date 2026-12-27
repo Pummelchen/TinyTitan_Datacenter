@@ -528,11 +528,19 @@ extension PackageLoader {
 }
 
 private enum MTPOverlayIO {
+    static let maximumMetadataBytes: UInt64 = 16 * 1024 * 1024
+
     static func readContainedData(
         _ relativePath: PackagePath,
-        under root: URL
+        under root: URL,
+        maximumBytes: UInt64 = maximumMetadataBytes
     ) throws -> (data: Data, size: UInt64) {
         try PathContainment.withContainedFile(relativePath: relativePath, under: root) { fd, _, size in
+            guard size <= maximumBytes else {
+                throw MTPIntegrationError.rejected(
+                    "MTP overlay metadata exceeds size cap (\(size) > \(maximumBytes)): \(relativePath.rawValue)"
+                )
+            }
             let data = try MTPFileIO.readExact(fd: fd, offset: 0, length: size, label: relativePath.rawValue)
             return (data: data, size: size)
         }

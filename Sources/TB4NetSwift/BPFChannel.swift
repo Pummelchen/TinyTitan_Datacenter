@@ -37,6 +37,8 @@ public final class BPFChannel: @unchecked Sendable {
     private var closing = false
     private var activeOperations = 0
     private let receiveLock = NSLock()
+    private let receiveScratch: UnsafeMutablePointer<UInt8>
+    private static let receiveScratchCapacity = 512 * 1024
     private var pendingFrames: ArraySlice<Data> = []
 
     init(
@@ -51,6 +53,11 @@ public final class BPFChannel: @unchecked Sendable {
         self.peerMAC = peerMAC
         self.etherType = etherType
         self.receiveMode = receiveMode
+        self.receiveScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.receiveScratchCapacity)
+    }
+
+    deinit {
+        receiveScratch.deallocate()
     }
 
     static func openDescriptor(
@@ -98,15 +105,14 @@ public final class BPFChannel: @unchecked Sendable {
             try ioctlRequired(descriptor, bpfImmediate, &one, "bpfImmediate")
             try ioctlRequired(descriptor, bpfHeaderComplete, &one, "bpfHeaderComplete")
             try ioctlRequired(descriptor, bpfSeeSent, &zero, "bpfSeeSent")
-            var instructions = [
-                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
-                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: UInt32(etherType)),
-                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
-                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0)
-            ]
+            var instructions = Self.buildFilterInstructions(
+                localMAC: localMAC,
+                etherType: etherType,
+                receiveMode: receiveMode
+            )
             try instructions.withUnsafeMutableBufferPointer { buffer in
                 var program = bpf_program()
-                program.bf_len = 4
+                program.bf_len = UInt32(buffer.count)
                 guard let instructions = buffer.baseAddress else { throw BPFChannelError.invalidFrame }
                 program.bf_insns = instructions
                 try ioctlRequired(descriptor, bpfSetFilter, &program, "bpfSetFilter")
@@ -157,41 +163,55 @@ public final class BPFChannel: @unchecked Sendable {
 
     public func receive(timeoutMilliseconds: UInt32 = 3000) throws -> Data {
         let deadline = Self.deadline(milliseconds: timeoutMilliseconds)
-        if !receiveLock.try() {
-            let lockDeadline = Date(timeIntervalSinceNow: Double(timeoutMilliseconds) / 1000)
-            guard receiveLock.lock(before: lockDeadline) else { throw BPFChannelError.timeout }
-        }
-        defer { receiveLock.unlock() }
         try beginOperation()
         defer { endOperation() }
-        if let frame = pendingFrames.popFirst() { return frame }
-        var buffer = [UInt8](repeating: 0, count: 512 * 1024)
+        receiveLock.lock()
+        if let frame = pendingFrames.popFirst() {
+            receiveLock.unlock()
+            return frame
+        }
+        receiveLock.unlock()
+
         while true {
             if isClosed() { throw BPFChannelError.closed }
             let now = Self.nowMicroseconds()
             if Self.deadlineHasExpired(deadline: deadline, now: now) { throw BPFChannelError.timeout }
             var descriptor = pollfd(fd: self.descriptor, events: Int16(POLLIN), revents: 0)
             let remaining = Int(deadline - now)
-            // Poll in short slices so a concurrent close is observed promptly
-            // instead of waiting for the entire receive deadline.
+            // Poll outside receiveLock so waiting receivers never serialize across idle slices,
+            // and re-check pendingFrames after locking in case another thread drained a batch.
             let sliceMilliseconds = min(max(remaining / 1000, 0), 50)
             let result = poll(&descriptor, 1, Int32(sliceMilliseconds))
             if result < 0 {
                 if errno == EINTR { continue }
                 throw BPFChannelError.readFailed(errno)
             }
-            if result == 0 { continue }
-            let count = buffer.withUnsafeMutableBytes { raw in
-                Darwin.read(self.descriptor, raw.baseAddress, raw.count)
+            receiveLock.lock()
+            if let frame = pendingFrames.popFirst() {
+                receiveLock.unlock()
+                return frame
             }
+            if result == 0 {
+                receiveLock.unlock()
+                continue
+            }
+            let count = Darwin.read(self.descriptor, receiveScratch, Self.receiveScratchCapacity)
             if count < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                throw BPFChannelError.readFailed(errno)
+                let err = errno
+                receiveLock.unlock()
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
+                throw BPFChannelError.readFailed(err)
             }
             if Self.traceEnabled, count > 0 { print("SWIFT-BPF read bytes=\(count)") }
-            let frames = try Self.parseRecords(Data(buffer.prefix(count)))
+            let parsed: [Data]
+            do {
+                parsed = try Self.parseRecords(UnsafeRawBufferPointer(start: receiveScratch, count: count))
+            } catch {
+                receiveLock.unlock()
+                throw error
+            }
             pendingFrames =
-                frames.filter {
+                parsed.filter {
                     Self.accepts(
                         frame: $0,
                         localMAC: localMAC,
@@ -200,7 +220,11 @@ public final class BPFChannel: @unchecked Sendable {
                         receiveMode: receiveMode
                     )
                 }[...]
-            if let frame = pendingFrames.popFirst() { return frame }
+            if let frame = pendingFrames.popFirst() {
+                receiveLock.unlock()
+                return frame
+            }
+            receiveLock.unlock()
         }
     }
 
@@ -242,24 +266,77 @@ public final class BPFChannel: @unchecked Sendable {
         return closed
     }
 
+    static func buildFilterInstructions(
+        localMAC: [UInt8],
+        etherType: UInt16,
+        receiveMode: BPFReceiveMode
+    ) -> [bpf_insn] {
+        guard localMAC.count == 6 else {
+            return [
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: UInt32(etherType)),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0)
+            ]
+        }
+        let macHi = (UInt32(localMAC[0]) << 24)
+            | (UInt32(localMAC[1]) << 16)
+            | (UInt32(localMAC[2]) << 8)
+            | UInt32(localMAC[3])
+        let macLo = (UInt32(localMAC[4]) << 8) | UInt32(localMAC[5])
+        switch receiveMode {
+        case .exactPeer:
+            return [
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 5, k: UInt32(etherType)),
+                bpf_insn(code: UInt16(BPF_LD | BPF_W | BPF_ABS), jt: 0, jf: 0, k: 0),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 3, k: macHi),
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 4),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: macLo),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0)
+            ]
+        case .anySourceToLocalOrBroadcast:
+            return [
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 8, k: UInt32(etherType)),
+                bpf_insn(code: UInt16(BPF_LD | BPF_W | BPF_ABS), jt: 0, jf: 0, k: 0),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 2, k: macHi),
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 4),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 3, jf: 4, k: macLo),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 3, k: 0xFFFF_FFFF),
+                bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 4),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: 0xFFFF),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: UInt32.max),
+                bpf_insn(code: UInt16(BPF_RET | BPF_K), jt: 0, jf: 0, k: 0)
+            ]
+        }
+    }
+
     public static func parseRecords(_ data: Data) throws -> [Data] {
+        try data.withUnsafeBytes { raw in
+            try parseRecords(raw)
+        }
+    }
+
+    static func parseRecords(_ raw: UnsafeRawBufferPointer) throws -> [Data] {
         var frames: [Data] = []
         var offset = 0
-        while offset < data.count {
-            guard offset + MemoryLayout<bpf_hdr>.size <= data.count else {
+        while offset < raw.count {
+            guard offset + MemoryLayout<bpf_hdr>.size <= raw.count else {
                 throw BPFChannelError.invalidRecord
             }
-            let header = data.withUnsafeBytes { raw in
-                raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
-            }
+            let header = raw.loadUnaligned(fromByteOffset: offset, as: bpf_hdr.self)
             let headerLength = Int(header.bh_hdrlen)
             let capturedLength = Int(header.bh_caplen)
             let frameStart = offset + headerLength
             let frameEnd = frameStart + capturedLength
-            guard headerLength > 0, frameStart >= offset, frameEnd <= data.count else {
+            guard headerLength > 0, frameStart >= offset, frameEnd <= raw.count,
+                let base = raw.baseAddress
+            else {
                 throw BPFChannelError.invalidRecord
             }
-            frames.append(Data(data[frameStart..<frameEnd]))
+            frames.append(Data(bytes: base.advanced(by: frameStart), count: capturedLength))
             let recordLength = (headerLength + capturedLength + 3) & ~3
             guard recordLength > 0 else { throw BPFChannelError.invalidRecord }
             offset += recordLength

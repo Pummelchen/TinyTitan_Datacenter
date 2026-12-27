@@ -94,6 +94,7 @@ public final class PrefetchStagingPool: @unchecked Sendable {
     private var wideRingCursor: Int = 0
     private static let cancelStaleEnabled =
         ProcessInfo.processInfo.environment["TTDD_CANCEL_STALE_PF"] != "0"
+    private var closed: Bool = false
     public private(set) var scheduledCount = 0
     public private(set) var servedCount = 0
     public private(set) var cancelledCount = 0
@@ -282,6 +283,23 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         }
     }
 
+    public func closeAndDrain() {
+        lock.lock()
+        closed = true
+        let handles = slotHandles + claimedHandles
+        for i in 0..<maxSlots {
+            slotKeys[i] = nil
+            slotBytes[i] = 0
+            slotHandles[i] = nil
+            claimedHandles[i] = nil
+            slotClaimed[i] = false
+            slotEvictedL1[i] = nil
+        }
+        keyToSlot.removeAll(keepingCapacity: true)
+        lock.unlock()
+        for h in handles { try? h?.wait() }
+    }
+
     public func clearAll() {
         lock.lock()
         let handles = slotHandles + claimedHandles
@@ -382,6 +400,10 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         toLaunch.reserveCapacity(requests.count)
 
         lock.lock()
+        if closed {
+            lock.unlock()
+            return 0
+        }
         var currentInFlight = 0
         for i in 0..<maxSlots {
             if let h = slotHandles[i], !h.isCompleted { currentInFlight += 1 }
@@ -517,6 +539,10 @@ public final class PrefetchStagingPool: @unchecked Sendable {
         }
 
         lock.lock()
+        if closed {
+            lock.unlock()
+            return false
+        }
         if keyToSlot[key] != nil {
             lock.unlock()
             return true

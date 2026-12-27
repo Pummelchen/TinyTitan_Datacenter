@@ -221,6 +221,9 @@ public final class NanoSessionState: @unchecked Sendable {
         let V = Self.maxVerifyV
 
         let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
+        // Default single-stream / slot-0 hot-row ring is 4,096 owned rows/rank (16,384 global tokens across
+        // 4 ranks); `TTDD_NANO_KV_EXPAND_HOT=1` expands q8Group64 to 8,192 rows/rank (32,768 global tokens)
+        // and q4Group64 to 16,384 rows/rank (65,536 global tokens).
         let defaultHotRows = expandHot
             ? (kvCompressionMode == .q4Group64 ? 16_384 : (kvCompressionMode == .q8Group64 ? 8_192 : 4_096))
             : 4_096
@@ -440,14 +443,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// owned KV rows), every new session restores it across slots in RAM/SSD and prefills only the ~96-token
     /// user-message tail instead of ~6,620 tokens (`TTDD_NANO_EXTENDED_PREFIX_MILESTONE=0` disables).
     public static let extendedPinnedPrefixMilestoneDefault = 8_576
-    public static var extendedPinnedPrefixMilestone: Int {
-        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_EXTENDED_PREFIX_MILESTONE"],
-            let value = Int(raw)
-        {
-            return max(0, min(16_384, value))
-        }
-        return extendedPinnedPrefixMilestoneDefault
-    }
     private final class PinnedMilestoneRegistry: @unchecked Sendable {
         let lock = NSLock()
         var values: [Int] = []
@@ -455,8 +450,102 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     private static let dynamicMilestoneRegistry = PinnedMilestoneRegistry()
 
+    private struct PrefixEnvironmentConfig {
+        let extendedPinnedPrefixMilestone: Int
+        let pinnedPrefixMilestonesBase: [Int]
+        let configuredSelfContainedLimit: Int
+        let pinnedSnapshotTTL: Double
+        let isPrefixCacheEnabled: Bool
+        let useSuperChunkPrefill: Bool
+        let forcedTestPrefillChunkTokens: Int?
+        let traceLockstep: Bool
+
+        static func resolve(
+            from env: [String: String] = ProcessInfo.processInfo.environment
+        ) -> PrefixEnvironmentConfig {
+            let extended: Int
+            if let raw = env["TTDD_NANO_EXTENDED_PREFIX_MILESTONE"], let value = Int(raw) {
+                extended = max(0, min(16_384, value))
+            } else {
+                extended = NanoDistributedBackend.extendedPinnedPrefixMilestoneDefault
+            }
+            var baseMilestones: [Int] = []
+            if let raw = env["TTDD_NANO_PREFIX_MILESTONES"], !raw.isEmpty {
+                baseMilestones = raw
+                    .split(separator: ",")
+                    .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                    .filter { $0 >= 64 && $0 <= 32_768 }
+            } else {
+                baseMilestones = [NanoDistributedBackend.pinnedSystemPrefixMilestone]
+                if extended > NanoDistributedBackend.pinnedSystemPrefixMilestone
+                    && !baseMilestones.contains(extended)
+                {
+                    baseMilestones.append(extended)
+                }
+            }
+            let scLimit: Int
+            if let raw = env["TTDD_NANO_MAX_SELF_CONTAINED_TOKENS"], let parsed = Int(raw) {
+                scLimit = max(64, min(131_072, parsed))
+            } else {
+                scLimit = 16_384
+            }
+            let ttl: Double
+            if let raw = env["TTDD_NANO_PINNED_SNAPSHOT_TTL"], let val = Double(raw), val > 0 {
+                ttl = val
+            } else {
+                ttl = 86_400 * 365
+            }
+            let forcedChunk: Int?
+            if let rawForced = env["TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS"],
+                let parsedForced = Int(rawForced), parsedForced > 0
+            {
+                forcedChunk = parsedForced
+            } else {
+                forcedChunk = nil
+            }
+            return PrefixEnvironmentConfig(
+                extendedPinnedPrefixMilestone: extended,
+                pinnedPrefixMilestonesBase: baseMilestones,
+                configuredSelfContainedLimit: scLimit,
+                pinnedSnapshotTTL: ttl,
+                isPrefixCacheEnabled: env["TTDD_PREFIX_CACHE"] != "0",
+                useSuperChunkPrefill: env["TTDD_NANO_SUPER_PREFILL"] != "0",
+                forcedTestPrefillChunkTokens: forcedChunk,
+                traceLockstep: env["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1"
+            )
+        }
+    }
+
+    private final class PrefixConfigBox: @unchecked Sendable {
+        let lock = NSLock()
+        var snapshot = PrefixEnvironmentConfig.resolve()
+    }
+
+    private static let prefixConfigBox = PrefixConfigBox()
+
+    /// Snapshots prefix/chunk scheduling environment variables once at initialization (or test setup)
+    /// so lockstep prefill chunking never re-reads `ProcessInfo.processInfo.environment` mid-request.
+    public static func refreshPrefixEnvironmentSnapshot(
+        from env: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let resolved = PrefixEnvironmentConfig.resolve(from: env)
+        prefixConfigBox.lock.lock()
+        prefixConfigBox.snapshot = resolved
+        prefixConfigBox.lock.unlock()
+        NanoPrefixCachePersistence.refreshEnvironmentSnapshot(from: env)
+    }
+
+    private static var currentPrefixConfig: PrefixEnvironmentConfig {
+        prefixConfigBox.lock.lock()
+        let cfg = prefixConfigBox.snapshot
+        prefixConfigBox.lock.unlock()
+        return cfg
+    }
+
     /// Registers runtime-measured template boundaries (for example the exact end of the
-    /// TTDD system prompt) as additional pinned prefix milestones on all ranks.
+    /// TTDD system prompt) as additional pinned prefix milestones when identical across all ranks.
+    /// Callers in distributed serving pass per-request broadcast `extraMilestones` over `Mistral5NanoServeControl`
+    /// rather than mutating rank-local static state mid-flight.
     public static func registerDynamicPinnedMilestones(_ values: [Int]) {
         let filtered = values.filter { $0 >= 64 && $0 <= 32_768 }
         guard !filtered.isEmpty else { return }
@@ -467,20 +556,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         dynamicMilestoneRegistry.lock.unlock()
     }
 
+    public static var extendedPinnedPrefixMilestone: Int {
+        currentPrefixConfig.extendedPinnedPrefixMilestone
+    }
+
     public static var pinnedPrefixMilestones: [Int] {
-        var milestones: [Int] = []
-        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_PREFIX_MILESTONES"],
-            !raw.isEmpty
-        {
-            milestones = raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-                .filter { $0 >= 64 && $0 <= 32_768 }
-        } else {
-            milestones = [pinnedSystemPrefixMilestone]
-            let extended = extendedPinnedPrefixMilestone
-            if extended > pinnedSystemPrefixMilestone && !milestones.contains(extended) {
-                milestones.append(extended)
-            }
-        }
+        var milestones = currentPrefixConfig.pinnedPrefixMilestonesBase
         dynamicMilestoneRegistry.lock.lock()
         milestones.append(contentsOf: dynamicMilestoneRegistry.values)
         dynamicMilestoneRegistry.lock.unlock()
@@ -504,12 +585,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     }
 
     private static var configuredSelfContainedLimit: Int {
-        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_MAX_SELF_CONTAINED_TOKENS"],
-            let parsed = Int(raw)
-        {
-            return max(64, min(131_072, parsed))
-        }
-        return 16_384
+        currentPrefixConfig.configuredSelfContainedLimit
     }
     public static var maxSelfContainedPinnedTokens: Int { configuredSelfContainedLimit }
     /// Maximum token count for self-contained block checkpoints (extends beyond the
@@ -518,12 +594,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// Pinned system/client milestone snapshots deliberately ignore short ephemeral client
     /// prompt-cache TTLs; default 365 days, override with `TTDD_NANO_PINNED_SNAPSHOT_TTL`.
     public static var pinnedSnapshotTTL: Double {
-        if let raw = ProcessInfo.processInfo.environment["TTDD_NANO_PINNED_SNAPSHOT_TTL"],
-            let value = Double(raw), value > 0
-        {
-            return value
-        }
-        return 86_400 * 365
+        currentPrefixConfig.pinnedSnapshotTTL
     }
     private static let maxPrefixSnapshots = 8
 
@@ -635,6 +706,11 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
     deinit {
         kvStatsTimer?.cancel()
+        if let rs = slabResidencySet {
+            context.commandQueue.removeResidencySet(rs)
+            context.specCommandQueue.removeResidencySet(rs)
+        }
+        experts.shutdownAndDrain()
     }
 
     public init(
@@ -753,6 +829,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             resolvedMTPSlots = isolatedMTPSlotsForMode
         }
         self.residentExpertMode = residentMode
+        Self.refreshPrefixEnvironmentSnapshot()
         let resolvedChunk = max(
             8,
             ((prefillChunkTokens ?? envChunk ?? resolvedQualityProfile.prefillChunkTokens) / 8) * 8
@@ -1027,14 +1104,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let kvBaselineBF16Bytes: Int = {
             let vSlots = NanoSessionState.maxVerifyV
             var sum = 2 * (vSlots * 2_048 * NanoSparseKVStore.halfRowBytes)
-            let baseSingleHot = 4_096
-            sum += self.state.sparseKVStores.count * (2 * NanoSparseKVStore.allVisibleLimit * NanoSparseKVStore.halfRowBytes + baseSingleHot * NanoSparseKVStore.fullRowBytes)
-            if self.mtpDraftEngine != nil {
-                sum += 2 * NanoSparseKVStore.allVisibleLimit * NanoSparseKVStore.halfRowBytes + 2_048 * NanoSparseKVStore.fullRowBytes
+            for s in self.state.sparseKVStores.values { sum += s.bf16BaselineMemoryBytes }
+            if let mtp = self.mtpDraftEngine {
+                sum += mtp.kvStore.bf16BaselineMemoryBytes
             }
             if let slots = self.sessionSlotsStorage {
                 for slot in slots where slot.slotID > 0 {
-                    sum += slot.sparseKVStores.count * (2 * NanoSparseKVStore.allVisibleLimit * NanoSparseKVStore.halfRowBytes + 1_024 * NanoSparseKVStore.fullRowBytes)
+                    for s in slot.sparseKVStores.values { sum += s.bf16BaselineMemoryBytes }
                 }
             }
             return sum
@@ -1177,9 +1253,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     }
 
     private func startKVStatsPublisher() {
-        guard ProcessInfo.processInfo.environment["TTDD_CACHE_RANK"] != nil
-            || ProcessInfo.processInfo.environment["TTDD_CACHE_DIR"] != nil
-            || ProcessInfo.processInfo.environment["TTDD_CACHE_METRICS_PATH"] != nil
+        let env = ProcessInfo.processInfo.environment
+        let isDistributedRing = collectives is Mistral5NanoRingCollectives
+        guard isDistributedRing
+            || env["TTDD_CACHE_RANK"] != nil
+            || env["TTDD_CACHE_DIR"] != nil
+            || env["TTDD_CACHE_METRICS_PATH"] != nil
         else { return }
         publishKVStats()
         let timer = DispatchSource.makeTimerSource(queue: kvStatsQueue)
@@ -1235,7 +1314,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     }
 
     internal var isPrefixCacheEnabled: Bool {
-        ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
+        Self.currentPrefixConfig.isPrefixCacheEnabled
     }
 
     /// Returns the next uncaptured pinned prefix milestone (`> cursor`) for `promptTokens`, if any.
@@ -1636,7 +1715,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, restoreItems.count))
         defer { okFlags.deallocate() }
         for i in 0..<max(1, restoreItems.count) { okFlags[i] = 1 }
-        DispatchQueue.concurrentPerform(iterations: restoreItems.count) { idx in
+        func restoreItemBody(_ idx: Int) {
             let item = restoreItems[idx]
             if item.isGDP {
                 let g = snap.gdpSnapshots[item.cursor]
@@ -1665,19 +1744,25 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             } else {
                 let owned = snap.sparseOwnedCounts[item.cursor]
                 let rep = snap.sparseReplicatedCounts[item.cursor]
+                let kv = localState.sparseKVStores[item.blockNumber]
+                let idxStore = localState.sparseIndexerKeys[item.blockNumber]
+                kv?.unbindOwnerThread()
+                idxStore?.unbindOwnerThread()
+                defer {
+                    kv?.unbindOwnerThread()
+                    idxStore?.unbindOwnerThread()
+                }
                 do {
                     if useInPlaceRewind {
-                        if let kv = localState.sparseKVStores[item.blockNumber] {
+                        if let kv {
                             try kv.rewind(ownedRows: owned, replicatedRows: rep)
                         }
-                        if let idxStore = localState.sparseIndexerKeys[item.blockNumber],
-                            idxStore.count != owned
-                        {
+                        if let idxStore, idxStore.count != owned {
                             try idxStore.rewind(to: owned)
                         }
                     } else if let scList = snap.selfContainedSparse, item.cursor < scList.count {
                         let sc = scList[item.cursor]
-                        if let kv = localState.sparseKVStores[item.blockNumber] {
+                        if let kv {
                             try kv.restoreShortContextSnapshot(
                                 ownedRows: owned,
                                 replicatedRows: rep,
@@ -1687,7 +1772,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 ownedV: sc.ownedV
                             )
                         }
-                        if let idxStore = localState.sparseIndexerKeys[item.blockNumber] {
+                        if let idxStore {
                             try idxStore.restoreFirstRows(sc.indexerKeys, rowCount: owned)
                         }
                     } else {
@@ -1698,6 +1783,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
             }
         }
+        DispatchQueue.concurrentPerform(iterations: restoreItems.count, execute: restoreItemBody)
         var anyFailed = false
         for i in 0..<restoreItems.count where okFlags[i] == 0 {
             anyFailed = true
@@ -2016,13 +2102,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         // Capture a prefix snapshot at `tokens.count - 1` inside `advancePrefillChunk` without splitting off
         // the final token into a second 40-block pass!
-        let endSnapshotTokens = tokens.count > 16
-            ? Array(tokens.prefix(tokens.count - 1)) : []
-        let snapshotBoundary = (prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16
-            && !hasRAMMetadataSnapshot(tokenIDs: endSnapshotTokens))
+        // CRITICAL (`NB-110`): Derive `snapshotBoundary` strictly from shared deterministic configuration
+        // (`prefixCacheAllowed && isPrefixCacheEnabled && tokens.count > 16`), NEVER from node-local
+        // `hasRAMMetadataSnapshot`, so all four ranks always schedule identical collective prefill chunk
+        // splits even if a local RAM snapshot list ever differed; `capturePrefixSnapshot()` already deduplicates.
+        let snapshotCfg = Self.currentPrefixConfig
+        let snapshotBoundary = (prefixCacheAllowed && snapshotCfg.isPrefixCacheEnabled && tokens.count > 16)
             ? (tokens.count - 1) : -1
-        let useSuperChunkPrefill = ProcessInfo.processInfo.environment["TTDD_NANO_SUPER_PREFILL"] != "0"
-            && state.maxChunkTokens >= 16
+        let useSuperChunkPrefill = snapshotCfg.useSuperChunkPrefill && state.maxChunkTokens >= 16
 
         var mediaCursor = 0
         if restored > 0 {
@@ -2037,21 +2124,23 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             .sorted { $0.position < $1.position }
         var capturedExtraMilestones: Set<Int> = []
-        let cacheScheduleEnabled = TTDDCacheStore.shared.enabled
-        let cacheAvailable = cacheScheduleEnabled && TTDDCacheStore.shared.operational
+        // Derive block-checkpoint stop boundaries purely from shared config (`TTDD_CACHE_DISABLED != "1"`),
+        // while still gating local SSD capture on `cacheAvailable` (`operational`), so rank-local SQLite I/O
+        // faults can never desynchronize lockstep prefill chunk sizes across ranks!
+        let cacheScheduleEnabled = ProcessInfo.processInfo.environment["TTDD_CACHE_DISABLED"] != "1"
+        let cacheAvailable = TTDDCacheStore.shared.enabled && TTDDCacheStore.shared.operational
         var cursor = restored
-        let traceLockstep = ProcessInfo.processInfo.environment[
-            "MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1"
+        let traceLockstep = snapshotCfg.traceLockstep
         while cursor < tokens.count {
             let chunkStartCursor = cursor
             // Stop cleanly at the next uncaptured pinned prefix milestone (`2,048` universal Three-Role
             // prompt + `8,576` extended OpenCode system+tools prefix, plus exact template/client
             // breakpoint boundaries) so we capture self-contained snapshots shared by later sessions.
             let staticMilestone: Int? =
-                (prefixCacheAllowed && isPrefixCacheEnabled)
+                (prefixCacheAllowed && snapshotCfg.isPrefixCacheEnabled)
                 ? nextUncapturedPinnedPrefixMilestone(cursor: cursor, promptTokens: tokens)
                 : nil
-            let extraMilestone: Int? = (prefixCacheAllowed && isPrefixCacheEnabled)
+            let extraMilestone: Int? = (prefixCacheAllowed && snapshotCfg.isPrefixCacheEnabled)
                 ? extraMilestoneSpecs.first {
                     $0.position > cursor && $0.position < tokens.count
                         && !capturedExtraMilestones.contains($0.position)
@@ -2060,7 +2149,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let pendingPinnedMilestone: Int? =
                 [staticMilestone, extraMilestone].compactMap { $0 }.min()
             let blockCheckpointBoundary: Int? =
-                (prefixCacheAllowed && isPrefixCacheEnabled && cacheScheduleEnabled)
+                (prefixCacheAllowed && snapshotCfg.isPrefixCacheEnabled && cacheScheduleEnabled)
                 ? NanoPrefixCachePersistence.nextBlockCheckpointBoundary(
                     after: cursor, limit: tokens.count)
                 : nil
@@ -2088,10 +2177,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             {
                 nextStop = cursor + 2
             }
-            if let rawForced = ProcessInfo.processInfo.environment[
-                "TTDD_NANO_TEST_PREFILL_CHUNK_TOKENS"],
-                let forced = Int(rawForced), forced > 0
-            {
+            if let forced = snapshotCfg.forcedTestPrefillChunkTokens {
                 nextStop = min(tokens.count, cursor + forced)
             }
             let spanRemaining = nextStop - cursor
@@ -2149,21 +2235,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             if let milestone = pendingPinnedMilestone, cursor == milestone {
                 if let extra = extraMilestoneSpecs.first(where: { $0.position == milestone }) {
                     capturedExtraMilestones.insert(milestone)
-                    let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
-                    if !TTDDCacheStore.shared.contains(.prefixSnapshot, key: key) {
-                        capturePrefixSnapshot(ttlSeconds: extra.ttlSeconds, isPinned: true)
-                    }
+                    capturePrefixSnapshot(ttlSeconds: extra.ttlSeconds, isPinned: true)
                 } else {
                     capturePrefixSnapshot(isPinned: true)
                 }
             }
-            if prefixCacheAllowed, isPrefixCacheEnabled, cacheAvailable, cursor > 0,
+            if prefixCacheAllowed, snapshotCfg.isPrefixCacheEnabled, cacheAvailable, cursor > 0,
                 NanoPrefixCachePersistence.isBlockCheckpointTokenCount(cursor)
             {
-                let key = TTDDCacheKey.prefixHash(tokenIDs: processedTokenHistory)
-                if !TTDDCacheStore.shared.contains(.prefixTrie, key: key) {
-                    capturePrefixSnapshot(allowExtendedSelfContained: true)
-                }
+                capturePrefixSnapshot(allowExtendedSelfContained: true)
             }
             if cursor == tokens.count && snapshotBoundary == tokens.count - 1 {
                 // Ensure `chunkCount == 1` (`advanceSingleToken` on the final token) leaves `mtp.nextPosition == tokens.count - 1`

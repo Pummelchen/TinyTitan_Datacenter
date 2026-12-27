@@ -229,6 +229,10 @@ struct ToolChoicePlan: Equatable, Sendable {
     }
 
     private init(mode: ToolChoiceMode, allowsParallel: Bool, tools: [SendableJSON]?) throws {
+        if let tools, tools.count > OpenAIToolCatalogBuilder.maxToolDefinitions {
+            throw ToolChoiceError.invalidTool(
+                "too many tool definitions (\(tools.count)); maximum is \(OpenAIToolCatalogBuilder.maxToolDefinitions)")
+        }
         let available = (tools ?? []).filter { Self.name(of: $0) != nil }
         switch mode {
         case .none:

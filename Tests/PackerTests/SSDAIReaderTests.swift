@@ -156,6 +156,17 @@ final class SSDAIReaderTests: XCTestCase {
             }
             XCTAssertThrowsError(try SSDAIReader(rootDirectory: fixture.root).verifySource())
         }
+        do {
+            let fixture = try SSDAITestFixture.make(root: temporaryRoot())
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            try updateJSON(fixture.root.appendingPathComponent("packed_experts/layout.json")) { json in
+                if var layers = json["layers"] as? [[String: Any]], !layers.isEmpty {
+                    layers[0]["file"] = ".."
+                    json["layers"] = layers
+                }
+            }
+            XCTAssertThrowsError(try SSDAIReader(rootDirectory: fixture.root))
+        }
     }
 
     private enum Mutation { case overflow, misalignment }

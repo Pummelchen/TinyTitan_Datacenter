@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public protocol Mistral5NanoKVCacheStorage: AnyObject {
@@ -5,12 +6,22 @@ public protocol Mistral5NanoKVCacheStorage: AnyObject {
     func append(keyBF16: Data, valueBF16: Data) throws
     func readRows(_ indices: [Int]) throws -> (keys: Data, values: Data)
     func reset()
+    func truncate(to rowCount: Int) throws
     func snapshotAllRows() throws -> (keys: Data, values: Data)
 }
 
 public extension Mistral5NanoKVCacheStorage {
     func snapshotAllRows() throws -> (keys: Data, values: Data) {
         try readRows(Array(0..<count))
+    }
+
+    func truncate(to rowCount: Int) throws {
+        if rowCount == 0 {
+            reset()
+        } else if rowCount != count {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "KV cache storage does not support non-zero truncation to \(rowCount)")
+        }
     }
 }
 
@@ -78,14 +89,28 @@ public final class Mistral5NanoMemoryKVCacheStorage: Mistral5NanoKVCacheStorage 
         values = Data()
         rows = 0
     }
+
+    public func truncate(to rowCount: Int) throws {
+        guard rowCount >= 0, rowCount <= rows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid memory KV truncate count \(rowCount) (rows=\(rows))")
+        }
+        let byteLimit = rowCount * 256 * 2
+        if keys.count > byteLimit { keys.removeSubrange(byteLimit..<keys.count) }
+        if values.count > byteLimit { values.removeSubrange(byteLimit..<values.count) }
+        rows = rowCount
+    }
 }
 
-/// File-backed selected-row sparse KV cache. One 1024-byte record per token
-/// holds a 512-byte BF16 key row and a 512-byte BF16 value row.
+/// File-backed selected-row sparse KV cache (`NB-131`).
+/// One 1024-byte record per token holds a 512-byte BF16 key row and a 512-byte BF16 value row.
+/// Uses `F_NOCACHE` `pread`/`pwrite` with a synchronization lock so concurrent readers never race
+/// a shared file offset and macOS Unified Buffer Cache is never polluted.
 public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
     public let url: URL
     public let maximumRows: Int?
-    private let handle: FileHandle
+    private let lock = NSLock()
+    private var fd: Int32
     private var rows = 0
 
     public init(url: URL, maximumRows: Int? = nil) throws {
@@ -94,42 +119,85 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
         let parent = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: parent, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            guard FileManager.default.createFile(atPath: url.path, contents: nil)
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "cannot create sparse KV cache \(url.path)")
-            }
+        let opened = Darwin.open(
+            url.path,
+            O_RDWR | O_CREAT | O_TRUNC,
+            S_IRUSR | S_IWUSR
+        )
+        guard opened >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "cannot open sparse KV cache \(url.path): errno \(errno)")
         }
-        let handle = try FileHandle(forUpdating: url)
-        try handle.truncate(atOffset: 0)
-        self.handle = handle
+        _ = Darwin.fcntl(opened, F_NOCACHE, 1)
+        self.fd = opened
     }
 
     deinit {
-        try? handle.close()
+        lock.lock()
+        let activeFD = fd
+        fd = -1
+        lock.unlock()
+        if activeFD >= 0 {
+            Darwin.close(activeFD)
+        }
     }
 
-    public var count: Int { rows }
+    public var count: Int {
+        lock.lock()
+        let current = rows
+        lock.unlock()
+        return current
+    }
 
     public func append(keyBF16: Data, valueBF16: Data) throws {
         guard keyBF16.count == 256 * 2, valueBF16.count == 256 * 2 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "sparse KV row must contain 256 BF16 keys and values")
         }
+        var record = Data(capacity: 1024)
+        record.append(keyBF16)
+        record.append(valueBF16)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard fd >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache is closed")
+        }
         if let maximumRows, rows >= maximumRows {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "sparse KV cache reached its row limit")
         }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: keyBF16)
-        try handle.write(contentsOf: valueBF16)
+        let targetOffset = off_t(rows) * 1024
+        try record.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < 1024 {
+                let n = Darwin.pwrite(fd, base.advanced(by: written), 1024 - written, targetOffset + off_t(written))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "sparse KV cache pwrite failed: errno \(errno)")
+                }
+                if n == 0 {
+                    throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache zero-length pwrite")
+                }
+                written += n
+            }
+        }
         rows += 1
     }
 
     public func readRows(
         _ indices: [Int]
     ) throws -> (keys: Data, values: Data) {
+        if indices.isEmpty { return (Data(), Data()) }
+        lock.lock()
+        let currentRows = rows
+        let activeFD = fd
+        lock.unlock()
+        guard activeFD >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache is closed")
+        }
         var outKeys = Data()
         var outValues = Data()
         outKeys.reserveCapacity(indices.count * 256 * 2)
@@ -137,27 +205,56 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
         var cursor = 0
         while cursor < indices.count {
             let start = indices[cursor]
-            guard start >= 0, start < rows else {
+            guard start >= 0, start < currentRows else {
                 throw Mistral5NanoMetalError.invalidBuffer(
                     "sparse KV row \(start) is out of range")
             }
             var end = start
-            while cursor + 1 < indices.count, indices[cursor + 1] == end + 1 {
-                cursor += 1
-                end += 1
+            while cursor + 1 < indices.count {
+                let nextIdx = indices[cursor + 1]
+                guard nextIdx >= 0, nextIdx < currentRows else {
+                    throw Mistral5NanoMetalError.invalidBuffer(
+                        "sparse KV row \(nextIdx) is out of range")
+                }
+                if nextIdx == end + 1 {
+                    cursor += 1
+                    end += 1
+                } else {
+                    break
+                }
             }
-            let count = end - start + 1
-            try handle.seek(toOffset: UInt64(start) * 1024)
-            guard let records = try handle.read(upToCount: count * 1024),
-                records.count == count * 1024
-            else {
-                throw Mistral5NanoMetalError.invalidBuffer(
-                    "short sparse KV cache read")
+            let runCount = end - start + 1
+            let byteCount = runCount * 1024
+            var records = Data(count: byteCount)
+            let startOffset = off_t(start) * 1024
+            try records.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var completed = 0
+                while completed < byteCount {
+                    let n = Darwin.pread(
+                        activeFD,
+                        base.advanced(by: completed),
+                        byteCount - completed,
+                        startOffset + off_t(completed)
+                    )
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw Mistral5NanoMetalError.invalidBuffer(
+                            "sparse KV cache pread failed: errno \(errno)")
+                    }
+                    if n == 0 {
+                        throw Mistral5NanoMetalError.invalidBuffer("short sparse KV cache read")
+                    }
+                    completed += n
+                }
             }
-            for row in 0..<count {
-                let base = row * 1024
-                outKeys.append(records[base..<(base + 256 * 2)])
-                outValues.append(records[(base + 256 * 2)..<(base + 1024)])
+            records.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                for row in 0..<runCount {
+                    let rowBase = base.advanced(by: row * 1024)
+                    outKeys.append(rowBase.assumingMemoryBound(to: UInt8.self), count: 512)
+                    outValues.append(rowBase.advanced(by: 512).assumingMemoryBound(to: UInt8.self), count: 512)
+                }
             }
             cursor += 1
         }
@@ -165,8 +262,25 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
     }
 
     public func reset() {
-        try? handle.truncate(atOffset: 0)
+        lock.lock()
+        if fd >= 0 {
+            _ = Darwin.ftruncate(fd, 0)
+        }
         rows = 0
+        lock.unlock()
+    }
+
+    public func truncate(to rowCount: Int) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard rowCount >= 0, rowCount <= rows else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "invalid file KV truncate count \(rowCount) (rows=\(rows))")
+        }
+        if fd >= 0 {
+            _ = Darwin.ftruncate(fd, off_t(rowCount) * 1024)
+        }
+        rows = rowCount
     }
 
     public func setRowsForAudit(_ newRows: Int) throws {
@@ -178,7 +292,15 @@ public final class Mistral5NanoFileKVCacheStorage: Mistral5NanoKVCacheStorage {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "audit KV row count exceeds the per-rank limit")
         }
-        try handle.truncate(atOffset: UInt64(newRows) * 1024)
+        lock.lock()
+        defer { lock.unlock() }
+        guard fd >= 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer("sparse KV cache is closed")
+        }
+        guard Darwin.ftruncate(fd, off_t(newRows) * 1024) == 0 else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "ftruncate failed for audit KV row count \(newRows): errno \(errno)")
+        }
         rows = newRows
     }
 }

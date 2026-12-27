@@ -45,32 +45,192 @@ struct OpenAIToolSearchSpec: Codable, Sendable, Equatable {
     let execution: String?
 }
 
-struct OpenAICustomToolGrammar: Codable, Sendable, Equatable {
-    let syntax: String
-    let definition: String
+/// Safe bounded regex matcher for client-supplied custom-tool grammars and
+/// JSON Schema `pattern` constraints. Caps pattern length, rejects nested
+/// quantifier / catastrophic-backtracking hazards, and enforces an explicit
+/// `NSRegularExpression` step/time budget so malicious regexes cannot stall
+/// serving threads.
+enum BoundedClientRegex {
+    static let maxPatternUTF8Bytes = 4_096
+    static let maxStepCount = 50_000
+    static let maxMatchNanoseconds: UInt64 = 50_000_000 // 50 ms
 
     nonisolated(unsafe) private static let regexCache = NSCache<NSString, NSRegularExpression>()
 
-    private static func compiledRegex(for pattern: String) -> NSRegularExpression? {
-        let key = pattern as NSString
+    private static func isQuantifierToken(at index: Int, in chars: [Character]) -> (isQuant: Bool, nextIndex: Int) {
+        guard index < chars.count else { return (false, index) }
+        let ch = chars[index]
+        if ch == "*" || ch == "+" || ch == "?" {
+            var next = index + 1
+            if next < chars.count, chars[next] == "?" || chars[next] == "+" {
+                next += 1
+            }
+            return (true, next)
+        }
+        if ch == "{" {
+            var cursor = index + 1
+            var sawDigit = false
+            while cursor < chars.count, chars[cursor].isNumber {
+                sawDigit = true
+                cursor += 1
+            }
+            if sawDigit, cursor < chars.count, chars[cursor] == "," {
+                cursor += 1
+                while cursor < chars.count, chars[cursor].isNumber {
+                    cursor += 1
+                }
+            }
+            if sawDigit, cursor < chars.count, chars[cursor] == "}" {
+                var next = cursor + 1
+                if next < chars.count, chars[next] == "?" || chars[next] == "+" {
+                    next += 1
+                }
+                return (true, next)
+            }
+        }
+        return (false, index)
+    }
+
+    /// Rejects nested quantifiers (e.g. `(a+)+`, `([a-z]*)*`, `(a|aa)+` with inner quantifiers)
+    /// and backreferences (`\1`..`\9`), which are NP-hard / exponential in backtracking engines.
+    static func isSafePattern(_ pattern: String) -> Bool {
+        guard pattern.utf8.count <= maxPatternUTF8Bytes else { return false }
+        let chars = Array(pattern)
+        var groupHasQuantifierStack: [Bool] = []
+        var groupHasAlternationStack: [Bool] = []
+        var inCharClass = false
+        var index = 0
+        while index < chars.count {
+            let ch = chars[index]
+            if ch == "\\" {
+                guard index + 1 < chars.count else { return false }
+                let escaped = chars[index + 1]
+                if !inCharClass, escaped >= "1", escaped <= "9" {
+                    // Backreferences allow exponential matching even without nested quantifiers.
+                    return false
+                }
+                index += 2
+                continue
+            }
+            if inCharClass {
+                if ch == "]" { inCharClass = false }
+                index += 1
+                continue
+            }
+            if ch == "[" {
+                inCharClass = true
+                index += 1
+                continue
+            }
+            if ch == "(" {
+                groupHasQuantifierStack.append(false)
+                groupHasAlternationStack.append(false)
+                // Skip `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, `(?i)` modifier prefixes so `?` isn't misread as a quantifier.
+                index += 1
+                if index < chars.count, chars[index] == "?" {
+                    index += 1
+                    while index < chars.count,
+                        chars[index].isLetter || chars[index] == "-" || chars[index] == "<"
+                            || chars[index] == "=" || chars[index] == "!" || chars[index] == ":"
+                    {
+                        let current = chars[index]
+                        index += 1
+                        if current == ":" || current == "=" || current == "!" { break }
+                    }
+                }
+                continue
+            }
+            if ch == "|" {
+                if !groupHasAlternationStack.isEmpty {
+                    groupHasAlternationStack[groupHasAlternationStack.count - 1] = true
+                }
+                index += 1
+                continue
+            }
+            if ch == ")" {
+                let innerHadQuantifier = groupHasQuantifierStack.popLast() ?? false
+                let innerHadAlternation = groupHasAlternationStack.popLast() ?? false
+                let quant = isQuantifierToken(at: index + 1, in: chars)
+                if quant.isQuant {
+                    if innerHadQuantifier || innerHadAlternation {
+                        return false
+                    }
+                    if !groupHasQuantifierStack.isEmpty {
+                        groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                    }
+                    index = quant.nextIndex
+                    continue
+                } else if innerHadQuantifier, !groupHasQuantifierStack.isEmpty {
+                    groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                }
+                index += 1
+                continue
+            }
+            let quant = isQuantifierToken(at: index, in: chars)
+            if quant.isQuant {
+                if !groupHasQuantifierStack.isEmpty {
+                    groupHasQuantifierStack[groupHasQuantifierStack.count - 1] = true
+                }
+                // Reject chained quantifiers such as `a++` or `a*{2,}` outside groups.
+                let chained = isQuantifierToken(at: quant.nextIndex, in: chars)
+                if chained.isQuant { return false }
+                index = quant.nextIndex
+                continue
+            }
+            index += 1
+        }
+        return true
+    }
+
+    static func compiledRegex(for pattern: String, anchored: Bool) -> NSRegularExpression? {
+        guard isSafePattern(pattern) else { return nil }
+        let fullPattern = anchored ? "^(?:" + pattern + ")$" : pattern
+        let key = fullPattern as NSString
         if let cached = regexCache.object(forKey: key) { return cached }
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let expression = try? NSRegularExpression(pattern: fullPattern) else { return nil }
         regexCache.setObject(expression, forKey: key)
         return expression
     }
+
+    static func matches(_ input: String, pattern: String, anchored: Bool) -> Bool {
+        guard let expression = compiledRegex(for: pattern, anchored: anchored) else {
+            return false
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        let deadline = DispatchTime.now().uptimeNanoseconds + maxMatchNanoseconds
+        var steps = 0
+        var matched = false
+        var timedOut = false
+        expression.enumerateMatches(
+            in: input, options: [.reportProgress], range: range
+        ) { result, flags, stop in
+            steps += 1
+            if steps > maxStepCount || DispatchTime.now().uptimeNanoseconds > deadline {
+                timedOut = true
+                stop.pointee = true
+                return
+            }
+            if let result {
+                if !anchored || result.range == range {
+                    matched = true
+                }
+                stop.pointee = true
+            }
+            _ = flags
+        }
+        return matched && !timedOut
+    }
+}
+
+struct OpenAICustomToolGrammar: Codable, Sendable, Equatable {
+    let syntax: String
+    let definition: String
 
     /// Returns nil for a grammar syntax this build cannot validate. The
     /// definition is still included in the tool prompt.
     func matches(_ input: String) -> Bool? {
         guard syntax.lowercased() == "regex" else { return nil }
-        let pattern = "^(?:" + definition + ")$"
-        guard let expression = Self.compiledRegex(for: pattern) else {
-            return false
-        }
-        let range = NSRange(input.startIndex..., in: input)
-        guard let match = expression.firstMatch(in: input, options: [], range: range)
-        else { return false }
-        return match.range == range
+        return BoundedClientRegex.matches(input, pattern: definition, anchored: true)
     }
 }
 
@@ -97,10 +257,16 @@ func firstCustomGrammarViolation(
 }
 
 enum OpenAIToolCatalogBuilder {
+    static let maxToolDefinitions = 256
+
     static func build(
         _ tools: [SendableJSON]?, allowNamespaces: Bool = false
     ) throws -> OpenAIToolCatalog? {
         guard let tools else { return nil }
+        guard tools.count <= maxToolDefinitions else {
+            throw ToolChoiceError.invalidTool(
+                "too many tool definitions (\(tools.count)); maximum is \(maxToolDefinitions)")
+        }
         let cache = TTDDCacheStore.shared
         // Fail closed on serialization failure: never fall back to a shared empty Data() key
         // that would make distinct invalid tool sets collide.
@@ -187,10 +353,11 @@ enum OpenAIToolCatalogBuilder {
             if let format = customFormat(custom), let syntax = format.syntax,
                 let definition = format.definition, !definition.isEmpty
             {
-                if syntax.lowercased() == "regex",
-                    (try? NSRegularExpression(pattern: "^(?:" + definition + ")$")) == nil
-                {
-                    throw ToolChoiceError.invalidTool("custom tool '\(name)' has an invalid regex grammar")
+                if syntax.lowercased() == "regex" {
+                    guard BoundedClientRegex.compiledRegex(for: definition, anchored: true) != nil else {
+                        throw ToolChoiceError.invalidTool(
+                            "custom tool '\(name)' has an invalid or unsafe regex grammar")
+                    }
                 }
                 customGrammars[modelName] = OpenAICustomToolGrammar(
                     syntax: syntax, definition: definition)
@@ -246,6 +413,10 @@ enum OpenAIToolCatalogBuilder {
                     throw ToolChoiceError.invalidTool("namespace tool is missing tools")
                 }
                 for nested in nestedTools {
+                    if modelTools.count >= maxToolDefinitions {
+                        throw ToolChoiceError.invalidTool(
+                            "too many tool definitions; maximum is \(maxToolDefinitions)")
+                    }
                     try process(nested, namespace: namespaceName, namespaceDescription: description)
                 }
             case "tool_search":
@@ -267,6 +438,10 @@ enum OpenAIToolCatalogBuilder {
         }
 
         for tool in tools {
+            if modelTools.count >= maxToolDefinitions {
+                throw ToolChoiceError.invalidTool(
+                    "too many tool definitions; maximum is \(maxToolDefinitions)")
+            }
             try process(tool, namespace: nil, namespaceDescription: nil)
         }
         if let toolSearch, toolSearch.execution?.lowercased() == "client" {

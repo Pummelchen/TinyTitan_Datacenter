@@ -163,26 +163,36 @@ final class ProductionRuntime {
         let completed = DispatchSemaphore(value: 0)
         let result = ExecutionResultBox<Value>()
         AppleSiliconThreading.configureProcessThreading()
-        Thread.detachNewThread {
+        let operationThread = Thread {
             AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 1)
             result.set(Result(catching: operation))
             completed.signal()
         }
+        operationThread.name = "ttdd.execution.watchdog"
+        operationThread.start()
         let grace = abortGraceSeconds ?? min(5, max(1, timeoutSeconds))
         let boundedAbort: () throws -> Void = {
+            operationThread.cancel()
             let abortDone = DispatchSemaphore(value: 0)
             let abortResult = ExecutionResultBox<Void>()
-            Thread.detachNewThread {
+            let abortThread = Thread {
                 abortResult.set(Result(catching: abort))
                 abortDone.signal()
             }
+            abortThread.name = "ttdd.execution.abort"
+            abortThread.start()
             guard abortDone.wait(timeout: .now() + .seconds(grace)) == .success else {
+                abortThread.cancel()
                 throw RunModelGateError.executionTimedOut(seconds: timeoutSeconds)
             }
+            // Give the cancelled operation thread a brief grace window to unwind cleanly
+            // after transport abort unblocks any pending ring collective.
+            _ = completed.wait(timeout: .now() + .milliseconds(50))
             try abortResult.get()
         }
         return try CoordinatedAbort.run(abort: boundedAbort) {
             guard completed.wait(timeout: .now() + .seconds(timeoutSeconds)) == .success else {
+                operationThread.cancel()
                 throw RunModelGateError.executionTimedOut(seconds: timeoutSeconds)
             }
             return try result.get()
