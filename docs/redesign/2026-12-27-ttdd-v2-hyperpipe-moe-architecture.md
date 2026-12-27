@@ -229,6 +229,7 @@ flowchart TB
 
 ---
 
+<a id="v2-shared-ref"></a>
 ### 6.1 Shared Ground-Truth Reference for Every Coding Agent (`Package.swift`, Exact Nano Equations & Cluster Build Commands)
 
 > **READ THIS ENTIRE SECTION BEFORE WRITING A SINGLE LINE OF CODE.** Every tensor dimension, epsilon, activation clamp, and bit layout below is verified directly against `Sources/Package/Mistral5NanoModelParams.swift`, `Sources/Package/Mistral5NanoGeometry.swift`, `Sources/Mistral5Nano/`, and `Sources/MetalBackend/Shaders.swift`. Do **not** substitute generic Llama/Qwen formulas!
@@ -308,10 +309,12 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-task-cards"></a>
 ### 6.2 Step-by-Step Implementation Task Cards (`V2-M0.1` through `V2-M5.4`)
 
 ---
 
+<a id="v2-m0-1"></a>
 #### Task Card `V2-M0.1` — Zipfian Top-96 Hot Expert Profiler
 - **Goal:** Deterministically identify the `96` hottest routed experts (`0..<512`) for each of the `29` target MoE blocks (`blocks 11..39`, `96 × 29 = 2,784` pinned Tier-1 slots) so `experts_hot_v2.bin` keeps them in lossless `816 KiB` `MXFP4` while `experts_tail_v2.bin` stores all `512 × 29 = 14,848` experts in `544 KiB` `HOBBIT-2D32`.
 - **Files to Create / Edit:**
@@ -346,6 +349,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m0-2"></a>
 #### Task Card `V2-M0.2` — Native Swift/C99 + Accelerate `v2` Packager (`ttdd-pack-v2`)
 - **Goal:** Convert `models/mistral5nano-fast/node<1..4>` into `16,384 B`-page-aligned V2 binary artifacts under `models/mistral5nano-v2/node<1..4>/` in `<= 180 s/node` using native Swift 6.4.4 + Apple `Accelerate` (`vDSP` / `BNNS`, zero Python dependencies).
 - **Files to Create / Edit:**
@@ -403,6 +407,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m0-3"></a>
 #### Task Card `V2-M0.3` — 4-Node `544 KiB` 2-Reader `F_NOCACHE` NVMe Benchmark
 - **Goal:** Prove all 4 Mac mini M2 SSDs sustain `>= 1.48 GiB/s` isolated and `>= 1.18 GiB/s` under concurrent `50 GB/s` Metal DRAM load when reading `557,056 B` (`544 KiB`) LBA-sorted slices from `experts_tail_v2.bin` across `2` file descriptors.
 - **Files to Create / Edit:**
@@ -424,6 +429,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m1-1"></a>
 #### Task Card `V2-M1.1` — Sealed `4,032 MiB` `IOGPU` + `784 MiB` Symmetric Unwired POSIX Memory Arena
 - **Goal:** Allocate and wire the **exact 4 `MTLBuffer`s (`4,032.0 MiB` total)** plus the **3 unwired `16,384 B`-aligned POSIX buffers (`784.0 MiB` total)** at engine startup, commit the 4-buffer `MTLResidencySet`, and permanently forbid any further `MTLBuffer` allocation.
 - **Files to Create / Edit:**
@@ -457,6 +463,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m1-2"></a>
 #### Task Card `V2-M1.2` — Two-Tier `S3-FIFO` (`3,058` `IOGPU` + `1,200` POSIX Tier-2 = `4,258` Target Slots) Cache Manager
 - **Goal:** Manage dynamic expert caching across the `274` unpinned Tier-1 `IOGPU` slots (`544 KiB` each, alongside the `2,784` permanently pinned hot Tier-1 slots = `3,058` Tier-1 target slots) and `1,200` Tier-2 POSIX RAM slots (`544 KiB` each = `4,258` total RAM target experts/node) with scan resistance and zero in-flight GPU overwrite races.
 - **Files to Create / Edit:**
@@ -483,6 +490,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m1-3"></a>
 #### Task Card `V2-M1.3` — Decoupled `65,536`-Tok Wired `FP8` Indexer + Two-Tier Radix-CoW KV + Circular MTP KV + `32`-Layer `GDP` Pool
 - **Goal:** Eliminate all KV/Indexer SSD thrashing up to `42,752..64,768` physical tokens (`0` SSD reads across `40,500`-token 4-stream OpenCode runs), enable `O(1)` shared-prefix session forking, and cap MTP Block-40 KV at `2.80 MiB` forever.
 - **Files to Create / Edit:**
@@ -515,6 +523,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m1-4"></a>
 #### Task Card `V2-M1.4` — E-Core Frontend Isolation & 16-Session Zero-Swap Torture Gate
 - **Goal:** Pin all Rank-0 HTTP/SSE/Tokenizer/XGrammar/SQLite background threads strictly to the `4` Blizzard E-cores (`QOS_CLASS_UTILITY` / `QOS_CLASS_BACKGROUND`) so the `4` Avalanche P-cores remain `100%` dedicated to GPU/Ring/Lookahead/DMA, and prove `0` macOS swapouts across `30` minutes of maximum 16-session memory churn on all 4 nodes.
 - **Files to Create / Edit:**
@@ -536,6 +545,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m2-1"></a>
 #### Task Card `V2-M2.1` — M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels
 - **Goal:** Sustain `66..76 GB/s` effective DRAM bandwidth (`~89%` of the M2 `8` GPU-core ceiling) across all `Q8_G32` trunk projections for both small batches (`M = 1..4` GEMV) and multi-node speculative batches (`M = 5..32` `8×8` `simdgroup_matrix` MMA), including parallel pre-attention `down_proj [768, 3072]` and post-norm 4-way column-sharded `up_proj [3072, 192]`.
 - **Files to Create / Edit:**
@@ -562,6 +572,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m2-2"></a>
 #### Task Card `V2-M2.2` — `12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels
 - **Goal:** Dispatch all `M × 10` routed expert assignments per MoE layer (`60` pairs at `M = 6`, `200` pairs at `M = 20`) in `2` GPU launches (`radix_bucket` + `bimodal_moe_w1_sqrelu_w2`) supporting mixed `816 KiB` `MXFP4` hot slots and `544 KiB` `HOBBIT-2D32` Tier-1 slots in the same `expertArenaBuffer`.
 - **Files to Create / Edit:**
@@ -603,6 +614,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m2-3"></a>
 #### Task Card `V2-M2.3` — Ancestor-Indexed `4`-Tap `conv1d` + In-SRAM `[128×64]` `Tree-GDP` + Per-Session Unioned NoPE Sparse MQA
 - **Goal:** Run speculative trees (`V = 1..6` nodes per session, `S = 1..16` sessions) through all `32` `GDP` recurrent blocks and all `8` `Sparse MQA (DSA)` blocks in `<= 2.3 ms` (`M = 6`) / `<= 3.9 ms` (`M = 20`) with **zero sibling leakage** in `conv1d` or `GDP` state and **zero RoPE corruption**.
 - **Files to Create / Edit:**
@@ -637,6 +649,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m2-4"></a>
 #### Task Card `V2-M2.4` — `10 × 4`-Block Macro-CB GPU + Early `gateReady -> slotsReady` Handshake Gate
 - **Goal:** Encode the entire `40`-block Mistral 5 Nano forward pass into just **`10` Macro-`MTLCommandBuffer`s (`4` blocks per CB)** using `MTLSharedEvent` GPU-CPU-GPU synchronization (`74` ring barriers total across `11` Dense + `29` Parallel `Shortcut-MoE` blocks, `0` `waitUntilCompleted()` stalls mid-pass).
 - **Files to Create / Edit:**
@@ -667,6 +680,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m3-1"></a>
 #### Task Card `V2-M3.1` — `< 2 µs` C99-Fenced Userland-Polled `MTLSharedEvent` Chained Raw-L2 Ring (`P-Core 1`)
 - **Goal:** Eliminate all `80` `MTLSharedEventListener` / IOKit Mach-port round-trips (`~6.4 ms/step` overhead in naive event listeners) and drive 4-node Thunderbolt 4 raw-L2 (`EtherType 0x88B5`) `FP16`/`BF16` AllReduces in `140..175 µs` (`M = 1`), `160..195 µs` (`M = 6`), and `225..270 µs` (`M = 20`) from a dedicated `P-Core 1` spin-poller.
 - **Files to Create / Edit:**
@@ -716,6 +730,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m3-2"></a>
 #### Task Card `V2-M3.2` — 3-Layer AMX Residual Lookahead (`P-Core 2`) + Off-Spine Cold Filter + 2-Reader `544 KiB` DMA (`P-Core 3`)
 - **Goal:** Predict and prefetch `HOBBIT-2D32` (`544 KiB`) cold-tail misses **3 MoE blocks ahead (`L -> L + 3`)** using Apple AMX (`Accelerate` `cblas_sgemv` / `BNNS`) on `P-Core 2` + `2`-fd LBA-sorted NVMe DMA on `P-Core 3`, while guaranteeing **`10/10` exact spine (`t0`, `d1a`, `d2a`) experts** and skipping unprefetched cold SSD reads **only** on off-spine speculative branches (`d1b`, `d2b`, `d3`).
 - **Files to Create / Edit:**
@@ -744,6 +759,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m3-3"></a>
 #### Task Card `V2-M3.3` — Adaptive `1-Wave` (`S = 1..4`) / `2-Wave` (`S = 6..16`) 4-Node `K = 0` Engine Gate
 - **Goal:** Assemble the complete 4-node non-speculative (`K = 0`) V2 engine with automatic `1-Wave` execution for `S <= 4` (`1.0×` trunk DRAM read!) and `2-Queue Dual-Wave Ping-Pong` for `S >= 6` (overlapping `Wave A` GPU compute with `Wave B` raw-L2 AllReduce & NVMe DMA), and pass the physical **`K = 0` throughput gate (`24.0..27.5 tok/s` at `S = 1`, `46.0..55.0 tok/s` at `S = 4`)** before touching speculative decoding!
 - **Files to Create / Edit:**
@@ -771,6 +787,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m4-1"></a>
 #### Task Card `V2-M4.1` — Symmetric-Embed `262K` In-Place Tekken Prefix + Dynamic-Vocab Draft Head & Sliding-Sink MTP KV
 - **Goal:** Run Block-40 Eagle MTP drafting (`1..3` draft hops) in **`1.65..2.05 ms/hop` (`M <= 4`)** and **`2.05..2.55 ms/hop` (`M = 8..10` including Eagle catch-up)** across all `262,144` Tekken tokens with **`0` NVMe reads**, **`<= 2.80 MiB` circular MTP KV**, and **exact `4` ring operations per draft hop**.
 - **Files to Create / Edit:**
@@ -801,6 +818,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m4-2"></a>
 #### Task Card `V2-M4.2` — Symmetric Multi-Session Tree Templates (`V = 6, 5, 3, 2`)
 - **Goal:** Provide hardcoded, compile-time-verified speculative tree topologies for every active session count `S in 1..16`, including `parentIdx`, `anc1..3` `conv1d` tap indices, `depthOffset`, `isPrimarySpine`, and `V × V` NoPE Sparse MQA boolean ancestor masks.
 - **Files to Create / Edit:**
@@ -824,6 +842,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m4-3"></a>
 #### Task Card `V2-M4.3` — 4-Rank Deterministic Tree Rejection Sampler & `O(1)` State Commit
 - **Goal:** Verify the `V`-node speculative tree against the target model's `262,144`-vocab distribution $p(x)$ on all 4 ranks identically with **`0` post-`lm_head` ring broadcasts** (beyond the compact top-K/LSE `lm_head` reduction) and commit the accepted prefix (`1..4` tokens) in `O(1)` time.
 - **Files to Create / Edit:**
@@ -859,6 +878,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m4-4"></a>
 #### Task Card `V2-M4.4` — 4-Node Primary `25+ / 90–100+ tok/s` Throughput & Quality Qualification Gate
 - **Goal:** Run the complete 4-node `Tree-MTP v3` + `HyperPipe-MoE` decode & quality qualification suite across `S = 1, 2, 4, 8, 16` concurrent sessions on the canonical 10-chapter multi-language prompts and prove both user targets (**`>= 25+` single-session**, **`>= 90–100+` multi-session**) and **`< 0.65%` perplexity delta** with **`0` swapouts**.
 - **Files to Create / Edit:**
@@ -881,6 +901,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m5-1"></a>
 #### Task Card `V2-M5.1` — 2-Block-Interleaved Sequential-Sweep MoE Prefill
 - **Goal:** Accelerate cold uncached `2,048`-token prompt prefill from v1's `49.6 tok/s` (`42.6 s`) up to **`>= 115 tok/s` (`<= 17.8 s`)** using GPU `8×8` MMA + contiguous `1.55 GiB/s` `F_NOCACHE` NVMe sweeps over `experts_tail_v2.bin`, while yielding to active decode sessions **every `2` MoE blocks (`~110 ms`)** so live coding sessions never freeze!
 - **Files to Create / Edit:**
@@ -906,6 +927,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m5-2"></a>
 #### Task Card `V2-M5.2` — Zero-Copy `IOSurface` `ANE (6.71 TOPS/Node)` + `GPU` Super-Prefill
 - **Goal:** Offload `512`-token chunk trunk linear projections for `Block L + 1` onto the Apple M2 `16`-core Neural Engine (`6.71 TOPS` sustained FP16 per node = `26.8 TOPS` cluster) in parallel with `GPU` `8×8` MMA MoE + Attention on `Block L`, boosting cold `2,048`-token prefill to **`>= 155 tok/s` (`<= 13.2 s`)** without exceeding the `4,032 MiB` `IOGPU` ceiling.
 - **Files to Create / Edit:**
@@ -929,6 +951,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m5-3"></a>
 #### Task Card `V2-M5.3` — `Continuous-16` URL API, Pixtral `F_NOCACHE` Vision & `ttdd-monitor` V2 Telemetry Page
 - **Goal:** Wire `V2Engine` (`Continuous-16` slots `0..15`) seamlessly into TTDD's existing production HTTP/SSE frontend (`OpenAIURLService`), Pixtral multimodal vision pipeline, and `ttdd-monitor` (`v92+` bumped via `tools/build_ttdd_monitor.sh`).
 - **Files to Create / Edit:**
@@ -953,6 +976,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m5-4"></a>
 #### Task Card `V2-M5.4` — 24-Cell OpenCode CLI Golden Reality Matrix & Safe Production Cutover
 - **Goal:** Prove `TTDD v2` in the real world against TTDD's **24-session OpenCode CLI golden baseline** (`1..4` staggered real `/opt/homebrew/bin/opencode` coding agents + an `8`-agent swarm smoke run), verify massive end-to-end speedup over `TTDD v1` (`ttdd-v1`), and safely promote `bin/ttdd` while keeping emergency fallback `ttdd-test` (`a1a0dc36...`) completely untouched.
 - **Files to Create / Edit:**
