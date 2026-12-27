@@ -85,17 +85,17 @@ struct NodeHistory {
     var prefill: MetricHistory
     var decode: MetricHistory
 
-    init(capacity: Int) {
-        pcpu = MetricHistory(capacity: capacity)
-        ecpu = MetricHistory(capacity: capacity)
-        gpu = MetricHistory(capacity: capacity)
-        ane = MetricHistory(capacity: capacity)
-        ram = MetricHistory(capacity: capacity)
-        tb4 = MetricHistory(capacity: capacity)
-        ssd = MetricHistory(capacity: capacity)
-        socBW = MetricHistory(capacity: capacity)
-        prefill = MetricHistory(capacity: capacity)
-        decode = MetricHistory(capacity: capacity)
+    init(capacity: Int, windowSeconds: Double? = nil) {
+        pcpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ecpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        gpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ane = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ram = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        tb4 = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ssd = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        socBW = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        prefill = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        decode = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
     }
 
     mutating func reset() {
@@ -304,7 +304,7 @@ enum MonitorRenderer {
         }
         let leftMargin = String(repeating: " ", count: margin)
         return lines.enumerated().map { index, line in
-            let lineMargin = clusterMetricIndexes.contains(index) ? "" : leftMargin
+            let lineMargin = clusterMetricIndexes.contains(index) ? "  " : leftMargin
             return lineMargin + line
         }
     }
@@ -333,14 +333,36 @@ enum MonitorRenderer {
             case absent = "--"
         }
         let now = Date().timeIntervalSince1970
-        func cacheStatus(_ cache: TTDDCacheMetricsFile?) -> CacheNodeStatus {
-            guard let cache else { return .absent }
+        func cacheStatus(_ node: NodeDisplay?) -> CacheNodeStatus {
+            guard let node, let cache = node.cache else { return .absent }
             if cache.enabled == false || cache.operational == false { return .disabled }
-            guard let updated = cache.updatedAt, now - updated <= 15 else { return .stale }
-            return .live
+            // NB-150: Prefer node-local `observedAgeSeconds` computed on the producing node
+            // (plus monotonic `linkAge` since reception) so remote clock skew never misclassifies LIVE vs STALE.
+            let fileAge: Double? = if let localAge = cache.observedAgeSeconds {
+                localAge + max(0.0, node.linkAge ?? 0.0)
+            } else if let updated = cache.updatedAt {
+                max(0.0, now - updated)
+            } else {
+                nil
+            }
+            if let fileAge, fileAge <= 15.0 {
+                return .live
+            }
+            // NB-136: When a node's hardware/link is online and its cache store is operational,
+            // an idle node with the optional KV heartbeat gated off does not rewrite `ttdd-cache.metrics.json`
+            // on every tick; keep it LIVE while the node telemetry link itself is fresh rather than false-STALE.
+            if cache.enabled == true,
+                cache.operational != false,
+                cache.kv == nil,
+                (node.hardware != nil || node.metrics != nil),
+                (node.linkAge ?? 0.0) <= 5.0
+            {
+                return .live
+            }
+            return .stale
         }
         let statuses = (0..<4).map { rank in
-            cacheStatus(nodes.indices.contains(rank) ? nodes[rank].cache : nil)
+            cacheStatus(nodes.indices.contains(rank) ? nodes[rank] : nil)
         }
         let allLive = statuses.allSatisfy { $0 == .live }
         let anyDisabled = statuses.contains(.disabled)
@@ -985,13 +1007,14 @@ enum MonitorRenderer {
             let style = gaugeStyle(for: inner)
             let value = String(format: "%.0f", rate)
             let valueWidth = max(3, value.count)
+            let rateGap = 1
             let fullLabelWidth = 15
-            // Cluster metrics start at column 1, without the card's leading margin.
-            let fullLabelAvailable = inner - fullLabelWidth - 1 - valueWidth
+            // Keep cluster labels and rates aligned with the node gauges.
+            let fullLabelAvailable = inner - fullLabelWidth - 1 - valueWidth - rateGap
             let useFullLabel = fullLabelAvailable >= 20
             let labelText = useFullLabel ? label : shortLabel
             let labelWidth = useFullLabel ? fullLabelWidth : max(style.labelWidth, shortLabel.count)
-            let available = inner - labelWidth - 1 - valueWidth
+            let available = inner - labelWidth - 1 - valueWidth - rateGap
             let labelPart = MonitorANSI.paint(fit(labelText, width: labelWidth), color)
             let valuePart = MonitorANSI.paint(padLeading(value, valueWidth), color)
 
@@ -1008,7 +1031,8 @@ enum MonitorRenderer {
             let gauge = gaugeString(
                 ratio: rate / tokenRateBarMaximum, width: gaugeWidth, color: color)
             let prefix = labelPart + " " + gauge
-            let gap = max(0, inner - visibleWidth(prefix) - valueWidth)
+            // Keep the numeric rate beside the right end of the bar.
+            let gap = rateGap
             return fit(prefix + String(repeating: " ", count: gap) + valuePart, width: inner)
         }
 
@@ -1020,54 +1044,6 @@ enum MonitorRenderer {
                 label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate,
                 color: MonitorPalette.teal),
         ]
-    }
-
-    private static func subheaderLine(width: Int, nodes: [NodeDisplay], options: MonitorRenderOptions) -> String {
-        let localRank = (nodes.first?.rank ?? 0) + 1
-        let historyMinutes = options.historySeconds / 60.0
-        let historyText = abs(historyMinutes.rounded() - historyMinutes) < 0.05
-            ? String(format: "%.0fm", historyMinutes)
-            : String(format: "%.1fm", historyMinutes)
-        let tb4Text = String(format: "%.0f Gb/s", options.tb4MaxBytesPerSecond * 8.0 / 1_000_000_000.0)
-        let ssdText = String(format: "%.1f GB/s", options.ssdMaxBytesPerSecond / 1_000_000_000.0)
-        let label = { (value: String) in MonitorANSI.paint(value, MonitorPalette.headerLabel) }
-        let value = { (text: String) in MonitorANSI.paint(text, MonitorPalette.text) }
-        let separator = { MonitorANSI.paint("|", MonitorPalette.secondary) }
-        if width >= 120 {
-            let base = [0, 8, 18, 23, 36, 49, 53, 64, 70, 75, 85, 98, 102, 113]
-            let scale = Double(width) / 130.0
-            let positions = base.map { Int((Double($0) * scale).rounded()) }
-            var line = ""
-            func pad(to column: Int) {
-                let current = visibleWidth(line)
-                if current < column {
-                    line += String(repeating: " ", count: column - current)
-                }
-            }
-            pad(to: positions[0]); line += label("NODE")
-            pad(to: positions[1]); line += value("node\(localRank)")
-            pad(to: positions[2]); line += separator()
-            pad(to: positions[3]); line += label("TRANSPORT")
-            pad(to: positions[4]); line += value("TB4 pull")
-            pad(to: positions[5]); line += separator()
-            pad(to: positions[6]); line += label("HISTORY")
-            pad(to: positions[7]); line += value(historyText)
-            pad(to: positions[8]); line += separator()
-            pad(to: positions[9]); line += label("TB4 MAX")
-            pad(to: positions[10]); line += value(tb4Text)
-            pad(to: positions[11]); line += separator()
-            pad(to: positions[12]); line += label("SSD MAX")
-            pad(to: positions[13]); line += value(ssdText)
-            return fit(line, width: width)
-        }
-        let fields = [
-            label("NODE") + " " + value("node\(localRank)"),
-            label("TRANSPORT") + " " + value("TB4 pull"),
-            label("HISTORY") + " " + value(historyText),
-            label("TB4 MAX") + " " + value(tb4Text),
-            label("SSD MAX") + " " + value(ssdText),
-        ]
-        return fit(fields.joined(separator: " " + separator() + " "), width: width)
     }
 
     private static func historySummary(
