@@ -617,10 +617,10 @@ def node_sudo(rank: int, command: str, timeout: float = 45.0) -> tuple[int, str]
     quoted = shlex.quote(command)
     if rank == 0:
         target = NODE1_SSH
-        inner = True
+        inner = False
     else:
         target = NODES[rank]
-        inner = False
+        inner = True
 
     def _run(prefix: str, stdin_text: str | None) -> subprocess.CompletedProcess[str]:
         remote = f"{prefix}/bin/bash -c {quoted}"
@@ -789,7 +789,7 @@ def restore_default_production_cluster(supervision_state: dict[str, Any] | None)
         for r in range(4):
             # No `|| true` here: the rc must reflect the real bootstrap result.
             # `Bootstrap failed: 5` (already loaded) counts as restored.
-            rc, out = node_sudo(r, f"launchctl bootstrap system/{SERVE_AGENT_PLIST} 2>&1")
+            rc, out = node_sudo(r, f"launchctl bootstrap system {shlex.quote(SERVE_AGENT_PLIST)} 2>&1")
             already = "bootstrap failed: 5" in out.lower() or "already" in out.lower()
             if rc == 0 or already:
                 booted += 1
@@ -803,7 +803,7 @@ def restore_default_production_cluster(supervision_state: dict[str, Any] | None)
                         "are the single live manager; http:// cluster healthy on port 8089.")
                     if watchdog_was_loaded:
                         _rc, _out = node_sudo(
-                            0, f"launchctl bootstrap system/{WATCHDOG_PLIST} 2>&1 || true")
+                            0, f"launchctl bootstrap system {shlex.quote(WATCHDOG_PLIST)} 2>&1 || true")
                         log(f"Watchdog re-bootstrapped to match pre-run topology (rc={_rc}).")
                     return
                 log("WARNING: serve agents restored but production process count is not "
@@ -816,7 +816,7 @@ def restore_default_production_cluster(supervision_state: dict[str, Any] | None)
     if watchdog_was_loaded and not all_agents_were_loaded:
         rc, out = node_sudo(
             0,
-            f"launchctl bootstrap system/{WATCHDOG_PLIST} 2>&1 || true; "
+            f"launchctl bootstrap system {shlex.quote(WATCHDOG_PLIST)} 2>&1 || true; "
             f"launchctl kickstart -k system/{WATCHDOG_LABEL} 2>&1 || true")
         log(f"Watchdog re-bootstrap rc={rc} {out[:160]}")
         if wait_for_cluster_health(RESTORE_HEALTH_TIMEOUT_SEC):
