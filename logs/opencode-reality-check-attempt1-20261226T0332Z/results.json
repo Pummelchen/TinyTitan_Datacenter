@@ -1,0 +1,121 @@
+[
+  {
+    "loss_pct": 0,
+    "n_streams": 1,
+    "stagger_sec": 15.0,
+    "prime_s": 225.633,
+    "wave_wall_s": 626.681,
+    "total_output_tokens": 4918,
+    "aggregate_tok_per_s": 7.848,
+    "mean_stream_tok_per_s": 7.848,
+    "swap_boot_before": "2685890,1591778,1835435,1696464",
+    "swap_boot_after": "2685890,1591778,1835435,1696464",
+    "swap_before": "2685890,1591778,1835435,1696464",
+    "swap_after": "2685890,1591778,1835435,1696464",
+    "engine_banner": "[nano-engine rank=0] trunk=2198.0MiB(q8=0) L1=2184+0(1765.9MiB) L2=416(331.5MiB) IOGPU=4134.9MiB chunk=64 ctxLimit=1048576 qLoss=0% kv=8bit(68.0MiB,saved=60.0MiB,hot=16K) topK=10/10",
+    "errors": [],
+    "streams": [
+      {
+        "slot": 1,
+        "slug": "swift_vs_cpp",
+        "prompt": "difference swift vs c++ in detail in 10 chapters",
+        "delay_sec": 0.0,
+        "session_id": "ses_d4f93a848ffexkbLnLXyxkzcFB",
+        "exit_code": 0,
+        "t_start_rel": 0.0,
+        "wall_s": 626.678,
+        "ttft_s": 626.619,
+        "tokens": {
+          "input": 1,
+          "output": 4918,
+          "reasoning": 0,
+          "cache_read": 2048
+        },
+        "output_tokens": 4918,
+        "text_chars": 12986,
+        "reasoning_chars": 10402,
+        "chapter_headings": 10,
+        "tool_events": 0,
+        "error_events": 0,
+        "tok_per_s_wall": 7.848,
+        "tok_per_s_decode": 82589.471,
+        "stderr_tail": "",
+        "markdown_file": "logs/opencode-reality-check/full_replies/loss0_streams1_s1_swift_vs_cpp.md"
+      }
+    ],
+    "completed_utc": "2026-12-26T03:47:28Z"
+  },
+  {
+    "loss_pct": 0,
+    "n_streams": 2,
+    "stagger_sec": 15.0,
+    "prime_s": 225.633,
+    "wave_wall_s": 356.203,
+    "total_output_tokens": 0,
+    "aggregate_tok_per_s": 0.0,
+    "mean_stream_tok_per_s": 0.0,
+    "swap_boot_before": "2685890,1591778,1835435,1696464",
+    "swap_boot_after": "2685890,1591778,1835435,1696464",
+    "swap_before": "2685890,1591778,1835435,1696464",
+    "swap_after": "2685890,1591778,1835435,1696464",
+    "engine_banner": "[nano-engine rank=0] trunk=2198.0MiB(q8=0) L1=2184+0(1765.9MiB) L2=416(331.5MiB) IOGPU=4134.9MiB chunk=64 ctxLimit=1048576 qLoss=0% kv=8bit(68.0MiB,saved=60.0MiB,hot=16K) topK=10/10",
+    "errors": [],
+    "streams": [
+      {
+        "slot": 1,
+        "slug": "swift_vs_cpp",
+        "prompt": "difference swift vs c++ in detail in 10 chapters",
+        "delay_sec": 0.0,
+        "session_id": "ses_d4f8a094cffevhziE1mUSRIiLk",
+        "exit_code": 143,
+        "t_start_rel": 0.0,
+        "wall_s": 356.202,
+        "ttft_s": 1.686,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0
+        },
+        "output_tokens": 0,
+        "text_chars": 0,
+        "reasoning_chars": 0,
+        "chapter_headings": 0,
+        "tool_events": 0,
+        "error_events": 0,
+        "tok_per_s_wall": 0.0,
+        "tok_per_s_decode": 0.0,
+        "stderr_tail": "",
+        "markdown_file": "logs/opencode-reality-check/full_replies/loss0_streams2_s1_swift_vs_cpp.md"
+      },
+      {
+        "slot": 2,
+        "slug": "rust_vs_c99",
+        "prompt": "difference rust vs c99 in detail in 10 chapters",
+        "delay_sec": 15.0,
+        "session_id": "",
+        "exit_code": 143,
+        "t_start_rel": 15.0,
+        "wall_s": 341.165,
+        "ttft_s": 341.165,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache_read": 0
+        },
+        "output_tokens": 0,
+        "text_chars": 0,
+        "reasoning_chars": 0,
+        "chapter_headings": 0,
+        "tool_events": 0,
+        "error_events": 0,
+        "tok_per_s_wall": 0.0,
+        "tok_per_s_decode": 0.0,
+        "stderr_tail": "",
+        "markdown_file": "logs/opencode-reality-check/full_replies/loss0_streams2_s2_rust_vs_c99.md"
+      }
+    ],
+    "completed_utc": "2026-12-26T03:53:28Z"
+  }
+]
