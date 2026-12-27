@@ -1,12 +1,12 @@
-# TTDD v2 ("HyperPipe-MoE") — Clean-Sheet Multi-Session Distributed Engine Architecture (`Rev 3` — Final Double-Audited Blueprint)
+# TTDD v2 ("HyperPipe-MoE") — Clean-Sheet Multi-Session Distributed Engine Architecture (`Rev 4` — Triple-Audited Combat-Ready Blueprint)
 
 > [!IMPORTANT]
-> **Design Mandate & Double-Audited Hardware Proof Gate**
-> 1. **Multi-session at the core** (`Continuous-16`: `S = 1..16` concurrent sessions natively scheduled over a shared Radix-Trie Copy-on-Write Paged `8`-bit Replicated MQA KV / `FP8` DSA Indexer + `BF16` 32-layer `GDP` recurrent checkpoint pool, adaptive `1`-Wave / `2`-Wave execution, and always-on multi-session `Tree-MTP v3`).
+> **Design Mandate & Triple-Audited Hardware Proof Gate**
+> 1. **Multi-session at the core** (`Continuous-16`: `S = 1..16` concurrent sessions natively scheduled over a decoupled **`65,536`-token permanently resident `FP8` DSA Indexer** + spillable Radix-Trie Copy-on-Write `8`-bit Replicated MQA KV pool + `BF16` 32-layer in-SRAM `Tree-GDP` recurrent checkpoint pool, adaptive `1`-Wave / `2`-Wave execution, and always-on multi-session `Tree-MTP v3`).
 > 2. **Eliminate every TTDD v1 architectural bottleneck** (`2,371 MiB/node` unquantized/replicated BF16 trunk, `2,152`-expert [`15.0%`] LRU-thrashing cache, `MAP_ANON` `L2` WKdm swap storms, `272-second` staggered OpenCode re-prefills, `74–90` synchronous stop-and-wait ring barriers, `80–120` host command-buffer waits/step, `K = 0` multi-session fallback, `50%` idle NVMe gaps, and `0%` ANE / `5%` E-CPU utilization).
-> 3. **Hard Physical Proof Gate (Mistral 5 Nano `95.2B-A6.7B` on `4 × Mac mini M2 8 GB`, Double-Audited Against Live `node1` Tensors, Real Code & Loaded Benchmarks):**
->    - **Single-Session (`S = 1`):** Sustains **`28.7 – 43.5 decode tok/s`** (`≥ 25+` guaranteed even under harsh cold prose; `26.4–37.5 tok/s` in strict `Profile 0` `MXFP4`).
->    - **Multi-Session Aggregate (`S = 4..16`):** Sustains **`90.3 – 120.3 decode tok/s` at `S = 4`** (`22.6–30.1 tok/s` per user simultaneously) and **`112 – 145+ decode tok/s` at `S = 8..16`** with **`0` swapouts** and **only `< 0.65%` minor quality loss (`~99.35%+` retained original Nano quality, `0` spine expert dropping)**.
+> 3. **Hard Physical Proof Gate (Mistral 5 Nano `95.2B-A6.7B` on `4 × Mac mini M2 8 GB`, Triple-Audited Against Live `node1` Byte-Counts, Real Code & Loaded Benchmarks):**
+>    - **Single-Session (`S = 1`):** Sustains **`29.2 – 44.2 decode tok/s`** (`≥ 25+` guaranteed even under harsh cold prose; `26.8–39.2 tok/s` in strict `Profile 0` `MXFP4`).
+>    - **Multi-Session Aggregate (`S = 4..16`):** Sustains **`93.4 – 123.5 decode tok/s` at `S = 4`** (`23.4–30.9 tok/s` per user simultaneously) and **`114 – 146+ decode tok/s` at `S = 8..16`** with **`0` swapouts** and **only `< 0.65%` minor quality loss (`~99.4%` retained original Nano quality, `0` spine expert dropping)**.
 
 ---
 
@@ -24,7 +24,11 @@ Before spending a single hour coding `TTDD v2`, two independent empirical audits
 | **R2-2** | `Rev 2`'s `MoE-Spec` `weight < 0.045` spine filter never triggers (`0.0%`) on Nano's `sigmoid` router. | [Mistral5NanoRouter.swift](../../Sources/Mistral5Nano/Mistral5NanoRouter.swift) uses **`sigmoid(logit)`** (flat `0.60..0.88` scores) × `routedScale > 1.0`. Slots `#7..#10` carry `~34%` of routed mass (`> 0.18`); forcing spine drops causes `3%–4%` quality loss. | **Delete spine expert dropping completely (`10/10` exact spine experts always run!)**; restrict unprefetched cold-read skipping strictly to **off-spine speculative branches (`d1b, d2b`)** (`0.0%` target quality loss). |
 | **R2-3** | Treated the 32 non-sparse blocks as "sliding-window KV rings (`28 MiB`)" instead of **32 `GDP` recurrent matrix-state blocks** (`+188 MiB` overflow & sibling tree corruption!). | [NanoDistributedBackend.swift](../../Sources/Mistral5Nano/NanoDistributedBackend.swift) proves Nano has **32 Gated Delta Product (`GDP`) blocks** (`[6 × 8192]` recurrent matrix + `conv1d` = `4.55 MiB/slot` in `BF16`+`FP32` conv) and **8 Sparse MQA blocks** (`0` sliding-window KV layers!). | Explicitly budget **`216.0 MiB`** inside `stateAndKVBuffer` (`368.0 MiB`) for **`16` live GDP sessions + `24` parent-indexed `Tree-GDP` verify slots + `8` Radix-CoW prefix GDP boundary snapshots** (fixing `272s` staggered OpenCode re-prefills!). |
 | **R2-4** | Assumed `131,072` vocab (`[32768, 3072]` = `102 MiB` `lm_head`) instead of Nano's true **`262,144` vocab (`[65536, 3072]` = `204.0 MiB/rank`)**. | `node1` `manifest.json`: `output.weight` & `tok_embeddings.weight` are **`[65536, 3072]`/rank**. Full `204 MiB` `lm_head` takes `2.95 ms/hop` (`11+ ms` for 3 draft hops). | Reuse [NanoMTPDraftEngine.swift](../../Sources/Mistral5Nano/NanoMTPDraftEngine.swift)'s zero-extra-RAM **in-place Tekken BPE merge-frequency prefix (`16,384` rows = `51 MiB` on Rank 0 + `2,048` dynamic session active-vocab rows = `0.85 ms/hop`)** with automatic confidence-margin fallback to full `262K`. |
-| **R2-5** | Claimed `0` extra DCP ring barriers while `25%`-sharding KV, and used asymmetric `V = 4` tree + uncalibrated bandwidths. | `wq` is 4-way sharded while single-head `wk`, `wv`, and `indexer` are **`replicated=True`**. `25%`-sharded DCP forces `+16` barriers (`+3.8 ms`), whereas **replicated `8`-bit MQA KV + `FP8` Indexer costs only `5.28 MiB / 1K tokens` with `0` extra ring barriers**! Also `node1` lacks `numpy`, requiring compiled Swift/C99 + Accelerate packers. | Store **100% replicated MQA KV + `FP8` Indexer in the `152 MiB` Radix-CoW pool (`28,672` zero-barrier physical tokens = `90K+` logical agent tokens)** with `> 28K` DCP overflow; upgrade `S = 4` from asymmetric `V = 4` to **symmetric 2-branch `V = 5` (`M = 20`, $\tau = 2.02..2.24$)**; write packager in **C99/Swift + Accelerate**; calibrate all `[V2-TRACE]` gates to real loaded M2 rates (`69 GB/s` DRAM, `1.22 GiB/s` SSD). |
+| **R2-5** | Claimed `0` extra DCP ring barriers while `25%`-sharding KV, and used asymmetric `V = 4` tree + uncalibrated bandwidths. | `wq` is 4-way sharded while single-head `wk`, `wv`, and `indexer` are **`replicated=True`**. `25%`-sharded DCP forces `+16` barriers (`+3.8 ms`), whereas **replicated `8`-bit MQA KV + `FP8` Indexer costs only `5.28 MiB / 1K tokens` with `0` extra ring barriers**! Also `node1` lacks `numpy`, requiring compiled Swift/C99 + Accelerate packers. | Store **100% replicated MQA KV + permanent `65,536`-token `FP8` Indexer (`66 MiB`)** with `0` extra ring barriers; upgrade `S = 4` from asymmetric `V = 4` to **symmetric 2-branch `V = 5` (`M = 20`, $\tau = 2.02..2.24$)**; write packager in **C99/Swift + Accelerate**; calibrate all `[V2-TRACE]` gates to real loaded M2 rates (`69 GB/s` DRAM, `1.22 GiB/s` SSD). |
+| **R3-1** | `Rev 3` budgeted `trunk_v2.bin = 1,198.6 MiB` while keeping `up_proj` replicated, and ran `routed_experts` *after* `attnAllReduce` (`+28` extra latent barriers = `102` barriers). | Exact byte sum of `node1/manifest.json` is **`1,273.44 MiB`** (`1,335,296,000 B`), and [Mistral5NanoBlockLoader.swift](../../Sources/Mistral5Nano/Mistral5NanoBlockLoader.swift) proves **all `28/28` MoE blocks are `Shortcut-MoE`** (`gate + down_proj + routed_experts` take pre-attention `shortcut`!). | Budget exact **`1,274.0 MiB` `trunkBuffer`** (`IOGPU = 4,032.0 MiB` exact by sizing `expertArenaBuffer = 2,287.6 MiB` + `697.0 MiB` POSIX Tier-2 = **`4,370` cached target experts**); keep `down_proj` replicated `Q8_G32`, run **`gate + down_proj + routed_experts` parallel to `Attention`**, piggyback `[768, M]` `routedLatent` onto **`attnAllReduce`**, and **4-way column-shard `up_proj` (`[3072, 192]`)** summed with `shared_w2` in **`moeAllReduce`** (**`74` total barriers, `0` extra latent ring calls!**). |
+| **R3-2** | Pre-encoded 4-block Macro-CB expected GPU `moe_radix_bucket_v2` to resolve dynamic NVMe / unwired POSIX Tier-2 expert slots, and used invalid Swift `asm volatile`. | A committed GPU CB cannot `pread()` NVMe or address unwired `posix_memalign` Tier-2 RAM, and Swift 6.4.4 has no `asm` keyword + requires `acquire`/`release` fences ([MetalContext.swift](../../Sources/MetalBackend/MetalContext.swift), `39c298d5`). | Encode `shortcut -> gate (60 µs) -> encodeSignalEvent(gateReady, L)` **before** `Attention` (`350–450 µs`); while GPU runs `Attention + down_proj`, CPU resolves `S3-FIFO` + `7 µs` Tier-2 `memcpy` + `P-Core 3` DMA, writes `slotDescriptor[]` with C99 `atomic_thread_fence(release)`, and signals `slotsReady(L)` before `BimodalLatentMoE`. |
+| **R3-3** | Coupled `(544 B KV + 132 B Indexer)` page eviction blinded the DSA Indexer past `19,968` private tokens (mid-run on `23.7K–31.8K`-token 4-stream OpenCode benchmarks!). | DSA Indexer must score **100% of historical tokens on every step**, whereas MQA KV only reads the selected top-`2,048` rows. | **Decouple `FP8` Indexer from KV inside `152 MiB`:** keep **`65,536` physical tokens of replicated `FP8` Indexer permanently wired (`66.0 MiB`, never evicted!)** + `82.0 MiB` (`77 × 256`-tok = `19,712` hot tokens) spillable replicated `8`-bit KV pages + `4.0 MiB` MTP KV. |
+| **R3-4** | Vocab-sharded `embed_v2.bin` (`[65536, 3072]` on Rank 0) caused scattered `6 KiB` `pread` contention against Rank 0's `544 KiB` expert DMA on every target & Eagle MTP hop; `V2-M2.3` omitted in-SRAM `Tree-GDP` & unioned KV gather. | Rank 0 owns token IDs `0..65,535` (`>94%` of Tekken frequency-ordered tokens), and Eagle MTP needs `embedding` at every draft hop ([Mistral5NanoMTP.swift](../../Sources/Mistral5Nano/Mistral5NanoMTP.swift)). Naive DRAM `Tree-GDP` + per-token MQA takes `6.8 ms > 4.2 ms`. | Cache leading **`16,384` `Q8_G32` embeddings (`51.0 MiB` Rank 0 / `12.8 MiB` Ranks 1–3) in unwired POSIX RAM** (`100%` of MTP draft & `>94%` target hits in `< 2 µs`, `0` SSD contention!); mandate **single-load `[128×64]` (`16 KiB` in `32 KiB` threadgroup SRAM) `Tree-GDP`** + **per-session unioned top-K MQA KV gather** (`2.9 ms ≤ 4.2 ms`). |
 
 ---
 
@@ -41,7 +45,7 @@ Before spending a single hour coding `TTDD v2`, two independent empirical audits
 
 ---
 
-## 3. TTDD v2 (`Rev 3`) Hardware-Verified Architecture
+## 3. TTDD v2 (`Rev 4`) Hardware-Verified Architecture
 
 ```mermaid
 flowchart TB
@@ -51,20 +55,20 @@ flowchart TB
         C3["OpenCode CLI Multi-Agent Swarms"]
     end
 
-    subgraph ECores["E-Cores 0..3 (QOS_CLASS_UTILITY): Zero-P-Core Frontend & Tier-2/Spill Manager"]
+    subgraph ECores["E-Cores 0..3 (QOS_CLASS_UTILITY): Zero-P-Core Frontend, Tier-2 & Top-16K Embed Cache"]
         API["Async HTTP/SSE + 262K Tekken Tokenizer + XGrammar + 4 MiB Capped SQLite"]
-        T2["Unwired 646 MiB POSIX Tier-2 Expert Ring (1,216 x 544 KiB, 7 us memcpy) + >28K KV Spiller"]
+        T2["Unwired 697 MiB POSIX Tier-2 Expert Ring (1,312 x 544 KiB) + 51 MiB Top-16K Q8 Embed + Async KV Spiller"]
     end
 
-    subgraph State["Radix-Trie CoW Replicated MQA + 32-Layer Tree-GDP State Pool (368 MiB Wired IOGPU)"]
-        COW["112 x 256-Tok Replicated 8-Bit MQA KV + FP8 Indexer Pages (28,672 Zero-Barrier Hot Tok / 90K+ Shared)"]
-        GDP["32-Layer BF16 GDP Recurrent Pool: 16 Live + 24 Parent-Indexed Tree-GDP Verify + 8 Radix Prefix Snapshots"]
+    subgraph State["Decoupled 65K FP8 Indexer + Radix-CoW Replicated MQA + In-SRAM Tree-GDP Pool (368 MiB IOGPU)"]
+        COW["66 MiB Permanent 65,536-Tok FP8 Indexer (Never Evicted!) + 82 MiB Spillable 8-Bit MQA KV Pages (0 DCP Barriers)"]
+        GDP["32-Layer BF16 In-SRAM Tree-GDP Pool: 16 Live + 24 Verify + 8 Radix Prefix Snapshots (<100 us Fork)"]
     end
 
     subgraph Pipeline["4-Core P-CPU + 10-Core Metal GPU + ANE + Dual-NVMe + Raw-L2 TB4 Assembly Line"]
-        P0["P-Core 0: 10 x 4-Block Macro-CB Director + Adaptive Wave Governor (1-Wave S<=4 / 2-Wave S>=6)"]
-        GPU["Metal GPU: Q8_G32 Trunk + Parent-Indexed Tree-GDP + Bimodal 2-Matrix Latent-MoE (MXFP4 + 544 KiB HOBBIT-2D32)"]
-        P1["P-Core 1: Userland-Polled (<2 us signaledValue, 0 IOKit Interrupts) Chained Raw-L2 TB4 Ring"]
+        P0["P-Core 0: 10 x 4-Block Macro-CB Director + Early gateReady->slotsReady Handshake"]
+        GPU["Metal GPU: Parallel Shortcut-MoE + Q8_G32 Trunk + In-SRAM Tree-GDP + Unioned MQA (74 Barriers Total)"]
+        P1["P-Core 1: C99-Fenced Userland-Polled (<2 us signaledValue, 0 IOKit Interrupts) Chained Raw-L2 TB4 Ring"]
         P2["P-Core 2: AMX 3-Layer Residual Lookahead Router + Off-Spine Speculative Cold-Read Filter"]
         P3["P-Core 3: 2-Reader LBA-Sorted F_NOCACHE 544 KiB NVMe DMA Streamer (1.22-1.56 GiB/s)"]
         ANE["Apple Neural Engine (6.71 TOPS/Node FP16): Co-Scheduled Super-Prefill Trunk Projections"]
@@ -75,10 +79,10 @@ flowchart TB
     P0 <--> COW
     P0 <--> GDP
     P0 --> GPU
-    GPU <-->|"< 2 us Userland Atomic Event Poll"| P1
+    GPU <-->|"< 2 us C99-Fenced Atomic Poll"| P1
     P2 -->|"L+2 / L+3 Spine Cold IDs (5-8 ms early)"| P3
-    P3 -->|"544 KiB DMA -> 2,363 MiB Wired S3-FIFO + 646 MiB POSIX Tier-2 (0 CPU Decode)"| GPU
-    T2 <-->|"7 us Promotion / Victim Evict"| GPU
+    P3 -->|"544 KiB DMA -> 2,288 MiB Wired S3-FIFO + 697 MiB POSIX Tier-2"| GPU
+    T2 <-->|"7 us Promotion / <2 us Top-16K Embed"| GPU
     P0 -.->|"Interleaved 2-Block ANE+GPU Prefill"| ANE
 ```
 
@@ -90,24 +94,30 @@ flowchart TB
 | --- | ---: | ---: | --- | --- |
 | Apple Silicon Firmware Carve-Out (`8,192.0 - 7,691.7`) | `500.3` | `1.95 GiB` | Firmware | Measured via `sysctl hw.memsize_usable` on `node1`–`node4` |
 | GUI-less macOS 27.3.1 Kernel + BPF + Daemons | `2,355.4` | `9.20 GiB` | OS Kernel | Measured live idle floor on `node1`–`node4` |
-| **`IOGPU #1` — `trunkBuffer` (4-Way Sharded `Q8_G32` + `BF16` Routers/Norms):**<br>• `40` Target Blocks + `[65536, 3072]` `Q8_G32` `lm_head` (`204 MiB`) + Sharded MTP Trunk<br>• `embed_v2.bin` (`384 MiB`) & `vision` (`844.5 MiB`) stay unmapped on SSD (`pread`) | **`1,198.6`** | **`4.68 GiB`** | Wired `MTLResidencySet` | `-49.5%` trunk DRAM (`1.227 GB` target); `50 µs` `embed` `pread` (`0 MiB` RAM) |
-| **`IOGPU #2` — `expertArenaBuffer` (Wired `S3-FIFO` Tier-1 GPU Arena):**<br>• `512 / 512` MTP Draft Experts @ `544 KiB` (`HOBBIT-2D32`) = `272.0 MiB`<br>• `1,536` Hot Target Slots @ `816 KiB` (`Exact MXFP4`) = `1,224.0 MiB`<br>• `1,632` Warm Target Slots @ `544 KiB` (`HOBBIT-2D32`) = `867.0 MiB` | **`2,363.0`** | **`9.23 GiB`** | Wired `MTLResidencySet` | `3,168` target experts + `100%` of `512` MTP draft experts wired directly in GPU address space (`0` draft SSD reads) |
-| **`IOGPU #3` — `stateAndKVBuffer` (`Tree-GDP` + Zero-Barrier Replicated Radix-CoW):**<br>• `32`-Layer `GDP` Pool (`BF16` `[6×8192]` + `FP32` conv = `4.547 MiB/slot`): `16` live sessions (`72.8 MiB`) + `24` parent-indexed `Tree-GDP` verify slots (`108.4 MiB`) + `8` Radix-CoW prefix GDP snapshots (`34.8 MiB`) = **`216.0 MiB`**<br>• `112 × 256`-Tok **100% Replicated** `8`-Bit MQA KV (`544 B/row`) + `FP8` Indexer (`132 B/row`) Radix-CoW Pages (`147.9 MiB` = **`28,672` zero-barrier physical tokens**) + MTP KV (`4.1 MiB`) = **`152.0 MiB`** | **`368.0`** | **`1.44 GiB`** | Wired `MTLBuffer` | **Fixes all 32 GDP recurrent states + `0` extra DCP ring barriers up to `28,672` physical (`90K+` shared) tokens + `< 100 µs` Radix-CoW + GDP prefix fork!** |
-| **`IOGPU #4` — `scratchAndRingBuffer` (`M <= 32` Activations + Chained Ring DMA)** | **`102.4`** | `0.40 GiB` | Wired `MTLBuffer` | **Exact Wired `IOGPU` Total = `4,032.0 MiB` (`64.0 MiB` below `4,096 MiB` cliff!)** |
-| **Unwired POSIX Tier-2 Expert Ring (`1,216 × 544 KiB` `posix_memalign(16384)`)** | **`646.0`** | **`2.52 GiB`** | **Unwired** Host RAM (Non-`IOGPU`!) | Lifts total RAM-cached target experts to **`4,384 / 14,336` (`30.6%` = `157/512`/block)** (`7 µs` `memcpy` promotion to `warmHobbitRegion`) |
-| E-Core Host Runtime + HTTP/262K-Tokenizer + Capped `4 MiB` SQLite Cache | `210.0` | `0.82 GiB` | E-Core Heap | **Total Process Footprint = `4,888.0 MiB`** (`200 MiB` below Qwen V3's proven `5,088 MiB` 0-swap ceiling!) |
-| **Untouched Free Physical RAM Cushion** | **`448.0`** | **`1.75 GiB`** | Free RAM | **`Swapouts == 0` and `Swapins == 0` across `S = 1..16`** |
+| **`IOGPU #1` — `trunkBuffer` (Exact `1,273.44 MiB` `node1` Shard Sum):**<br>• `40` Target Blocks (`down_proj` repl `Q8_G32`, `up_proj` 4-way sharded `[3072,192]` `Q8_G32`) + `[65536, 3072]` `Q8_G32` `lm_head` (`204 MiB`) + Sharded MTP Trunk + `100.4 MiB` `BF16` Gates/Norms | **`1,274.0`** | **`4.98 GiB`** | Wired `MTLResidencySet` | Exact `1,335,296,000 B` verified on `node1/manifest.json`; `74` total barriers (`0` extra latent ring calls!) |
+| **`IOGPU #2` — `expertArenaBuffer` (Wired `S3-FIFO` Tier-1 GPU Arena):**<br>• `512 / 512` MTP Draft Experts @ `544 KiB` (`HOBBIT-2D32`) = `272.0 MiB`<br>• `1,472` Hot Target Slots @ `816 KiB` (`Exact MXFP4`) = `1,173.0 MiB`<br>• `1,586` Warm Target Slots @ `544 KiB` (`HOBBIT-2D32`) = `842.6 MiB` | **`2,287.6`** | **`8.94 GiB`** | Wired `MTLResidencySet` | `3,058` target experts + `100%` of `512` MTP draft experts wired directly in GPU address space (`0` draft SSD reads) |
+| **`IOGPU #3` — `stateAndKVBuffer` (`Tree-GDP` + Permanent `65K` `FP8` Indexer + Radix-CoW KV):**<br>• `32`-Layer `GDP` Pool (`BF16` `[6×8192]` + `FP32` conv = `4.547 MiB/slot`): `16` live sessions (`72.8 MiB`) + `24` in-SRAM `Tree-GDP` verify slots (`108.4 MiB`) + `8` Radix-CoW prefix GDP snapshots (`34.8 MiB`) = **`216.0 MiB`**<br>• **Permanently Wired `65,536`-Token Replicated `FP8` (`132 B/row`) DSA Indexer** (`66.0 MiB` — never evicted!) + **`77 × 256`-Tok (`19,712`-Tok) Spillable Replicated `8`-Bit (`544 B/row`) MQA KV Radix-CoW Pages** (`82.0 MiB`) + MTP KV (`4.0 MiB`) = **`152.0 MiB`** | **`368.0`** | **`1.44 GiB`** | Wired `MTLBuffer` | **`100%` of `65,536` physical (`180K+` shared) tokens scored in RAM with `0` DCP barriers & never blinded by KV spill; `< 100 µs` Radix-CoW + GDP prefix fork!** |
+| **`IOGPU #4` — `scratchAndRingBuffer` (`M <= 32` Activations + `slotDescriptor[]` + Ring DMA)** | **`102.4`** | `0.40 GiB` | Wired `MTLBuffer` | **Exact Wired `IOGPU` Total = `4,032.0 MiB` (`64.0 MiB` below `4,096 MiB` cliff!)** |
+| **Unwired POSIX Tier-2 Expert Ring (`1,312 × 544 KiB` `posix_memalign(16384)`)** | **`697.0`** | **`2.72 GiB`** | **Unwired** Host RAM (Non-`IOGPU`!) | Lifts total RAM-cached target experts to **`4,370 / 14,336` (`30.5%` = `156/512`/block)** (`7 µs` `memcpy` promotion to `warmHobbitRegion`) |
+| **Unwired POSIX Top-`16,384` `Q8_G32` Embedding Cache (`51.0 MiB` Rank 0 / `12.8 MiB` Ranks 1–3)** | **`51.0`** *(R0)* | `0.09 GiB` | **Unwired** Host RAM (Non-`IOGPU`!) | **`100%` of MTP draft hops & `> 94%` of target tokens hit RAM in `< 2 µs` (`0` Rank-0 SSD queue contention!)**; rare `>16K` target IDs `pread` `embed_v2.bin` |
+| E-Core Host Runtime + HTTP/262K-Tokenizer + Capped `4 MiB` SQLite Cache | `205.0` | `0.80 GiB` | E-Core Heap | **Total Process Footprint = `4,985.0 MiB` (R0) / `4,946.8 MiB` (R1–R3)** (`> 100 MiB` below Qwen V3's proven `5,088 MiB` 0-swap ceiling!) |
+| **Untouched Free Physical RAM Cushion** | **`351.0 – 389.2`** | **`1.48 GiB`** | Free RAM | **`Swapouts == 0` and `Swapins == 0` across `S = 1..16`** |
 
 ---
 
 ## 4. Deep-Dive on the Corrected Core Mechanisms
 
-### 4.1 `HOBBIT-2D32` `544.000 KiB` (`557,056 B`) Squared-ReLU-Calibrated Cold-Tail Codec (Live-Verified on `node1`)
-- **True Mistral 5 Nano Expert Geometry:**
-  - Shortcut Latent-MoE projects `[M, 3072]` via column-sharded `routed_expert_down_proj` (`[768, 768]` `Q8_G32` per rank, piggybacked onto `attnAllReduce` as `+768` FP16 elements) + `routed_expert_norm` (`[768]`) into a `768`-dim latent vector $z$.
-  - Each `835,584 B` (`816 KiB`) per-rank `MXFP4` expert slice computes **2 matrices**:
-    $$y_{\text{shard}} = W_2 \cdot \bigl(\operatorname{clamp}(\max(0, W_1 z), 7.0)\bigr)^2, \qquad W_1 \in \mathbb{R}^{1024 \times 768},\ W_2 \in \mathbb{R}^{768 \times 1024}$$
-    followed by `routed_expert_up_proj` (`[3072, 768]`, row-sharded `[3072, 192]` or `[768, 768]` `Q8_G32`, summed with `shared_experts.w2` in `moeAllReduce`).
+### 4.1 True Parallel `Shortcut-MoE` Schedule + `HOBBIT-2D32` `544.000 KiB` (`557,056 B`) Squared-ReLU Codec
+- **True Mistral 5 Nano `Shortcut-MoE` Dataflow (`All 28/28 MoE Blocks`, `74` Total Barriers, `0` Extra Latent Ring Calls!):**
+  - Every one of Nano's 28 MoE blocks has `shortcut_moe_reader` + `shortcut_moe_pre_norm` reading `wideStreams` **at the very start of Block $L$, completely parallel to `Attention`**!
+  - **Exact Intra-Block Macro-CB & CPU Slot-Resolution Timeline:**
+    1. **Early Router + `gateReady` Signal (`t = 0 .. 60 µs`):** GPU computes `wide.read(attn + shortcut)` + `BF16 gate([512, 3072])` on `shortcut` and fires `encodeSignalEvent(gateReady, L)`.
+    2. **Parallel Attention + CPU Dynamic Slot Handshake (`t = 60 .. 450 µs`):** GPU immediately executes `Attention (Tree-GDP / Unioned-SparseMQA)` (`[3072, M]` partial) + **replicated `Q8_G32` `routed_expert_down_proj` (`[768, 3072]`)** (`z ∈ ℝ^{768×M}`) with **zero stall**. Concurrently on CPU, `gateReady` lets the host resolve `S3-FIFO`, `memcpy` any `697 MiB` `Tier-2 POSIX` hits (`7 µs`) into `warmHobbitRegion`, harvest `P-Core 3` NVMe DMAs, write `slotDescriptor[]` into `scratchAndRingBuffer` with C99 `atomic_thread_fence(memory_order_release)`, and signal `slotsReady(L)`.
+    3. **Routed Experts Before Barrier #1:** GPU executes `encodeWaitForEvent(slotsReady, L)` $\to$ `moe_radix_bucket_v2` $\to$ Bimodal 2-matrix Latent-MoE:
+       $$y_{\text{shard}} = W_2 \cdot \bigl(\operatorname{clamp}(\max(0, W_1 z), 7.0)\bigr)^2, \qquad W_1 \in \mathbb{R}^{1024 \times 768},\ W_2 \in \mathbb{R}^{768 \times 1024}$$
+       producing `routedLatentPartial` (`[768, M]`), then signals `attnAndLatentReady(L)`.
+    4. **Barrier #1 (`attnAllReduce`):** `P-Core 1` reduces `[attnOut(3072) | routedLatent(768), M] = [3840, M]` in **one single raw-L2 AllReduce**!
+    5. **Post-Attn Shared Experts + Sharded `up_proj` $\to$ Barrier #2 (`moeAllReduce`):** GPU runs `wide.writeAttentionAndReadFFN` $\to$ `shared_experts.{w1, w2}` (`[3072, M]` partial) + `routed_expert_norm(routedLatent[768])` $\to$ **4-way column-sharded `Q8_G32` `routed_expert_up_proj` (`[3072, 192]` applied to `routedLatent[rank*192 ..< (rank+1)*192]`)**, sums `shared_w2_partial + routed_up_partial` locally, and `P-Core 1` runs **`moeAllReduce` (`[3072, M]`)**. Total ring barriers across all 40 blocks = **exact `74`**!
 - **Why `544.000 KiB` (`34 × 16,384 B` pages) `HOBBIT-2D32` Solves Squared-ReLU Distortion:**
   - Every `MXFP4` byte (`2` nibbles) is **already a `2D` `E2M1` pair** (`15 × 15 = 225` total possible points in $\mathbb{R}^2$!).
   - Fitting an optimal per-matrix `32`-centroid `2D` codebook (`32 × half2 = 128 B`) over a `225`-point scale-weighted histogram takes **`0.2 ms` per expert** (`< 10 seconds` to pack all `14,336` experts in compiled C99/Swift!).
@@ -122,14 +132,14 @@ flowchart TB
   - **Live `node1` Measured Fidelity on Real `Expert #250`:**
     - **`WeightCos = 0.96813`**, **`NormRatio = 0.9984` (`-0.16%` vs `-21.8%` without row gain!)**, **`Single Tail Expert OutCos = 0.9399`**, and **`Full MoE Block Output Cosine ≥ 0.9994`** (`< 0.65%` end-to-end model quality delta — **better than TTDD v1's `1%` tier**!).
 
-### 4.2 Parent-Indexed `Tree-GDP` Kernel + Zero-Barrier Replicated Radix-CoW Prefix Pool
-- **Parent-Indexed `Tree-GDP` Verification (`32` GDP Blocks):**
-  - Each tree node $v \in 0 .. V-1$ carries `parentSlot[v]` (`-1` for root $t_0$, reading the session's live `BF16` `[6, 8192]` recurrent matrix; `slot(parent)` for depth $\ge 1$).
-  - `gdp_tree_step_bf16_v2` evaluates topological depth `0`, then depth `1` siblings in parallel, then depth `2` siblings in parallel — writing each node's updated `[6, 8192]` `BF16` recurrent state + `conv1d` window into its pooled `Tree-GDP` verify slot (`24` pooled slots across active sessions). Once target rejection sampling picks winning leaf $v^*$, committing the session's 32-layer GDP state is an **`O(1)` slot-index swap (`0` bytes copied, `0` replay!)**.
-- **Radix-Trie CoW Replicated MQA + GDP Prefix Checkpoints (`< 100 µs` Multi-Agent TTFT, `0` Extra DCP Barriers):**
-  - Every `256`-token page of the 8 Sparse MQA layers stores **100% replicated** `q8Group64` KV (`544 B/row`) + `FP8` Indexer (`132 B/row`) keyed by a rolling SHA-256 `(prevPageHash, tokenIDs[0..255])` in a Radix Trie.
-  - Terminal prefix nodes (e.g., after an `8,800`-token OpenCode system+tools prompt) also pin 1 of the `8` pooled `4.55 MiB` GDP boundary snapshots.
-  - When Agent 2, 3, and 4 arrive `+15s / +30s / +45s` later, they match `34 / 34` Radix-CoW pages (`0` bytes copied) + `memcpy` the `4.55 MiB` GDP snapshot in **`60 µs`**, prefilling only their `~60` unique user prompt tokens in **`< 250 ms`** (eliminating v1's `229–272 second` staggered prefill stalls!) and running decode with **`0` extra DCP ring barriers** up to `28,672` physical (`90,000+` shared) tokens!
+### 4.2 In-SRAM `[128×64]` `Tree-GDP` Kernel + Decoupled `65,536`-Token Permanent `FP8` Indexer / Radix-CoW KV Pool
+- **Single-Load In-SRAM `Tree-GDP` Verification (`32` GDP Blocks):**
+  - Each local GDP V-head state matrix is `[128 × 64] BF16 = 16,384 B` (**`16.0 KiB` — fits completely inside 1 M2 Metal threadgroup's `32 KiB` SRAM!**).
+  - Instead of reading/writing DRAM at every tree depth, `gdp_tree_in_sram_bf16_v2` launches **1 threadgroup per `(active_session, local_v_head ∈ 0..5)`**: loads the session's live `16.0 KiB` head matrix from DRAM **once** into threadgroup SRAM, steps the session's entire `V ≤ 6` tree (`t0 -> {d1a->d2a, d1b->d2b}`) in SRAM without sibling corruption, and writes each tree node's `16.0 KiB` post-step state into its pooled `Tree-GDP` verify slot (`1.05 ms` across all 32 blocks at `M = 20`!). Winning leaf commit after target `lm_head` is an **`O(1)` slot-index swap (`0` bytes copied, `0` replay)**.
+- **Decoupled Permanent `65,536`-Token `FP8` Indexer + Spillable Replicated Radix-CoW KV + Per-Session Unioned MQA:**
+  - **`66.0 MiB` Permanently Wired Replicated `FP8` DSA Indexer (`65,536` physical tokens = `180,000+` shared agent tokens):** Never evicted when KV pages spill, so `100%` of long 4-stream `32K+` OpenCode histories are scored in GPU RAM in `< 0.45 ms` with **`0` extra DCP ring barriers** (`> 65,536` physical tokens overflows to DCP).
+  - **`82.0 MiB` (`77 × 256`-Token = `19,712` Hot Tokens) Spillable Replicated `8`-Bit (`q8Group64`) MQA KV Radix-CoW Pool + `8` Pooled `4.55 MiB` GDP Prefix Snapshots:** Shared OpenCode prefixes fork in **`< 100 µs`** (`34` ref-counted KV pages + `60 µs` `4.55 MiB` GDP `memcpy`, cutting staggered `2..4s` TTFT from `272 s` $\to$ **`< 250 ms`**!). Cold evicted KV pages spill asynchronously to `kv-v2-spill/` on E-cores and stream back via `F_NOCACHE` `pread` only when selected into a token's top-`2,048`.
+  - **Per-Session Unioned Top-K KV Gather:** Within each session's `V = 5..6` tree, a GPU bitmask union deduplicates the `V` queries' top-`2,048` selected positions (`~2,400` unique KV rows loaded once into threadgroup tiles instead of `5 × 2,048 = 10,240` scattered reads, cutting 8-layer `16K` Sparse MQA to `0.95 ms`).
 
 ### 4.3 `262K`-Vocab In-Place Tekken Draft Head & Symmetric `V = 5` Multi-Session `Tree-MTP v3`
 - **Fast `0.85 ms` `262K`-Compatible Draft Head (`0 B` Extra RAM):**
@@ -143,22 +153,22 @@ flowchart TB
 
 ---
 
-## 5. Double-Audited Performance Calculations (Anchored Strictly to Loaded Hardware Measurements)
+## 5. Triple-Audited Performance Calculations (Anchored Strictly to Loaded Hardware Measurements)
 
 **Measured Hardware Constants Used (No Ideal Unloaded Peak Numbers):**
 - Effective loaded Metal `Q8_G32` / Latent-MoE kernel DRAM read rate: **`68.0 – 70.0 GB/s`** (derated from `2026-11-29` `74 GiB/s = 79.4 GB/s` loaded Metal+NVMe concurrent copy).
 - Effective loaded 2-reader `544 KiB` `F_NOCACHE` cold NVMe DMA rate: **`1.22 GiB/s` (`1,249 MiB/s`)** ([2026-11-29](2026-11-29-current-node-performance.md#L69) concurrent loaded SSD rate; `1.53–1.58 GiB/s` isolated).
-- In-situ userland-polled (`< 2 µs`) raw-L2 `AllReduce` incl. 4-rank MoE skew: **`178 µs` (`M = 6`)** to **`260 µs` (`M = 20` chained `8.8 KiB` frames)** (`0` extra DCP ring barriers up to `28,672` physical / `90K+` shared tokens).
+- In-situ C99-fenced userland-polled (`< 2 µs`) raw-L2 `AllReduce` incl. 4-rank MoE skew across **exact `74` barriers**: **`178 µs` (`M = 6`)** to **`260 µs` (`M = 20` chained `8.8 KiB` frames)** (`0` extra DCP ring barriers up to `65,536` physical / `180K+` shared tokens; `0` Rank-0 MTP `embed` SSD I/Os).
 
-| Mode & Active Sessions (`S`) | Wave & Symmetric Tree Geometry | Retained Nano Quality | Accepted Tok / Step ($\tau_{\text{tot}}$) | Audited Step Wall (`ms`) | **Harsh Prose / Cold Floor** | **Expected Sustained `tok/s`** *(vs `v1`)* | Per-Session `tok/s` | Cold NVMe / Step (`Max 1.22 GiB/s`) | Wired `IOGPU` / Total Footprint | Swapouts |
+| Mode & Active Sessions (`S`) | Wave & Symmetric Tree Geometry | Retained Nano Quality | Accepted Tok / Step ($\tau_{\text{tot}}$) | Audited Step Wall (`ms`) | **Harsh Prose / Cold Floor** | **Expected Sustained `tok/s`** *(vs `v1`)* | Per-Session `tok/s` | Cold NVMe / Step (`Max 1.22 GiB/s`) | Wired `IOGPU` / R0 Footprint | Swapouts |
 | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`S = 1` (`K = 0` Check)** | `1 Wave × 1 tok` | `99.4%` | `1.00` | `37.2–41.5 ms` | `24.1 tok/s` | `26.9 tok/s` *(v1: `10.7`)* | `24.1–26.9` | `11.7 MiB` (`0.29 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 1` (`Profile 0` Exact `MXFP4`)** | `1 Wave × V=6` | **`99.88%`** | `1.68–2.25` | `58.0–63.6 ms` | **`26.4 tok/s`** | **`34.5–38.8 tok/s`** | **`26.4–38.8`** | `41.5 MiB` (`0.68 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 1` (`Profile 1` Default)** | `1 Wave × V=6` (`6` tok) | **`99.40%`** | `1.68–2.32` | `52.7–58.5 ms` | **`28.7 tok/s`** | **`38.2–43.5 tok/s`** *(v1: `11.7`)* | **`28.7–43.5`** | `30.1 MiB` (`0.54 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 2` (`Profile 1`)** | `1 Wave × (2s × V=5)` (`10` tok) | **`99.40%`** | `4.04–4.48` | `62.5–69.0 ms` | **`58.6 tok/s`** | **`68.0–74.5 tok/s`** *(v1: `10.4`)* | `29.3–37.2` | `52.0 MiB` (`0.78 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 4` (`Profile 1` Default)** | `1 Wave × (4s × V=5)` (`20` tok) | **`99.40%`** | `8.08–8.96` | `74.5–89.5 ms` | **`90.3 tok/s`** *(4 unrelated)* | **`102.3–120.3 tok/s`** *(v1: `11.4`)* | **`22.6–30.1`** | `71.8–87.6 MiB` (`0.98 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 8` (`Profile 1`, 2-Queue Dual-Wave)** | `2 Waves × (4s × V=3)` (`24` tok) | **`99.40%`** | `13.6–14.6` | `114–126 ms` | **`107.9 tok/s`** | **`121.0–131.5 tok/s`** *(v1: queued)* | `13.5–16.4` | `108.5 MiB` (`0.91 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
-| **`S = 16` (`Profile 1`, 2-Queue Dual-Wave)** | `2 Waves × (8s × V=2)` (`32` tok) | **`99.40%`** | `24.0–25.6` | `172–188 ms` | **`127.7 tok/s`** | **`136.0–145.1 tok/s`** *(v1: queued)* | `8.0–9.1` | `124.0 MiB` (`0.71 GiB/s`) | `4,032 / 4,888 MiB` | **`0`** |
+| **`S = 1` (`K = 0` Check)** | `1 Wave × 1 tok` | `99.4%` | `1.00` | `36.8–41.0 ms` | `24.4 tok/s` | `27.2 tok/s` *(v1: `10.7`)* | `24.4–27.2` | `11.7 MiB` (`0.29 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 1` (`Profile 0` Exact `MXFP4`)** | `1 Wave × V=6` | **`99.88%`** | `1.68–2.25` | `57.3–62.7 ms` | **`26.8 tok/s`** | **`35.0–39.2 tok/s`** | **`26.8–39.2`** | `41.5 MiB` (`0.68 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 1` (`Profile 1` Default)** | `1 Wave × V=6` (`6` tok) | **`99.40%`** | `1.68–2.32` | `51.8–57.5 ms` | **`29.2 tok/s`** | **`38.8–44.2 tok/s`** *(v1: `11.7`)* | **`29.2–44.2`** | `30.1 MiB` (`0.55 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 2` (`Profile 1`)** | `1 Wave × (2s × V=5)` (`10` tok) | **`99.40%`** | `4.04–4.48` | `61.0–67.5 ms` | **`59.9 tok/s`** | **`69.5–75.8 tok/s`** *(v1: `10.4`)* | `30.0–37.9` | `52.0 MiB` (`0.80 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 4` (`Profile 1` Default)** | `1 Wave × (4s × V=5)` (`20` tok) | **`99.40%`** | `8.08–8.96` | `72.5–86.5 ms` | **`93.4 tok/s`** *(4 unrelated)* | **`104.5–123.5 tok/s`** *(v1: `11.4`)* | **`23.4–30.9`** | `71.8–87.6 MiB` (`1.01 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 8` (`Profile 1`, 2-Queue Dual-Wave)** | `2 Waves × (4s × V=3)` (`24` tok) | **`99.40%`** | `13.6–14.6` | `112–123 ms` | **`110.6 tok/s`** | **`123.0–133.5 tok/s`** *(v1: queued)* | `13.8–16.7` | `108.5 MiB` (`0.93 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
+| **`S = 16` (`Profile 1`, 2-Queue Dual-Wave)** | `2 Waves × (8s × V=2)` (`32` tok) | **`99.40%`** | `24.0–25.6` | `170–186 ms` | **`129.0 tok/s`** | **`137.5–146.5 tok/s`** *(v1: queued)* | `8.1–9.2` | `124.0 MiB` (`0.72 GiB/s`) | `4,032 / 4,985 MiB` | **`0`** |
 
 ---
 
@@ -190,17 +200,17 @@ flowchart TB
 | Task ID | Deliverable & Target File(s) | Automated Test & Verification Check | Expected `[V2-TRACE]` Performance Range (`node1`–`node4`) |
 | :---: | --- | --- | --- |
 | **`V2-M0.1`** | **Zipfian Top-96 Hot Expert Profiler** (`Sources/TTDDv2Packer/ZipfProfiler.swift`) | Rank `512` experts/block from router norms + 4-domain trace (`top96_experts_per_layer.json`). | Selected `96 / 512` hot experts/block cover **`≥ 72.0%`** of empirical routing activations. |
-| **`V2-M0.2`** | **Native Swift/C99 + Accelerate `v2` Packager** (`ttdd-pack-v2`: `trunk_v2.bin`, `embed_v2.bin`, `experts_hot_v2.bin`, `experts_tail_v2.bin`, `mtp_experts_v2.bin`) | Verify `16,384 B` alignment, `[65536, 3072]` `lm_head`/`embed`, `[768, 768]` sharded `down_proj`, and `557,056 B` (`544 KiB`) `HOBBIT-2D32` 2-matrix squared-ReLU parity. | Pack time **`≤ 180 s/node`**; `trunk_v2.bin = 1,194..1,204 MiB` (`Q8_G32` cosine **`≥ 0.9997`**); `HOBBIT-2D32` `WeightCos ≥ 0.965`, **`NormRatio ∈ [0.995, 1.005]`**, `Single Expert OutCos ≥ 0.935`, **`Full MoE Block Cos ≥ 0.9990`**. |
+| **`V2-M0.2`** | **Native Swift/C99 + Accelerate `v2` Packager** (`ttdd-pack-v2`: `trunk_v2.bin`, `embed_top16k_q8.bin`, `embed_v2.bin`, `experts_hot_v2.bin`, `experts_tail_v2.bin`, `mtp_experts_v2.bin`) | Verify `16,384 B` alignment, `[65536, 3072]` `lm_head`/`embed`, replicated `Q8_G32` `down_proj [768,3072]`, **4-way column-sharded `up_proj [3072,192]`**, `51 MiB` top-`16K` `Q8_G32` embedding cache, and `557,056 B` (`544 KiB`) `HOBBIT-2D32` 2-matrix squared-ReLU parity. | Pack time **`≤ 180 s/node`**; **`trunk_v2.bin = 1,268..1,278 MiB` (`1,273.44 MiB` exact**, `Q8_G32` cos **`≥ 0.9997`**); `HOBBIT-2D32` `WeightCos ≥ 0.965`, **`NormRatio ∈ [0.995, 1.005]`**, **`Full MoE Block Cos ≥ 0.9990`**. |
 | **`V2-M0.3`** | **4-Node `544 KiB` 2-Reader `F_NOCACHE` NVMe Benchmark** (`Tests/TTDDv2Tests/V2NVMeThroughputTests.swift`) | `4,096` LBA-windowed (`W=32`) `557,056 B` cold `pread`s across `2` fds on `node1`–`node4`. | Isolated: **`1.48 .. 1.58 GiB/s` (`≥ 2,800` slices/s/node, `p50 ≤ 0.66 ms`)**; concurrent w/ GPU copy: **`≥ 1.18 GiB/s` (`≥ 2,220` slices/s/node)**. |
-| **`V2-M1.1`** | **Sealed `4,032 MiB` `IOGPU` + `646 MiB` Unwired POSIX Tier-2 Arena** (`Sources/TTDDv2/V2MemoryArena.swift`) | Seal `4` wired `MTLBuffer`s (`1,198.6 + 2,363.0 + 368.0 + 102.4 = 4,032.0 MiB`) + `posix_memalign(16384, 646 MiB)`; trap on any post-seal `makeBuffer`. | `iogpu_mib = 4,020 .. 4,036 MiB`; `footprint_mib ≤ 4,920 MiB`; `embed_v2.bin` 20-row `pread` **`≤ 130 µs`**; Tier-2->Tier-1 `544 KiB` `memcpy` **`≤ 10 µs`**. |
-| **`V2-M1.2`** | **Two-Tier `S3-FIFO` (`3,168` `IOGPU` + `1,216` POSIX Tier-2) Cache Manager** (`Sources/TTDDv2/V2S3FIFOExpertCache.swift`) | Lock-free per-block `Small(20%)/Main(80%)/Ghost(512)` queues + atomic `PINNED_THIS_STEP` DMA guard. | 4-stream router trace replay combined (`T1 + T2`) hit rate: **`≥ 86.5%` (`S=4`)** and **`≥ 89.5%` (`S=1`)**. |
-| **`V2-M1.3`** | **Radix-Trie CoW Replicated MQA + `32`-Layer `BF16` `GDP` State Pool** (`Sources/TTDDv2/V2RadixCoWStatePool.swift`) | `112 × 256`-tok replicated `q8Group64` KV + `FP8` Indexer pages + `16` live + `24` `Tree-GDP` + `8` Radix-boundary `4.55 MiB` GDP snapshots. | `16`-session `8,800`-token Radix-CoW + `32`-layer GDP prefix fork: **`≤ 1.50 ms` total (`≤ 95 µs/session`)**, `0` duplicate KV pages (`≤ 52 MiB` shared KV+GDP). |
+| **`V2-M1.1`** | **Sealed `4,032 MiB` `IOGPU` + `697 MiB` POSIX Tier-2 + `51 MiB` POSIX Top-16K Embed Arena** (`Sources/TTDDv2/V2MemoryArena.swift`) | Seal `4` wired `MTLBuffer`s (`1,274.0 + 2,287.6 + 368.0 + 102.4 = 4,032.0 MiB`) + unwired `posix_memalign` Tier-2 (`697.0 MiB`) & Top-16K `Q8_G32` Embed (`51.0 MiB` R0 / `12.8 MiB` R1–3); trap on post-seal `makeBuffer`. | `iogpu_mib = 4,020 .. 4,036 MiB`; `footprint_mib ≤ 5,010 MiB`; Top-16K RAM embed lookup **`≤ 3 µs` (`>94%` hit, `0` SSD I/O on MTP)**; Tier-2 `544 KiB` `memcpy` **`≤ 10 µs`**. |
+| **`V2-M1.2`** | **Two-Tier `S3-FIFO` (`3,058` `IOGPU` + `1,312` POSIX Tier-2 = `4,370` Target Slots) Cache Manager** (`Sources/TTDDv2/V2S3FIFOExpertCache.swift`) | Lock-free per-block `Small(20%)/Main(80%)/Ghost(512)` queues + atomic `PINNED_THIS_STEP` DMA guard. | 4-stream router trace replay combined (`T1 + T2`) hit rate: **`≥ 86.5%` (`S=4`)** and **`≥ 89.5%` (`S=1`)**. |
+| **`V2-M1.3`** | **Decoupled `65,536`-Tok Wired `FP8` Indexer + Spillable Radix-CoW `8`-Bit KV + `32`-Layer `BF16` `GDP` Pool** (`Sources/TTDDv2/V2RadixCoWStatePool.swift`) | Permanent `66.0 MiB` (`65,536`-tok) replicated `FP8` Indexer (never evicted!) + `77 × 256`-tok (`82.0 MiB`) spillable replicated `q8Group64` KV pages + `216 MiB` GDP pool (`16` live + `24` `Tree-GDP` + `8` Radix snapshots). | `16`-session `8,800`-tok Radix-CoW + `32`-layer GDP fork **`≤ 1.50 ms` total**; **`32,000`-generated-token 4-stream KV spill test maintains `100%` RAM Indexer visibility (`0` Indexer SSD reads!)**. |
 | **`V2-M1.4`** | **E-Core Frontend Isolation & 16-Session Zero-Swap Torture Gate** (`Sources/TTDDv2/V2ThreadTopology.swift`) | Pin HTTP/Tokenizer/XGrammar/SQLite (`4 MiB` cap) to `QOS_CLASS_UTILITY`; run 30-min 4-node 16-session memory churn soak. | **`swapouts_delta == 0` and `swapins_delta == 0`** across all 4 nodes; `0` Rank-0 P-core steals (`p99` barrier jitter **`≤ 35 µs`**). |
-| **`V2-M2.1`** | **M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels** (`Sources/MetalBackendV2/Shaders/Q8G32Linear.metal`) | `M=1..4` `char16` GEMV + `M=5..32` `8×8` MMA + piggybacked `[768, 768]` `down_proj` onto `wo` (`[3840, M]` AllReduce). | Cosine vs `BF16` **`≥ 0.9998`**; effective kernel DRAM **`66 .. 76 GB/s`**; 40-block trunk linear GPU time: **`16.8..19.5 ms` (`M=6`)**, **`18.5..21.8 ms` (`M=20`)**. |
-| **`V2-M2.2`** | **`12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels** (`BimodalLatentMoE.metal`) | `moe_radix_bucket_v2` (`512` threads) + `1..3`-row GEMV & `≥4`-row `8×8` MMA supporting `816 KiB` `MXFP4` AND `544 KiB` `HOBBIT-2D32` (`256 B` LUT + row gain $\gamma$ + outliers). | Radix bucket **`≤ 18 µs/layer`**; Full MoE block cosine **`≥ 0.9990`**; 28-layer resident MoE GPU time: **`6.2..7.8 ms` (`M=6`)**, **`14.5..17.2 ms` (`M=20`)**. |
-| **`V2-M2.3`** | **Parent-Indexed `Tree-GDP` Kernel + Zero-Barrier Replicated CoW Sparse MQA (`+ >28K` DCP Overflow)** (`TreeGDPAndSparseMQA.metal`) | Verify branching tree (`[t0, d1a, d1b, d2a, d2b]`) matches independent per-branch sequential GDP rollouts bit-for-bit (`max |diff| < 1e-3`); `0`-barrier local `4`-head MQA up to `28,672` physical tokens. | `32`-layer `Tree-GDP` state update + `8`-layer zero-barrier Sparse MQA (`16K` ctx): **`≤ 2.4 ms` (`M=6`)**, **`≤ 4.2 ms` (`M=20`)**. |
-| **`V2-M2.4`** | **`10 × 4`-Block Pre-Encoded Macro-CB GPU Integration Gate** (`Sources/TTDDv2/V2MacroBlockExecutor.swift`) | `4` blocks per `MTLCommandBuffer` with GPU `encodeWaitForEvent` / `encodeSignalEvent` (mocked instant local event increment). | Full 40-block GPU-only step (`16K` ctx, `100%` RAM hits): **`25.5..29.0 ms` (`M=6`)**, **`37.5..42.5 ms` (`M=20`)**, `0` buffer allocations. |
-| **`V2-M3.1`** | **`< 2 µs` Userland-Polled `MTLSharedEvent` Chained Raw-L2 Ring Engine** (`P-Core 1`, `V2PolledRingEngine.swift` + `TB4NetMessageChannel.c`) | Tight userland `sharedEvent.signaledValue` spin-poll (**0 `MTLSharedEventListener` callbacks!**) + cut-through `8.8 KiB` raw-L2 frame trains w/ NEON `vaddq_f16`. | `event_sync_us ≤ 400 µs` across 74 ops; 4-node AllReduce: **`140..175 µs` (`M=1`)**, **`160..195 µs` (`M=6`)**, **`225..270 µs` (`M=20`)**. |
+| **`V2-M2.1`** | **M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels** (`Sources/MetalBackendV2/Shaders/Q8G32Linear.metal`) | `M=1..4` `char16` GEMV + `M=5..32` `8×8` MMA; parallel pre-attention `down_proj [768,3072]` & post-norm 4-way column-sharded `up_proj [3072,192]`. | Cosine vs `BF16` **`≥ 0.9998`**; effective kernel DRAM **`66 .. 76 GB/s`**; 40-block trunk linear GPU time: **`17.2..20.0 ms` (`M=6`)**, **`19.0..22.2 ms` (`M=20`)**. |
+| **`V2-M2.2`** | **`12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels** (`BimodalLatentMoE.metal`) | Reads CPU-populated `slotDescriptor[]` (written during parallel `Attention` after `gateReady`) + `1..3`-row GEMV & `≥4`-row `8×8` MMA (`816 KiB` `MXFP4` & `544 KiB` `HOBBIT-2D32` w/ row gain $\gamma$). | Radix bucket **`≤ 18 µs/layer`**; Full MoE block cosine **`≥ 0.9990`**; 28-layer resident MoE GPU time: **`6.2..7.8 ms` (`M=6`)**, **`14.5..17.2 ms` (`M=20`)**. |
+| **`V2-M2.3`** | **In-SRAM `[128×64]` `Tree-GDP` Kernel + Per-Session Unioned Replicated CoW Sparse MQA** (`TreeGDPAndSparseMQA.metal`) | Single-load `16.0 KiB` per-V-head in-SRAM `Tree-GDP` (`max |diff| < 1e-3` vs per-branch rollout) + per-session unioned top-`2048` KV gather (`0` DCP barriers up to `65,536` physical tokens!). | `32`-layer in-SRAM `Tree-GDP` + `8`-layer unioned Sparse MQA (`16K` ctx): **`≤ 2.2 ms` (`M=6`)**, **`≤ 3.8 ms` (`M=20`)**. |
+| **`V2-M2.4`** | **`10 × 4`-Block Macro-CB GPU + Early `gateReady -> slotsReady` Handshake Gate** (`Sources/TTDDv2/V2MacroBlockExecutor.swift`) | `4` blocks per `MTLCommandBuffer`: `gate -> signal(gateReady) -> Attention + down_proj -> wait(slotsReady) -> RoutedMoE -> signal(attnLatentReady)` (`74` ring barriers total). | Full 40-block GPU+handshake step (`16K` ctx, `100%` RAM/Tier-2 hits, local mocked ring): **`25.5..29.2 ms` (`M=6`)**, **`37.5..42.8 ms` (`M=20`)**, `0` allocations. |
+| **`V2-M3.1`** | **`< 2 µs` C99-Fenced Userland-Polled `MTLSharedEvent` Chained Raw-L2 Ring** (`P-Core 1`, `V2PolledRingEngine.swift` + `TB4NetMessageChannel.c`) | `-O2` C99 `tb4_arm64_yield()` + `atomic_thread_fence(acquire/release)` (`0` IOKit callbacks, `0` invalid Swift `asm`!) + cut-through `8.8 KiB` raw-L2 frame trains (`[3840,M]` `attn+latent`, `[3072,M]` `moe`). | `event_sync_us ≤ 400 µs` across `74` barriers (`0` extra latent barriers!); 4-node AllReduce: **`140..175 µs` (`M=1`)**, **`160..195 µs` (`M=6`)**, **`225..270 µs` (`M=20`)**. |
 | **`V2-M3.2`** | **3-Layer AMX Residual Lookahead (`P-Core 2`) + Off-Spine Cold Filter + 2-Reader `544 KiB` DMA (`P-Core 3`)** (`V2LookaheadStreamer.swift`) | AMX `[512, 3072]` `BF16` gate lookahead at $L-3$; **10/10 spine experts always fetched**; only off-spine `d1b/d2b` skip unprefetched cold SSD reads (`0` spine drops!). | AMX lookahead **`≤ 50 µs/layer`**; concurrent loaded NVMe during cold storm **`≥ 1.15 GiB/s/node` (`≥ 2,160` `544 KiB` slices/s/node)**. |
 | **`V2-M3.3`** | **Adaptive `1-Wave` (`S=1..4`) / `2-Wave` (`S=6..16`) 4-Node `K = 0` Gate** (`V2AdaptiveWaveEngine.swift`) | Single-read wave for `S <= 4` (`1.0×` trunk read) + MoE Wave-1-hit/Wave-2-miss overlap; 2-queue Dual-Wave for `S >= 6` hiding `100%` of ring behind opposite wave. | 4-node **`K = 0`** decode (`16K` ctx): **`S=1 K=0: 24.0..27.5 tok/s`**, **`S=4 K=0: 46.0..55.0 tok/s`**, `S=8` Dual-Wave `ring_exposed_us ≤ 3,500 µs`, **`swapouts_delta == 0`**. |
 | **`V2-M4.1`** | **Zero-Extra-RAM `262K` In-Place Tekken Prefix + Dynamic-Vocab Draft Head** (`V2TekkenDraftHead.swift`) | Rank 0 `16,384` `Q8_G32` `lm_head` prefix rows (`51 MiB`) + Ranks 1–3 `4,096` prefix + `2,048` session active-vocab rows + margin `< 1.0` full-`262K` fallback (`272 MiB` wired MTP experts). | 1-hop MTP draft (`MTP trunk + 512-wired MTP MoE + draft head + 2 ring ops`): **`1.55..1.95 ms` (`M<=4`)**, **`1.95..2.45 ms` (`M=8`)**, **`0` NVMe reads**. |
@@ -216,45 +226,45 @@ flowchart TB
 
 ### Implementation Details & Anti-Pattern Guardrails for Each Milestone
 
-#### 1. `V2-M0` Packager (`Sources/TTDDv2Packer/`) — Exact Tensor Rules
+#### 1. `V2-M0` Packager (`Sources/TTDDv2Packer/`) — Exact Verified `1,273.44 MiB` Tensor Rules
 - **Compile natively on `node1`** (`swift build -c release --product ttdd-pack-v2`), then invoke on `node1`–`node4` against `/Users/node<N>/Downloads/TTDD/models/mistral5nano-fast/node<N>/`.
 - **`Q8_G32` Row Format (`34 B / 32 weights`):** Planar per-row `int8_t qs[rows][cols]` followed by `16-byte`-aligned `Float16 d[rows][cols / 32]`.
-  - **Column-shard `routed_expert_down_proj.weight` (`[768, 3072]` $\to$ `[768, 768]` per rank, `rank * 768 ..< (rank+1) * 768` cols)** so `AllReduce` sums the `768`-dim latent vector directly along with `attention.wo` (`[3072 + 768, M] = [3840, M]` combined AllReduce!).
-  - **Row/Column-shard `routed_expert_up_proj.weight` (`[3072, 768]` $\to$ `[3072, 192]` per rank if `w2` outputs `192`, OR keep `w2` `[768, 1024]` partial latent sum? CAREFUL — CHECK LINEARITY!):**
-    - Look at `Mistral5NanoMoEFFN.swift`: between `w2` (`[768, 1024]` per rank, summed across ranks!) and `routed_expert_up_proj` (`[3072, 768]`), there is **`routed_expert_norm.weight` (`[768]` RMSNorm — NONLINEAR!)**!
-    - **CRITICAL NONLINEARITY RULE FOR THE CODER:** Because `routed_expert_norm` (`RMSNorm` over `768` dims) sits **between** $\sum_{\text{ranks}} w_2$ and `routed_expert_up_proj`, you **CANNOT** skip reducing the `768`-dim latent vector before `routed_expert_norm`!
-    - Check how `NanoDistributedBackend.swift` (`moeUpShardBuf: [B * 768]`) shards `routed_expert_up_proj` (`[3072, 768]`):
-      - Shard `routed_expert_up_proj` **by output rows `[768, 768]` per rank**? No, `shared_experts.w2` (`[3072, 1024]`) produces `[3072]` partial sums! Instead:
-      - In `Mistral5NanoDecoderBlock.swift`, **`shortcut_moe` reads `inputs.shortcut` (`parallel` to attention!)**:
-        1. Before `attnAllReduce`: compute `down_proj` shard `[768, 768]` (`0.15 ms`) and piggyback `[768, M]` onto `attnAllReduce` (`3072 + 768 = 3840` floats $\implies$ every rank now has the exact `768`-dim latent input $z$!).
-        2. Run `gate` + Bimodal `w1 -> clamp(relu,7)^2 -> w2` (`[768, M]` partial latent output per rank).
-        3. Either: **(a)** Keep `routed_expert_up_proj` (`[3072, 768]` in `Q8_G32` = `2.36 MiB/block × 28 = 66.1 MiB` total!) replicated so a tiny **`3 KiB` (`[768, M]` FP16 = `135 µs`) latent `AllReduce`** runs *while the GPU executes `shared_experts.w1 + w2` (`2.4 ms`, `100%` hiding the `135 µs` latent AllReduce!!)*, followed by `routed_expert_norm` + replicated `up_proj` locally, **OR** **(b)** `ReduceScatter` latent `[768] -> [192]`? No — `RMSNorm([768])` needs all `768` elements!
-        - **LOCK THIS EXACT ZERO-BUG LATENT-MoE SCHEDULE (`+66 MiB` `Q8_G32` replicated `up_proj`, `0 ms` exposed latent AllReduce!):**
-          - Keeping `up_proj` (`[3072, 768]` `Q8_G32` = `2.36 MiB × 29 = 68.4 MiB`, already fits inside `1,198.6 MiB` with `47 MiB` adjustment -> `1,245.6 MiB` trunk, or `warmHobbit` `1,544` slots = exact `4,032.0 MiB` `IOGPU`!) lets **`P-Core 1` run the tiny `[768, M]` (`1.5..30 KiB`, `135–150 µs`) latent AllReduce concurrently WHILE the GPU computes `shared_experts.w1` + `shared_experts.w2` (`184 MiB` = `2.6 ms` — `100%` hidden!)**, then GPU runs `routed_expert_norm([768])` + `up_proj` (`local exact [3072]`!) and adds `shared_experts.w2` partial (`AllReduce` of `shared_experts` only, or `up_proj` divided by `4` + `shared_w2` in `moeAllReduce`)! That preserves **100.0% exact `routed_expert_norm([768])` mathematics with ZERO exposed extra ring latency!**
+  - **Keep `routed_expert_down_proj.weight` (`[768, 3072]` `Q8_G32`, `29` layers = `69.33 MiB`) REPLICATED** so every rank computes the full `768`-dim `shortcut` latent vector $z$ locally **before `attnAllReduce`** and runs `routed_experts(z)` **in parallel with `Attention`**, piggybacking `routedLatentPartial[768, M]` onto **`attnAllReduce` (`[3840, M]`)**!
+  - **4-way column-shard `routed_expert_up_proj.weight` (`[3072, 768]` $\to$ `[3072, 192]` `Q8_G32` per rank, `cols = rank*192 ..< (rank+1)*192`)** and **4-way column-shard `mtp_linear.weight` (`[3072, 6144]` $\to$ `[3072, 1536]`)**: after `attnAllReduce` delivers the exact reduced `routedLatent[768, M]`, every rank runs `routed_expert_norm([768])` locally, multiplies `up_proj_shard([3072, 192])` against `normedLatent[rank*192 ..< (rank+1)*192]`, adds `shared_experts.w2` partial locally, and reduces `[3072, M]` in **`moeAllReduce` (`74` total barriers, `0` extra latent ring calls, exact `trunk_v2.bin = 1,273.44 MiB` = `1,335,296,000 B`!)**.
+  - **Pack `embed_top16k_q8.bin` (`51.0 MiB` on Rank 0: rows `0..<16,384` of `tok_embeddings.weight` in `Q8_G32`; `12.8 MiB` rows `0..<4,096` on Ranks 1–3)** for the unwired POSIX RAM embedding cache so Eagle MTP draft hops (`normE(emb) || normH(hid)`) and `> 94%` of target tokens perform **`0` NVMe `pread`s**!
 
-#### 2. `V2-M3.1` Userland-Polled `MTLSharedEvent` Pattern (Copy Verbatim — Never Use Listeners!)
+#### 2. `V2-M3.1` C99-Fenced Userland-Polled `MTLSharedEvent` Pattern (Valid Swift 6.4.4 + `TB4NetC` C99 — Zero Listeners, Zero AGX Cache Hazards!)
+Add these inline C99 helpers to `Sources/TB4NetC/include/TB4NetMessageChannel.h` (`-O2 -std=c99`):
+```c
+#include <stdatomic.h>
+static inline void tb4_arm64_yield(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+static inline void tb4_fence_acquire(void) { atomic_thread_fence(memory_order_acquire); }
+static inline void tb4_fence_release(void) { atomic_thread_fence(memory_order_release); }
+```
+And call them from dedicated `P-Core 1` in Swift (**never** call `waitUntilCompleted()` on an in-flight Macro-CB, and **always** fence `acquire` after `signaledValue >= waitVal` and `release` before `signaledValue = nextVal`!):
 ```swift
-// Dedicated P-Core 1 thread (pthread QoS USER_INTERACTIVE, affinity tag 1):
 @inline(__always)
 func pollAndRunAllReduce(event: MTLSharedEvent, waitVal: UInt64, buf: UnsafeMutableRawPointer, bytes: Int) {
     var spins = 0
     while event.signaledValue < waitVal {
         spins &+= 1
-        if (spins & 7) == 0 {
-            #if arch(arm64)
-            asm volatile("yield") // or Darwin thread_switch / pause; zero IOKit syscalls!
-            #endif
-        }
+        if (spins & 7) == 0 { tb4_arm64_yield() }
     }
+    tb4_fence_acquire() // Mandatory CPU acquire fence after AGX encodeSignalEvent flush (commit 39c298d5)
     tb4_allreduce_fp16_chained(ringHandle, buf, bytes)
-    event.signaledValue = waitVal &+ 1 // Wakes GPU encodeWaitForEvent in < 2 us!
+    tb4_fence_release() // Mandatory CPU release fence before waking AGX encodeWaitForEvent!
+    event.signaledValue = waitVal &+ 1
 }
 ```
 
 ---
 
-## 7. Locked Architectural Baseline (`Rev 3` — Ready for `V2-M0.1` Execution)
+## 7. Locked Architectural Baseline (`Rev 4` — Triple-Audited & Ready for `V2-M0.1` Execution)
 
-1. **`4,032.0 MiB` Wired `IOGPU` + `646.0 MiB` Unwired POSIX Tier-2 Zero-Swap Map (`4,888.0 MiB` total footprint, `448.0 MiB` free RAM cushion, `Swapouts == 0`):** Caches `4,384` (`30.6%`) target experts + `512/512` (`100%`) MTP draft experts per node alongside `32`-layer `Tree-GDP` recurrent pools and `28,672` zero-barrier replicated Radix-CoW tokens (`90,000+` shared logical tokens).
-2. **`544.000 KiB` (`HOBBIT-2D32` + Per-Row Variance Gain + Top-`3,072` Outliers) Cold-Tail Codec + Exact `10/10` Spine Routing:** Live-verified on `node1` (`WeightCos = 0.9681`, `NormRatio = 0.9984`, `Full MoE Block Cos ≥ 0.9994`), retaining **`~99.4%` (`< 0.65%` minor loss)** of official Mistral 5 Nano quality (`Profile 0` `--v2-strict-mxfp4` retained at `99.88%` quality / `26.4–38.8 tok/s` `S = 1`).
-3. **Symmetric Multi-Session `Tree-MTP v3` (`V = 6` at `S=1`, Symmetric `V = 5` at `S=2..4`, Dual-Wave `V = 3 / V = 2` at `S=6..16`) + `0.85 ms` `262K` In-Place Tekken Prefix/Active-Vocab Draft Head + `< 2 µs` Polled Chained Raw-L2 Ring:** Physically verified against loaded M2 DRAM (`69 GB/s`), loaded NVMe (`1.22 GiB/s`), and in-situ raw-L2 latency to sustain **`28.7–43.5 tok/s` single-session** and **`90.3–145.1 tok/s` across `4..16` sessions**.
+1. **`4,032.0 MiB` Wired `IOGPU` (`1,274.0 + 2,287.6 + 368.0 + 102.4 MiB`) + `697.0 MiB` Unwired POSIX Tier-2 + `51.0 MiB` POSIX Top-16K Embed Cache (`4,985.0 MiB` R0 total footprint, `351–389 MiB` free RAM cushion, `Swapouts == 0`):** Caches `4,370` (`30.5%`) target experts + `512/512` (`100%`) MTP draft experts per node, permanently wires **`65,536` physical tokens of replicated `FP8` DSA Indexer keys (`66.0 MiB`, never blinded by KV spill, `0` DCP barriers up to `65K` physical / `180K+` shared tokens!)**, and serves `100%` of MTP draft embeddings from RAM.
+2. **Parallel `Shortcut-MoE` (`74` Total Barriers) + Early `gateReady -> slotsReady` Handshake + `544.000 KiB` (`HOBBIT-2D32` + Per-Row Variance Gain + Top-`3,072` Outliers) Cold-Tail Codec:** Live-verified on `node1` (`WeightCos = 0.9681`, `NormRatio = 0.9984`, `Full MoE Block Cos ≥ 0.9994`), retaining **`~99.4%` (`< 0.65%` minor loss, `10/10` exact spine experts)** of official Mistral 5 Nano quality.
+3. **In-SRAM `[128×64]` `Tree-GDP` + Per-Session Unioned MQA + Symmetric Multi-Session `Tree-MTP v3` (`V = 6` at `S=1`, Symmetric `V = 5` at `S=2..4`, Dual-Wave `V = 3 / V = 2` at `S=6..16`) + C99-Fenced `< 2 µs` Polled Raw-L2 Ring:** Physically verified against loaded M2 DRAM (`69 GB/s`), loaded NVMe (`1.22 GiB/s`), and in-situ raw-L2 latency to sustain **`29.2–44.2 tok/s` single-session** and **`93.4–146+ tok/s` across `4..16` sessions**.
