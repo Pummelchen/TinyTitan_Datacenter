@@ -13,9 +13,10 @@ The monitor has two switchable views:
   gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. The cluster
   section above the grid shows `Cluster Prefill` and `Cluster Decode` on separate
   lines indented two columns, with one blank line above Prefill and two blank lines
-  below Decode. The v88 renderer uses rank-0 metrics and hardware-style bars with
-  a 25 tok/s maximum and numeric rates beside the right end of each bar, with gauge
-  columns aligned to node1’s measurement gauges. NOW cards are capped at 12 rows with eight content
+  below Decode. The v89 renderer uses rank-0 metrics and hardware-style bars with
+  a 25 tok/s maximum and numeric rates beside the right end of each bar. Cluster
+  label text is indented two additional spaces to align with node1’s header, while
+  gauge columns and rate indicators remain unchanged. NOW cards are capped at 12 rows with eight content
   rows, so the duplicate per-card cluster rows are removed and the layout uses
   fewer vertical lines. Group separators remain after ANE, E-CPU and TB4Net
   (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
@@ -240,11 +241,12 @@ run on every rank.
 The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON. The renderer shows `Cluster Prefill` and `Cluster Decode` on
 separate lines indented two columns above the node grid, with one blank line
-above Prefill and two blank lines below Decode. The v88 renderer uses rank-0
+above Prefill and two blank lines below Decode. The v89 renderer uses rank-0
 metrics and hardware-style bars against a 25 tok/s maximum, with the real tok/s
 values beside the right end of each bar and gauge columns aligned to node1’s
-measurement gauges. Per-card cluster rows and state or stale-age lines are not
-drawn.
+measurement gauges. Cluster label text is indented two additional spaces to
+align with node1’s header, while gauge columns and rate indicators remain
+unchanged. Per-card cluster rows and state or stale-age lines are not drawn.
 
 ## Live-data rules (v18)
 
@@ -369,6 +371,23 @@ The deployed one-shot snapshot showed `4/4 ONLINE` and matching gauge columns.
 were node1 `3647913`, node2 `1924060`, node3 `2166653`, and node4 `2111249`, with
 no delta during installation or agent restarts.
 
+## v89 cluster label alignment verification (2026-12-27)
+
+`tools/build_ttdd_monitor.sh` built `ttdd-monitor` v89 on node1 with SHA-256
+`cb74102ec4072d96a0ac720f764e79dfef71524b85aef359582b57d810330c7b`.
+Only the cluster label text was indented two additional spaces to align with
+node1’s header. Gauge columns and numeric indicator positions were unchanged
+from v88; the default render verified text at column 4, gauges at column 22,
+and rates at the same positions. Additional checks at 40, 80, and 134 columns
+passed with narrow-screen fallback preserved.
+The binary was deployed to `bin/ttdd-monitor` on node1–node4 on 2026-12-27.
+Nodes 2–4 restarted their monitor agents through the existing `KeepAlive`
+LaunchDaemon; node1's detached monitor was restarted in `screen` (`ttdd-monitor`).
+The deployed one-shot snapshot showed `4/4 ONLINE` and the requested label
+alignment. `ttdd` and `ttdd-test` remained unchanged. Swap-out counters during
+deployment were node1 `3647913`, node2 `1924588`, node3 `2166653`, and node4
+`2111249`, with no delta during installation or agent restarts.
+
 ## Usage
 
 Build:
@@ -380,7 +399,7 @@ tools/build_ttdd_monitor.sh
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
 supported path: it would silently ship a stale `vNN`. The current source and
-deployed build is `v88`. Each build advances the version by one.
+deployed build is `v89`. Each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
@@ -415,7 +434,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v88` and exit |
+| `--version` | — | print `TTDD Monitor v89` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

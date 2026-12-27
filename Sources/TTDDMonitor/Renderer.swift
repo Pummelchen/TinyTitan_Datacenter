@@ -1006,7 +1006,10 @@ enum MonitorRenderer {
             let labelWidth = (useFullLabel || useShortLabel)
                 ? preferredLabelWidth : max(style.labelWidth, shortLabel.count)
             let available = inner - labelWidth - 1 - valueWidth - rateGap
-            let labelPart = MonitorANSI.paint(fit(labelText, width: labelWidth), color)
+            // Indent only the text; the gauge and numeric indicator stay fixed.
+            let labelTextIndent = min(2, max(0, labelWidth - labelText.count))
+            let indentedLabel = String(repeating: " ", count: labelTextIndent) + labelText
+            let labelPart = MonitorANSI.paint(fit(indentedLabel, width: labelWidth), color)
             let valuePart = MonitorANSI.paint(padLeading(value, valueWidth), color)
 
             guard available >= 20 else {
