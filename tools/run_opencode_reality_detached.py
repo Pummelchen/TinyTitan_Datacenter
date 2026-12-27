@@ -64,7 +64,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check"
 OPENCODE_BIN = "/opt/homebrew/bin/opencode"
-OPENCODE_MODEL = "ttdd-mistral/mistral-5-nano"
+OPENCODE_MODEL = "ttdd/mistral-5-nano"
 
 
 def _load_optional_cluster_env() -> dict[str, str]:
@@ -915,6 +915,8 @@ def prime_opencode_prefix(pct: int) -> float:
         unregister_proc(proc)
     dt = time.monotonic() - t0
     log(f"Tier {pct}% OpenCode prefix prime completed in {dt:.2f}s (rc={rc})")
+    if rc != 0 and not STOP_REQUESTED:
+        raise RuntimeError(f"Tier {pct}% OpenCode prefix prime failed (rc={rc}) for model {OPENCODE_MODEL}")
     return dt
 
 
