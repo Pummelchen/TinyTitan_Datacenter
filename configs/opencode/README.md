@@ -15,6 +15,9 @@ terminal-only preferences (theme, keybinds, input) and is not shipped here.
 | File | Purpose |
 |---|---|
 | [`opencode.jsonc`](opencode.jsonc) | The `ttdd` provider, the local `qwen3.8-flash-next` model with its sampling defaults and effort variants, the Mistral 5 Nano model entry, and the optional Qwen Cloud `qwen4-35b-a3b` model |
+| [`opencode.live.jsonc`](opencode.live.jsonc) | Sanitized TTDD-only copy of the live CLI/app config with loopback endpoints and placeholder API keys |
+
+`opencode.live.jsonc` contains only the TTDD providers and placeholder endpoints and API keys. Edit those values locally before use. The original live config remains outside git to avoid committing unrelated providers or credentials.
 
 ## Install
 
