@@ -89,12 +89,18 @@ compile/tests/memory qualification/release completed** (see §4–§6).
   `swift test` and `NanoMetalPipelines` initialization must compile all four new shaders. If
   `device const char*` conversion needs adjustment, use `signed char`/`int8_t` equivalents without
   changing buffer layout.
-- **q8 top-K fidelity vs BF16** is not a runtime parity claim yet; only the unit score tolerance
-  test is defined. Existing model gates run on BF16 default; q8 is opt-in for shared-KV mode. A
-  q8 quality/parity check on nodes remains one of the release gates.
-- **Shared-KV zero-swap budget** (`L1=2,048`, `L2=0`, MTP off) is a tuned hypothesis until the
-  4-node preallocate qualification runs; if swap holds nonzero, lower the default L1 cap and record
-  the measured setting.
+- **q8 top-K fidelity vs BF16 (`NB-10` — CLOSED 2026-12-27):** qualified on all four Mac mini M2
+  nodes via `tools/verify_nano_shared_kv.py --l1-slots 2048 --tier 2 --disk-stress --q8-parity`:
+  `bf16_oracle.exact_greedy_match = true` (`> 2,048`-token DSA-active prompt, identical greedy SHA-256
+  `1f1f294d9f3624ff1943d6a28a480f8f0d5a8a4a836f4696c63cf8fde2acfdae` across `TTDD_NANO_INDEXER_BITS=8`
+  and `TTDD_NANO_INDEXER_BITS=16`, `0` swapouts on all 4 ranks), alongside synthetic top-K recall
+  (`>= 99%` recall) and adversarial CPU/GPU byte-parity unit tests (`NB-134`, `NEW-C1-24`).
+- **Shared-KV zero-swap & 128-file cold-spill budget (`NB-09` — CLOSED 2026-12-27):** qualified on
+  all four nodes with `TTDD_NANO_SHARED_KV=1 TTDD_NANO_INDEXER_PREALLOC=1` (`L1=2,048`, `L2=0`,
+  `1,056.00 MiB/node` q8 indexer preallocated, independent `phys_footprint = 4,651–4,652 MiB` boot /
+  `4,797–4,801 MiB` 4-session disk-spill `<= 5,222.4 MiB` cap, `128` cluster `nano-kv-*.bin` files
+  [`32/rank`] independently full-file SHA-256 verified non-zero and row-aligned, `0` swapouts across
+  all 4 nodes).
 - **SwiftLint strict** (`-warnings-as-errors` in release build): new code was written avoiding
   force unwraps/casts/tries; `swiftlint lint --strict` is part of `build_m2_release.py` and will
   verify.

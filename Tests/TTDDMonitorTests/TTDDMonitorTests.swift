@@ -798,6 +798,91 @@ final class RendererCacheStatusTests: XCTestCase {
         XCTAssertTrue(row.contains("50.0%"), "skewed-but-fresh node must render LIVE: \(row)")
         XCTAssertFalse(row.contains("STALE"), "skewed updatedAt must not force STALE: \(row)")
     }
+
+    func testGroupedCacheViewRendersGaugesMiniBarsSubCachesAndSharedKVMode() throws {
+        let now = Date().timeIntervalSince1970
+        let caches: [String: TTDDCacheStatFile] = [
+            "prefix_snapshot": TTDDCacheStatFile(
+                id: "prefix_snapshot", kindId: 0, label: nil, hits: 18, misses: 2, entries: 4, bytes: 1 << 20),
+            "expert_warm": TTDDCacheStatFile(
+                id: "expert_warm", kindId: 2, label: nil, hits: 75, misses: 25, entries: 6, bytes: 2 << 20),
+            "tokenization": TTDDCacheStatFile(
+                id: "tokenization", kindId: 4, label: nil, hits: 40, misses: 10, entries: 12, bytes: 1 << 18),
+            "exact_response": TTDDCacheStatFile(
+                id: "exact_response", kindId: 7, label: nil, hits: 3, misses: 1, entries: 3, bytes: 1 << 16),
+        ]
+        let subs: [String: TTDDCacheStatFile] = [
+            "ram": TTDDCacheStatFile(id: "ram", kindId: 4, label: nil, hits: 9, misses: 1, entries: nil, bytes: nil),
+            "ssd": TTDDCacheStatFile(id: "ssd", kindId: 4, label: nil, hits: 4, misses: 1, entries: nil, bytes: nil),
+            "tok": TTDDCacheStatFile(id: "tok", kindId: 4, label: nil, hits: 8, misses: 2, entries: nil, bytes: nil),
+        ]
+        let kv = TTDDKVStatsFile(
+            kvBits: 8,
+            indexerBits: 8,
+            sessions: 4,
+            contextLimit: 1_048_576,
+            hotBytes: 129_000_000,
+            indexerBytes: 1_107_296_256,
+            diskBytes: 536_870_912,
+            diskFiles: 32,
+            maxContextBytes: 4_563_402_752,
+            sharedMode: true,
+            updatedAt: now
+        )
+        let rich = TTDDCacheMetricsFile(
+            rank: 0,
+            enabled: true,
+            operational: true,
+            quotaBytes: 16 * 1_073_741_824,
+            usedBytes: 2 * 1_073_741_824,
+            actualBytes: 3 * 1_073_741_824,
+            updatedAt: now,
+            caches: caches,
+            subCaches: subs,
+            kv: kv,
+            observedAgeSeconds: 1.0
+        )
+        let hw = HardwareSample(
+            diskTotalBytes: 250 * 1_073_741_824,
+            diskFreeBytes: 110 * 1_073_741_824,
+            memoryAvailable: true
+        )
+        let nodes = (0..<4).map { rank in
+            NodeDisplay(
+                rank: rank, hardware: hw, metrics: nil, linkAge: 0.2,
+                latencyMilliseconds: 0.6, isLocal: rank == 0, cache: rich, kvDisk: nil)
+        }
+        let lines = MonitorRenderer.render(
+            nodes: nodes,
+            histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil,
+            servedModel: "mistral-5-nano",
+            columns: 140,
+            rows: 38,
+            options: MonitorRenderOptions(
+                tb4MaxBytesPerSecond: 10e9,
+                ssdMaxBytesPerSecond: 1.5e9,
+                pollIntervalSeconds: 1.0,
+                historySeconds: 300,
+                color: true,
+                view: .cache,
+                historyMetric: .pcpu,
+                aneMaxGBs: 64,
+                socMaxGBs: 100,
+                theme: .neonGreen))
+        let joined = lines.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("CACHE & KV"), "title should reflect CACHE & KV")
+        XCTAssertTrue(joined.contains("Mistral 5 Nano"), "title should include served model")
+        XCTAssertTrue(joined.contains("PREFIX & KV CHECKPOINTS"), "group 1 header expected")
+        XCTAssertTrue(joined.contains("EXPERT & WEIGHT RESIDENCY"), "group 2 header expected")
+        XCTAssertTrue(joined.contains("PROMPT, GRAMMAR & TOOLS"), "group 3 header expected")
+        XCTAssertTrue(joined.contains("EXACT RESPONSE DEDUP"), "group 4 header expected")
+        XCTAssertTrue(joined.contains("■"), "start-page-style filled bar glyphs expected")
+        XCTAssertTrue(joined.contains("□"), "neon-green outlined empty bar glyphs expected")
+        XCTAssertTrue(joined.contains("[4x1M]"), "shared 4x1M KV mode tag expected")
+        XCTAssertTrue(joined.contains("r:90%"), "RAM sub-cache hit rate expected")
+        XCTAssertTrue(joined.contains("[t]"), "footer should match full keymap incl. [t] Theme")
+    }
 }
 
 // MARK: - Renderer layout / themes / usage lines (v88/v89 preserved)

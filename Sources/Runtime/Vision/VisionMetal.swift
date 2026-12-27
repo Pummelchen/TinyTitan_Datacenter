@@ -7,16 +7,24 @@ import MetalPerformanceShaders
 /// Dense GEMMs, per-head attention and softmax map to MetalPerformanceShaders
 /// matrix kernels. Everything is float32, the same precision as the CPU oracle;
 /// only the summation order inside a dot product differs, which the parity test
-/// bounds. Weights are uploaded per call (one block at a time) so the 8 GB
-/// nodes do not hold a 1.8 GB float copy of the 898 MB BF16 sidecar.
+/// bounds.
 ///
-/// unchecked-invariant: `device` and `queue` are set once in `init` and never
-/// reassigned; every buffer and command buffer is created per call.
+/// Zero-churn 8 GB node invariant (`NEW-C1-27`):
+/// `VisionMetal` reuses one lock-protected set of `.storageModeShared` scratch
+/// `MTLBuffer`s (`scratchX`, `scratchW`, `scratchY`) across all 276 GEMM /
+/// attention calls in a vision forward pass instead of calling `device.makeBuffer`
+/// 276 times per image (~50 MiB/call × 276 = ~5.2 GiB of transient `IOGPU` kernel
+/// pool churn, which pushed rank 0 into swapouts when 4.14 GiB of wired LLM slabs
+/// were resident).
 package final class VisionMetal: @unchecked Sendable {
     package static let shared: VisionMetal? = VisionMetal()
 
     package let device: MTLDevice
     package let queue: MTLCommandQueue
+    private let scratchLock = NSLock()
+    private var scratchX: MTLBuffer?
+    private var scratchW: MTLBuffer?
+    private var scratchY: MTLBuffer?
 
     private init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -26,13 +34,28 @@ package final class VisionMetal: @unchecked Sendable {
         self.queue = queue
     }
 
-    private func buffer(_ values: [Float]) -> MTLBuffer? {
-        guard !values.isEmpty else { return nil }
-        return values.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return nil }
-            return device.makeBuffer(
-                bytes: base, length: raw.count, options: .storageModeShared)
+    private func ensureScratch(slot: inout MTLBuffer?, byteCount: Int) -> MTLBuffer? {
+        guard byteCount > 0 else { return nil }
+        if let existing = slot, existing.length >= byteCount {
+            return existing
         }
+        let aligned = (byteCount + 16_383) & ~16_383
+        slot = nil
+        guard let created = device.makeBuffer(length: aligned, options: .storageModeShared) else {
+            return nil
+        }
+        slot = created
+        return created
+    }
+
+    /// Releases pooled scratch `MTLBuffer`s after an image/PDF/video encode finishes so idle
+    /// `IOGPU` footprint returns immediately to baseline (`0` retained vision `IOGPU` bytes).
+    package func releaseScratchBuffers() {
+        scratchLock.lock()
+        scratchX = nil
+        scratchW = nil
+        scratchY = nil
+        scratchLock.unlock()
     }
 
     private func matrix(_ buffer: MTLBuffer, rows: Int, columns: Int) -> MPSMatrix {
@@ -55,25 +78,35 @@ package final class VisionMetal: @unchecked Sendable {
     }
 
     /// `y = x * weight^T + bias`, with `x` [rows, columns], `weight`
-    /// [out, columns] and `bias` [out]. The weight buffer lives only for this
-    /// call; the caller drops the Swift array with the tower block.
-    package func linear(
+    /// [out, columns] and `bias` [out], reading `weight` directly from an unsafe pointer.
+    package func linearPointer(
         x: [Float], rows: Int, columns: Int,
-        weight: [Float], out: Int, bias: [Float]
+        weightPtr: UnsafePointer<Float>, weightCount: Int,
+        out: Int, bias: [Float]?
     ) -> [Float]? {
-        // Metal objects are autoreleased; a command-line process has no run
-        // loop to drain them, so one pool per call keeps a 27-block tower from
-        // accumulating hundreds of completed command buffers and their
-        // weight buffers.
-        autoreleasepool {
+        guard rows > 0, columns > 0, out > 0,
+            x.count == rows * columns,
+            weightCount == out * columns
+        else { return nil }
+        scratchLock.lock()
+        defer { scratchLock.unlock() }
+        return autoreleasepool {
             let bytes = MemoryLayout<Float>.stride
+            let xBytes = x.count * bytes
+            let wBytes = weightCount * bytes
+            let yBytes = rows * out * bytes
             guard
-                let xb = buffer(x),
-                let wb = buffer(weight),
-                let yb = device.makeBuffer(
-                    length: rows * out * bytes, options: .storageModeShared),
+                let xb = ensureScratch(slot: &scratchX, byteCount: xBytes),
+                let wb = ensureScratch(slot: &scratchW, byteCount: wBytes),
+                let yb = ensureScratch(slot: &scratchY, byteCount: yBytes),
                 let commandBuffer = queue.makeCommandBuffer()
             else { return nil }
+            x.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(xb.contents(), base, xBytes)
+                }
+            }
+            memcpy(wb.contents(), weightPtr, wBytes)
             let multiplication = MPSMatrixMultiplication(
                 device: device, transposeLeft: false, transposeRight: true,
                 resultRows: rows, resultColumns: out, interiorColumns: columns,
@@ -87,11 +120,28 @@ package final class VisionMetal: @unchecked Sendable {
             commandBuffer.waitUntilCompleted()
             guard commandBuffer.status == .completed else { return nil }
             var y = readback(yb, count: rows * out)
-            for row in 0..<rows {
-                let base = row * out
-                for index in 0..<out { y[base + index] += bias[index] }
+            if let bias, bias.count == out {
+                for row in 0..<rows {
+                    let base = row * out
+                    for index in 0..<out { y[base + index] += bias[index] }
+                }
             }
             return y
+        }
+    }
+
+    /// `y = x * weight^T + bias`, with `x` [rows, columns], `weight`
+    /// [out, columns] and `bias` [out].
+    package func linear(
+        x: [Float], rows: Int, columns: Int,
+        weight: [Float], out: Int, bias: [Float]
+    ) -> [Float]? {
+        weight.withUnsafeBufferPointer { wp in
+            guard let base = wp.baseAddress else { return nil }
+            return linearPointer(
+                x: x, rows: rows, columns: columns,
+                weightPtr: base, weightCount: wp.count,
+                out: out, bias: bias)
         }
     }
 
@@ -102,20 +152,32 @@ package final class VisionMetal: @unchecked Sendable {
         q: [Float], k: [Float], v: [Float],
         tokens: Int, headDim: Int, scale: Float
     ) -> [Float]? {
-        autoreleasepool {
+        scratchLock.lock()
+        defer { scratchLock.unlock() }
+        return autoreleasepool {
             let bytes = MemoryLayout<Float>.stride
             guard tokens > 0, tokens <= VisionTower.maximumTokens, headDim > 0,
                 q.count == tokens * headDim, k.count == tokens * headDim,
                 v.count == tokens * headDim
             else { return nil }
-            guard let qb = buffer(q), let kb = buffer(k), let vb = buffer(v),
-                let scores = device.makeBuffer(
-                    length: tokens * tokens * bytes, options: .storageModeShared),
-                let outBuffer = device.makeBuffer(
-                    length: tokens * headDim * bytes, options: .storageModeShared),
+            let qkvElemBytes = tokens * headDim * bytes
+            let packedQKVBytes = 3 * qkvElemBytes
+            let scoreBytes = tokens * tokens * bytes
+            guard
+                let qkvBuf = ensureScratch(slot: &scratchX, byteCount: packedQKVBytes),
+                let scores = ensureScratch(slot: &scratchW, byteCount: scoreBytes),
+                let outBuffer = ensureScratch(slot: &scratchY, byteCount: qkvElemBytes),
                 let commandBuffer = queue.makeCommandBuffer()
             else { return nil }
+            q.withUnsafeBytes { if let b = $0.baseAddress { memcpy(qkvBuf.contents(), b, qkvElemBytes) } }
+            k.withUnsafeBytes { if let b = $0.baseAddress { memcpy(qkvBuf.contents().advanced(by: qkvElemBytes), b, qkvElemBytes) } }
+            v.withUnsafeBytes { if let b = $0.baseAddress { memcpy(qkvBuf.contents().advanced(by: 2 * qkvElemBytes), b, qkvElemBytes) } }
 
+            let rowBytes = headDim * bytes
+            let qDesc = MPSMatrixDescriptor(rows: tokens, columns: headDim, rowBytes: rowBytes, dataType: .float32)
+            let qMat = MPSMatrix(buffer: qkvBuf, offset: 0, descriptor: qDesc)
+            let kMat = MPSMatrix(buffer: qkvBuf, offset: qkvElemBytes, descriptor: qDesc)
+            let vMat = MPSMatrix(buffer: qkvBuf, offset: 2 * qkvElemBytes, descriptor: qDesc)
             let scoreMatrix = matrix(scores, rows: tokens, columns: tokens)
             let scoreProduct = MPSMatrixMultiplication(
                 device: device, transposeLeft: false, transposeRight: true,
@@ -123,8 +185,8 @@ package final class VisionMetal: @unchecked Sendable {
                 alpha: Double(scale), beta: 0)
             scoreProduct.encode(
                 commandBuffer: commandBuffer,
-                leftMatrix: matrix(qb, rows: tokens, columns: headDim),
-                rightMatrix: matrix(kb, rows: tokens, columns: headDim),
+                leftMatrix: qMat,
+                rightMatrix: kMat,
                 resultMatrix: scoreMatrix)
 
             MPSMatrixSoftMax(device: device).encode(
@@ -138,7 +200,7 @@ package final class VisionMetal: @unchecked Sendable {
             valueProduct.encode(
                 commandBuffer: commandBuffer,
                 leftMatrix: scoreMatrix,
-                rightMatrix: matrix(vb, rows: tokens, columns: headDim),
+                rightMatrix: vMat,
                 resultMatrix: matrix(outBuffer, rows: tokens, columns: headDim))
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()

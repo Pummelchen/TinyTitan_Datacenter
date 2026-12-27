@@ -70,7 +70,7 @@
     },
     {
       "path": "swift/WebTransportTB4RingTopology.swift",
-      "sha256": "5a4f8f43f06cf4da152620eedbb13bda9c0f864eab7b5d106153abd1f380edae"
+      "sha256": "b6162138c93127d4a2ef6d7079601e5351f93213502826a5d7a0d34f7937aa6c"
     },
     {
       "path": "tune-tb4-macos.sh",

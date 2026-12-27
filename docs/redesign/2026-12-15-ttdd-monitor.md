@@ -32,17 +32,25 @@ The monitor has three switchable views:
   selected 100%-ceiling metric per node, with a current-values summary line and
   the same text readouts. Keys `1`–`8` select RAM, SOC, GPU, ANE, P-CPU,
   E-CPU, TB4Net, or SSD. Percentage readouts are whole integers.
-- **CACHE**: the nine SQLite cache layers (persistent KV snapshot, block prefix
-  trie, expert warm-preload, expert hotness seed, tokenization/template,
-  XGrammar grammar, quantized weights, exact response, tool catalog) with
-  per-node hit rate and hits/misses, plus cache disk usage, cache entries, KV
-  stats (bits/sessions/context), KV RAM, indexer RAM, KV disk storage, and
-  free disk per node. Each node cell reports `LIVE`, `DISABLED` (cache store
-  explicitly off or non-operational), `STALE` (heartbeat older than 15 s), or
-  `--` (no cache file). An idle node whose KV heartbeat is gated off stays
-  `LIVE` while its telemetry link is fresh (NB-136), and freshness is computed
-  from the producing node's local age plus the monotonic link age so remote
-  NTP skew never misreports the state (NB-150).
+- **CACHE**: starts with a two-column start-page-style 20-cell gauge header
+  (`Prefix Hit`, `Expert Hit`, `Prompt Hit`, `Resp Hit` on the left; `SQLite`
+  physical WAL+SHM+blob quota, `KV+Idx` cluster RAM, `KV Disk` backing usage,
+  and `SSD Cap` cluster storage on the right, using the same `■`/`□` neon-green
+  and `■`/`░` truecolor bar format as **NOW**), followed by the nine SQLite
+  cache layers grouped into four subsystem sections:
+  1. `PREFIX & KV CHECKPOINTS` (`1 Persistent KV snapshot`, `2 Block prefix trie`)
+  2. `EXPERT & WEIGHT RESIDENCY` (`3 Expert warm-preload`, `4 Expert hotness seed`, `7 Quantized weights`)
+  3. `PROMPT, GRAMMAR & TOOLS` (`5 Tokenization/template`, `6 XGrammar grammar`, `9 Tool catalog`, plus `RAM/SSD/TOK` sub-cache hit rates when recorded)
+  4. `EXACT RESPONSE DEDUP` (`8 Exact response`)
+  Every per-node cell renders a compact bar + hit-rate `%` + compact `hits/misses`
+  count (or `DISABLED`, `STALE`, `--`), and the bottom storage block renders
+  per-node bars and figures for `SQLITE QUOTA / ENTRIES`, `KV PROFILE`
+  (`8b/16b 4s 1M [DCP]` or `8b/8b 4s 1M [4x1M]`), `KV + INDEXER RAM` (including
+  the C3 cold-row cache), `KV DISK / BACKING`, and `NODE SSD FREE`, sharing the
+  full `[n] [h] [c] [r] [q] [t]` footer with **NOW**. An idle node whose KV
+  heartbeat is gated off stays `LIVE` while its telemetry link is fresh
+  (NB-136), and freshness is computed from the producing node's local age plus
+  the monotonic link age so remote NTP skew never misreports the state (NB-150).
 
 The visual palette is truecolor: global background `#090F17`, card background
 `#101624`, card border `#000000` (black), summary rules `#A9B2CB`, card rules
@@ -85,7 +93,7 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v89 · SERVING <model>`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v90 · SERVING <model>`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46. The remaining blank line between the title rule and the cards
@@ -94,7 +102,7 @@ and their two panel rows move up one more line. v55 inserts a blank row between
 the four cards and the rolling usage lines, moving those two lines down one
 line while the footer remains anchored. The footer shows
 `[n] Now  [h] 5m History  [c] Cache  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v89`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v90`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -103,7 +111,7 @@ workaround is described below.
 TTDD writes the active model ID into `ttdd-rankN.metrics.json` from
 `TTDDLiveMetrics`. The monitor reads that field from the local live metrics file
 without guessing or calling the HTTP API. Its title line renders
-`v89 · SERVING Mistral 5 Nano` or `v89 · SERVING Qwen 3.8`; the dot is the
+`v90 · SERVING Mistral 5 Nano` or `v90 · SERVING Qwen 3.8`; the dot is the
 spacer after the build number. One blank row now sits above the node1 card row
 so the node block starts one line lower. The single `Cost USD` row is priced
 with the served model's rates (falling back to the latest recorded ledger

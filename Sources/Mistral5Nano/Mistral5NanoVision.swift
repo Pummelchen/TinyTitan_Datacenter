@@ -220,24 +220,30 @@ public enum Mistral5NanoVisionEncoder {
         _ x: [Float], rows: Int, columns: Int,
         weightName: String, out: Int, store: VisionWeightStore
     ) throws -> [Float] {
-        let weight = try store.float(named: weightName)
-        guard weight.count == out * columns else {
-            throw Mistral5NanoVisionError.invalidGeometry(
-                "\(weightName) has \(weight.count) values, expected \(out * columns)")
-        }
-        if rows > 32, let metal = VisionMetal.shared {
-            let zeroBias = [Float](repeating: 0, count: out)
-            guard
-                let result = metal.linear(
-                    x: x, rows: rows, columns: columns,
-                    weight: weight, out: out, bias: zeroBias)
-            else {
-                throw Mistral5NanoVisionError.io("MPS GEMM \(weightName) did not complete")
+        try store.withFloatPointer(named: weightName) { weightPtr, weightCount in
+            guard weightCount == out * columns else {
+                throw Mistral5NanoVisionError.invalidGeometry(
+                    "\(weightName) has \(weightCount) values, expected \(out * columns)")
             }
-            return result
+            // Prefer Accelerate AMX `cblas_sgemm` unless `TTDD_MISTRAL_VISION_MPS=1` or large patch grids:
+            // AMX runs directly from the single reusable 64 MiB `floatScratch` buffer with `0` extra
+            // `IOGPU` `MTLBuffer` allocation on 8 GB nodes (`0` swapouts even when 4.14 GiB of wired
+            // `MTLResidencySet` LLM slabs are active!).
+            let useMPS = ProcessInfo.processInfo.environment["TTDD_MISTRAL_VISION_MPS"] == "1"
+            if useMPS, rows > 32, let metal = VisionMetal.shared {
+                guard
+                    let result = metal.linearPointer(
+                        x: x, rows: rows, columns: columns,
+                        weightPtr: weightPtr, weightCount: weightCount,
+                        out: out, bias: nil)
+                else {
+                    throw Mistral5NanoVisionError.io("MPS GEMM \(weightName) did not complete")
+                }
+                return result
+            }
+            return VisionMath.linearPointer(
+                x, rows: rows, columns: columns, weightPtr: weightPtr, out: out, bias: nil)
         }
-        return VisionMath.linear(
-            x, rows: rows, columns: columns, weight: weight, out: out, bias: nil)
     }
 
     private static func encode(
@@ -254,50 +260,52 @@ public enum Mistral5NanoVisionEncoder {
             hiddenStates, rows: tokens, columns: hidden, weight: preNorm, eps: normEps)
 
         for layer in 0..<layers {
-            let prefix = "vision_encoder.transformer.layers.\(layer)."
-            let attnNorm = try rmsNorm(
-                hiddenStates, rows: tokens, columns: hidden,
-                weight: try store.float(named: prefix + "attention_norm.weight"),
-                eps: normEps)
-            var q = try linear(
-                attnNorm, rows: tokens, columns: hidden,
-                weightName: prefix + "attention.wq.weight", out: hidden, store: store)
-            var k = try linear(
-                attnNorm, rows: tokens, columns: hidden,
-                weightName: prefix + "attention.wk.weight", out: hidden, store: store)
-            let v = try linear(
-                attnNorm, rows: tokens, columns: hidden,
-                weightName: prefix + "attention.wv.weight", out: hidden, store: store)
-            applyPixtralRoPE(
-                q: &q, k: &k, tokens: tokens,
-                rows: prepared.patchRows, cols: prepared.patchCols)
-            let attended = try attention(q: q, k: k, v: v, tokens: tokens)
-            let projected = try linear(
-                attended, rows: tokens, columns: hidden,
-                weightName: prefix + "attention.wo.weight", out: hidden, store: store)
-            for index in 0..<hiddenStates.count { hiddenStates[index] += projected[index] }
+            try autoreleasepool {
+                let prefix = "vision_encoder.transformer.layers.\(layer)."
+                let attnNorm = try rmsNorm(
+                    hiddenStates, rows: tokens, columns: hidden,
+                    weight: try store.float(named: prefix + "attention_norm.weight"),
+                    eps: normEps)
+                var q = try linear(
+                    attnNorm, rows: tokens, columns: hidden,
+                    weightName: prefix + "attention.wq.weight", out: hidden, store: store)
+                var k = try linear(
+                    attnNorm, rows: tokens, columns: hidden,
+                    weightName: prefix + "attention.wk.weight", out: hidden, store: store)
+                let v = try linear(
+                    attnNorm, rows: tokens, columns: hidden,
+                    weightName: prefix + "attention.wv.weight", out: hidden, store: store)
+                applyPixtralRoPE(
+                    q: &q, k: &k, tokens: tokens,
+                    rows: prepared.patchRows, cols: prepared.patchCols)
+                let attended = try attention(q: q, k: k, v: v, tokens: tokens)
+                let projected = try linear(
+                    attended, rows: tokens, columns: hidden,
+                    weightName: prefix + "attention.wo.weight", out: hidden, store: store)
+                for index in 0..<hiddenStates.count { hiddenStates[index] += projected[index] }
 
-            let ffnNorm = try rmsNorm(
-                hiddenStates, rows: tokens, columns: hidden,
-                weight: try store.float(named: prefix + "ffn_norm.weight"),
-                eps: normEps)
-            let gate = try linear(
-                ffnNorm, rows: tokens, columns: hidden,
-                weightName: prefix + "feed_forward.w1.weight", out: intermediate, store: store)
-            let up = try linear(
-                ffnNorm, rows: tokens, columns: hidden,
-                weightName: prefix + "feed_forward.w3.weight", out: intermediate, store: store)
-            // Pixtral's encoder is a SwiGLU MLP: w2(silu(w1(x)) * w3(x)).
-            var gated = [Float](repeating: 0, count: gate.count)
-            for index in gate.indices {
-                let value = gate[index]
-                gated[index] = (value / (1 + exp(-value))) * up[index]
+                let ffnNorm = try rmsNorm(
+                    hiddenStates, rows: tokens, columns: hidden,
+                    weight: try store.float(named: prefix + "ffn_norm.weight"),
+                    eps: normEps)
+                let gate = try linear(
+                    ffnNorm, rows: tokens, columns: hidden,
+                    weightName: prefix + "feed_forward.w1.weight", out: intermediate, store: store)
+                let up = try linear(
+                    ffnNorm, rows: tokens, columns: hidden,
+                    weightName: prefix + "feed_forward.w3.weight", out: intermediate, store: store)
+                // Pixtral's encoder is a SwiGLU MLP: w2(silu(w1(x)) * w3(x)).
+                var gated = [Float](repeating: 0, count: gate.count)
+                for index in gate.indices {
+                    let value = gate[index]
+                    gated[index] = (value / (1 + exp(-value))) * up[index]
+                }
+                let down = try linear(
+                    gated, rows: tokens, columns: intermediate,
+                    weightName: prefix + "feed_forward.w2.weight", out: hidden, store: store)
+                for index in 0..<hiddenStates.count { hiddenStates[index] += down[index] }
+                store.releaseResidentPages()
             }
-            let down = try linear(
-                gated, rows: tokens, columns: intermediate,
-                weightName: prefix + "feed_forward.w2.weight", out: hidden, store: store)
-            for index in 0..<hiddenStates.count { hiddenStates[index] += down[index] }
-            store.releaseResidentPages()
         }
 
         let projectorNorm = try rmsNorm(
@@ -320,7 +328,9 @@ public enum Mistral5NanoVisionEncoder {
             activated, rows: mergedCount, columns: textHiddenSize,
             weightName: "vision_language_adapter.w_out.weight",
             out: textHiddenSize, store: store)
+        store.releaseScratch()
         store.releaseResidentPages()
+        VisionMetal.shared?.releaseScratchBuffers()
         return Mistral5NanoVisionOutput(
             gridWidth: prepared.mergedCols,
             gridHeight: prepared.mergedRows,

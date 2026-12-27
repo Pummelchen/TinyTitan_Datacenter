@@ -8,21 +8,19 @@ import Foundation
 package enum VisionMath {
     /// `y = x * weight^T + bias`, with `x` [rows, columns] and `weight`
     /// [out, columns] row-major (PyTorch's Linear layout).
-    package static func linear(
+    package static func linearPointer(
         _ x: [Float], rows: Int, columns: Int,
-        weight: [Float], out: Int, bias: [Float]?
+        weightPtr: UnsafePointer<Float>, out: Int, bias: [Float]?
     ) -> [Float] {
         var y = [Float](repeating: 0, count: rows * out)
         x.withUnsafeBufferPointer { xp in
-            weight.withUnsafeBufferPointer { wp in
-                y.withUnsafeMutableBufferPointer { yp in
-                    tt_cblas_sgemm(
-                        cblasRowMajor, cblasNoTrans, cblasTrans,
-                        Int32(rows), Int32(out), Int32(columns),
-                        1, xp.baseAddress, Int32(columns),
-                        wp.baseAddress, Int32(columns),
-                        0, yp.baseAddress, Int32(out))
-                }
+            y.withUnsafeMutableBufferPointer { yp in
+                tt_cblas_sgemm(
+                    cblasRowMajor, cblasNoTrans, cblasTrans,
+                    Int32(rows), Int32(out), Int32(columns),
+                    1, xp.baseAddress, Int32(columns),
+                    weightPtr, Int32(columns),
+                    0, yp.baseAddress, Int32(out))
             }
         }
         if let bias {
@@ -32,6 +30,18 @@ package enum VisionMath {
             }
         }
         return y
+    }
+
+    /// `y = x * weight^T + bias`, with `x` [rows, columns] and `weight`
+    /// [out, columns] row-major (PyTorch's Linear layout).
+    package static func linear(
+        _ x: [Float], rows: Int, columns: Int,
+        weight: [Float], out: Int, bias: [Float]?
+    ) -> [Float] {
+        weight.withUnsafeBufferPointer { wp in
+            guard let base = wp.baseAddress else { return [Float](repeating: 0, count: rows * out) }
+            return linearPointer(x, rows: rows, columns: columns, weightPtr: base, out: out, bias: bias)
+        }
     }
 
     /// `y = a * b^T`, both row-major: [rows, inner] × [columns, inner]^T.

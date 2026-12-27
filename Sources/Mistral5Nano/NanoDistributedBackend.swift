@@ -1121,14 +1121,17 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         if ProcessInfo.processInfo.environment["TTDD_NANO_INDEXER_PREALLOC"] == "1" {
             for store in self.state.sparseIndexerKeys.values {
                 try store.preallocateRows(store.maximumRows)
+                store.unbindOwnerThread()
             }
             if let mtp = self.mtpDraftEngine {
                 try mtp.indexerKeys.preallocateRows(mtp.indexerKeys.maximumRows)
+                mtp.indexerKeys.unbindOwnerThread()
             }
             if let slots = self.sessionSlotsStorage {
                 for slot in slots where slot.slotID > 0 {
                     for store in slot.sparseIndexerKeys.values {
                         try store.preallocateRows(store.maximumRows)
+                        store.unbindOwnerThread()
                     }
                 }
             }

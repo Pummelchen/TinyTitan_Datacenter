@@ -125,6 +125,19 @@ final class Mistral5NanoIndexerKeyStorageQ8Tests: XCTestCase {
             }
         }
         try restored.rewind(to: 0)
+
+        // `NEW-C1-28`: Preallocating on the startup thread followed by `unbindOwnerThread()` must hand
+        // ownership cleanly to the dedicated `PinnedSerialWorker` inference thread without tripping `assertOwnerThread()`.
+        restored.unbindOwnerThread()
+        let workerDone = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var workerSlot = -1
+        Thread.detachNewThread {
+            workerSlot = (try? restored.reserveSlot()) ?? -2
+            workerDone.signal()
+        }
+        workerDone.wait()
+        XCTAssertEqual(workerSlot, 0)
+        restored.unbindOwnerThread()
     }
 
     func testAdversarialQ8CPUAndGPUByteParityForTiesSubnormalsAndZeros() throws {

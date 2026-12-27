@@ -41,10 +41,37 @@ struct TTDDCacheMetricsFile: Codable, Sendable {
     let actualBytes: Int64?
     let updatedAt: Double?
     let caches: [String: TTDDCacheStatFile]
+    let subCaches: [String: TTDDCacheStatFile]?
     let kv: TTDDKVStatsFile?
     /// Node-local age (`max(0, nodeClock - updatedAt)`) computed on the producing node so
     /// remote freshness/LIVE-STALE checks never depend on cross-node NTP alignment (NB-150).
     var observedAgeSeconds: Double? = nil
+
+    init(
+        rank: Int? = nil,
+        enabled: Bool? = nil,
+        operational: Bool? = nil,
+        quotaBytes: Int64? = nil,
+        usedBytes: Int64? = nil,
+        actualBytes: Int64? = nil,
+        updatedAt: Double? = nil,
+        caches: [String: TTDDCacheStatFile],
+        subCaches: [String: TTDDCacheStatFile]? = nil,
+        kv: TTDDKVStatsFile? = nil,
+        observedAgeSeconds: Double? = nil
+    ) {
+        self.rank = rank
+        self.enabled = enabled
+        self.operational = operational
+        self.quotaBytes = quotaBytes
+        self.usedBytes = usedBytes
+        self.actualBytes = actualBytes
+        self.updatedAt = updatedAt
+        self.caches = caches
+        self.subCaches = subCaches
+        self.kv = kv
+        self.observedAgeSeconds = observedAgeSeconds
+    }
 
     func stat(for kindId: Int, fallbackID: String) -> TTDDCacheStatFile? {
         if let match = caches.values.first(where: { $0.kindId == kindId }) {

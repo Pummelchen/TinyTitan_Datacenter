@@ -1,14 +1,18 @@
 import CryptoKit
-import Foundation
 import Darwin
+import Foundation
 
-/// The BF16/F16/F32 tensors of a vision safetensors sidecar, read through a
-/// read-only mapping. The sidecar is a bounded model asset (0.6–0.9 GB), not an
-/// arbitrary document; `fstat` bounds the mapping before it is created.
+/// The BF16/F16/F32 tensors of a vision safetensors sidecar, streamed on demand
+/// via `F_NOCACHE` `pread` from an immutable regular-file descriptor.
 ///
-/// unchecked-invariant: the mapping is immutable for the store's lifetime, and
-/// the only mutable state is `metadata`, populated once during init. Callers
-/// read tensors concurrently without mutating the file.
+/// Streaming with `F_NOCACHE` keeps the 3.1 GiB Mistral Pixtral sidecar (and 0.9 GiB
+/// Qwen vision sidecar) completely out of macOS Unified Buffer Cache, preventing
+/// UBC page-cache pressure from triggering swapouts on 8 GB nodes when rank 0 holds
+/// 4.1 GiB of wired `MTLResidencySet` LLM slabs.
+///
+/// unchecked-invariant: `descriptor` is opened read-only once during `init`, `pread`
+/// is position-independent and thread-safe without mutating file offsets, and
+/// `metadata` is immutable after `init`.
 package final class VisionWeightStore: @unchecked Sendable {
     package let path: URL
     /// Lowercase hex SHA-256 of the safetensors JSON header. It names the exact
@@ -18,9 +22,11 @@ package final class VisionWeightStore: @unchecked Sendable {
     /// Lowercase hex SHA-256 of the entire safetensors file when full-content verification was requested or computed.
     package let fileSHA256: String?
     private let descriptor: Int32
-    private let base: UnsafeMutableRawPointer
     private let length: Int
     private let metadata: [String: TensorInfo]
+    private let scratchLock = NSLock()
+    private var floatScratch: [Float] = []
+    private var stageScratch: [UInt8] = []
 
     private struct TensorInfo: Sendable {
         let dtype: String
@@ -28,6 +34,24 @@ package final class VisionWeightStore: @unchecked Sendable {
         let elements: Int
         let start: Int
         let end: Int
+    }
+
+    private static func preadExact(fd: Int32, into dst: UnsafeMutableRawPointer, count: Int, offset: Int) throws {
+        var remaining = count
+        var cursor = 0
+        while remaining > 0 {
+            let chunk = min(remaining, 64 * 1024 * 1024)
+            let got = Darwin.pread(fd, dst.advanced(by: cursor), chunk, off_t(offset + cursor))
+            if got < 0 {
+                if errno == EINTR { continue }
+                throw VisionTowerError.io("pread failed at offset \(offset + cursor): errno=\(errno)")
+            }
+            if got == 0 {
+                throw VisionTowerError.io("unexpected EOF at offset \(offset + cursor) (wanted \(count) B)")
+            }
+            cursor += got
+            remaining -= got
+        }
     }
 
     package init(
@@ -40,37 +64,37 @@ package final class VisionWeightStore: @unchecked Sendable {
         guard fd >= 0 else {
             throw VisionTowerError.io("cannot open \(path.path)")
         }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        var ownsDescriptor = false
+        defer {
+            if !ownsDescriptor {
+                close(fd)
+            }
+        }
         var status = stat()
         guard fstat(fd, &status) == 0,
             (status.st_mode & S_IFMT) == S_IFREG,
             status.st_size > 8,
             let size = Int(exactly: status.st_size)
         else {
-            close(fd)
             throw VisionTowerError.io("cannot stat regular file \(path.path)")
         }
-        guard
-            let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0),
-            mapped != MAP_FAILED
-        else {
-            close(fd)
-            throw VisionTowerError.io("cannot map \(path.path)")
+        var lengthWord: UInt64 = 0
+        try withUnsafeMutableBytes(of: &lengthWord) { raw in
+            guard let base = raw.baseAddress else { return }
+            try Self.preadExact(fd: fd, into: base, count: 8, offset: 0)
         }
-        var ownsMapping = false
-        defer {
-            if !ownsMapping {
-                munmap(mapped, size)
-                close(fd)
-            }
-        }
-        let lengthWord = mapped.loadUnaligned(as: UInt64.self)
         guard let headerBytes = Int(exactly: UInt64(littleEndian: lengthWord)),
             headerBytes > 0, headerBytes <= size - 8, headerBytes <= 100_000_000
         else {
             throw VisionTowerError.io("invalid safetensors header in \(path.path)")
         }
         let dataStart = 8 + headerBytes
-        let headerData = Data(bytes: mapped.advanced(by: 8), count: headerBytes)
+        var headerData = Data(count: headerBytes)
+        try headerData.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            try Self.preadExact(fd: fd, into: base, count: headerBytes, offset: 8)
+        }
         let computedHeaderSHA = SHA256.hash(data: headerData)
             .map { String(format: "%02x", $0) }.joined()
         self.headerSHA256 = computedHeaderSHA
@@ -104,11 +128,17 @@ package final class VisionWeightStore: @unchecked Sendable {
             }
             var hasher = SHA256()
             let chunk = 4 * 1024 * 1024
+            let scratchLen = min(chunk, max(1, size))
+            var scratch = [UInt8](repeating: 0, count: scratchLen)
             var off = 0
-            while off < size {
-                let len = min(chunk, size - off)
-                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: mapped.advanced(by: off), count: len))
-                off += len
+            try scratch.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while off < size {
+                    let len = min(scratchLen, size - off)
+                    try Self.preadExact(fd: fd, into: base, count: len, offset: off)
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: len))
+                    off += len
+                }
             }
             let actualFull = hasher.finalize().map { String(format: "%02x", $0) }.joined()
             guard actualFull == expectedFull else {
@@ -146,93 +176,154 @@ package final class VisionWeightStore: @unchecked Sendable {
             let end = dataStart + offsets[1]
             info[name] = TensorInfo(dtype: dtype, shape: shape, elements: elements, start: start, end: end)
         }
-        ownsMapping = true
+        ownsDescriptor = true
         self.descriptor = fd
-        self.base = mapped
         self.length = size
         self.metadata = info
     }
 
     deinit {
-        munmap(base, length)
         close(descriptor)
     }
 
     package var tensorNames: [String] { metadata.keys.sorted() }
 
-    /// Drops the mapped pages from the resident set. The sidecar is read once
-    /// per forward; keeping ~900 MB of clean file-backed pages resident on an
-    /// 8 GB node competes with the expert cache. The mapping stays valid and a
-    /// later read faults the page back in.
-    package func releaseResidentPages() {
-        guard length > 0 else { return }
-        _ = madvise(base, length, MADV_PAGEOUT)
-    }
+    /// No-op compatibility hook: `F_NOCACHE` `pread` never populates resident UBC pages.
+    package func releaseResidentPages() {}
 
     package func shape(of name: String) -> [Int]? {
         (metadata[name] ?? metadata["model.visual." + name])?.shape
     }
 
-    /// One tensor as row-major Float32. A name may be given with or without the
-    /// checkpoint's `model.visual.` prefix.
-    package func float(named name: String) throws -> [Float] {
+    /// Streams one tensor into a reusable internal `[Float]` scratch buffer without
+    /// allocating a fresh ~50 MiB heap array on every GEMM (`NEW-C1-27`).
+    package func withFloatPointer<R>(
+        named name: String,
+        _ body: (UnsafePointer<Float>, Int) throws -> R
+    ) throws -> R {
         guard let info = metadata[name] ?? metadata["model.visual." + name] else {
             throw VisionTowerError.missingTensor(name)
         }
         let elements = info.elements
         let bytes = info.end - info.start
-        let source = UnsafeRawPointer(base.advanced(by: info.start))
-        func word(at index: Int) -> UInt16 {
-            UInt16(littleEndian: source.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+        scratchLock.lock()
+        defer { scratchLock.unlock() }
+        if floatScratch.count < max(1, elements) {
+            floatScratch = [Float](repeating: 0, count: max(1, elements))
         }
         switch info.dtype {
         case "BF16":
             guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("BF16 size mismatch for \(name)")
             }
-            var result = [Float](repeating: 0, count: elements)
-            result.withUnsafeMutableBufferPointer { destination in
-                guard let output = destination.baseAddress else { return }
-                let outputRaw = UnsafeMutableRawPointer(output)
-                var index = 0
-                while index + 8 <= elements {
-                    let raw = source.loadUnaligned(
-                        fromByteOffset: index * 2, as: SIMD8<UInt16>.self)
-                    let bits = SIMD8<UInt32>(truncatingIfNeeded: raw) &<< 16
-                    let values = unsafeBitCast(bits, to: SIMD8<Float>.self)
-                    outputRaw.advanced(by: index * 4).storeBytes(
-                        of: values, as: SIMD8<Float>.self)
-                    index += 8
+            if elements > 0 {
+                let stageElems = min(elements, 2 * 1024 * 1024)
+                if stageScratch.count < stageElems * 2 {
+                    stageScratch = [UInt8](repeating: 0, count: stageElems * 2)
                 }
-                while index < elements {
-                    let bits = source.loadUnaligned(
-                        fromByteOffset: index * 2, as: UInt16.self)
-                    output[index] = Float(
-                        bitPattern: UInt32(UInt16(littleEndian: bits)) << 16)
-                    index += 1
+                try floatScratch.withUnsafeMutableBufferPointer { destination in
+                    guard let output = destination.baseAddress else { return }
+                    let outputRaw = UnsafeMutableRawPointer(output)
+                    try stageScratch.withUnsafeMutableBytes { stageRaw in
+                        guard let stageBase = stageRaw.baseAddress else { return }
+                        var done = 0
+                        while done < elements {
+                            let batch = min(stageElems, elements - done)
+                            try Self.preadExact(
+                                fd: descriptor,
+                                into: stageBase,
+                                count: batch * 2,
+                                offset: info.start + done * 2
+                            )
+                            let src = UnsafeRawPointer(stageBase)
+                            var idx = 0
+                            while idx + 8 <= batch {
+                                let raw = src.loadUnaligned(
+                                    fromByteOffset: idx * 2, as: SIMD8<UInt16>.self)
+                                let bits = SIMD8<UInt32>(truncatingIfNeeded: raw) &<< 16
+                                let values = unsafeBitCast(bits, to: SIMD8<Float>.self)
+                                outputRaw.advanced(by: (done + idx) * 4).storeBytes(
+                                    of: values, as: SIMD8<Float>.self)
+                                idx += 8
+                            }
+                            while idx < batch {
+                                let bits = src.loadUnaligned(
+                                    fromByteOffset: idx * 2, as: UInt16.self)
+                                output[done + idx] = Float(
+                                    bitPattern: UInt32(UInt16(littleEndian: bits)) << 16)
+                                idx += 1
+                            }
+                            done += batch
+                        }
+                    }
                 }
             }
-            return result
         case "F16":
             guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F16 size mismatch for \(name)")
             }
-            var result = [Float](repeating: 0, count: elements)
-            for index in 0..<elements {
-                result[index] = Float(Float16(bitPattern: word(at: index)))
+            if elements > 0 {
+                let stageElems = min(elements, 2 * 1024 * 1024)
+                if stageScratch.count < stageElems * 2 {
+                    stageScratch = [UInt8](repeating: 0, count: stageElems * 2)
+                }
+                try floatScratch.withUnsafeMutableBufferPointer { destination in
+                    guard let output = destination.baseAddress else { return }
+                    try stageScratch.withUnsafeMutableBytes { stageRaw in
+                        guard let stageBase = stageRaw.baseAddress else { return }
+                        let src = UnsafeRawPointer(stageBase)
+                        var done = 0
+                        while done < elements {
+                            let batch = min(stageElems, elements - done)
+                            try Self.preadExact(
+                                fd: descriptor,
+                                into: stageBase,
+                                count: batch * 2,
+                                offset: info.start + done * 2
+                            )
+                            for idx in 0..<batch {
+                                let word = UInt16(littleEndian: src.loadUnaligned(fromByteOffset: idx * 2, as: UInt16.self))
+                                output[done + idx] = Float(Float16(bitPattern: word))
+                            }
+                            done += batch
+                        }
+                    }
+                }
             }
-            return result
         case "F32":
             guard bytes % 4 == 0, elements == bytes / 4, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F32 size mismatch for \(name)")
             }
-            var result = [Float](repeating: 0, count: elements)
-            result.withUnsafeMutableBytes { target in
-                target.copyMemory(from: UnsafeRawBufferPointer(start: source, count: bytes))
+            if bytes > 0 {
+                try floatScratch.withUnsafeMutableBytes { target in
+                    guard let base = target.baseAddress else { return }
+                    try Self.preadExact(fd: descriptor, into: base, count: bytes, offset: info.start)
+                }
             }
-            return result
         default:
             throw VisionTowerError.io("unsupported tensor dtype \(info.dtype) for \(name)")
+        }
+        return try floatScratch.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else {
+                throw VisionTowerError.io("empty float scratch buffer")
+            }
+            return try body(base, elements)
+        }
+    }
+
+    package func releaseScratch() {
+        scratchLock.lock()
+        floatScratch.removeAll(keepingCapacity: false)
+        stageScratch.removeAll(keepingCapacity: false)
+        scratchLock.unlock()
+    }
+
+    /// One tensor as row-major Float32, read via `F_NOCACHE` `pread` in a bounded
+    /// 4 MiB staging window so peak transient buffer memory stays <= 4 MiB.
+    /// A name may be given with or without the checkpoint's `model.visual.` prefix.
+    package func float(named name: String) throws -> [Float] {
+        try withFloatPointer(named: name) { ptr, count in
+            Array(UnsafeBufferPointer(start: ptr, count: count))
         }
     }
 }

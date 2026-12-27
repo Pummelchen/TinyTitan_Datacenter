@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -69,6 +70,9 @@ final class TB4NetImportTests: XCTestCase {
         for file in provenance.files {
             XCTAssertEqual(file.sha256.count, 64, file.path)
             XCTAssertTrue(file.sha256.allSatisfy(\.isHexDigit), file.path)
+            let bytes = try Data(contentsOf: vendor.appending(path: file.path))
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(digest, file.sha256.lowercased(), "PROVENANCE.json SHA-256 drift for \(file.path)")
         }
     }
 

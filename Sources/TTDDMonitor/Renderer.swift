@@ -195,8 +195,8 @@ enum MonitorRenderer {
         let width = max(20, columns - margin * 2 - (margin == 0 ? 1 : 0))
         if options.view == .cache {
             return renderCacheView(
-                nodes: nodes, width: width, rows: rows, options: options,
-                margin: margin)
+                nodes: nodes, servedModel: servedModel, columns: columns, width: width,
+                rows: rows, options: options, margin: margin)
         }
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
@@ -323,20 +323,99 @@ enum MonitorRenderer {
         }
     }
 
-    private static let cacheIdeas: [(id: String, kindId: Int, label: String)] = [
-        ("prefix_snapshot", 0, "1 Persistent KV snapshot"),
-        ("prefix_trie", 1, "2 Block prefix trie"),
-        ("expert_warm", 2, "3 Expert warm-preload"),
-        ("expert_hotness", 3, "4 Expert hotness seed"),
-        ("tokenization", 4, "5 Tokenization/template"),
-        ("grammar", 5, "6 XGrammar grammar"),
-        ("quantized_weights", 6, "7 Quantized weights"),
-        ("exact_response", 7, "8 Exact response"),
-        ("tool_catalog", 8, "9 Tool catalog"),
+    private struct CacheLayerSpec {
+        let id: String
+        let kindId: Int
+        let label: String
+    }
+
+    private struct CacheGroupSpec {
+        let title: String
+        let shortTitle: String
+        let colorKind: Int // 0=cyan, 1=lavender, 2=teal, 3=green
+        let layers: [CacheLayerSpec]
+    }
+
+    /// The nine persistent SQLite cache layers grouped by functional subsystem so the `CACHE`
+    /// view mirrors TTDD's actual execution pipeline (Prefix/KV -> MoE/Weights -> Prompt/Grammar -> Response).
+    private static let cacheGroups: [CacheGroupSpec] = [
+        CacheGroupSpec(
+            title: "PREFIX & KV CHECKPOINTS",
+            shortTitle: "Prefix Hit",
+            colorKind: 0,
+            layers: [
+                CacheLayerSpec(id: "prefix_snapshot", kindId: 0, label: "1 Persistent KV snapshot"),
+                CacheLayerSpec(id: "prefix_trie", kindId: 1, label: "2 Block prefix trie"),
+            ]
+        ),
+        CacheGroupSpec(
+            title: "EXPERT & WEIGHT RESIDENCY",
+            shortTitle: "Expert Hit",
+            colorKind: 1,
+            layers: [
+                CacheLayerSpec(id: "expert_warm", kindId: 2, label: "3 Expert warm-preload"),
+                CacheLayerSpec(id: "expert_hotness", kindId: 3, label: "4 Expert hotness seed"),
+                CacheLayerSpec(id: "quantized_weights", kindId: 6, label: "7 Quantized weights"),
+            ]
+        ),
+        CacheGroupSpec(
+            title: "PROMPT, GRAMMAR & TOOLS",
+            shortTitle: "Prompt Hit",
+            colorKind: 2,
+            layers: [
+                CacheLayerSpec(id: "tokenization", kindId: 4, label: "5 Tokenization/template"),
+                CacheLayerSpec(id: "grammar", kindId: 5, label: "6 XGrammar grammar"),
+                CacheLayerSpec(id: "tool_catalog", kindId: 8, label: "9 Tool catalog"),
+            ]
+        ),
+        CacheGroupSpec(
+            title: "EXACT RESPONSE DEDUP",
+            shortTitle: "Resp Hit",
+            colorKind: 3,
+            layers: [
+                CacheLayerSpec(id: "exact_response", kindId: 7, label: "8 Exact response"),
+            ]
+        ),
     ]
 
+    private static var cacheIdeas: [(id: String, kindId: Int, label: String)] {
+        cacheGroups.flatMap { group in
+            group.layers.map { (id: $0.id, kindId: $0.kindId, label: $0.label) }
+        }
+    }
+
+    private static func compactCount(_ value: UInt64) -> String {
+        if value >= 1_000_000 {
+            return String(format: "%.1fM", Double(value) / 1_000_000.0)
+        }
+        if value >= 10_000 {
+            return String(format: "%.0fK", Double(value) / 1_000.0)
+        }
+        if value >= 1_000 {
+            return String(format: "%.1fK", Double(value) / 1_000.0)
+        }
+        return "\(value)"
+    }
+
+    private static func barStrip(ratio: Double?, slots: Int, color: MonitorRGB) -> String {
+        guard slots > 0 else { return "" }
+        let filled: Int
+        if let ratio {
+            filled = min(slots, max(0, Int(ceil(clampRatio(ratio) * Double(slots)))))
+        } else {
+            filled = 0
+        }
+        var out = ""
+        for idx in 0..<slots {
+            let symbol = idx < filled ? "■" : "░"
+            out += MonitorANSI.paint(
+                symbol, idx < filled ? color : MonitorPalette.gaugeEmpty)
+        }
+        return out
+    }
+
     private static func renderCacheView(
-        nodes: [NodeDisplay], width: Int, rows: Int,
+        nodes: [NodeDisplay], servedModel: String?, columns: Int, width: Int, rows: Int,
         options: MonitorRenderOptions, margin: Int
     ) -> [String] {
         let online = nodes.filter { $0.cache != nil || $0.hardware != nil || $0.metrics != nil }.count
@@ -380,128 +459,340 @@ enum MonitorRenderer {
         }
         let allLive = statuses.allSatisfy { $0 == .live }
         let anyDisabled = statuses.contains(.disabled)
+        let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
+        let servedLabel: String? = servedModel.map { model in
+            let normalized = model.lowercased()
+            if normalized.contains("mistral") || normalized.contains("nemochonk") {
+                return "Mistral 5 Nano"
+            }
+            return "Qwen 3.8"
+        }
         let titleLeft = MonitorANSI.paint("TTDD / CLUSTER MONITOR", MonitorPalette.title, bold: true)
             + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted)
-            + " · " + MonitorANSI.paint("CACHE HIT RATES", MonitorPalette.green)
+            + " · " + MonitorANSI.paint("CACHE & KV", MonitorPalette.green)
+            + (servedLabel.map { " · " + MonitorANSI.paint($0, MonitorPalette.green) } ?? "")
         let statusColor = allLive ? MonitorPalette.green : MonitorPalette.amber
         let liveWord = allLive ? "LIVE" : (anyDisabled ? "DISABLED" : "STALE")
         let titleRight = MonitorANSI.paint("●", statusColor)
             + " " + MonitorANSI.paint(liveWord, statusColor, bold: true)
             + "    " + MonitorANSI.paint("\(online)/4 ONLINE", online == 4 ? MonitorPalette.green : MonitorPalette.amber, bold: true)
+            + "    " + MonitorANSI.paint("POLL \(pollText)", MonitorPalette.text)
         let title = fit(leftRight(titleLeft, titleRight, width: width), width: width)
         let rule = MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule)
-        let labelWidth = max(22, min(34, width / 4))
-        let nodeWidth = max(10, (width - labelWidth) / 4)
-        var lines: [String] = [title, rule, ""]
-        var header = fit("CACHE IDEA", width: labelWidth)
-        for rank in 0..<4 {
-            header += fit("node\(rank + 1) % / hits/misses", width: nodeWidth)
+
+        func groupColor(_ kind: Int) -> MonitorRGB {
+            switch kind {
+            case 0: return MonitorPalette.cyan
+            case 1: return MonitorPalette.lavender
+            case 2: return MonitorPalette.teal
+            default: return MonitorPalette.green
+            }
         }
-        // Fit the header like every other row: on very narrow terminals the
-        // label/node widths can exceed the frame width and would otherwise wrap.
-        lines.append(fit(MonitorANSI.paint(header, MonitorPalette.headerLabel, bold: true), width: width))
-        lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
-        for idea in cacheIdeas {
-            var line = fit(idea.label, width: labelWidth)
-            for rank in 0..<4 {
-                let node = nodes.indices.contains(rank) ? nodes[rank] : nil
-                let status = statuses[rank]
-                if status == .live,
-                    let stat = node?.cache?.stat(for: idea.kindId, fallbackID: idea.id)
-                {
-                    if let rate = stat.hitRate {
-                        let text = String(
-                            format: "%5.1f%% %llu/%llu", rate * 100, stat.hits, stat.misses)
-                        let color = rate > 0.05 ? MonitorPalette.green : MonitorPalette.amber
-                        line += fit(MonitorANSI.paint(text, color), width: nodeWidth)
-                    } else {
-                        line += fit(MonitorANSI.paint("-- 0/0", MonitorPalette.muted), width: nodeWidth)
+
+        // Top side-by-side start-page-style 20-cell gauge summary (Cluster Group Hit Rates | Cluster Storage & KV):
+        let summaryGap = width >= 90 ? 2 : 1
+        let leftColW = max(10, (width - summaryGap) / 2)
+        let rightColW = max(10, width - summaryGap - leftColW)
+        let leftStyle = gaugeStyle(for: leftColW)
+        let rightStyle = gaugeStyle(for: rightColW)
+
+        var clusterGroupGauges: [String] = []
+        for group in cacheGroups {
+            var hitsSum: UInt64 = 0
+            var missesSum: UInt64 = 0
+            for rank in 0..<4 where statuses[rank] == .live {
+                guard nodes.indices.contains(rank), let cache = nodes[rank].cache else { continue }
+                for layer in group.layers {
+                    if let st = cache.stat(for: layer.kindId, fallbackID: layer.id) {
+                        hitsSum &+= st.hits
+                        missesSum &+= st.misses
                     }
-                } else if status == .live {
-                    line += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
-                } else {
-                    line += fit(
-                        MonitorANSI.paint(status.rawValue, MonitorPalette.amber), width: nodeWidth)
                 }
             }
-            lines.append(fit(line, width: width))
+            let total = hitsSum &+ missesSum
+            let ratio: Double? = total > 0 ? Double(hitsSum) / Double(total) : nil
+            let detail = total > 0 ? "\(compactCount(hitsSum))/\(compactCount(missesSum))" : "0/0"
+            clusterGroupGauges.append(
+                gaugeLine(
+                    label: group.shortTitle,
+                    detail: detail,
+                    ratio: ratio,
+                    color: groupColor(group.colorKind),
+                    inner: leftColW,
+                    style: leftStyle
+                ))
         }
-        lines.append("")
-        if nodes.contains(where: { $0.cache != nil }) {
-            var diskLine = fit(
-                MonitorANSI.paint("CACHE DISK", MonitorPalette.headerLabel), width: labelWidth)
-            var entryLine = fit(
-                MonitorANSI.paint("CACHE ENTRIES", MonitorPalette.headerLabel), width: labelWidth)
+
+        var sqlUsedCluster: Int64 = 0
+        var sqlQuotaCluster: Int64 = 0
+        var kvHotCluster: Int64 = 0
+        var idxCluster: Int64 = 0
+        var kvDiskCluster: Int64 = 0
+        var kvMaxCluster: Int64 = 0
+        var ssdUsedCluster: UInt64 = 0
+        var ssdTotalCluster: UInt64 = 0
+        var anySharedKV = false
+        for rank in 0..<4 {
+            let node = nodes.indices.contains(rank) ? nodes[rank] : nil
+            if statuses[rank] == .live, let cache = node?.cache {
+                sqlUsedCluster += cache.actualBytes ?? cache.usedBytes ?? 0
+                sqlQuotaCluster += cache.quotaBytes ?? 0
+                if let kv = cache.kv {
+                    kvHotCluster += kv.hotBytes ?? 0
+                    idxCluster += kv.indexerBytes ?? 0
+                    kvDiskCluster += kv.diskBytes ?? 0
+                    kvMaxCluster += kv.maxContextBytes ?? 0
+                    if kv.sharedMode == true { anySharedKV = true }
+                } else if let fb = node?.kvDisk {
+                    kvDiskCluster += fb.diskBytes
+                }
+            } else if let fb = node?.kvDisk {
+                kvDiskCluster += fb.diskBytes
+            }
+            if let hw = node?.hardware, let free = hw.diskFreeBytes, let total = hw.diskTotalBytes, total >= free {
+                ssdUsedCluster &+= (total &- free)
+                ssdTotalCluster &+= total
+            }
+        }
+        let sqlRatio: Double? = sqlQuotaCluster > 0 ? Double(sqlUsedCluster) / Double(sqlQuotaCluster) : nil
+        let sqlDetail = sqlQuotaCluster > 0
+            ? String(
+                format: "%.1f/%.0fG",
+                Double(sqlUsedCluster) / 1_073_741_824.0,
+                Double(sqlQuotaCluster) / 1_073_741_824.0)
+            : "n/a"
+        let kvIdxBytes = kvHotCluster + idxCluster
+        // Reference ceiling for 4-node KV+Indexer RAM bar: 4.5 GiB cluster in shared 4x1M q8 mode, 1.0 GiB in default mode.
+        let kvRamCapBytes: Double = anySharedKV ? (4.5 * 1_073_741_824.0) : (1.0 * 1_073_741_824.0)
+        let kvRamRatio: Double? = kvIdxBytes > 0 ? Double(kvIdxBytes) / kvRamCapBytes : (online > 0 ? 0.0 : nil)
+        let kvRamDetail = "\(formatKVBytes(kvHotCluster))+\(formatKVBytes(idxCluster))"
+        let kvDiskRatio: Double? = kvMaxCluster > 0 ? Double(kvDiskCluster) / Double(kvMaxCluster) : nil
+        let kvDiskDetail = kvMaxCluster > 0
+            ? String(
+                format: "%.1f/%.0fG",
+                Double(kvDiskCluster) / 1_073_741_824.0,
+                Double(kvMaxCluster) / 1_073_741_824.0)
+            : String(format: "%.2fG", Double(kvDiskCluster) / 1_073_741_824.0)
+        let ssdRatio: Double? = ssdTotalCluster > 0 ? Double(ssdUsedCluster) / Double(ssdTotalCluster) : nil
+        let ssdFreeGiB = ssdTotalCluster >= ssdUsedCluster
+            ? Double(ssdTotalCluster &- ssdUsedCluster) / 1_073_741_824.0 : 0.0
+        let ssdDetailText = ssdTotalCluster > 0 ? String(format: "%.0fG free", ssdFreeGiB) : "n/a"
+
+        let clusterStorageGauges: [String] = [
+            gaugeLine(
+                label: "SQLite", detail: sqlDetail, ratio: sqlRatio,
+                color: MonitorPalette.amber, inner: rightColW, style: rightStyle),
+            gaugeLine(
+                label: "KV+Idx", detail: kvRamDetail, ratio: kvRamRatio,
+                color: MonitorPalette.cyan, inner: rightColW, style: rightStyle),
+            gaugeLine(
+                label: "KV Disk", detail: kvDiskDetail, ratio: kvDiskRatio,
+                color: MonitorPalette.teal, inner: rightColW, style: rightStyle),
+            gaugeLine(
+                label: "SSD Cap", detail: ssdDetailText, ratio: ssdRatio,
+                color: MonitorPalette.amber, inner: rightColW, style: rightStyle),
+        ]
+
+        var lines: [String] = [title, rule]
+        let showTopGauges = rows >= 30 && width >= 72
+        if showTopGauges {
+            for idx in 0..<4 {
+                let l = fit(clusterGroupGauges[idx], width: leftColW)
+                let r = fit(clusterStorageGauges[idx], width: rightColW)
+                lines.append(fit(l + String(repeating: " ", count: summaryGap) + r, width: width))
+            }
+            lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
+        } else if rows >= 24 {
+            lines.append("")
+        }
+
+        let labelWidth = max(20, min(28, width / 5 + 2))
+        let nodeWidth = max(10, (width - labelWidth) / 4)
+        let miniBarSlots = nodeWidth >= 23 ? 6 : (nodeWidth >= 19 ? 4 : 0)
+        var header = fit("CACHE GROUP / LAYER", width: labelWidth)
+        for rank in 0..<4 {
+            let colHeader = miniBarSlots > 0
+                ? "node\(rank + 1) bar   %   h/m"
+                : "node\(rank + 1) % / h/m"
+            header += fit(colHeader, width: nodeWidth)
+        }
+        lines.append(fit(MonitorANSI.paint(header, MonitorPalette.headerLabel, bold: true), width: width))
+        lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
+
+        let showGroupHeaders = rows >= 34
+        let drawUnderlines = options.theme != .neonGreen && !showGroupHeaders
+        for (gIdx, group) in cacheGroups.enumerated() {
+            let gColor = groupColor(group.colorKind)
+            if showGroupHeaders {
+                let hdr = "▸ " + group.title
+                lines.append(fit(MonitorANSI.paint(hdr, gColor, bold: true), width: width))
+            }
+            for (lIdx, idea) in group.layers.enumerated() {
+                let rowLabel = showGroupHeaders ? ("  " + idea.label) : idea.label
+                var line = fit(MonitorANSI.paint(rowLabel, MonitorPalette.text), width: labelWidth)
+                for rank in 0..<4 {
+                    let node = nodes.indices.contains(rank) ? nodes[rank] : nil
+                    let status = statuses[rank]
+                    if status == .live,
+                        let stat = node?.cache?.stat(for: idea.kindId, fallbackID: idea.id)
+                    {
+                        if let rate = stat.hitRate {
+                            let color = rate > 0.05 ? gColor : MonitorPalette.amber
+                            let hm = "\(compactCount(stat.hits))/\(compactCount(stat.misses))"
+                            if miniBarSlots > 0 {
+                                let bar = barStrip(ratio: rate, slots: miniBarSlots, color: color)
+                                let pct = String(format: "%5.1f%%", rate * 100)
+                                let cell = bar + " " + MonitorANSI.paint("\(pct) \(hm)", color)
+                                line += fit(cell, width: nodeWidth)
+                            } else {
+                                let text = String(format: "%5.1f%% %@", rate * 100, hm)
+                                line += fit(MonitorANSI.paint(text, color), width: nodeWidth)
+                            }
+                        } else {
+                            let cell: String
+                            if miniBarSlots > 0 {
+                                let bar = barStrip(ratio: nil, slots: miniBarSlots, color: gColor)
+                                cell = bar + " " + MonitorANSI.paint("  --  0/0", MonitorPalette.muted)
+                            } else {
+                                cell = MonitorANSI.paint("-- 0/0", MonitorPalette.muted)
+                            }
+                            line += fit(cell, width: nodeWidth)
+                        }
+                    } else if status == .live {
+                        line += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
+                    } else {
+                        line += fit(
+                            MonitorANSI.paint(status.rawValue, MonitorPalette.amber), width: nodeWidth)
+                    }
+                }
+                var fitted = fit(line, width: width)
+                if drawUnderlines && lIdx == group.layers.count - 1 && gIdx < cacheGroups.count - 1 {
+                    fitted = groupSeparator(fitted)
+                }
+                lines.append(fitted)
+            }
+        }
+
+        // Sub-cache telemetry breakdown (`ram`/`ssd`/`tok`/`tmpl`/`toolrender`, NB-114) when space permits:
+        let anySubCaches = (0..<4).contains { rank in
+            statuses[rank] == .live
+                && nodes.indices.contains(rank)
+                && !(nodes[rank].cache?.subCaches?.isEmpty ?? true)
+        }
+        if anySubCaches && rows >= lines.count + 11 {
+            var subLine = fit(
+                MonitorANSI.paint("  ↳ RAM/SSD/TOK/TMPL", MonitorPalette.secondary), width: labelWidth)
             for rank in 0..<4 {
-                let diskText: String
-                let entryText: String
-                let cellColor: MonitorRGB
+                if statuses[rank] == .live,
+                    nodes.indices.contains(rank),
+                    let subs = nodes[rank].cache?.subCaches, !subs.isEmpty
+                {
+                    func rateText(_ key: String) -> String {
+                        guard let st = subs[key], let r = st.hitRate else { return "--" }
+                        return String(format: "%.0f%%", r * 100)
+                    }
+                    let summary = "r:\(rateText("ram")) s:\(rateText("ssd")) t:\(rateText("tok"))"
+                    subLine += fit(MonitorANSI.paint(summary, MonitorPalette.secondary), width: nodeWidth)
+                } else {
+                    subLine += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
+                }
+            }
+            lines.append(fit(subLine, width: width))
+        }
+
+        lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
+
+        // Per-node SQLite quota + Distributed KV / DSA Indexer / SSD Storage section (with mini bars!):
+        if nodes.contains(where: { $0.cache != nil }) {
+            var sqlStoreLine = fit(
+                MonitorANSI.paint("SQLITE QUOTA / ENTRIES", MonitorPalette.headerLabel, bold: true),
+                width: labelWidth)
+            for rank in 0..<4 {
                 if nodes.indices.contains(rank), let cache = nodes[rank].cache,
                     statuses[rank] == .live
                 {
-                    let usedGiB = Double(cache.actualBytes ?? cache.usedBytes ?? 0) / 1_073_741_824.0
-                    let quotaGiB = Double(cache.quotaBytes ?? 0) / 1_073_741_824.0
-                    diskText = String(format: "%.1f/%.1fG", usedGiB, quotaGiB)
+                    let usedBytes = cache.actualBytes ?? cache.usedBytes ?? 0
+                    let quotaBytes = cache.quotaBytes ?? 0
+                    let usedGiB = Double(usedBytes) / 1_073_741_824.0
+                    let quotaGiB = Double(quotaBytes) / 1_073_741_824.0
                     let entries = cacheIdeas.compactMap {
                         cache.stat(for: $0.kindId, fallbackID: $0.id)
                     }.reduce(0) { $0 + ($1.entries ?? 0) }
-                    entryText = "\(entries)"
-                    cellColor = MonitorPalette.secondary
+                    let ratio: Double? = quotaBytes > 0 ? Double(usedBytes) / Double(quotaBytes) : nil
+                    let txt = String(format: "%.1f/%.0fG (%de)", usedGiB, quotaGiB, entries)
+                    if miniBarSlots > 0 {
+                        let bar = barStrip(ratio: ratio, slots: miniBarSlots, color: MonitorPalette.amber)
+                        sqlStoreLine += fit(
+                            bar + " " + MonitorANSI.paint(txt, MonitorPalette.secondary),
+                            width: nodeWidth)
+                    } else {
+                        sqlStoreLine += fit(
+                            MonitorANSI.paint(txt, MonitorPalette.secondary), width: nodeWidth)
+                    }
                 } else {
-                    diskText = "--"
-                    entryText = "--"
-                    cellColor = MonitorPalette.amber
+                    sqlStoreLine += fit(
+                        MonitorANSI.paint("--", MonitorPalette.amber), width: nodeWidth)
                 }
-                diskLine += fit(
-                    MonitorANSI.paint(diskText, cellColor), width: nodeWidth)
-                entryLine += fit(
-                    MonitorANSI.paint(entryText, cellColor), width: nodeWidth)
             }
-            lines.append(fit(diskLine, width: width))
-            lines.append(fit(entryLine, width: width))
+            lines.append(fit(sqlStoreLine, width: width))
         }
-        lines.append("")
-        var kvStatsLine = fit(
-            MonitorANSI.paint("KV STATS", MonitorPalette.headerLabel), width: labelWidth)
+
+        var kvProfileLine = fit(
+            MonitorANSI.paint("KV PROFILE", MonitorPalette.headerLabel, bold: true), width: labelWidth)
         var kvRamLine = fit(
-            MonitorANSI.paint("KV RAM", MonitorPalette.headerLabel), width: labelWidth)
-        var idxRamLine = fit(
-            MonitorANSI.paint("IDX RAM", MonitorPalette.headerLabel), width: labelWidth)
+            MonitorANSI.paint("KV + INDEXER RAM", MonitorPalette.headerLabel, bold: true), width: labelWidth)
         var kvDiskLine = fit(
-            MonitorANSI.paint("KV DISK", MonitorPalette.headerLabel), width: labelWidth)
+            MonitorANSI.paint("KV DISK / BACKING", MonitorPalette.headerLabel, bold: true), width: labelWidth)
         var diskFreeLine = fit(
-            MonitorANSI.paint("DISK FREE", MonitorPalette.headerLabel), width: labelWidth)
+            MonitorANSI.paint("NODE SSD FREE", MonitorPalette.headerLabel, bold: true), width: labelWidth)
+
         for rank in 0..<4 {
             let node = nodes.indices.contains(rank) ? nodes[rank] : nil
             let kv = node?.cache?.kv
             let liveKV = statuses[rank] == .live
-            let kvColor = liveKV ? MonitorPalette.secondary : MonitorPalette.amber
-            let statsText: String
+            let kvColor = liveKV ? MonitorPalette.cyan : MonitorPalette.amber
+
+            let profileText: String
             let ramText: String
-            let idxText: String
+            let ramRatio: Double?
             let diskText: String
+            let diskRatio: Double?
             let diskColor: MonitorRGB
+
             if let kv {
-                statsText = Self.kvStatsText(kv)
-                ramText = Self.formatKVBytes(kv.hotBytes)
-                idxText = Self.formatKVBytes(kv.indexerBytes)
+                profileText = Self.kvStatsText(kv)
+                let hot = kv.hotBytes ?? 0
+                let idx = kv.indexerBytes ?? 0
+                ramText = "\(Self.formatKVBytes(kv.hotBytes)) + \(Self.formatKVBytes(kv.indexerBytes))"
+                let nodeRamCap: Double = (kv.sharedMode == true)
+                    ? (1_280.0 * 1_048_576.0) : (256.0 * 1_048_576.0)
+                ramRatio = Double(hot + idx) / nodeRamCap
                 diskText = Self.formatKVDisk(kv)
-                diskColor = kvColor
+                if let maxB = kv.maxContextBytes, maxB > 0 {
+                    diskRatio = Double(kv.diskBytes ?? 0) / Double(maxB)
+                } else {
+                    diskRatio = 0.0
+                }
+                diskColor = liveKV ? MonitorPalette.teal : MonitorPalette.amber
             } else if let fallbackDisk = node?.kvDisk {
-                statsText = "--"
+                profileText = "--"
                 ramText = "--"
-                idxText = "--"
-                diskText = String(
-                    format: "%.2fG", Double(fallbackDisk.diskBytes) / 1_073_741_824.0)
+                ramRatio = nil
+                let gib = Double(fallbackDisk.diskBytes) / 1_073_741_824.0
+                diskText = String(format: "%.2fG (%df)", gib, fallbackDisk.diskFiles)
+                diskRatio = nil
                 diskColor = MonitorPalette.secondary
             } else {
-                statsText = "--"
+                profileText = "--"
                 ramText = "--"
-                idxText = "--"
+                ramRatio = nil
                 diskText = "--"
+                diskRatio = nil
                 diskColor = MonitorPalette.amber
             }
+
             let freeText: String
+            let freeUsedRatio: Double?
             let freeColor: MonitorRGB
             if let hardware = node?.hardware,
                 let free = hardware.diskFreeBytes,
@@ -510,42 +801,67 @@ enum MonitorRenderer {
             {
                 let freeGiB = Double(free) / 1_073_741_824.0
                 let totalGiB = Double(total) / 1_073_741_824.0
-                if nodeWidth >= 13 {
-                    freeText = String(format: "%.1f/%.1fG", freeGiB, totalGiB)
+                if nodeWidth >= 18 {
+                    freeText = String(format: "%.0f/%.0fG free", freeGiB, totalGiB)
                 } else {
                     freeText = String(format: "%.1fG", freeGiB)
                 }
-                let ratio = Double(free) / Double(total)
-                freeColor = ratio < 0.10 ? MonitorPalette.amber : MonitorPalette.green
+                let freeShare = Double(free) / Double(total)
+                freeUsedRatio = 1.0 - freeShare
+                freeColor = freeShare < 0.10 ? MonitorPalette.amber : MonitorPalette.green
             } else if let hardware = node?.hardware,
                 let free = hardware.diskFreeBytes
             {
-                freeText = String(format: "%.1fG", Double(free) / 1_073_741_824.0)
+                freeText = String(format: "%.1fG free", Double(free) / 1_073_741_824.0)
+                freeUsedRatio = nil
                 freeColor = MonitorPalette.green
             } else {
                 freeText = "--"
+                freeUsedRatio = nil
                 freeColor = MonitorPalette.amber
             }
-            kvStatsLine += fit(MonitorANSI.paint(statsText, kvColor), width: nodeWidth)
-            kvRamLine += fit(MonitorANSI.paint(ramText, kvColor), width: nodeWidth)
-            idxRamLine += fit(MonitorANSI.paint(idxText, kvColor), width: nodeWidth)
-            kvDiskLine += fit(MonitorANSI.paint(diskText, diskColor), width: nodeWidth)
-            diskFreeLine += fit(MonitorANSI.paint(freeText, freeColor), width: nodeWidth)
+
+            kvProfileLine += fit(
+                MonitorANSI.paint(profileText, liveKV ? MonitorPalette.text : MonitorPalette.amber),
+                width: nodeWidth)
+            if miniBarSlots > 0, ramRatio != nil {
+                let bar = barStrip(ratio: ramRatio, slots: miniBarSlots, color: kvColor)
+                kvRamLine += fit(bar + " " + MonitorANSI.paint(ramText, kvColor), width: nodeWidth)
+            } else {
+                kvRamLine += fit(MonitorANSI.paint(ramText, kvColor), width: nodeWidth)
+            }
+            if miniBarSlots > 0, diskRatio != nil {
+                let bar = barStrip(ratio: diskRatio, slots: miniBarSlots, color: diskColor)
+                kvDiskLine += fit(bar + " " + MonitorANSI.paint(diskText, diskColor), width: nodeWidth)
+            } else {
+                kvDiskLine += fit(MonitorANSI.paint(diskText, diskColor), width: nodeWidth)
+            }
+            if miniBarSlots > 0, freeUsedRatio != nil {
+                let bar = barStrip(ratio: freeUsedRatio, slots: miniBarSlots, color: freeColor)
+                diskFreeLine += fit(bar + " " + MonitorANSI.paint(freeText, freeColor), width: nodeWidth)
+            } else {
+                diskFreeLine += fit(MonitorANSI.paint(freeText, freeColor), width: nodeWidth)
+            }
         }
-        lines.append(fit(kvStatsLine, width: width))
+        lines.append(fit(kvProfileLine, width: width))
         lines.append(fit(kvRamLine, width: width))
-        lines.append(fit(idxRamLine, width: width))
         lines.append(fit(kvDiskLine, width: width))
         lines.append(fit(diskFreeLine, width: width))
-        let footerLeft = MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
-            + MonitorANSI.paint("Cache", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
+
+        let footerLeft = MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Now", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("5m History", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Cache", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Reset", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
-        let footer = fit(leftRight(footerLeft, "", width: width), width: width)
+            + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Theme", MonitorPalette.text)
+        let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
+        let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
         let footerPadding = max(0, rows - (lines.count + 2))
         lines.append(contentsOf: Array(repeating: "", count: footerPadding))
         lines.append(rule)
@@ -560,14 +876,15 @@ enum MonitorRenderer {
             lines = lines.map { stripANSI($0) }
         }
         let leftMargin = String(repeating: " ", count: margin)
-        return lines.map { leftMargin + $0 }
+        return lines.map { fit(leftMargin + $0, width: columns) }
     }
 
     private static func kvStatsText(_ kv: TTDDKVStatsFile) -> String {
         guard let bits = kv.kvBits, let idx = kv.indexerBits,
             let sessions = kv.sessions, let context = kv.contextLimit
         else { return "--" }
-        return "\(bits)b/\(idx)b \(sessions)s \(formatContextTokens(context))"
+        let modeTag = (kv.sharedMode == true) ? " [4x1M]" : " [DCP]"
+        return "\(bits)b/\(idx)b \(sessions)s \(formatContextTokens(context))\(modeTag)"
     }
 
     private static func formatContextTokens(_ tokens: Int) -> String {
