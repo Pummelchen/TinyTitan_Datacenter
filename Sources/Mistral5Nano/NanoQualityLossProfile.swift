@@ -464,6 +464,21 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         }
     }
 
+    /// Resolves whether the compressed (`8`-bit `q8Group64` / `4`-bit `q4Group64`) Sparse MQA KV hot ring
+    /// expands to `32,768` / `65,536` global tokens (`8,192` / `16,384` owned rows/rank, power of 2).
+    /// Enabled by default for compressed KV modes (outside `TTDD_NANO_SHARED_KV=1`) so `8.8K`-prompt +
+    /// `10`-chapter (`16K–25K` token) OpenCode sessions run with `0` KV SSD spill; opt out with `TTDD_NANO_KV_EXPAND_HOT=0`.
+    public static func shouldExpandKVHotWindow(
+        kvMode: NanoKVCompressionMode,
+        environment env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if env["TTDD_NANO_SHARED_KV"] == "1" { return false }
+        if let raw = env["TTDD_NANO_KV_EXPAND_HOT"], !raw.isEmpty {
+            return raw != "0" && raw.lowercased() != "false"
+        }
+        return kvMode != .bf16
+    }
+
     /// Extra `expertSlab` `L1` slots unlocked at `0` swap when `kvMode` (`8`-bit `q8Group64` or `4`-bit `q4Group64`)
     /// compresses both GPU `MTLBuffer`s (`replicatedKV` + `sparseGatheredKV`) and CPU hot KV rings
     /// (`-27.2 MiB` / `-41.7 MiB` per node in `single-stream`; `-60.9 MiB` / `-93.4 MiB` per node in `continuous-four`,

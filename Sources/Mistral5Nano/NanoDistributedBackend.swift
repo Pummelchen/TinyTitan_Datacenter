@@ -220,10 +220,11 @@ public final class NanoSessionState: @unchecked Sendable {
         var idxStores: [Int: Mistral5NanoIndexerKeyStorage] = [:]
         let V = Self.maxVerifyV
 
-        let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
-        // Default single-stream / slot-0 hot-row ring is 4,096 owned rows/rank (16,384 global tokens across
-        // 4 ranks); `TTDD_NANO_KV_EXPAND_HOT=1` expands q8Group64 to 8,192 rows/rank (32,768 global tokens)
-        // and q4Group64 to 16,384 rows/rank (65,536 global tokens).
+        let expandHot = NanoQualityLossProfile.shouldExpandKVHotWindow(kvMode: kvCompressionMode)
+        // Compressed KV modes (`q8Group64` / `q4Group64`) default to the expanded power-of-2 hot-row ring
+        // (`8,192` / `16,384` owned rows/rank = `32,768` / `65,536` global tokens across 4 ranks) so
+        // `16K–25K`-token OpenCode coding sessions run with `0` cold KV SSD spill; `TTDD_NANO_KV_EXPAND_HOT=0`
+        // restores the compact `4,096`-row (`16,384`-token) hot ring.
         let defaultHotRows = expandHot
             ? (kvCompressionMode == .q4Group64 ? 16_384 : (kvCompressionMode == .q8Group64 ? 8_192 : 4_096))
             : 4_096
@@ -596,7 +597,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public static var pinnedSnapshotTTL: Double {
         currentPrefixConfig.pinnedSnapshotTTL
     }
-    private static let maxPrefixSnapshots = 8
+    /// Power-of-2 in-RAM slot-cursor snapshot cap (`4` slots; self-contained snapshots persist on SSD).
+    private static let maxPrefixSnapshots = 4
 
     private struct NanoStageProfile {
         var tokens: Int = 0
@@ -777,21 +779,30 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         // - `POSIXExpertVictimCache` (`L2 = 832` in `single-stream`, `768` in `continuous-four`) holds the remaining
         //   `384` protected `mtp_experts.bin` slices (`100%` of all `512` MTP experts permanently in RAM -> `0` MTP SSD reads!)
         //   plus `448` / `384` lazy target L2 victim slots (`before == boot == after` `0` swapouts across all 4 nodes!):
-        let expandKVHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
+        let expandKVHot = NanoQualityLossProfile.shouldExpandKVHotWindow(
+            kvMode: resolvedQualityProfile.kvMode
+        )
         let kvBonusL1 = resolvedQualityProfile.bonusL1SlotsFromKVCompression(
             multiSession: enableMultiSessionSlots,
             expandHotWindow: expandKVHot
         )
         let defaultL1AfterMTP = enableMTP ? max(1_024, baseDefaultL1ForMode - 128) : baseDefaultL1ForMode
+        // In `continuous-four` (`enableMultiSessionSlots`), when `enableMTP` is active (`1%..5%`),
+        // `L2` permanently pins `288..384` protected MTP slices (`230..306 MiB`) on top of `mtp` trunk
+        // weights (`48.5 MiB`), `NanoMTPDraftEngine` (`35 MiB`), and `B = 128` prefill scratch (`35 MiB`).
+        // Deducting `384` L1 slots (`306 MiB`) in multi-session MTP mode + using power-of-2 `L2` budgets
+        // (`256` at `0%` without MTP; `512` at `1%..5%` with MTP) keeps `IOGPU` (`3,705..4,109 MiB`) strictly
+        // below the `4,135 MiB` 8 GB zero-swap cliff even with all 4 slots running `32K` zero-spill hot KV rings!
+        let multiSessionMTPL1Reserve = (enableMultiSessionSlots && enableMTP) ? 384 : 0
         let computedDefaultL1 = (enableMultiSessionSlots
-            ? max(1_024, defaultL1AfterMTP - 96)
+            ? max(1_024, defaultL1AfterMTP - 96 - multiSessionMTPL1Reserve)
             : defaultL1AfterMTP) + resolvedQualityProfile.bonusL1SlotsFromQ8Trunk + kvBonusL1
         let defaultL1ForMode = sharedKVMode
             ? min(computedDefaultL1, sharedKVL1Cap)
             : computedDefaultL1
         let defaultL2ForMode = sharedKVMode
             ? 0
-            : (enableMultiSessionSlots ? 416 : Self.defaultL2Slots)
+            : (enableMultiSessionSlots ? (enableMTP ? 512 : 256) : Self.defaultL2Slots)
         let localRoutedExperts = reader.node.expertBlocks.reduce(0) { $0 + $1.recordCount }
         let localMTPExperts = reader.node.mtpExpertBlocks.reduce(0) { $0 + $1.recordCount }
         let residentMTPTotal = enableMTP ? localMTPExperts : 0
@@ -1401,7 +1412,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             else { continue }
             best = max(best, snap.tokenIDs.count)
         }
-        if let loaded = NanoPrefixCachePersistence.loadLongestEntry(promptTokens: promptTokens) {
+        if let loaded = NanoPrefixCachePersistence.loadLongestEntry(
+            promptTokens: promptTokens, maxTokenCount: maxRestorable)
+        {
             guard validateSnapshotShape(
                 loaded.snapshot, includeSelfContained: loaded.snapshot.selfContainedSparse != nil)
             else {
@@ -1628,7 +1641,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             if inMemoryBest < maxRestorable,
                 let loaded = NanoPrefixCachePersistence.loadLongestEntry(
-                    promptTokens: promptTokens, minTokenCount: inMemoryBest + 1)
+                    promptTokens: promptTokens, minTokenCount: inMemoryBest + 1,
+                    maxTokenCount: maxRestorable)
             {
                 loadedPersistentIDs = loaded.snapshot.tokenIDs
                 loadedPersistentKind = loaded.kind
@@ -1877,11 +1891,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     internal func insertPrefixSnapshot(_ snap: NanoPrefixCacheSnapshot, persist: Bool = true) {
         let cache = TTDDCacheStore.shared
         let storeAvailable = cache.enabled && cache.operational
-        let isBlockCheckpoint = !snap.isPinned
-            && NanoPrefixCachePersistence.isBlockCheckpointTokenCount(snap.tokenIDs.count)
-        if persist, snap.selfContainedSparse != nil,
-            snap.isPinned || isBlockCheckpoint, storeAvailable
-        {
+        if persist, snap.selfContainedSparse != nil, storeAvailable {
             var warmByBlock: [Int: [Int]] = [:]
             for key in experts.l1Cache.residentKeys() where key.layer < 64 {
                 warmByBlock[Int(key.layer), default: []].append(Int(key.expert))

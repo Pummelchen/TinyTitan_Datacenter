@@ -2581,7 +2581,7 @@ public enum Mistral5NanoServeCommand {
                 withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])
         {
             cacheKey = TTDDCacheKey.sha256Hex(
-                "toolrender-v2|\(TTDDCacheKey.fingerprint())|"
+                "toolrender-v2|\(TTDDCacheKey.frontendFingerprint())|"
                     + canonical.base64EncodedString())
             if let cacheKey, let cached = MistralPromptRAMCache.shared.string(forKey: cacheKey) {
                 recordSub(cache, kind: .toolCatalog, sub: "toolrender", hit: true)
@@ -2654,7 +2654,7 @@ public enum Mistral5NanoServeCommand {
         guard messages.allSatisfy({ $0.attachments.isEmpty }) else { return nil }
         var payload = Data()
         payload.append(contentsOf: "chatwire-v2|".utf8)
-        appendWireString(TTDDCacheKey.fingerprint(), to: &payload)
+        appendWireString(TTDDCacheKey.frontendFingerprint(), to: &payload)
         appendWireString(mapReasoningEffort(options), to: &payload)
         appendWireString(options.toolCallPrefill, to: &payload)
         if let tools = options.tools {
@@ -3009,7 +3009,7 @@ public enum Mistral5NanoServeCommand {
     ) -> [Int] {
         guard cache.enabled else { return tokenizer.encode(text) }
         let key = TTDDCacheKey.sha256Hex(
-            "tokseg-v1|\(TTDDCacheKey.fingerprint())|\(text)")
+            "tokseg-v1|\(TTDDCacheKey.frontendFingerprint())|\(text)")
         let ram = MistralPromptRAMCache.shared
         if let cached = ram.tokens(forKey: key) {
             recordSub(cache, kind: .tokenization, sub: "tokseg", hit: true)
@@ -3059,7 +3059,7 @@ public enum Mistral5NanoServeCommand {
             mediaKey = ""
         }
         let key = TTDDCacheKey.sha256Hex(
-            "tok-v3|\(TTDDCacheKey.fingerprint())|\(mediaKey)|\(prompt)")
+            "tok-v3|\(TTDDCacheKey.frontendFingerprint())|\(mediaKey)|\(prompt)")
         let ram = MistralPromptRAMCache.shared
         let isChatWire = prompt.hasPrefix(chatPrefix)
         if let cached = ram.prompt(forKey: key) {

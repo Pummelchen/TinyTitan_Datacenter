@@ -368,4 +368,56 @@ final class TTDDCacheStoreTests: XCTestCase {
         XCTAssertEqual(decoded.rank, 3)
         XCTAssertFalse(decoded.enabled)
     }
+
+    func testFrontendFingerprintDecouplesEngineProfileAndQuotaProtectsCompactMetadata() throws {
+        let prevOverride = ProcessInfo.processInfo.environment["TTDD_CACHE_FINGERPRINT"]
+        _ = unsetenv("TTDD_CACHE_FINGERPRINT")
+        defer {
+            TTDDCacheKey.resetRuntimeIdentityForTesting()
+            if let prevOverride {
+                _ = setenv("TTDD_CACHE_FINGERPRINT", prevOverride, 1)
+            } else {
+                _ = unsetenv("TTDD_CACHE_FINGERPRINT")
+            }
+        }
+        TTDDCacheKey.resetRuntimeIdentityForTesting()
+        TTDDCacheKey.configureRuntimeIdentity(
+            modelManifestHash: "manifest-v1",
+            binaryTag: "bin-v1",
+            tokenizerTag: "tok-v1",
+            templateTag: "tpl-v1",
+            engineProfileTag: "loss=0|kv=8"
+        )
+        let full0 = TTDDCacheKey.fingerprint()
+        let fe0 = TTDDCacheKey.frontendFingerprint()
+        TTDDCacheKey.configureRuntimeIdentity(
+            engineProfileTag: "loss=3|kv=8|mtp=1"
+        )
+        let full3 = TTDDCacheKey.fingerprint()
+        let fe3 = TTDDCacheKey.frontendFingerprint()
+        XCTAssertNotEqual(full0, full3)
+        XCTAssertEqual(fe0, fe3)
+
+        // Changing tokenizer or template must still invalidate `frontendFingerprint()`.
+        TTDDCacheKey.configureRuntimeIdentity(tokenizerTag: "tok-v2")
+        XCTAssertNotEqual(fe3, TTDDCacheKey.frontendFingerprint())
+
+        // Verify unpinned bulk `#2 prefix_trie` / `#8 exact_response` entries evict before compact `#5/#9` metadata.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-cache-meta-protect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TTDDCacheStore(
+            directory: root.appendingPathComponent("cache"),
+            metricsPath: root.appendingPathComponent("m.json"),
+            quotaBytes: 2_048,
+            rank: 0,
+            enabled: true
+        )
+        XCTAssertTrue(store.putData(.toolCatalog, key: "tools", data: Data(repeating: 1, count: 256)))
+        XCTAssertTrue(store.putData(.prefixTrie, key: "trie-old", data: Data(repeating: 2, count: 1_200)))
+        XCTAssertTrue(store.putData(.tokenization, key: "tok", data: Data(repeating: 3, count: 1_000)))
+        XCTAssertNotNil(store.fetchData(.toolCatalog, key: "tools"))
+        XCTAssertNotNil(store.fetchData(.tokenization, key: "tok"))
+        XCTAssertNil(store.fetchData(.prefixTrie, key: "trie-old"))
+    }
 }

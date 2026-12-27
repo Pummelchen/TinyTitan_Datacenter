@@ -273,7 +273,7 @@ enum OpenAIToolCatalogBuilder {
         let cacheKey: String? = (try? JSONSerialization.data(
             withJSONObject: tools.map { $0.anyValue }, options: [.sortedKeys])).map { canonicalTools in
             TTDDCacheKey.sha256Hex(
-                "toolcat-v2|\(TTDDCacheKey.fingerprint())|ns=\(allowNamespaces)|"
+                "toolcat-v2|\(TTDDCacheKey.frontendFingerprint())|ns=\(allowNamespaces)|"
                     + canonicalTools.base64EncodedString())
         }
         if let cacheKey,

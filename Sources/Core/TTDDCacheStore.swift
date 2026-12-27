@@ -176,6 +176,7 @@ public enum TTDDCacheKey {
         var engineProfileTag = "default"
         var isConfigured = false
         var cachedFingerprint: String?
+        var cachedFrontendFingerprint: String?
     }
 
     private static let runtimeIdentity = RuntimeIdentity()
@@ -208,6 +209,7 @@ public enum TTDDCacheKey {
         }
         runtimeIdentity.isConfigured = true
         runtimeIdentity.cachedFingerprint = nil
+        runtimeIdentity.cachedFrontendFingerprint = nil
     }
 
     /// Resets runtime identity for isolated unit tests so early unconfigured vs configured
@@ -221,6 +223,7 @@ public enum TTDDCacheKey {
         runtimeIdentity.engineProfileTag = "default"
         runtimeIdentity.isConfigured = false
         runtimeIdentity.cachedFingerprint = nil
+        runtimeIdentity.cachedFrontendFingerprint = nil
         runtimeIdentity.lock.unlock()
     }
 
@@ -279,6 +282,42 @@ public enum TTDDCacheKey {
         }
         return result
     }
+
+    /// Rank- and execution-profile-independent fingerprint for pure frontend artifacts
+    /// (`#5 tokenization`, `#6 grammar`, `#9 tool_catalog`), preserving 100% cache reuse across
+    /// `qLoss = 0%..5%`, KV-bit, and MTP transitions while still binding model, manifest, binary,
+    /// tokenizer, and chat-template identity.
+    public static func frontendFingerprint() -> String {
+        if let override = envString("TTDD_CACHE_FINGERPRINT") {
+            return override
+        }
+        let envModel = envString("TTDD_CACHE_MODEL_TAG")
+        let envManifest = envString("TTDD_CACHE_MODEL_MANIFEST_HASH")
+        let envBinary = envString("TTDD_CACHE_BINARY_TAG")
+        let envTokenizer = envString("TTDD_CACHE_TOKENIZER_TAG")
+        let envTemplate = envString("TTDD_CACHE_TEMPLATE_TAG")
+        let hasEnvOverrides = envModel != nil || envManifest != nil || envBinary != nil
+            || envTokenizer != nil || envTemplate != nil
+
+        runtimeIdentity.lock.lock()
+        defer { runtimeIdentity.lock.unlock() }
+        if runtimeIdentity.isConfigured, !hasEnvOverrides,
+            let cached = runtimeIdentity.cachedFrontendFingerprint
+        {
+            return cached
+        }
+        let model = envModel ?? "mistral5nano"
+        let manifest = envManifest ?? runtimeIdentity.modelManifestHash
+        let binary = envBinary ?? runtimeIdentity.binaryTag
+        let tokenizer = envTokenizer ?? runtimeIdentity.tokenizerTag
+        let template = envTemplate ?? runtimeIdentity.templateTag
+        let result = "ttdd-cache-fe-v3|\(model)|manifest=\(manifest)|binary=\(binary)"
+            + "|tok=\(tokenizer)|tpl=\(template)"
+        if runtimeIdentity.isConfigured, !hasEnvOverrides {
+            runtimeIdentity.cachedFrontendFingerprint = result
+        }
+        return result
+    }
 }
 
 /// SQLite-indexed, node-local cache store shared by all nine TTDD cache layers.
@@ -305,6 +344,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
     private let lock = NSLock()
     private var db: OpaquePointer?
     private var lastMetricsWrite: TimeInterval = 0
+    private var lastStatsFlush: TimeInterval = 0
+    private var lastDiskScan: TimeInterval = 0
+    private var diskScanDirty = true
     private var lastOrphanSweep: TimeInterval = 0
     private var cachedActualDiskBytes: Int64 = 0
     private var metricsWritePending = false
@@ -377,6 +419,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
         if opened {
             self.cachedActualDiskBytes = Self.scanDirectoryDiskBytes(
                 directory: directory, blobDirectory: blobDirectory)
+            self.lastDiskScan = Date().timeIntervalSince1970
+            self.diskScanDirty = false
             lock.lock()
             maybeWriteMetricsLocked(force: true)
             lock.unlock()
@@ -385,6 +429,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     deinit {
         lock.lock()
+        if db != nil {
+            _ = flushPendingStatsLocked()
+        }
         let handle = db
         db = nil
         operational = false
@@ -881,6 +928,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
         guard enabled, operational else { return }
         lock.lock()
         defer { lock.unlock() }
+        _ = flushPendingStatsLocked()
+        lastStatsFlush = Date().timeIntervalSince1970
         _ = execLocked("PRAGMA wal_checkpoint(PASSIVE);")
     }
 
@@ -1090,20 +1139,39 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     private func maybeWriteMetricsLocked(force: Bool) {
         let now = Date().timeIntervalSince1970
-        if !force, now - lastMetricsWrite < 0.5 { return }
+        if !force, now - lastMetricsWrite < 1.5 { return }
         if metricsWritePending, !force { return }
         metricsWritePending = true
         lastMetricsWrite = now
-        flushPendingStatsLocked()
-        let baseMetrics = buildMetricsLocked(actualBytes: cachedActualDiskBytes)
+        // Avoid synchronous SQLite write transactions (`BEGIN IMMEDIATE ... COMMIT`) on the
+        // inference thread every 0.5-1.5 s: `buildMetricsLocked` already folds `pendingHits`,
+        // `pendingMisses`, and `pendingSub` directly into the live metrics snapshot, so we only
+        // commit counters to SQLite every 30 s or when `force == true` (`flushMetrics`/`checkpoint`/`deinit`).
+        if force || (now - lastStatsFlush >= 30.0) {
+            if flushPendingStatsLocked() {
+                lastStatsFlush = now
+            }
+        }
+        let shouldRescanDisk = force || diskScanDirty || (now - lastDiskScan >= 30.0)
+        if shouldRescanDisk {
+            diskScanDirty = false
+            lastDiskScan = now
+        }
+        let fallbackActual = cachedActualDiskBytes
+        let baseMetrics = buildMetricsLocked(actualBytes: fallbackActual)
         let path = metricsPath
         let dir = directory
         let blobDir = blobDirectory
         let isEnabled = enabled
         metricsQueue.async { [weak self] in
-            let scannedActual = isEnabled
-                ? Self.scanDirectoryDiskBytes(directory: dir, blobDirectory: blobDir)
-                : 0
+            let scannedActual: Int64
+            if !isEnabled {
+                scannedActual = 0
+            } else if shouldRescanDisk {
+                scannedActual = Self.scanDirectoryDiskBytes(directory: dir, blobDirectory: blobDir)
+            } else {
+                scannedActual = fallbackActual
+            }
             let metrics = TTDDCacheMetricsFile(
                 rank: baseMetrics.rank,
                 enabled: baseMetrics.enabled,
@@ -1504,7 +1572,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
         sqlite3_bind_double(stmt, 8, createdAt)
         sqlite3_bind_double(stmt, 9, createdAt)
         sqlite3_bind_double(stmt, 10, expiresAt)
-        return sqlite3_step(stmt) == SQLITE_DONE
+        let ok = sqlite3_step(stmt) == SQLITE_DONE
+        if ok { diskScanDirty = true }
+        return ok
     }
 
     private func deleteEntryLocked(kind: TTDDCacheKind, key: String) {
@@ -1531,6 +1601,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         let removed = sqlite3_step(del) == SQLITE_DONE
         sqlite3_finalize(del)
         if removed {
+            diskScanDirty = true
             if let path { try? FileManager.default.removeItem(atPath: path) }
             updateEntryStatsLocked(kind: kind, entriesDelta: -1, bytesDelta: -bytes)
             if kind == .prefixSnapshot || kind == .prefixTrie {
@@ -1580,11 +1651,12 @@ public final class TTDDCacheStore: @unchecked Sendable {
         let countedOverhead = rawOverhead >= (1024 * 1024) ? min(rawOverhead, quotaBytes) : 0
         var total = logicalTotal + countedOverhead
         guard total > quotaBytes else { return }
-        // Evict chatty/transient metadata first; protect pinned snapshots (kind 0) and the large
-        // quantized trunk slab (kind 6) from small-row churn until only protected rows remain.
+        // Evict unpinned bulk blobs (`#2 prefix_trie` = 1, `#8 exact_response` = 7) first; protect
+        // compact high-hit metadata (`#3..#6`, `#9` = kinds 2,3,4,5,8, <5 MiB combined) second; and
+        // protect pinned snapshots (`#1` = 0) and quantized trunk slabs (`#7` = 6) until last.
         var victims: [(TTDDCacheKind, String)] = []
         if let stmt = prepareLocked(
-            "SELECT kind, key, bytes + COALESCE(length(token_ids), 0) FROM cache_entries ORDER BY CASE WHEN kind IN (0, 6) THEN 1 ELSE 0 END ASC, last_used ASC")
+            "SELECT kind, key, bytes + COALESCE(length(token_ids), 0) FROM cache_entries ORDER BY CASE WHEN kind IN (0, 6) THEN 2 WHEN kind IN (2, 3, 4, 5, 8) THEN 1 ELSE 0 END ASC, last_used ASC")
         {
             defer { sqlite3_finalize(stmt) }
             while sqlite3_step(stmt) == SQLITE_ROW, total > quotaBytes {

@@ -492,7 +492,7 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
         }
         // Version both grammar-builder literals and the compiled JSON wire format.
         return TTDDCacheKey.sha256Hex(
-            "xg-v3|builder=4|wire=1|\(TTDDCacheKey.fingerprint())|\(vocabularyKey)|fmt=\(toolCallFormat)|\(body)")
+            "xg-v3|builder=4|wire=1|\(TTDDCacheKey.frontendFingerprint())|\(vocabularyKey)|fmt=\(toolCallFormat)|\(body)")
     }
 
     private func compileSync(_ grammar: Grammar) throws -> Grammar.Compiled {

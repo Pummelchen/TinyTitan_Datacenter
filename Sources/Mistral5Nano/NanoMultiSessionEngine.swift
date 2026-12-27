@@ -140,10 +140,10 @@ public final class NanoSessionSlot: @unchecked Sendable {
         ]
 
         let maxOwnedRows = NanoSharedKV.localRows(contextLimit: contextLimit, worldSize: worldSize)
-        let expandHot = ProcessInfo.processInfo.environment["TTDD_NANO_KV_EXPAND_HOT"] == "1"
-        // Default q8Group64 slots `1..3` to the same 4,096 owned-row hot ring as slot 0 (`16,384`
-        // global tokens): an 8,672-token OpenCode prompt then restores its entire extended prefix
-        // hot (zero cold KV reads during decode) with only +38 MiB/node host memory (`saved=21.8MiB`).
+        let expandHot = NanoQualityLossProfile.shouldExpandKVHotWindow(kvMode: kvCompressionMode)
+        // Default `q8Group64` slots `1..3` to the same expanded `8,192` owned-row (`32,768` global-token,
+        // power-of-2) hot ring as slot 0 so `16K–25K`-token OpenCode coding sessions run with `0` cold KV
+        // SSD reads across all 4 slots (`TTDD_NANO_KV_EXPAND_HOT=0` restores `4,096` rows/rank).
         let defaultSlotHot: Int
         switch kvCompressionMode {
         case .q8Group64:
@@ -399,14 +399,6 @@ extension NanoDistributedBackend {
             len <= slot.processedTokenHistory.count
             && Array(slot.processedTokenHistory.prefix(len)) == snap.tokenIDs
         let canSelfContained = snap.selfContainedSparse != nil
-        if slotID == 0, let mtp = mtpDraftEngine {
-            let mtpCanRewind = canRewindSlot
-                && snap.mtpCursor != nil
-                && (snap.mtpCursor?.nextPosition ?? Int.max) <= mtp.nextPosition
-                && snap.mtpCursor?.nextPosition == len - 1
-            let mtpCanSC = snap.selfContainedMTP != nil
-            guard mtpCanRewind || mtpCanSC else { return false }
-        }
         return canRewindSlot || canSelfContained
     }
 
@@ -429,7 +421,9 @@ extension NanoDistributedBackend {
             else { continue }
             best = max(best, snap.tokenIDs.count)
         }
-        if let loaded = NanoPrefixCachePersistence.loadLongestEntry(promptTokens: fullPromptTokens) {
+        if let loaded = NanoPrefixCachePersistence.loadLongestEntry(
+            promptTokens: fullPromptTokens, maxTokenCount: maxRestorable)
+        {
             guard validateSnapshotShape(
                 loaded.snapshot, includeSelfContained: loaded.snapshot.selfContainedSparse != nil)
             else {
@@ -571,7 +565,8 @@ extension NanoDistributedBackend {
             }
             if inMemoryBest < maxRestorable,
                 let loaded = NanoPrefixCachePersistence.loadLongestEntry(
-                    promptTokens: fullPromptTokens, minTokenCount: inMemoryBest + 1)
+                    promptTokens: fullPromptTokens, minTokenCount: inMemoryBest + 1,
+                    maxTokenCount: maxRestorable)
             {
                 loadedPersistentIDs = loaded.snapshot.tokenIDs
                 loadedKind = loaded.kind
@@ -592,14 +587,6 @@ extension NanoDistributedBackend {
                 len <= slot.processedTokenHistory.count
                 && Array(slot.processedTokenHistory.prefix(len)) == snap.tokenIDs
             let canSelfContained = snap.selfContainedSparse != nil
-            if slotID == 0, let mtp = mtpDraftEngine {
-                let mtpCanRewind = canRewindSlot
-                    && snap.mtpCursor != nil
-                    && (snap.mtpCursor?.nextPosition ?? Int.max) <= mtp.nextPosition
-                    && snap.mtpCursor?.nextPosition == len - 1
-                let mtpCanSC = snap.selfContainedMTP != nil
-                guard mtpCanRewind || mtpCanSC else { continue }
-            }
             guard canRewindSlot || canSelfContained else { continue }
             bestLen = len
             bestIdx = idx
@@ -728,14 +715,21 @@ extension NanoDistributedBackend {
                             mtpPendingEagleHiddens.append(contentsOf: UnsafeBufferPointer(start: hPtr, count: hidden))
                         }
                     } else if let scMTP = snap.selfContainedMTP {
+                        try mtp.restoreShortContextSnapshot(
+                            cursor: scMTP.cursor,
+                            replicatedK: scMTP.sparse.replicatedK,
+                            replicatedV: scMTP.sparse.replicatedV,
+                            ownedK: scMTP.sparse.ownedK,
+                            ownedV: scMTP.sparse.ownedV,
+                            indexerKeysData: scMTP.sparse.indexerKeys
+                        )
                         mtpPendingEagleHiddens = scMTP.finalTargetHidden
                     } else {
-                        if let key = loadedKey, let kind = loadedKind {
-                            NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
-                        }
-                        NanoPrefixCachePersistence.recordRestoreMetric(for: nil)
-                        resetSlotAfterFailedRestore(slot, slotID: slotID)
-                        return 0
+                        // Snapshot was captured on `slotID 1..3` (or during multi-stream interleaved prefill
+                        // where `mtpDraftEngine` is inactive): keep the valid target prefix snapshot intact
+                        // and reset `mtp` cleanly so `slot 0` runs fast target decode without re-prefilling!
+                        mtp.reset()
+                        mtpDesyncFallbackCount &+= 1
                     }
                 }
             }
@@ -1501,6 +1495,7 @@ extension NanoDistributedBackend {
         if let sc = snapCount, let wCopy = pendingSlotWideCopy {
             var snapToks = slot.processedTokenHistory
             snapToks.append(contentsOf: tokens.prefix(sc))
+            let persistExtended = TTDDCacheStore.shared.enabled && TTDDCacheStore.shared.operational
             captureSlotPrefixSnapshot(
                 slot: slot,
                 wideOverride: wCopy,
@@ -1508,7 +1503,8 @@ extension NanoDistributedBackend {
                 sparseOwnedOverride: capturedOwned,
                 sparseRepOverride: capturedRep,
                 mtpCursorOverride: (sc == N - 1) ? inPlaceSlotMTPCursor : nil,
-                tokensOverride: snapToks
+                tokensOverride: snapToks,
+                allowExtendedSelfContained: persistExtended
             )
         }
 

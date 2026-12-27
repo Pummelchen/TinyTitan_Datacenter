@@ -604,14 +604,6 @@ public final class NanoExpertResidency: @unchecked Sendable {
             throw Mistral5NanoMetalError.invalidBuffer("invalid routing count \(topK)")
         }
         if block != Self.mtpBlockLayer {
-            let l1ResidentHits = routing.expertIDs.reduce(into: 0) { count, eid in
-                if l1Cache.contains(ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))) {
-                    count += 1
-                }
-            }
-            TTDDExpertHotness.shared.record(
-                block: block, expertIDs: routing.expertIDs, weight: 1.0,
-                l1Hits: l1ResidentHits)
             if let residentOffsets = residentRoutedOffsets(block: block, expertIDs: routing.expertIDs) {
                 var descs: [NanoMXFP4SliceDescriptor] = []
                 descs.reserveCapacity(topK)
@@ -625,6 +617,9 @@ public final class NanoExpertResidency: @unchecked Sendable {
                             hiddenSlot: UInt32(idx)))
                 }
                 l1HitCount &+= UInt64(descs.count)
+                TTDDExpertHotness.shared.record(
+                    block: block, expertIDs: routing.expertIDs, weight: 1.0,
+                    l1Hits: descs.count)
                 return NanoPreparedMoEBatch(
                     descriptors: descs,
                     readyW1Descriptors: descs,
@@ -911,6 +906,11 @@ public final class NanoExpertResidency: @unchecked Sendable {
         prefetchReadyBeforeWaitCount &+= UInt64(pfReady)
         prefetchClaimedInFlightCount &+= UInt64(pfClaimed)
         nvmeDemandCount &+= UInt64(nvmeMisses)
+        if block != Self.mtpBlockLayer {
+            TTDDExpertHotness.shared.record(
+                block: block, expertIDs: routing.expertIDs, weight: 1.0,
+                l1Hits: l1Hits)
+        }
 
         // Temporal cross-block prefetch for the next MoE block while GPU runs attention.
         if issueTemporalPrefetch, let nextBlock = nextMoEBlockMap[block] {
@@ -1236,19 +1236,14 @@ public final class NanoExpertResidency: @unchecked Sendable {
     ) throws -> (offsets: [Int: UInt64], handle: NVMeAsyncReadHandle?) {
         if uniqueSortedExperts.isEmpty { return ([:], nil) }
         if block != Self.mtpBlockLayer {
-            let l1ResidentHits = uniqueSortedExperts.reduce(into: 0) { count, eid in
-                if l1Cache.contains(ExpertKey(layer: UInt8(clamping: block), expert: UInt16(eid))) {
-                    count += 1
-                }
-            }
-            TTDDExpertHotness.shared.record(
-                block: block, expertIDs: uniqueSortedExperts, weight: 0.25,
-                l1Hits: l1ResidentHits)
             if let residentOffsets = residentRoutedOffsets(
                 block: block, expertIDs: uniqueSortedExperts)
             {
                 lastUnionPendingExpertIDs.removeAll(keepingCapacity: true)
                 l1HitCount &+= UInt64(uniqueSortedExperts.count)
+                TTDDExpertHotness.shared.record(
+                    block: block, expertIDs: uniqueSortedExperts, weight: 0.25,
+                    l1Hits: uniqueSortedExperts.count)
                 return (residentOffsets, nil)
             }
         }
@@ -1505,6 +1500,11 @@ public final class NanoExpertResidency: @unchecked Sendable {
         l1HitCount &+= UInt64(l1Hits)
         l2HitCount &+= UInt64(l2Hits)
         nvmeDemandCount &+= UInt64(nvmeMisses)
+        if block != Self.mtpBlockLayer {
+            TTDDExpertHotness.shared.record(
+                block: block, expertIDs: uniqueSortedExperts, weight: 0.25,
+                l1Hits: l1Hits)
+        }
         return (offsetByExpert, handle)
     }
 
