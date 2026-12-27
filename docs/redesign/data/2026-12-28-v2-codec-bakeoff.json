@@ -1,0 +1,3369 @@
+{
+  "activationProxy" : "RMSNorm(tok_embedding, shortcut_moe_pre_norm) for token ids 300 + 61*i",
+  "blocks" : [
+    {
+      "block" : 3,
+      "coldRoutingMass" : 0.63848708113483066,
+      "level1" : [
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.00000561690802,
+            "outCosMean" : 0.92454132842863823,
+            "outCosMin" : 0.83450161567937287,
+            "outliers" : 2560,
+            "weightCos" : 0.958840612183254
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999076826154332,
+            "outCosMean" : 0.93104266041367367,
+            "outCosMin" : 0.88501539139217245,
+            "outliers" : 2268,
+            "weightCos" : 0.95963178876943867
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998983233304273,
+            "outCosMean" : 0.91844354630357639,
+            "outCosMin" : 0.8256648367895264,
+            "outliers" : 0,
+            "weightCos" : 0.95675565617279701
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999419039379356,
+            "outCosMean" : 0.94643146437715941,
+            "outCosMin" : 0.91982520872110829,
+            "outliers" : 2560,
+            "weightCos" : 0.9698836223154842
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000065883655087,
+            "outCosMean" : 0.97068735418355645,
+            "outCosMin" : 0.94779154676122523,
+            "outliers" : 2560,
+            "weightCos" : 0.984155672366262
+          },
+          "expert" : 50,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999944552193676,
+            "outCosMean" : 0.96187808179607115,
+            "outCosMin" : 0.92946034856206228,
+            "outliers" : 2560,
+            "weightCos" : 0.97739442814759092
+          },
+          "hot96" : true,
+          "routedTokens" : 38
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.00001210496042,
+            "outCosMean" : 0.92262988954973979,
+            "outCosMin" : 0.87532288290729321,
+            "outliers" : 2560,
+            "weightCos" : 0.96027544820543009
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000093917134631,
+            "outCosMean" : 0.92392828880420552,
+            "outCosMin" : 0.86681443935881475,
+            "outliers" : 2268,
+            "weightCos" : 0.96043343941864801
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998842166336133,
+            "outCosMean" : 0.91875048492270717,
+            "outCosMin" : 0.86404884777184254,
+            "outliers" : 0,
+            "weightCos" : 0.9583842260175589
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000154505475543,
+            "outCosMean" : 0.9406216746196624,
+            "outCosMin" : 0.88419775047309856,
+            "outliers" : 2560,
+            "weightCos" : 0.96950892007552703
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998810610799271,
+            "outCosMean" : 0.96989424352023546,
+            "outCosMin" : 0.9465287109953272,
+            "outliers" : 2560,
+            "weightCos" : 0.98396749506564063
+          },
+          "expert" : 103,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999889184161761,
+            "outCosMean" : 0.95371643414810447,
+            "outCosMin" : 0.92507215714615976,
+            "outliers" : 2560,
+            "weightCos" : 0.97701106252497594
+          },
+          "hot96" : true,
+          "routedTokens" : 35
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999407531058881,
+            "outCosMean" : 0.92907777059240682,
+            "outCosMin" : 0.86637999288475698,
+            "outliers" : 2560,
+            "weightCos" : 0.96251095287495947
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000107318027485,
+            "outCosMean" : 0.93210344707762816,
+            "outCosMin" : 0.87483881135533437,
+            "outliers" : 2268,
+            "weightCos" : 0.96284472445112357
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000104202007289,
+            "outCosMean" : 0.92497549583414118,
+            "outCosMin" : 0.86004654891940069,
+            "outliers" : 0,
+            "weightCos" : 0.9607352864045956
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999972121182534,
+            "outCosMean" : 0.94361320730795251,
+            "outCosMin" : 0.90329324815043099,
+            "outliers" : 2560,
+            "weightCos" : 0.96963135588475158
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998554408151075,
+            "outCosMean" : 0.97115645443188225,
+            "outCosMin" : 0.9489858350489121,
+            "outliers" : 2560,
+            "weightCos" : 0.98409579686883575
+          },
+          "expert" : 118,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000049249013985,
+            "outCosMean" : 0.95843440774618505,
+            "outCosMin" : 0.9089009165629689,
+            "outliers" : 2560,
+            "weightCos" : 0.97724767874363117
+          },
+          "hot96" : false,
+          "routedTokens" : 24
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000003971872824,
+            "outCosMean" : 0.92915148296454697,
+            "outCosMin" : 0.91017883986356751,
+            "outliers" : 2560,
+            "weightCos" : 0.96017140398338241
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.000010941130711,
+            "outCosMean" : 0.93153961453415446,
+            "outCosMin" : 0.91040135404522837,
+            "outliers" : 2268,
+            "weightCos" : 0.96043633862330435
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000098810732425,
+            "outCosMean" : 0.92536434952533242,
+            "outCosMin" : 0.90499602166185544,
+            "outliers" : 0,
+            "weightCos" : 0.95844188290600441
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999487353167937,
+            "outCosMean" : 0.94365257253847779,
+            "outCosMin" : 0.91178932581110894,
+            "outliers" : 2560,
+            "weightCos" : 0.96794562507437309
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999870493869556,
+            "outCosMean" : 0.96951445816718251,
+            "outCosMin" : 0.95101948839948025,
+            "outliers" : 2560,
+            "weightCos" : 0.98287598260027442
+          },
+          "expert" : 141,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99998927543889549,
+            "outCosMean" : 0.95753141196124292,
+            "outCosMin" : 0.93332459690256375,
+            "outliers" : 2560,
+            "weightCos" : 0.97564110852462693
+          },
+          "hot96" : false,
+          "routedTokens" : 8
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999695795105847,
+            "outCosMean" : 0.91596292997506834,
+            "outCosMin" : 0.88053709327104257,
+            "outliers" : 2560,
+            "weightCos" : 0.9595662241650228
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999600540736489,
+            "outCosMean" : 0.92252887622459645,
+            "outCosMin" : 0.89206695078147891,
+            "outliers" : 2268,
+            "weightCos" : 0.96018035642655308
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998810516801762,
+            "outCosMean" : 0.91201441220286972,
+            "outCosMin" : 0.87547455111099304,
+            "outliers" : 0,
+            "weightCos" : 0.95764417760188891
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999295728138937,
+            "outCosMean" : 0.94279703745361687,
+            "outCosMin" : 0.90415236852258385,
+            "outliers" : 2560,
+            "weightCos" : 0.96892709556039303
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000092795839697,
+            "outCosMean" : 0.96732180280246016,
+            "outCosMin" : 0.94751421662608548,
+            "outliers" : 2560,
+            "weightCos" : 0.98349904483261374
+          },
+          "expert" : 165,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000015825757007,
+            "outCosMean" : 0.95192856058260966,
+            "outCosMin" : 0.92341326567841642,
+            "outliers" : 2560,
+            "weightCos" : 0.9765085443758037
+          },
+          "hot96" : true,
+          "routedTokens" : 41
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999491086951908,
+            "outCosMean" : 0.92090763262110809,
+            "outCosMin" : 0.82778638873457056,
+            "outliers" : 2560,
+            "weightCos" : 0.95908683880404089
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999304353300056,
+            "outCosMean" : 0.92516828170392773,
+            "outCosMin" : 0.84808567258838585,
+            "outliers" : 2268,
+            "weightCos" : 0.9595961050394598
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998248038599347,
+            "outCosMean" : 0.91568727774353287,
+            "outCosMin" : 0.82273144418630362,
+            "outliers" : 0,
+            "weightCos" : 0.95734183033590869
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000060278823872,
+            "outCosMean" : 0.94307958235355527,
+            "outCosMin" : 0.8837497481199742,
+            "outliers" : 2560,
+            "weightCos" : 0.96804680329852866
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999379696000867,
+            "outCosMean" : 0.96991625232042267,
+            "outCosMin" : 0.94443541457044788,
+            "outliers" : 2560,
+            "weightCos" : 0.98303024443068299
+          },
+          "expert" : 201,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.000009359153311,
+            "outCosMean" : 0.95647942546966735,
+            "outCosMin" : 0.91800636788518297,
+            "outliers" : 2560,
+            "weightCos" : 0.97582193116507498
+          },
+          "hot96" : false,
+          "routedTokens" : 4
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000001963956398,
+            "outCosMean" : 0.92308290732053677,
+            "outCosMin" : 0.88242898186092456,
+            "outliers" : 2560,
+            "weightCos" : 0.9617373347949556
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998243917585317,
+            "outCosMean" : 0.92454902258875915,
+            "outCosMin" : 0.89409823617309048,
+            "outliers" : 2268,
+            "weightCos" : 0.96185222122523861
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998592359414118,
+            "outCosMean" : 0.9187967780666757,
+            "outCosMin" : 0.87839762253536091,
+            "outliers" : 0,
+            "weightCos" : 0.95997589136588624
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000073029726775,
+            "outCosMean" : 0.93801791958988612,
+            "outCosMin" : 0.9052978236193906,
+            "outliers" : 2560,
+            "weightCos" : 0.96834087292306337
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999995104621251,
+            "outCosMean" : 0.96702360668220588,
+            "outCosMin" : 0.93380723430548906,
+            "outliers" : 2560,
+            "weightCos" : 0.98318131637270034
+          },
+          "expert" : 238,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99998514864303301,
+            "outCosMean" : 0.95385243762126881,
+            "outCosMin" : 0.9234963583063226,
+            "outliers" : 2560,
+            "weightCos" : 0.97606965016063441
+          },
+          "hot96" : false,
+          "routedTokens" : 24
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000070551142173,
+            "outCosMean" : 0.92686201932530754,
+            "outCosMin" : 0.87935660240082802,
+            "outliers" : 2560,
+            "weightCos" : 0.96061227245580894
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999762048244278,
+            "outCosMean" : 0.93020286329881963,
+            "outCosMin" : 0.89576527633819103,
+            "outliers" : 2268,
+            "weightCos" : 0.96087383879118082
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000016261395277,
+            "outCosMean" : 0.92316757701171892,
+            "outCosMin" : 0.87450813376056136,
+            "outliers" : 0,
+            "weightCos" : 0.9589376109147133
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999985877005637,
+            "outCosMean" : 0.94338374176321138,
+            "outCosMin" : 0.87823392943135625,
+            "outliers" : 2560,
+            "weightCos" : 0.96770375513518969
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000035109968717,
+            "outCosMean" : 0.96845226911330495,
+            "outCosMin" : 0.94213129915791827,
+            "outliers" : 2560,
+            "weightCos" : 0.98270599402745551
+          },
+          "expert" : 248,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999822724026177,
+            "outCosMean" : 0.95577970093244535,
+            "outCosMin" : 0.9294419927529548,
+            "outliers" : 2560,
+            "weightCos" : 0.97548038657877767
+          },
+          "hot96" : false,
+          "routedTokens" : 24
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999147249394527,
+            "outCosMean" : 0.91837514181761581,
+            "outCosMin" : 0.88051663111356249,
+            "outliers" : 2560,
+            "weightCos" : 0.95765258352856553
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999572048335872,
+            "outCosMean" : 0.92123937701811021,
+            "outCosMin" : 0.88439474286751107,
+            "outliers" : 2268,
+            "weightCos" : 0.95796404879178099
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000018130558543,
+            "outCosMean" : 0.91417579901494606,
+            "outCosMin" : 0.87795919267540057,
+            "outliers" : 0,
+            "weightCos" : 0.95590466729874068
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999971214647743,
+            "outCosMean" : 0.93894477193952597,
+            "outCosMin" : 0.91288797213717621,
+            "outliers" : 2560,
+            "weightCos" : 0.96698746058517004
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000101106329633,
+            "outCosMean" : 0.9677245289084172,
+            "outCosMin" : 0.94892049560387071,
+            "outliers" : 2560,
+            "weightCos" : 0.9822034246463448
+          },
+          "expert" : 250,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999960434375479,
+            "outCosMean" : 0.95368327762692395,
+            "outCosMin" : 0.93024763629188401,
+            "outliers" : 2560,
+            "weightCos" : 0.97476537349091541
+          },
+          "hot96" : false,
+          "routedTokens" : 2
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000048674783364,
+            "outCosMean" : 0.91797626161474255,
+            "outCosMin" : 0.874371262303547,
+            "outliers" : 2560,
+            "weightCos" : 0.95879777080438744
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000011793363772,
+            "outCosMean" : 0.92378491491198467,
+            "outCosMin" : 0.88834730151296215,
+            "outliers" : 2268,
+            "weightCos" : 0.95934254624478332
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000053691521036,
+            "outCosMean" : 0.91290096234059992,
+            "outCosMin" : 0.87421046650771006,
+            "outliers" : 0,
+            "weightCos" : 0.95686771495817979
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999867497909756,
+            "outCosMean" : 0.94146807514558706,
+            "outCosMin" : 0.89161667316228455,
+            "outliers" : 2560,
+            "weightCos" : 0.96803849365782269
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000027013158004,
+            "outCosMean" : 0.96818784349290465,
+            "outCosMin" : 0.94598051607104905,
+            "outliers" : 2560,
+            "weightCos" : 0.9829822594259312
+          },
+          "expert" : 255,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999262984639636,
+            "outCosMean" : 0.95286148998255238,
+            "outCosMin" : 0.92371349360969213,
+            "outliers" : 2560,
+            "weightCos" : 0.97584070636635667
+          },
+          "hot96" : false,
+          "routedTokens" : 3
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000014482096311,
+            "outCosMean" : 0.92252042953417912,
+            "outCosMin" : 0.88652942743245311,
+            "outliers" : 2560,
+            "weightCos" : 0.95880283785089737
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000099470642212,
+            "outCosMean" : 0.9264429916429654,
+            "outCosMin" : 0.89192926480488577,
+            "outliers" : 2268,
+            "weightCos" : 0.95918710029542475
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.000011084472203,
+            "outCosMean" : 0.91772529864336039,
+            "outCosMin" : 0.88027381313935305,
+            "outliers" : 0,
+            "weightCos" : 0.95697750254949687
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000000390636474,
+            "outCosMean" : 0.94314998132918215,
+            "outCosMin" : 0.91439043820846544,
+            "outliers" : 2560,
+            "weightCos" : 0.96796755851844785
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000024737827997,
+            "outCosMean" : 0.96866116708736993,
+            "outCosMin" : 0.95576661615448588,
+            "outliers" : 2560,
+            "weightCos" : 0.98295471656110467
+          },
+          "expert" : 289,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.000007179508088,
+            "outCosMean" : 0.95649281705374667,
+            "outCosMin" : 0.9346196370022084,
+            "outliers" : 2560,
+            "weightCos" : 0.97571505171937456
+          },
+          "hot96" : false,
+          "routedTokens" : 17
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000129004708151,
+            "outCosMean" : 0.91765747752002436,
+            "outCosMin" : 0.87920370207556209,
+            "outliers" : 2560,
+            "weightCos" : 0.95788179231098913
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999706937521282,
+            "outCosMean" : 0.92058422947559371,
+            "outCosMin" : 0.88500314328933571,
+            "outliers" : 2268,
+            "weightCos" : 0.95820832319751292
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000014030833659,
+            "outCosMean" : 0.91395584386393292,
+            "outCosMin" : 0.87914580131882736,
+            "outliers" : 0,
+            "weightCos" : 0.9560970465446148
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000065288393736,
+            "outCosMean" : 0.93797484192590297,
+            "outCosMin" : 0.87185201290347702,
+            "outliers" : 2560,
+            "weightCos" : 0.96736403585468922
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999811700800723,
+            "outCosMean" : 0.96603219169487342,
+            "outCosMin" : 0.94116141584781898,
+            "outliers" : 2560,
+            "weightCos" : 0.9825220840747898
+          },
+          "expert" : 291,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000059965801587,
+            "outCosMean" : 0.95320112135399238,
+            "outCosMin" : 0.9313336531372125,
+            "outliers" : 2560,
+            "weightCos" : 0.97519077905191986
+          },
+          "hot96" : false,
+          "routedTokens" : 24
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000005931852348,
+            "outCosMean" : 0.93423763154519612,
+            "outCosMin" : 0.8913735042083023,
+            "outliers" : 2560,
+            "weightCos" : 0.96443337004208429
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.000004213897224,
+            "outCosMean" : 0.93795676008614826,
+            "outCosMin" : 0.88941082218465395,
+            "outliers" : 2268,
+            "weightCos" : 0.9649503126326876
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.000004791018537,
+            "outCosMean" : 0.92941489951860212,
+            "outCosMin" : 0.89220020712176862,
+            "outliers" : 0,
+            "weightCos" : 0.96265078446098684
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000077426933081,
+            "outCosMean" : 0.94778075220338176,
+            "outCosMin" : 0.90025354184429085,
+            "outliers" : 2560,
+            "weightCos" : 0.96945936603425087
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999980178910197,
+            "outCosMean" : 0.9702789911898192,
+            "outCosMin" : 0.93085669442180496,
+            "outliers" : 2560,
+            "weightCos" : 0.98394210870865317
+          },
+          "expert" : 332,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000071309382363,
+            "outCosMean" : 0.9604611862402298,
+            "outCosMin" : 0.91617622429166223,
+            "outliers" : 2560,
+            "weightCos" : 0.97703737603148921
+          },
+          "hot96" : false,
+          "routedTokens" : 2
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999868764603639,
+            "outCosMean" : 0.9274494089086357,
+            "outCosMin" : 0.88637263665241839,
+            "outliers" : 2560,
+            "weightCos" : 0.96002193760139543
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999298162141903,
+            "outCosMean" : 0.92937138742482772,
+            "outCosMin" : 0.88461819955798315,
+            "outliers" : 2268,
+            "weightCos" : 0.96024799912696723
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.99998758874188987,
+            "outCosMean" : 0.92311265195301639,
+            "outCosMin" : 0.88488712710965145,
+            "outliers" : 0,
+            "weightCos" : 0.95818656604990793
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999030843326653,
+            "outCosMean" : 0.94292765196420103,
+            "outCosMin" : 0.90275170717815501,
+            "outliers" : 2560,
+            "weightCos" : 0.96793744059850018
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000125322430278,
+            "outCosMean" : 0.96862635180700885,
+            "outCosMin" : 0.92569262909014016,
+            "outliers" : 2560,
+            "weightCos" : 0.98287804581486815
+          },
+          "expert" : 419,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999987498970544,
+            "outCosMean" : 0.95572217481729016,
+            "outCosMin" : 0.92864405631191071,
+            "outliers" : 2560,
+            "weightCos" : 0.97565388158156796
+          },
+          "hot96" : false,
+          "routedTokens" : 23
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.9999923814206082,
+            "outCosMean" : 0.92466310472952007,
+            "outCosMin" : 0.86851101564534872,
+            "outliers" : 2560,
+            "weightCos" : 0.96040031276680449
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.9999961922125794,
+            "outCosMean" : 0.92766793486439714,
+            "outCosMin" : 0.86647666000608803,
+            "outliers" : 2268,
+            "weightCos" : 0.96072041974654687
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 0.9999997667798699,
+            "outCosMean" : 0.9210505204099938,
+            "outCosMin" : 0.86694213203627635,
+            "outliers" : 0,
+            "weightCos" : 0.95870556981470911
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99998959407324117,
+            "outCosMean" : 0.93947834425203169,
+            "outCosMin" : 0.89897069565835075,
+            "outliers" : 2560,
+            "weightCos" : 0.96821976398225595
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999945202397944,
+            "outCosMean" : 0.96912476044607043,
+            "outCosMin" : 0.93920762890725051,
+            "outliers" : 2560,
+            "weightCos" : 0.98310015723435518
+          },
+          "expert" : 448,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999420767891234,
+            "outCosMean" : 0.95496674129520431,
+            "outCosMin" : 0.92474315791574679,
+            "outliers" : 2560,
+            "weightCos" : 0.97594620598836224
+          },
+          "hot96" : false,
+          "routedTokens" : 22
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000003063671763,
+            "outCosMean" : 0.9225951227691005,
+            "outCosMin" : 0.87549069351448816,
+            "outliers" : 2560,
+            "weightCos" : 0.96018263405456616
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000031765308113,
+            "outCosMean" : 0.92621994587542622,
+            "outCosMin" : 0.87299229974275583,
+            "outliers" : 2268,
+            "weightCos" : 0.96073202521378032
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000069916536771,
+            "outCosMean" : 0.9179946940762721,
+            "outCosMin" : 0.86968053341616791,
+            "outliers" : 0,
+            "weightCos" : 0.95826912692048494
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999735055514061,
+            "outCosMean" : 0.94256377741992448,
+            "outCosMin" : 0.90981544087484656,
+            "outliers" : 2560,
+            "weightCos" : 0.96893348442150806
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998517729814651,
+            "outCosMean" : 0.96755060026673412,
+            "outCosMin" : 0.93979294341551134,
+            "outliers" : 2560,
+            "weightCos" : 0.98354170110155703
+          },
+          "expert" : 457,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999173361245675,
+            "outCosMean" : 0.9555192149661963,
+            "outCosMin" : 0.92603002485041708,
+            "outliers" : 2560,
+            "weightCos" : 0.97657471467060031
+          },
+          "hot96" : false,
+          "routedTokens" : 22
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999137078847466,
+            "outCosMean" : 0.91568869724998703,
+            "outCosMin" : 0.86310930420424092,
+            "outliers" : 2560,
+            "weightCos" : 0.95710012713518078
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998223568956746,
+            "outCosMean" : 0.91776254032683369,
+            "outCosMin" : 0.8698506308353855,
+            "outliers" : 2268,
+            "weightCos" : 0.95726136705904052
+          },
+          "block" : 3,
+          "C_none" : {
+            "normRatio" : 1.0000033219116431,
+            "outCosMean" : 0.91098983297374347,
+            "outCosMin" : 0.85890714206129515,
+            "outliers" : 0,
+            "weightCos" : 0.95539146381345685
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999422851372455,
+            "outCosMean" : 0.93481734874297873,
+            "outCosMin" : 0.89782453017323405,
+            "outliers" : 2560,
+            "weightCos" : 0.96670833736976469
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999428962883641,
+            "outCosMean" : 0.96599401616810365,
+            "outCosMin" : 0.94928787366456435,
+            "outliers" : 2560,
+            "weightCos" : 0.9819115130033178
+          },
+          "expert" : 487,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000048455087485,
+            "outCosMean" : 0.95033192053560289,
+            "outCosMin" : 0.91771947621938277,
+            "outliers" : 2560,
+            "weightCos" : 0.97449512948690142
+          },
+          "hot96" : false,
+          "routedTokens" : 22
+        }
+      ],
+      "level2" : {
+        "A_fixed2560" : {
+          "allCodedMean" : 0.9455950747410039,
+          "allCodedMin" : 0.8942465163789759,
+          "allCodedP01" : 0.91651976739539387,
+          "hotExactMean" : 0.96529392789430535,
+          "hotExactMin" : 0.92163798681066289,
+          "hotExactP01" : 0.93658383666674117
+        },
+        "B_csr2268" : {
+          "allCodedMean" : 0.94832494908792497,
+          "allCodedMin" : 0.9025848216379081,
+          "allCodedP01" : 0.92189526458642934,
+          "hotExactMean" : 0.96709478710821428,
+          "hotExactMin" : 0.92975549391039924,
+          "hotExactP01" : 0.94091659916407921
+        },
+        "C_none" : {
+          "allCodedMean" : 0.9423701076269535,
+          "allCodedMin" : 0.88822075391295607,
+          "allCodedP01" : 0.91277647815803786,
+          "hotExactMean" : 0.963257504994254,
+          "hotExactMin" : 0.92285796215990801,
+          "hotExactP01" : 0.93456786072645548
+        },
+        "D_4d1024_fixed2560" : {
+          "allCodedMean" : 0.95817639798084164,
+          "allCodedMin" : 0.91673655509843255,
+          "allCodedP01" : 0.92967082441664217,
+          "hotExactMean" : 0.97318276265262704,
+          "hotExactMin" : 0.93654692976822995,
+          "hotExactP01" : 0.94838241542024415
+        },
+        "E_4d4096_fixed2560" : {
+          "allCodedMean" : 0.97751463448784837,
+          "allCodedMin" : 0.94801357368251216,
+          "allCodedP01" : 0.96124861005503681,
+          "hotExactMean" : 0.98562752630344341,
+          "hotExactMin" : 0.9642551614864926,
+          "hotExactP01" : 0.97307280280782793
+        },
+        "G_4d2048_fixed2560" : {
+          "allCodedMean" : 0.96824998072090984,
+          "allCodedMin" : 0.92446604922736486,
+          "allCodedP01" : 0.9460424991171793,
+          "hotExactMean" : 0.97963547229675363,
+          "hotExactMin" : 0.93866766597010276,
+          "hotExactP01" : 0.96174965965043413
+        }
+      },
+      "moeOrdinal" : 0,
+      "sublayer" : 5
+    },
+    {
+      "block" : 14,
+      "coldRoutingMass" : 0.45339863532114705,
+      "level1" : [
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99998199590154524,
+            "outCosMean" : 0.93662245924509102,
+            "outCosMin" : 0.88777300960523142,
+            "outliers" : 2560,
+            "weightCos" : 0.95604871166644245
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999609166750536,
+            "outCosMean" : 0.93773993632897867,
+            "outCosMin" : 0.90456661861005894,
+            "outliers" : 2268,
+            "weightCos" : 0.95599940581425946
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 1.0000014725370929,
+            "outCosMean" : 0.93367543638609185,
+            "outCosMin" : 0.88252180593647034,
+            "outliers" : 0,
+            "weightCos" : 0.95448427807897895
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000013753199797,
+            "outCosMean" : 0.95696590014894434,
+            "outCosMin" : 0.93258264607659391,
+            "outliers" : 2560,
+            "weightCos" : 0.9688834809210618
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000010781664876,
+            "outCosMean" : 0.97487194799800447,
+            "outCosMin" : 0.96478858325767947,
+            "outliers" : 2560,
+            "weightCos" : 0.98182844320240015
+          },
+          "expert" : 23,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999683141181372,
+            "outCosMean" : 0.96973622888182109,
+            "outCosMin" : 0.94986936383397735,
+            "outliers" : 2560,
+            "weightCos" : 0.97810811217004034
+          },
+          "hot96" : true,
+          "routedTokens" : 69
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999812637365304,
+            "outCosMean" : 0.94304901853185297,
+            "outCosMin" : 0.91770826273663442,
+            "outliers" : 2560,
+            "weightCos" : 0.95906447070061784
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000002790224323,
+            "outCosMean" : 0.94355440120322998,
+            "outCosMin" : 0.91965192123374451,
+            "outliers" : 2268,
+            "weightCos" : 0.9590324861656162
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99998973216273701,
+            "outCosMean" : 0.9413017336228392,
+            "outCosMin" : 0.91578961929171043,
+            "outliers" : 0,
+            "weightCos" : 0.95776295832960023
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999616461534691,
+            "outCosMean" : 0.95821631658348327,
+            "outCosMin" : 0.93961903920797885,
+            "outliers" : 2560,
+            "weightCos" : 0.96874261742955337
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999757021394731,
+            "outCosMean" : 0.97517799202829991,
+            "outCosMin" : 0.96618263175742569,
+            "outliers" : 2560,
+            "weightCos" : 0.98130114832187876
+          },
+          "expert" : 91,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000001962493144,
+            "outCosMean" : 0.9696820860221228,
+            "outCosMin" : 0.94338976112015582,
+            "outliers" : 2560,
+            "weightCos" : 0.97769303774221683
+          },
+          "hot96" : false,
+          "routedTokens" : 13
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999778761491875,
+            "outCosMean" : 0.95277820666525559,
+            "outCosMin" : 0.93520898268415975,
+            "outliers" : 2560,
+            "weightCos" : 0.96036801785402581
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999407499353754,
+            "outCosMean" : 0.95318183998351214,
+            "outCosMin" : 0.93419784951100571,
+            "outliers" : 2268,
+            "weightCos" : 0.96016451551373072
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999102968863873,
+            "outCosMean" : 0.95110423738674477,
+            "outCosMin" : 0.93072617878016228,
+            "outliers" : 0,
+            "weightCos" : 0.9589410008957846
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999749622999312,
+            "outCosMean" : 0.96463941963682132,
+            "outCosMin" : 0.95081344342989638,
+            "outliers" : 2560,
+            "weightCos" : 0.96880902227384158
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998972234615158,
+            "outCosMean" : 0.97846824055020454,
+            "outCosMin" : 0.96926024953220491,
+            "outliers" : 2560,
+            "weightCos" : 0.98149774766576747
+          },
+          "expert" : 115,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999961982811336,
+            "outCosMean" : 0.97526168890254772,
+            "outCosMin" : 0.96622046819844931,
+            "outliers" : 2560,
+            "weightCos" : 0.97781144049629809
+          },
+          "hot96" : false,
+          "routedTokens" : 10
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999797551987213,
+            "outCosMean" : 0.95775248078883746,
+            "outCosMin" : 0.93770689779916705,
+            "outliers" : 2560,
+            "weightCos" : 0.95911539591382933
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000070054546004,
+            "outCosMean" : 0.95821321347043731,
+            "outCosMin" : 0.938174381839469,
+            "outliers" : 2268,
+            "weightCos" : 0.95906931598325451
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999558512143794,
+            "outCosMean" : 0.95634231062723218,
+            "outCosMin" : 0.93559304385055053,
+            "outliers" : 0,
+            "weightCos" : 0.95783697772377474
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999302745864238,
+            "outCosMean" : 0.96901885469009041,
+            "outCosMin" : 0.95455123325208835,
+            "outliers" : 2560,
+            "weightCos" : 0.96876237531060028
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000059281403217,
+            "outCosMean" : 0.9812601827485119,
+            "outCosMin" : 0.97341513141771285,
+            "outliers" : 2560,
+            "weightCos" : 0.98134282467990708
+          },
+          "expert" : 223,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99998860310480375,
+            "outCosMean" : 0.97818184499364802,
+            "outCosMin" : 0.96699373835804181,
+            "outliers" : 2560,
+            "weightCos" : 0.97771188055733094
+          },
+          "hot96" : false,
+          "routedTokens" : 6
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999457632892419,
+            "outCosMean" : 0.96312945529932459,
+            "outCosMin" : 0.93399632668801691,
+            "outliers" : 2560,
+            "weightCos" : 0.96218344329270111
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000000838121716,
+            "outCosMean" : 0.96309820155895498,
+            "outCosMin" : 0.93435750304051157,
+            "outliers" : 2268,
+            "weightCos" : 0.96207222599296849
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99998622808320958,
+            "outCosMean" : 0.96182103923914852,
+            "outCosMin" : 0.93390174813272686,
+            "outliers" : 0,
+            "weightCos" : 0.96095263040352252
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999577570407383,
+            "outCosMean" : 0.96956595777568566,
+            "outCosMin" : 0.93561091446533962,
+            "outliers" : 2560,
+            "weightCos" : 0.96877251023733368
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999907709483834,
+            "outCosMean" : 0.98143730849672017,
+            "outCosMin" : 0.96853771350199303,
+            "outliers" : 2560,
+            "weightCos" : 0.98104306415537412
+          },
+          "expert" : 225,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999605002959691,
+            "outCosMean" : 0.97788595335045292,
+            "outCosMin" : 0.96001173900913406,
+            "outliers" : 2560,
+            "weightCos" : 0.97760454911678873
+          },
+          "hot96" : false,
+          "routedTokens" : 23
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000054863700427,
+            "outCosMean" : 0.95434014049342508,
+            "outCosMin" : 0.91264398006207348,
+            "outliers" : 2560,
+            "weightCos" : 0.95923800686262783
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000054007341992,
+            "outCosMean" : 0.95496528701309058,
+            "outCosMin" : 0.9174081539425859,
+            "outliers" : 2268,
+            "weightCos" : 0.95905496492227282
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 1.0000069359972665,
+            "outCosMean" : 0.95273123915527247,
+            "outCosMin" : 0.91273962755438842,
+            "outliers" : 0,
+            "weightCos" : 0.9578328860205243
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000078933391874,
+            "outCosMean" : 0.96546641695916047,
+            "outCosMin" : 0.93728789519426181,
+            "outliers" : 2560,
+            "weightCos" : 0.96905291588030074
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999222904897045,
+            "outCosMean" : 0.98009941807752132,
+            "outCosMin" : 0.97002676309033797,
+            "outliers" : 2560,
+            "weightCos" : 0.98170367880276932
+          },
+          "expert" : 226,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999842303934006,
+            "outCosMean" : 0.97587635711648169,
+            "outCosMin" : 0.95680334771247577,
+            "outliers" : 2560,
+            "weightCos" : 0.97803647873506405
+          },
+          "hot96" : true,
+          "routedTokens" : 65
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999756912621174,
+            "outCosMean" : 0.95797037941561292,
+            "outCosMin" : 0.92870606252837284,
+            "outliers" : 2560,
+            "weightCos" : 0.95855542124716819
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999921527671076,
+            "outCosMean" : 0.95833809850926377,
+            "outCosMin" : 0.9283357204275493,
+            "outliers" : 2268,
+            "weightCos" : 0.95851783725727113
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999452536601041,
+            "outCosMean" : 0.95677136474267843,
+            "outCosMin" : 0.92501890707313839,
+            "outliers" : 0,
+            "weightCos" : 0.95725974696240956
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000058654381356,
+            "outCosMean" : 0.96942393916184066,
+            "outCosMin" : 0.94451134363739375,
+            "outliers" : 2560,
+            "weightCos" : 0.96875482023732029
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999217953479136,
+            "outCosMean" : 0.98184024902387013,
+            "outCosMin" : 0.96534413580094758,
+            "outliers" : 2560,
+            "weightCos" : 0.98144713826596319
+          },
+          "expert" : 237,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999610160254648,
+            "outCosMean" : 0.97790531776201428,
+            "outCosMin" : 0.96372600427683119,
+            "outliers" : 2560,
+            "weightCos" : 0.97777036394331784
+          },
+          "hot96" : false,
+          "routedTokens" : 5
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000020504995741,
+            "outCosMean" : 0.92839226946747455,
+            "outCosMin" : 0.90344286916838767,
+            "outliers" : 2560,
+            "weightCos" : 0.95833638898133422
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000038312015267,
+            "outCosMean" : 0.92916830591609767,
+            "outCosMin" : 0.90755357797846081,
+            "outliers" : 2268,
+            "weightCos" : 0.95831617696916138
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 1.0000034278616046,
+            "outCosMean" : 0.92580779200255081,
+            "outCosMin" : 0.90531218482248688,
+            "outliers" : 0,
+            "weightCos" : 0.9569924319763613
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999179912800107,
+            "outCosMean" : 0.94592680001317153,
+            "outCosMin" : 0.91518462732536621,
+            "outliers" : 2560,
+            "weightCos" : 0.96869514660473333
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000075725450275,
+            "outCosMean" : 0.96851837283634146,
+            "outCosMin" : 0.95526005391098368,
+            "outliers" : 2560,
+            "weightCos" : 0.98165979241097401
+          },
+          "expert" : 281,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.000013737814883,
+            "outCosMean" : 0.96180584374681133,
+            "outCosMin" : 0.93614463796443848,
+            "outliers" : 2560,
+            "weightCos" : 0.97788452880926635
+          },
+          "hot96" : false,
+          "routedTokens" : 27
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.9999968872118139,
+            "outCosMean" : 0.95423816872039713,
+            "outCosMin" : 0.92414126830747589,
+            "outliers" : 2560,
+            "weightCos" : 0.96156404590775135
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999742000833669,
+            "outCosMean" : 0.95445376540576166,
+            "outCosMin" : 0.92727783119231544,
+            "outliers" : 2268,
+            "weightCos" : 0.96138586365814449
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999432670850608,
+            "outCosMean" : 0.9530100974590543,
+            "outCosMin" : 0.92456283305221554,
+            "outliers" : 0,
+            "weightCos" : 0.96024195516272659
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999137927792658,
+            "outCosMean" : 0.96301411546140092,
+            "outCosMin" : 0.9144066839669821,
+            "outliers" : 2560,
+            "weightCos" : 0.96859465918146703
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000040203602039,
+            "outCosMean" : 0.97770306261568951,
+            "outCosMin" : 0.9622303152591184,
+            "outliers" : 2560,
+            "weightCos" : 0.98106080334375878
+          },
+          "expert" : 329,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999596440242366,
+            "outCosMean" : 0.97343950143726998,
+            "outCosMin" : 0.95583791671618434,
+            "outliers" : 2560,
+            "weightCos" : 0.97759923040966445
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.9999911225717083,
+            "outCosMean" : 0.93433481628755943,
+            "outCosMin" : 0.91747795829305845,
+            "outliers" : 2560,
+            "weightCos" : 0.95892696262789834
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999884915475368,
+            "outCosMean" : 0.9349134235658475,
+            "outCosMin" : 0.91922164308864873,
+            "outliers" : 2268,
+            "weightCos" : 0.95892233054292864
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999798031084475,
+            "outCosMean" : 0.93215923228314523,
+            "outCosMin" : 0.91633778946489342,
+            "outliers" : 0,
+            "weightCos" : 0.95770868635976736
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000083955481023,
+            "outCosMean" : 0.95049417266989633,
+            "outCosMin" : 0.93160502835383185,
+            "outliers" : 2560,
+            "weightCos" : 0.96839730695598492
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999729052228081,
+            "outCosMean" : 0.97068208796939415,
+            "outCosMin" : 0.95591981687564775,
+            "outliers" : 2560,
+            "weightCos" : 0.98115002875590374
+          },
+          "expert" : 352,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.9999981643762248,
+            "outCosMean" : 0.96493905876757446,
+            "outCosMin" : 0.95545653541289122,
+            "outliers" : 2560,
+            "weightCos" : 0.97750366904791142
+          },
+          "hot96" : false,
+          "routedTokens" : 3
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000056470548266,
+            "outCosMean" : 0.95449004580120966,
+            "outCosMin" : 0.91970834774978416,
+            "outliers" : 2560,
+            "weightCos" : 0.95889827625683388
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000018202292014,
+            "outCosMean" : 0.95483980700713267,
+            "outCosMin" : 0.91946813651885162,
+            "outliers" : 2268,
+            "weightCos" : 0.95887393786590225
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999820384807259,
+            "outCosMean" : 0.95319531855296968,
+            "outCosMin" : 0.9180324057919873,
+            "outliers" : 0,
+            "weightCos" : 0.95761192111262639
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999012875039328,
+            "outCosMean" : 0.96616854996596468,
+            "outCosMin" : 0.94623712245420954,
+            "outliers" : 2560,
+            "weightCos" : 0.96870301022276184
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999732776516514,
+            "outCosMean" : 0.9797548570115665,
+            "outCosMin" : 0.9649686370791678,
+            "outliers" : 2560,
+            "weightCos" : 0.98129784816606602
+          },
+          "expert" : 370,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999816458428858,
+            "outCosMean" : 0.97551883343392864,
+            "outCosMin" : 0.96099368450150602,
+            "outliers" : 2560,
+            "weightCos" : 0.97772485243867202
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999642845911152,
+            "outCosMean" : 0.95541642530145099,
+            "outCosMin" : 0.92992339339739138,
+            "outliers" : 2560,
+            "weightCos" : 0.9589062292328252
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999428905806009,
+            "outCosMean" : 0.95565337344722467,
+            "outCosMin" : 0.92775832661343227,
+            "outliers" : 2268,
+            "weightCos" : 0.95886225415228887
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999849382362871,
+            "outCosMean" : 0.95369366175747905,
+            "outCosMin" : 0.92579734283149173,
+            "outliers" : 0,
+            "weightCos" : 0.95760532064436721
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.000003149688929,
+            "outCosMean" : 0.96707144617293628,
+            "outCosMin" : 0.9501782905560473,
+            "outliers" : 2560,
+            "weightCos" : 0.96869844271740424
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000091731012812,
+            "outCosMean" : 0.9808386886126883,
+            "outCosMin" : 0.96175809351614394,
+            "outliers" : 2560,
+            "weightCos" : 0.98124025444749718
+          },
+          "expert" : 374,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000027579872339,
+            "outCosMean" : 0.97646209306456921,
+            "outCosMin" : 0.95674239884654144,
+            "outliers" : 2560,
+            "weightCos" : 0.97767135991493825
+          },
+          "hot96" : false,
+          "routedTokens" : 7
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000016326519483,
+            "outCosMean" : 0.95994524812011151,
+            "outCosMin" : 0.92960049907265874,
+            "outliers" : 2560,
+            "weightCos" : 0.96177618190410841
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999627404225011,
+            "outCosMean" : 0.95999718861668648,
+            "outCosMin" : 0.93004063643421508,
+            "outliers" : 2268,
+            "weightCos" : 0.96165404921990683
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 1.0000055098305893,
+            "outCosMean" : 0.95886067403306041,
+            "outCosMin" : 0.92911128403962451,
+            "outliers" : 0,
+            "weightCos" : 0.96062093270417115
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000014562946407,
+            "outCosMean" : 0.96856798346594575,
+            "outCosMin" : 0.94701859059797844,
+            "outliers" : 2560,
+            "weightCos" : 0.9686641153285338
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000081196557817,
+            "outCosMean" : 0.98031945163689005,
+            "outCosMin" : 0.97029387479697438,
+            "outliers" : 2560,
+            "weightCos" : 0.98091208506569649
+          },
+          "expert" : 376,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000002181662335,
+            "outCosMean" : 0.97695559168129542,
+            "outCosMin" : 0.96313762292097505,
+            "outliers" : 2560,
+            "weightCos" : 0.97751279736639374
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000052826790389,
+            "outCosMean" : 0.95978759985132378,
+            "outCosMin" : 0.927148402045468,
+            "outliers" : 2560,
+            "weightCos" : 0.96076102783017181
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998394208615715,
+            "outCosMean" : 0.96015730578319713,
+            "outCosMin" : 0.92880153822719136,
+            "outliers" : 2268,
+            "weightCos" : 0.96074040250918791
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999323036287402,
+            "outCosMean" : 0.95844797424279815,
+            "outCosMin" : 0.92510155046271147,
+            "outliers" : 0,
+            "weightCos" : 0.95948072529190354
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999779039525805,
+            "outCosMean" : 0.96789205487181518,
+            "outCosMin" : 0.94998169072723682,
+            "outliers" : 2560,
+            "weightCos" : 0.9686659256252752
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000021859414758,
+            "outCosMean" : 0.98105336624975192,
+            "outCosMin" : 0.96656396376091969,
+            "outliers" : 2560,
+            "weightCos" : 0.98135227977229667
+          },
+          "expert" : 412,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999513010664154,
+            "outCosMean" : 0.97760226372150871,
+            "outCosMin" : 0.96634153638431264,
+            "outliers" : 2560,
+            "weightCos" : 0.97773892936772888
+          },
+          "hot96" : false,
+          "routedTokens" : 20
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999306438851754,
+            "outCosMean" : 0.94122009609053792,
+            "outCosMin" : 0.92103351623090834,
+            "outliers" : 2560,
+            "weightCos" : 0.96307450314380205
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000041444173706,
+            "outCosMean" : 0.94156457162506157,
+            "outCosMin" : 0.92251948538250328,
+            "outliers" : 2268,
+            "weightCos" : 0.96314904618333197
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999171936099152,
+            "outCosMean" : 0.93875409988738667,
+            "outCosMin" : 0.91840782995891679,
+            "outliers" : 0,
+            "weightCos" : 0.96169210541260652
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999904301204412,
+            "outCosMean" : 0.95287201753787076,
+            "outCosMin" : 0.93299218816909546,
+            "outliers" : 2560,
+            "weightCos" : 0.96904389482906272
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999974813178959,
+            "outCosMean" : 0.9727096215475034,
+            "outCosMin" : 0.94456744391723624,
+            "outliers" : 2560,
+            "weightCos" : 0.98227793993830437
+          },
+          "expert" : 465,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000050515995667,
+            "outCosMean" : 0.96652195059906831,
+            "outCosMin" : 0.95162251953329169,
+            "outliers" : 2560,
+            "weightCos" : 0.97843656904887877
+          },
+          "hot96" : true,
+          "routedTokens" : 87
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999614797573932,
+            "outCosMean" : 0.94989430913395878,
+            "outCosMin" : 0.91776247009597955,
+            "outliers" : 2560,
+            "weightCos" : 0.96174331647644373
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000009389699673,
+            "outCosMean" : 0.94989085542646734,
+            "outCosMin" : 0.9183270323627738,
+            "outliers" : 2268,
+            "weightCos" : 0.96175978834756115
+          },
+          "block" : 14,
+          "C_none" : {
+            "normRatio" : 0.99999297836643308,
+            "outCosMean" : 0.94799575875837627,
+            "outCosMin" : 0.91446714695486975,
+            "outliers" : 0,
+            "weightCos" : 0.96041244900463174
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999200842305314,
+            "outCosMean" : 0.96032897959139751,
+            "outCosMin" : 0.94237995553589238,
+            "outliers" : 2560,
+            "weightCos" : 0.96872894712976154
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000111029794536,
+            "outCosMean" : 0.97623357056413307,
+            "outCosMin" : 0.96399583738199968,
+            "outliers" : 2560,
+            "weightCos" : 0.98144423055328323
+          },
+          "expert" : 482,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000017372967538,
+            "outCosMean" : 0.97145855595610908,
+            "outCosMin" : 0.950976086114247,
+            "outliers" : 2560,
+            "weightCos" : 0.97772819029591007
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        }
+      ],
+      "level2" : {
+        "A_fixed2560" : {
+          "allCodedMean" : 0.9858950079228268,
+          "allCodedMin" : 0.96589659397462535,
+          "allCodedP01" : 0.97571988059086701,
+          "hotExactMean" : 0.9937072289477884,
+          "hotExactMin" : 0.98137210927917584,
+          "hotExactP01" : 0.98614556338988657
+        },
+        "B_csr2268" : {
+          "allCodedMean" : 0.98603490907940916,
+          "allCodedMin" : 0.96681083937241719,
+          "allCodedP01" : 0.97607190764906793,
+          "hotExactMean" : 0.99376641184398518,
+          "hotExactMin" : 0.98162384001050162,
+          "hotExactP01" : 0.9861398875739732
+        },
+        "C_none" : {
+          "allCodedMean" : 0.98544374210241348,
+          "allCodedMin" : 0.96565707258467437,
+          "allCodedP01" : 0.9749001227961438,
+          "hotExactMean" : 0.99351245811938982,
+          "hotExactMin" : 0.98073703609567231,
+          "hotExactP01" : 0.98567770810058597
+        },
+        "D_4d1024_fixed2560" : {
+          "allCodedMean" : 0.98909687637141286,
+          "allCodedMin" : 0.97128806809863011,
+          "allCodedP01" : 0.98001917240531433,
+          "hotExactMean" : 0.99509202945921571,
+          "hotExactMin" : 0.98687481283113865,
+          "hotExactP01" : 0.98912820665692647
+        },
+        "E_4d4096_fixed2560" : {
+          "allCodedMean" : 0.99351272135934043,
+          "allCodedMin" : 0.98431028234533924,
+          "allCodedP01" : 0.98861193862979935,
+          "hotExactMean" : 0.99706097314558306,
+          "hotExactMin" : 0.99204626072334312,
+          "hotExactP01" : 0.99335923168436013
+        },
+        "G_4d2048_fixed2560" : {
+          "allCodedMean" : 0.99225188130315234,
+          "allCodedMin" : 0.98013515387573968,
+          "allCodedP01" : 0.9860422087460784,
+          "hotExactMean" : 0.99649321717307082,
+          "hotExactMin" : 0.98934576410860686,
+          "hotExactP01" : 0.99222614213161608
+        }
+      },
+      "moeOrdinal" : 9,
+      "sublayer" : 25
+    },
+    {
+      "block" : 25,
+      "coldRoutingMass" : 0.21461940726498593,
+      "level1" : [
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999929692881251,
+            "outCosMean" : 0.91584475254884612,
+            "outCosMin" : 0.88595847837298769,
+            "outliers" : 2560,
+            "weightCos" : 0.96106624421824505
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000012092217279,
+            "outCosMean" : 0.91855495550560562,
+            "outCosMin" : 0.89235044179439593,
+            "outliers" : 2268,
+            "weightCos" : 0.96117671841860408
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000082462427511,
+            "outCosMean" : 0.91259030618481807,
+            "outCosMin" : 0.88147798815900213,
+            "outliers" : 0,
+            "weightCos" : 0.9597594575465378
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000001058426242,
+            "outCosMean" : 0.93437131036529697,
+            "outCosMin" : 0.90735625659436225,
+            "outliers" : 2560,
+            "weightCos" : 0.96871833759817372
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999564965124788,
+            "outCosMean" : 0.96407875913586982,
+            "outCosMin" : 0.94587474699611762,
+            "outliers" : 2560,
+            "weightCos" : 0.98260321014248342
+          },
+          "expert" : 2,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999732730266577,
+            "outCosMean" : 0.95213937893438017,
+            "outCosMin" : 0.93261160778149632,
+            "outliers" : 2560,
+            "weightCos" : 0.97783496499971678
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999938858191351,
+            "outCosMean" : 0.92213838118652769,
+            "outCosMin" : 0.89067222187025563,
+            "outliers" : 2560,
+            "weightCos" : 0.9597302728515763
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000005511274357,
+            "outCosMean" : 0.92333457273271879,
+            "outCosMin" : 0.89676420028380266,
+            "outliers" : 2268,
+            "weightCos" : 0.95961345395711972
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999650012084507,
+            "outCosMean" : 0.92032788743014782,
+            "outCosMin" : 0.8874169139868856,
+            "outliers" : 0,
+            "weightCos" : 0.95850735239705387
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000015781156086,
+            "outCosMean" : 0.93919249797146709,
+            "outCosMin" : 0.92160870361581937,
+            "outliers" : 2560,
+            "weightCos" : 0.96876170031360587
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000037418365415,
+            "outCosMean" : 0.96592408347141878,
+            "outCosMin" : 0.95360182193091925,
+            "outliers" : 2560,
+            "weightCos" : 0.9825199679781853
+          },
+          "expert" : 16,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000004839847949,
+            "outCosMean" : 0.95811405895334156,
+            "outCosMin" : 0.94156917118950822,
+            "outliers" : 2560,
+            "weightCos" : 0.97780601819690349
+          },
+          "hot96" : false,
+          "routedTokens" : 23
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000002642728669,
+            "outCosMean" : 0.92235724596950486,
+            "outCosMin" : 0.89789174419284257,
+            "outliers" : 2560,
+            "weightCos" : 0.96142997303793232
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000102579797423,
+            "outCosMean" : 0.92303093896536681,
+            "outCosMin" : 0.89630275887043298,
+            "outliers" : 2268,
+            "weightCos" : 0.9613156571168594
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000014008724307,
+            "outCosMean" : 0.92082980693138738,
+            "outCosMin" : 0.89184677725532124,
+            "outliers" : 0,
+            "weightCos" : 0.96036507704969798
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000114725347413,
+            "outCosMean" : 0.93813770230428972,
+            "outCosMin" : 0.90804084752290015,
+            "outliers" : 2560,
+            "weightCos" : 0.96855306336726321
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000064116940592,
+            "outCosMean" : 0.9643965754009679,
+            "outCosMin" : 0.94020276693187743,
+            "outliers" : 2560,
+            "weightCos" : 0.98230136548279512
+          },
+          "expert" : 118,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.000007847530423,
+            "outCosMean" : 0.95530168954075645,
+            "outCosMin" : 0.92387418288838363,
+            "outliers" : 2560,
+            "weightCos" : 0.97768906236525022
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999375800099422,
+            "outCosMean" : 0.92768551685086531,
+            "outCosMin" : 0.89128526838288402,
+            "outliers" : 2560,
+            "weightCos" : 0.96257888852053575
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000001330368604,
+            "outCosMean" : 0.92741674648787098,
+            "outCosMin" : 0.89276038394770196,
+            "outliers" : 2268,
+            "weightCos" : 0.96248703116920342
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000037256457708,
+            "outCosMean" : 0.92552431372458455,
+            "outCosMin" : 0.88911837769776947,
+            "outliers" : 0,
+            "weightCos" : 0.96145504427082573
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999370252994868,
+            "outCosMean" : 0.9392828035673142,
+            "outCosMin" : 0.91619952787324355,
+            "outliers" : 2560,
+            "weightCos" : 0.96870061915081751
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000012654035655,
+            "outCosMean" : 0.96572831948512283,
+            "outCosMin" : 0.95473552448341148,
+            "outliers" : 2560,
+            "weightCos" : 0.98240470133825086
+          },
+          "expert" : 127,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99998837038591304,
+            "outCosMean" : 0.95772679746171041,
+            "outCosMin" : 0.94016578592687616,
+            "outliers" : 2560,
+            "weightCos" : 0.9777615463532533
+          },
+          "hot96" : false,
+          "routedTokens" : 13
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999880515185535,
+            "outCosMean" : 0.91569158254242411,
+            "outCosMin" : 0.88911031075225233,
+            "outliers" : 2560,
+            "weightCos" : 0.95881667018384864
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.000003972395032,
+            "outCosMean" : 0.91574742018100141,
+            "outCosMin" : 0.8871993304907273,
+            "outliers" : 2268,
+            "weightCos" : 0.95883889121160648
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999284837340185,
+            "outCosMean" : 0.91347836564054152,
+            "outCosMin" : 0.88362973126614253,
+            "outliers" : 0,
+            "weightCos" : 0.95761253588392448
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000053120929517,
+            "outCosMean" : 0.93458643950118525,
+            "outCosMin" : 0.9171674940664627,
+            "outliers" : 2560,
+            "weightCos" : 0.96848175649521784
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000046296002516,
+            "outCosMean" : 0.96311218719444325,
+            "outCosMin" : 0.95157044861682605,
+            "outliers" : 2560,
+            "weightCos" : 0.98238430701666479
+          },
+          "expert" : 170,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000026945317191,
+            "outCosMean" : 0.95373971252448875,
+            "outCosMin" : 0.94112863285667037,
+            "outliers" : 2560,
+            "weightCos" : 0.9776661185840444
+          },
+          "hot96" : true,
+          "routedTokens" : 43
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000030032525125,
+            "outCosMean" : 0.92443981159442457,
+            "outCosMin" : 0.89544862131906355,
+            "outliers" : 2560,
+            "weightCos" : 0.96252948575156461
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999830466470796,
+            "outCosMean" : 0.92505143540343737,
+            "outCosMin" : 0.89786496677044259,
+            "outliers" : 2268,
+            "weightCos" : 0.96254012925677357
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000023329179368,
+            "outCosMean" : 0.92187143922743586,
+            "outCosMin" : 0.89375915880382539,
+            "outliers" : 0,
+            "weightCos" : 0.9612388469736467
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999930238785204,
+            "outCosMean" : 0.9384993771762431,
+            "outCosMin" : 0.92138767614483952,
+            "outliers" : 2560,
+            "weightCos" : 0.96866595845213299
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999475157110518,
+            "outCosMean" : 0.96446061399303062,
+            "outCosMin" : 0.95064991379599761,
+            "outliers" : 2560,
+            "weightCos" : 0.98245175255963813
+          },
+          "expert" : 215,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000068911430202,
+            "outCosMean" : 0.95565929742615452,
+            "outCosMin" : 0.93568190831467157,
+            "outliers" : 2560,
+            "weightCos" : 0.97777418820868611
+          },
+          "hot96" : false,
+          "routedTokens" : 3
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000049298565339,
+            "outCosMean" : 0.92004412698957827,
+            "outCosMin" : 0.89094748081020103,
+            "outliers" : 2560,
+            "weightCos" : 0.96006186091608603
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999330405550224,
+            "outCosMean" : 0.92013502957261184,
+            "outCosMin" : 0.89211686957618219,
+            "outliers" : 2268,
+            "weightCos" : 0.96006563845624804
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999830493662312,
+            "outCosMean" : 0.9171317447792583,
+            "outCosMin" : 0.88646552761862563,
+            "outliers" : 0,
+            "weightCos" : 0.95860708145696016
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000075901649161,
+            "outCosMean" : 0.93596484019013082,
+            "outCosMin" : 0.91454853433060812,
+            "outliers" : 2560,
+            "weightCos" : 0.96874221812179229
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999994340545143,
+            "outCosMean" : 0.9637554559798005,
+            "outCosMin" : 0.94725303323711707,
+            "outliers" : 2560,
+            "weightCos" : 0.98247659086672434
+          },
+          "expert" : 227,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999921556476146,
+            "outCosMean" : 0.95526485457466981,
+            "outCosMin" : 0.94158763331794859,
+            "outliers" : 2560,
+            "weightCos" : 0.97775112943637865
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000138705275017,
+            "outCosMean" : 0.91864569042783761,
+            "outCosMin" : 0.88364114550584183,
+            "outliers" : 2560,
+            "weightCos" : 0.9612378884702163
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.9999964452021598,
+            "outCosMean" : 0.91952494761640169,
+            "outCosMin" : 0.8837063135134835,
+            "outliers" : 2268,
+            "weightCos" : 0.9612744518337093
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000006683970533,
+            "outCosMean" : 0.91590708335501025,
+            "outCosMin" : 0.88173670156138928,
+            "outliers" : 0,
+            "weightCos" : 0.95994952097008701
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000039222597528,
+            "outCosMean" : 0.93551282837257865,
+            "outCosMin" : 0.89946216491534192,
+            "outliers" : 2560,
+            "weightCos" : 0.96867668188011413
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999995125880958,
+            "outCosMean" : 0.96270712253708646,
+            "outCosMin" : 0.95122493166212363,
+            "outliers" : 2560,
+            "weightCos" : 0.9824162735519596
+          },
+          "expert" : 253,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000051019836085,
+            "outCosMean" : 0.95353777386730054,
+            "outCosMin" : 0.94053049040444692,
+            "outliers" : 2560,
+            "weightCos" : 0.9777848472495394
+          },
+          "hot96" : false,
+          "routedTokens" : 3
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000005009004544,
+            "outCosMean" : 0.93314569560993921,
+            "outCosMin" : 0.8959977599072666,
+            "outliers" : 2560,
+            "weightCos" : 0.96242096419021739
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999791040386665,
+            "outCosMean" : 0.93347685668460179,
+            "outCosMin" : 0.89975137674149308,
+            "outliers" : 2268,
+            "weightCos" : 0.96236354461289353
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99998943453221756,
+            "outCosMean" : 0.9303116095218037,
+            "outCosMin" : 0.89358792066858239,
+            "outliers" : 0,
+            "weightCos" : 0.96106118270683749
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000003906332335,
+            "outCosMean" : 0.94596437585763693,
+            "outCosMin" : 0.9160307474178464,
+            "outliers" : 2560,
+            "weightCos" : 0.96866635760373088
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000002709143192,
+            "outCosMean" : 0.96967807963841379,
+            "outCosMin" : 0.95293127640253616,
+            "outliers" : 2560,
+            "weightCos" : 0.98268143779998363
+          },
+          "expert" : 306,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999905055136573,
+            "outCosMean" : 0.96034227956189455,
+            "outCosMin" : 0.93114265204514535,
+            "outliers" : 2560,
+            "weightCos" : 0.97785896365605074
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000004441980795,
+            "outCosMean" : 0.92277173570341775,
+            "outCosMin" : 0.87811938285508806,
+            "outliers" : 2560,
+            "weightCos" : 0.96224581235030937
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998892841560305,
+            "outCosMean" : 0.92309951761710596,
+            "outCosMin" : 0.88121876164549873,
+            "outliers" : 2268,
+            "weightCos" : 0.96210670511355911
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999299933105168,
+            "outCosMean" : 0.91990436929706065,
+            "outCosMin" : 0.87571817533275986,
+            "outliers" : 0,
+            "weightCos" : 0.96086649755576681
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999559672554628,
+            "outCosMean" : 0.93648818145780266,
+            "outCosMin" : 0.90831978862590634,
+            "outliers" : 2560,
+            "weightCos" : 0.96867576851325898
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000073842927446,
+            "outCosMean" : 0.96482043618346391,
+            "outCosMin" : 0.94770077384546092,
+            "outliers" : 2560,
+            "weightCos" : 0.98250986998041423
+          },
+          "expert" : 334,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.9999873377231383,
+            "outCosMean" : 0.95394784187738324,
+            "outCosMin" : 0.91833325666520693,
+            "outliers" : 2560,
+            "weightCos" : 0.97778807017882774
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999187152206637,
+            "outCosMean" : 0.92527199489801482,
+            "outCosMin" : 0.8994491530577291,
+            "outliers" : 2560,
+            "weightCos" : 0.95876061983553063
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999959981204167,
+            "outCosMean" : 0.92735130176806102,
+            "outCosMin" : 0.90008257220295407,
+            "outliers" : 2268,
+            "weightCos" : 0.95891502376241655
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000035940872731,
+            "outCosMean" : 0.92192850587607644,
+            "outCosMin" : 0.89453638647978562,
+            "outliers" : 0,
+            "weightCos" : 0.95715385623319282
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999252008741235,
+            "outCosMean" : 0.94342143677627099,
+            "outCosMin" : 0.91705092482974537,
+            "outliers" : 2560,
+            "weightCos" : 0.96901861066079276
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999307381282065,
+            "outCosMean" : 0.96980647180292467,
+            "outCosMin" : 0.95916142808013649,
+            "outliers" : 2560,
+            "weightCos" : 0.98300941503337136
+          },
+          "expert" : 367,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000062938113581,
+            "outCosMean" : 0.9606265773957926,
+            "outCosMin" : 0.94414159681816867,
+            "outliers" : 2560,
+            "weightCos" : 0.97809944074110677
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000120572108244,
+            "outCosMean" : 0.92851732905390694,
+            "outCosMin" : 0.8962603963039818,
+            "outliers" : 2560,
+            "weightCos" : 0.96386242804300126
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000074293475261,
+            "outCosMean" : 0.92905540875521364,
+            "outCosMin" : 0.8969871976937237,
+            "outliers" : 2268,
+            "weightCos" : 0.96376817051240893
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999517475205879,
+            "outCosMean" : 0.92646489338517046,
+            "outCosMin" : 0.89370582940116194,
+            "outliers" : 0,
+            "weightCos" : 0.96276913688419896
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999009141970119,
+            "outCosMean" : 0.93949617727178658,
+            "outCosMin" : 0.92589267819747456,
+            "outliers" : 2560,
+            "weightCos" : 0.96870625855374015
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999732699021604,
+            "outCosMean" : 0.96537615976997104,
+            "outCosMin" : 0.94644270239320116,
+            "outliers" : 2560,
+            "weightCos" : 0.98237718548728203
+          },
+          "expert" : 395,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000009919397825,
+            "outCosMean" : 0.95598381845106151,
+            "outCosMin" : 0.94169866895668031,
+            "outliers" : 2560,
+            "weightCos" : 0.97774653979279791
+          },
+          "hot96" : false,
+          "routedTokens" : 13
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999971124337717,
+            "outCosMean" : 0.9173554171555417,
+            "outCosMin" : 0.89123284374322898,
+            "outliers" : 2560,
+            "weightCos" : 0.95945568472861564
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999790643901298,
+            "outCosMean" : 0.91799515809871224,
+            "outCosMin" : 0.88837940063972676,
+            "outliers" : 2268,
+            "weightCos" : 0.9593391402037228
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999098248666229,
+            "outCosMean" : 0.91527299597513423,
+            "outCosMin" : 0.88534020136377511,
+            "outliers" : 0,
+            "weightCos" : 0.95829595696970971
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000009685828064,
+            "outCosMean" : 0.93644936235437581,
+            "outCosMin" : 0.92145762633303485,
+            "outliers" : 2560,
+            "weightCos" : 0.96864097692565942
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000106154898913,
+            "outCosMean" : 0.96358149322072184,
+            "outCosMin" : 0.95293521724602104,
+            "outliers" : 2560,
+            "weightCos" : 0.98226851240426871
+          },
+          "expert" : 405,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000004325123506,
+            "outCosMean" : 0.95448043553577067,
+            "outCosMin" : 0.94062416473958521,
+            "outliers" : 2560,
+            "weightCos" : 0.97767159174355855
+          },
+          "hot96" : false,
+          "routedTokens" : 3
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000027248324717,
+            "outCosMean" : 0.92227247014979252,
+            "outCosMin" : 0.8877959903132534,
+            "outliers" : 2560,
+            "weightCos" : 0.96188835599244771
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000058953811777,
+            "outCosMean" : 0.92265222168561378,
+            "outCosMin" : 0.88977937704150301,
+            "outliers" : 2268,
+            "weightCos" : 0.96185670595162476
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 1.0000049170552683,
+            "outCosMean" : 0.91976703226284595,
+            "outCosMin" : 0.88444691376870954,
+            "outliers" : 0,
+            "weightCos" : 0.96069866516546953
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999802393905612,
+            "outCosMean" : 0.93541698352531977,
+            "outCosMin" : 0.91503320419123435,
+            "outliers" : 2560,
+            "weightCos" : 0.96876954140766025
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000046240984284,
+            "outCosMean" : 0.96456623268519082,
+            "outCosMin" : 0.95216384560522993,
+            "outliers" : 2560,
+            "weightCos" : 0.98241987023901256
+          },
+          "expert" : 462,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000104079059113,
+            "outCosMean" : 0.95462090549730461,
+            "outCosMin" : 0.93009223382112871,
+            "outliers" : 2560,
+            "weightCos" : 0.97776044727204425
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99998762794361296,
+            "outCosMean" : 0.92155876803424241,
+            "outCosMin" : 0.89195929722622069,
+            "outliers" : 2560,
+            "weightCos" : 0.96134050482722366
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000018896855654,
+            "outCosMean" : 0.92196898503257951,
+            "outCosMin" : 0.89162321754646279,
+            "outliers" : 2268,
+            "weightCos" : 0.96131014133112891
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999208457030775,
+            "outCosMean" : 0.91868590711155074,
+            "outCosMin" : 0.888342649359669,
+            "outliers" : 0,
+            "weightCos" : 0.95998845848429981
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000066318857839,
+            "outCosMean" : 0.93603151579723309,
+            "outCosMin" : 0.91805973476806058,
+            "outliers" : 2560,
+            "weightCos" : 0.96855456676853291
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000025349293316,
+            "outCosMean" : 0.96434677066147512,
+            "outCosMin" : 0.94788522899975303,
+            "outliers" : 2560,
+            "weightCos" : 0.98231281669981974
+          },
+          "expert" : 504,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99998946734779892,
+            "outCosMean" : 0.95464576484010177,
+            "outCosMin" : 0.93771586310638966,
+            "outliers" : 2560,
+            "weightCos" : 0.97771863411801596
+          },
+          "hot96" : false,
+          "routedTokens" : 19
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.000002645930991,
+            "outCosMean" : 0.92445921964436473,
+            "outCosMin" : 0.89951616372532128,
+            "outliers" : 2560,
+            "weightCos" : 0.96180447899260502
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999322652976685,
+            "outCosMean" : 0.92527788883809758,
+            "outCosMin" : 0.90062418068128924,
+            "outliers" : 2268,
+            "weightCos" : 0.96170013146708555
+          },
+          "block" : 25,
+          "C_none" : {
+            "normRatio" : 0.99999255645936258,
+            "outCosMean" : 0.92279252186037442,
+            "outCosMin" : 0.89498647179876967,
+            "outliers" : 0,
+            "weightCos" : 0.96071668180288472
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999972695840299,
+            "outCosMean" : 0.93897080316304782,
+            "outCosMin" : 0.91505228220854096,
+            "outliers" : 2560,
+            "weightCos" : 0.96856794563368875
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999891153592046,
+            "outCosMean" : 0.96434025212551422,
+            "outCosMin" : 0.95082972845494851,
+            "outliers" : 2560,
+            "weightCos" : 0.98226628719114129
+          },
+          "expert" : 506,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999067030794819,
+            "outCosMean" : 0.95480679133960522,
+            "outCosMin" : 0.94328460968529226,
+            "outliers" : 2560,
+            "weightCos" : 0.97766804465171531
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        }
+      ],
+      "level2" : {
+        "A_fixed2560" : {
+          "allCodedMean" : 0.94063472515329516,
+          "allCodedMin" : 0.90996780851977888,
+          "allCodedP01" : 0.91794310525134459,
+          "hotExactMean" : 0.98758529487695823,
+          "hotExactMin" : 0.94322068200951903,
+          "hotExactP01" : 0.9599187581484514
+        },
+        "B_csr2268" : {
+          "allCodedMean" : 0.94129204372594388,
+          "allCodedMin" : 0.91194116123971458,
+          "allCodedP01" : 0.91832500375108617,
+          "hotExactMean" : 0.98768803491294876,
+          "hotExactMin" : 0.94630550704299465,
+          "hotExactP01" : 0.96037766786984824
+        },
+        "C_none" : {
+          "allCodedMean" : 0.93883068938194503,
+          "allCodedMin" : 0.9076198655854294,
+          "allCodedP01" : 0.91548259548302413,
+          "hotExactMean" : 0.98722585124753615,
+          "hotExactMin" : 0.94155743804763492,
+          "hotExactP01" : 0.95915736399197637
+        },
+        "D_4d1024_fixed2560" : {
+          "allCodedMean" : 0.95271406795951608,
+          "allCodedMin" : 0.92618811135463963,
+          "allCodedP01" : 0.93384454754969282,
+          "hotExactMean" : 0.99002870439353052,
+          "hotExactMin" : 0.95187018519745514,
+          "hotExactP01" : 0.96627729496870729
+        },
+        "E_4d4096_fixed2560" : {
+          "allCodedMean" : 0.97368483354268309,
+          "allCodedMin" : 0.96023419741446403,
+          "allCodedP01" : 0.96383479177707077,
+          "hotExactMean" : 0.99436151446309307,
+          "hotExactMin" : 0.97572146600278198,
+          "hotExactP01" : 0.98113410599238671
+        },
+        "G_4d2048_fixed2560" : {
+          "allCodedMean" : 0.9666154222979646,
+          "allCodedMin" : 0.94827372020374745,
+          "allCodedP01" : 0.95318398866360199,
+          "hotExactMean" : 0.9928574992531799,
+          "hotExactMin" : 0.96759064490646773,
+          "hotExactP01" : 0.9767144400208958
+        }
+      },
+      "moeOrdinal" : 18,
+      "sublayer" : 45
+    },
+    {
+      "block" : 37,
+      "coldRoutingMass" : 0.2270732775768978,
+      "level1" : [
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.9999994495476997,
+            "outCosMean" : 0.9136713033955145,
+            "outCosMin" : 0.88710818111746614,
+            "outliers" : 2560,
+            "weightCos" : 0.95858864727507032
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.9999938206521326,
+            "outCosMean" : 0.91435287771732332,
+            "outCosMin" : 0.88417619487824328,
+            "outliers" : 2268,
+            "weightCos" : 0.95863156666374838
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99998761686538196,
+            "outCosMean" : 0.91100078828633502,
+            "outCosMin" : 0.88479620641270207,
+            "outliers" : 0,
+            "weightCos" : 0.9572120558760191
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000129118212548,
+            "outCosMean" : 0.9346813583874678,
+            "outCosMin" : 0.90325854600257771,
+            "outliers" : 2560,
+            "weightCos" : 0.96916723422953366
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.000012080788002,
+            "outCosMean" : 0.96413096593586478,
+            "outCosMin" : 0.94430257205676338,
+            "outliers" : 2560,
+            "weightCos" : 0.98268355707491928
+          },
+          "expert" : 18,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.9999983870799094,
+            "outCosMean" : 0.95460122069816,
+            "outCosMin" : 0.93620421710642809,
+            "outliers" : 2560,
+            "weightCos" : 0.97785890802120923
+          },
+          "hot96" : false,
+          "routedTokens" : 10
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000053656749119,
+            "outCosMean" : 0.91827702265313882,
+            "outCosMin" : 0.86197074341347923,
+            "outliers" : 2560,
+            "weightCos" : 0.95829598366486812
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998882635711661,
+            "outCosMean" : 0.91853134127725344,
+            "outCosMin" : 0.86110929182050799,
+            "outliers" : 2268,
+            "weightCos" : 0.95827905795719892
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999051255031279,
+            "outCosMean" : 0.9161846691332739,
+            "outCosMin" : 0.85470901320310311,
+            "outliers" : 0,
+            "weightCos" : 0.95706147591369051
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000002190077233,
+            "outCosMean" : 0.93914353609561496,
+            "outCosMin" : 0.90212558512737373,
+            "outliers" : 2560,
+            "weightCos" : 0.96869360347396793
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000024599803756,
+            "outCosMean" : 0.96521416683326777,
+            "outCosMin" : 0.9467275077874997,
+            "outliers" : 2560,
+            "weightCos" : 0.98211446971705618
+          },
+          "expert" : 37,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000028887785866,
+            "outCosMean" : 0.95602047467137607,
+            "outCosMin" : 0.93976631280907852,
+            "outliers" : 2560,
+            "weightCos" : 0.97745285081373545
+          },
+          "hot96" : true,
+          "routedTokens" : 133
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999325043397169,
+            "outCosMean" : 0.92184594784887208,
+            "outCosMin" : 0.88813783624824316,
+            "outliers" : 2560,
+            "weightCos" : 0.96241136616942868
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999743239413263,
+            "outCosMean" : 0.92216516589778075,
+            "outCosMin" : 0.89300044844734816,
+            "outliers" : 2268,
+            "weightCos" : 0.96228316119152746
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999943525029156,
+            "outCosMean" : 0.91923564511654687,
+            "outCosMin" : 0.8825204936098987,
+            "outliers" : 0,
+            "weightCos" : 0.96096002678075665
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.000008783334287,
+            "outCosMean" : 0.93605667932673953,
+            "outCosMin" : 0.90492735200312657,
+            "outliers" : 2560,
+            "weightCos" : 0.96907121103844762
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000022437676022,
+            "outCosMean" : 0.9638029373953656,
+            "outCosMin" : 0.94034751297152985,
+            "outliers" : 2560,
+            "weightCos" : 0.98254816449429883
+          },
+          "expert" : 56,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999131877980363,
+            "outCosMean" : 0.95386564676780783,
+            "outCosMin" : 0.92509542256033528,
+            "outliers" : 2560,
+            "weightCos" : 0.97773345737770212
+          },
+          "hot96" : false,
+          "routedTokens" : 15
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000028351062344,
+            "outCosMean" : 0.93027895908940383,
+            "outCosMin" : 0.90857961338516335,
+            "outliers" : 2560,
+            "weightCos" : 0.96249682167291817
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000098188688942,
+            "outCosMean" : 0.93106364082607174,
+            "outCosMin" : 0.90886831914763433,
+            "outliers" : 2268,
+            "weightCos" : 0.96240249216481066
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 1.0000016194824559,
+            "outCosMean" : 0.92798812029202615,
+            "outCosMin" : 0.90799623337265922,
+            "outliers" : 0,
+            "weightCos" : 0.96112825335112628
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999644388005482,
+            "outCosMean" : 0.9439188809357234,
+            "outCosMin" : 0.91837056082600788,
+            "outliers" : 2560,
+            "weightCos" : 0.96883170645831262
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999637445497414,
+            "outCosMean" : 0.96796509736541037,
+            "outCosMin" : 0.94837096252624864,
+            "outliers" : 2560,
+            "weightCos" : 0.98224659976952911
+          },
+          "expert" : 135,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.000003090108224,
+            "outCosMean" : 0.95879232895743427,
+            "outCosMin" : 0.93875963578193211,
+            "outliers" : 2560,
+            "weightCos" : 0.97755353402394041
+          },
+          "hot96" : false,
+          "routedTokens" : 31
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999731923335067,
+            "outCosMean" : 0.94899118413485195,
+            "outCosMin" : 0.91603094191289802,
+            "outliers" : 2560,
+            "weightCos" : 0.96212503245769609
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000130854466174,
+            "outCosMean" : 0.95014354426278247,
+            "outCosMin" : 0.92201475995322735,
+            "outliers" : 2268,
+            "weightCos" : 0.96225284127959465
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 1.0000075856388131,
+            "outCosMean" : 0.9479828886824081,
+            "outCosMin" : 0.91711838933875711,
+            "outliers" : 0,
+            "weightCos" : 0.96083238880337296
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000018666362378,
+            "outCosMean" : 0.95776112927116908,
+            "outCosMin" : 0.93405291282480041,
+            "outliers" : 2560,
+            "weightCos" : 0.96901075558841521
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000027134561185,
+            "outCosMean" : 0.97629570174406965,
+            "outCosMin" : 0.96424587644279836,
+            "outliers" : 2560,
+            "weightCos" : 0.98231281059798148
+          },
+          "expert" : 140,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999121155958848,
+            "outCosMean" : 0.97053651844669953,
+            "outCosMin" : 0.95020295747606631,
+            "outliers" : 2560,
+            "weightCos" : 0.97761324722871101
+          },
+          "hot96" : false,
+          "routedTokens" : 2
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999926238022419,
+            "outCosMean" : 0.95618360531495972,
+            "outCosMin" : 0.92024867936458887,
+            "outliers" : 2560,
+            "weightCos" : 0.96211296262200685
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000083931391914,
+            "outCosMean" : 0.95742748967570679,
+            "outCosMin" : 0.92062960408519678,
+            "outliers" : 2268,
+            "weightCos" : 0.96232139023739627
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999566249992355,
+            "outCosMean" : 0.9549966814774038,
+            "outCosMin" : 0.91598596796227039,
+            "outliers" : 0,
+            "weightCos" : 0.96072852747374793
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999920728801035,
+            "outCosMean" : 0.96378379672451253,
+            "outCosMin" : 0.93774762376069287,
+            "outliers" : 2560,
+            "weightCos" : 0.96895711813464291
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000071541248075,
+            "outCosMean" : 0.97984683075565626,
+            "outCosMin" : 0.96707855751154881,
+            "outliers" : 2560,
+            "weightCos" : 0.9825250150347955
+          },
+          "expert" : 143,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.9999924218985774,
+            "outCosMean" : 0.97446819330375045,
+            "outCosMin" : 0.95381404393935187,
+            "outliers" : 2560,
+            "weightCos" : 0.97765305033684868
+          },
+          "hot96" : false,
+          "routedTokens" : 4
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999924461366296,
+            "outCosMean" : 0.92702452245890477,
+            "outCosMin" : 0.89392416737499547,
+            "outliers" : 2560,
+            "weightCos" : 0.96127762570745412
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999267060501884,
+            "outCosMean" : 0.92744755277992663,
+            "outCosMin" : 0.90047668143722404,
+            "outliers" : 2268,
+            "weightCos" : 0.96126959507631926
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999625203335318,
+            "outCosMean" : 0.92464502693391037,
+            "outCosMin" : 0.89059129066420273,
+            "outliers" : 0,
+            "weightCos" : 0.95990294367682139
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000067413635096,
+            "outCosMean" : 0.94183517792729998,
+            "outCosMin" : 0.91395902164957377,
+            "outliers" : 2560,
+            "weightCos" : 0.96894276834981352
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999237733167334,
+            "outCosMean" : 0.96592653023493791,
+            "outCosMin" : 0.94930997287056917,
+            "outliers" : 2560,
+            "weightCos" : 0.98224592371798547
+          },
+          "expert" : 204,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999603589460229,
+            "outCosMean" : 0.95588340654754433,
+            "outCosMin" : 0.93940784941678435,
+            "outliers" : 2560,
+            "weightCos" : 0.97749109699076264
+          },
+          "hot96" : true,
+          "routedTokens" : 87
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99998988555322532,
+            "outCosMean" : 0.93472885005200801,
+            "outCosMin" : 0.90826644748912932,
+            "outliers" : 2560,
+            "weightCos" : 0.96165402846094261
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999045004269593,
+            "outCosMean" : 0.93493070281218105,
+            "outCosMin" : 0.9092705089744626,
+            "outliers" : 2268,
+            "weightCos" : 0.96162794773200855
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999651931808409,
+            "outCosMean" : 0.93308310842404518,
+            "outCosMin" : 0.90675823502841579,
+            "outliers" : 0,
+            "weightCos" : 0.96054112420636462
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000047847604967,
+            "outCosMean" : 0.94669741316014977,
+            "outCosMin" : 0.92858062389834184,
+            "outliers" : 2560,
+            "weightCos" : 0.96866737939936043
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.000009450817503,
+            "outCosMean" : 0.96918671650918364,
+            "outCosMin" : 0.95833073319435869,
+            "outliers" : 2560,
+            "weightCos" : 0.98198975524382548
+          },
+          "expert" : 290,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999771211415711,
+            "outCosMean" : 0.96119050502484282,
+            "outCosMin" : 0.94054241722471132,
+            "outliers" : 2560,
+            "weightCos" : 0.97732184273494604
+          },
+          "hot96" : true,
+          "routedTokens" : 94
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000028457135353,
+            "outCosMean" : 0.92245058895085208,
+            "outCosMin" : 0.89332951077755873,
+            "outliers" : 2560,
+            "weightCos" : 0.96231955632122146
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000080287838886,
+            "outCosMean" : 0.92301052988784438,
+            "outCosMin" : 0.89918528416959598,
+            "outliers" : 2268,
+            "weightCos" : 0.96236574552688303
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999094197885341,
+            "outCosMean" : 0.91968775117836377,
+            "outCosMin" : 0.88728960256887457,
+            "outliers" : 0,
+            "weightCos" : 0.96092302857110934
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000075648095326,
+            "outCosMean" : 0.93823370228291181,
+            "outCosMin" : 0.922222396733411,
+            "outliers" : 2560,
+            "weightCos" : 0.96872866080766329
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000071429105983,
+            "outCosMean" : 0.96409409328940254,
+            "outCosMin" : 0.95251520949675117,
+            "outliers" : 2560,
+            "weightCos" : 0.98216533986778343
+          },
+          "expert" : 332,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999437772528643,
+            "outCosMean" : 0.95423580296231114,
+            "outCosMin" : 0.94419273003368331,
+            "outliers" : 2560,
+            "weightCos" : 0.97740858568257394
+          },
+          "hot96" : true,
+          "routedTokens" : 43
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999902373402672,
+            "outCosMean" : 0.93518586857022767,
+            "outCosMin" : 0.91463808250937695,
+            "outliers" : 2560,
+            "weightCos" : 0.96210102805864439
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.00000706832502,
+            "outCosMean" : 0.9358961448400589,
+            "outCosMin" : 0.91365109810290523,
+            "outliers" : 2268,
+            "weightCos" : 0.96213131321567424
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.9999967708219436,
+            "outCosMean" : 0.93329754929829534,
+            "outCosMin" : 0.91058316409133733,
+            "outliers" : 0,
+            "weightCos" : 0.96085425088138798
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000047962057563,
+            "outCosMean" : 0.94790241311432566,
+            "outCosMin" : 0.92686697130736473,
+            "outliers" : 2560,
+            "weightCos" : 0.96882993562225517
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999871034041654,
+            "outCosMean" : 0.97000986288825164,
+            "outCosMin" : 0.96007395991860256,
+            "outliers" : 2560,
+            "weightCos" : 0.98211009455212472
+          },
+          "expert" : 375,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999922715407696,
+            "outCosMean" : 0.96256124638206686,
+            "outCosMin" : 0.95083560118456689,
+            "outliers" : 2560,
+            "weightCos" : 0.97746874776403148
+          },
+          "hot96" : true,
+          "routedTokens" : 56
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 1.0000035242075318,
+            "outCosMean" : 0.9351981794581502,
+            "outCosMin" : 0.89354680108121476,
+            "outliers" : 2560,
+            "weightCos" : 0.9607777211618499
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000025052820616,
+            "outCosMean" : 0.93601878386741211,
+            "outCosMin" : 0.89449109627865608,
+            "outliers" : 2268,
+            "weightCos" : 0.96080595508228739
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999553172289368,
+            "outCosMean" : 0.93333904058198303,
+            "outCosMin" : 0.8961383331185786,
+            "outliers" : 0,
+            "weightCos" : 0.95959831254978034
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999948711735176,
+            "outCosMean" : 0.94920472019649138,
+            "outCosMin" : 0.92207210560485464,
+            "outliers" : 2560,
+            "weightCos" : 0.9689279094874379
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.9999885521411348,
+            "outCosMean" : 0.97078290335056239,
+            "outCosMin" : 0.9495630353784823,
+            "outliers" : 2560,
+            "weightCos" : 0.98220336043346268
+          },
+          "expert" : 387,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000028993917707,
+            "outCosMean" : 0.96259779611976037,
+            "outCosMin" : 0.94202130174456988,
+            "outliers" : 2560,
+            "weightCos" : 0.97755949536728504
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999818617367875,
+            "outCosMean" : 0.9234329441404866,
+            "outCosMin" : 0.89688951856463794,
+            "outliers" : 2560,
+            "weightCos" : 0.96164165670218915
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.000017970483644,
+            "outCosMean" : 0.92349839956013957,
+            "outCosMin" : 0.89545397154957818,
+            "outliers" : 2268,
+            "weightCos" : 0.96170548513792664
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 1.0000108255013982,
+            "outCosMean" : 0.92089692307543358,
+            "outCosMin" : 0.89694139501302528,
+            "outliers" : 0,
+            "weightCos" : 0.96033602982261368
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.9999981365745928,
+            "outCosMean" : 0.93644600445062143,
+            "outCosMin" : 0.91198596963452327,
+            "outliers" : 2560,
+            "weightCos" : 0.96878779948194715
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000076042575494,
+            "outCosMean" : 0.96442191700977353,
+            "outCosMin" : 0.95415877844580532,
+            "outliers" : 2560,
+            "weightCos" : 0.98218637832662603
+          },
+          "expert" : 398,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000075504721688,
+            "outCosMean" : 0.95468913345572326,
+            "outCosMin" : 0.94075231579838703,
+            "outliers" : 2560,
+            "weightCos" : 0.97753079081364946
+          },
+          "hot96" : false,
+          "routedTokens" : 12
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.9999977174436151,
+            "outCosMean" : 0.94586494591979109,
+            "outCosMin" : 0.90639509889910008,
+            "outliers" : 2560,
+            "weightCos" : 0.96243940579907117
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999113213104929,
+            "outCosMean" : 0.94563832398558267,
+            "outCosMin" : 0.90453139611673439,
+            "outliers" : 2268,
+            "weightCos" : 0.96228159355046083
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 1.0000031228512347,
+            "outCosMean" : 0.94409662270835659,
+            "outCosMin" : 0.90379435681480824,
+            "outliers" : 0,
+            "weightCos" : 0.96112481755272239
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99998976970922537,
+            "outCosMean" : 0.95499524454722873,
+            "outCosMin" : 0.93425507616368331,
+            "outliers" : 2560,
+            "weightCos" : 0.96895321320877614
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 1.0000059847132212,
+            "outCosMean" : 0.97413006137157099,
+            "outCosMin" : 0.95770219932477529,
+            "outliers" : 2560,
+            "weightCos" : 0.98216139573055172
+          },
+          "expert" : 405,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 1.0000047672892363,
+            "outCosMean" : 0.96710018537344167,
+            "outCosMin" : 0.94303988140359285,
+            "outliers" : 2560,
+            "weightCos" : 0.97749189839437234
+          },
+          "hot96" : false,
+          "routedTokens" : 1
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99998361544653824,
+            "outCosMean" : 0.9241510263961078,
+            "outCosMin" : 0.8921611342760275,
+            "outliers" : 2560,
+            "weightCos" : 0.96315422174991572
+          },
+          "B_csr2268" : {
+            "normRatio" : 1.0000017829006691,
+            "outCosMean" : 0.92452974103596375,
+            "outCosMin" : 0.89504478064014703,
+            "outliers" : 2268,
+            "weightCos" : 0.96318189580435032
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 1.0000050936752265,
+            "outCosMean" : 0.92149810919201347,
+            "outCosMin" : 0.8870834883559674,
+            "outliers" : 0,
+            "weightCos" : 0.96198216283046345
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000043308352287,
+            "outCosMean" : 0.93492389406342646,
+            "outCosMin" : 0.91014544452599044,
+            "outliers" : 2560,
+            "weightCos" : 0.96868594145159526
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99999259238576743,
+            "outCosMean" : 0.96254266910957531,
+            "outCosMin" : 0.94293389422048179,
+            "outliers" : 2560,
+            "weightCos" : 0.98196847696971123
+          },
+          "expert" : 430,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999692098715531,
+            "outCosMean" : 0.95160083478628499,
+            "outCosMin" : 0.93854927762352403,
+            "outliers" : 2560,
+            "weightCos" : 0.97737844066814739
+          },
+          "hot96" : true,
+          "routedTokens" : 48
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999311127354484,
+            "outCosMean" : 0.92793333213062745,
+            "outCosMin" : 0.89876500966607697,
+            "outliers" : 2560,
+            "weightCos" : 0.96073760372908257
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99998746575711905,
+            "outCosMean" : 0.92805050513468079,
+            "outCosMin" : 0.89975546452743949,
+            "outliers" : 2268,
+            "weightCos" : 0.96076698667123905
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999776230765758,
+            "outCosMean" : 0.92512082447932298,
+            "outCosMin" : 0.89797030958800628,
+            "outliers" : 0,
+            "weightCos" : 0.9593292024364537
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 1.0000055695113681,
+            "outCosMean" : 0.94319628766988983,
+            "outCosMin" : 0.91383396458134236,
+            "outliers" : 2560,
+            "weightCos" : 0.96897919088653683
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998637209499008,
+            "outCosMean" : 0.96770051597700879,
+            "outCosMin" : 0.95000123569909034,
+            "outliers" : 2560,
+            "weightCos" : 0.98225640731034414
+          },
+          "expert" : 431,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999679036219968,
+            "outCosMean" : 0.96005440250341556,
+            "outCosMin" : 0.93754194569008331,
+            "outliers" : 2560,
+            "weightCos" : 0.97758435602245897
+          },
+          "hot96" : true,
+          "routedTokens" : 79
+        },
+        {
+          "A_fixed2560" : {
+            "normRatio" : 0.99999715495036712,
+            "outCosMean" : 0.93064538565730415,
+            "outCosMin" : 0.89703035398992415,
+            "outliers" : 2560,
+            "weightCos" : 0.95995360829754639
+          },
+          "B_csr2268" : {
+            "normRatio" : 0.99999296181444253,
+            "outCosMean" : 0.93128366709891919,
+            "outCosMin" : 0.89570377722364569,
+            "outliers" : 2268,
+            "weightCos" : 0.95999973302412001
+          },
+          "block" : 37,
+          "C_none" : {
+            "normRatio" : 0.99999664559443835,
+            "outCosMean" : 0.92855536771603542,
+            "outCosMin" : 0.89658313057314309,
+            "outliers" : 0,
+            "weightCos" : 0.95875983686941635
+          },
+          "D_4d1024_fixed2560" : {
+            "normRatio" : 0.99999814784423524,
+            "outCosMean" : 0.94606429642168932,
+            "outCosMin" : 0.91551800285929563,
+            "outliers" : 2560,
+            "weightCos" : 0.96885547991702448
+          },
+          "E_4d4096_fixed2560" : {
+            "normRatio" : 0.99998980718895691,
+            "outCosMean" : 0.96976902308864465,
+            "outCosMin" : 0.94413039265427068,
+            "outliers" : 2560,
+            "weightCos" : 0.98211715962657831
+          },
+          "expert" : 453,
+          "G_4d2048_fixed2560" : {
+            "normRatio" : 0.99999967328422823,
+            "outCosMean" : 0.96110527272642599,
+            "outCosMin" : 0.94463406116825366,
+            "outliers" : 2560,
+            "weightCos" : 0.97747053581620147
+          },
+          "hot96" : false,
+          "routedTokens" : 0
+        }
+      ],
+      "level2" : {
+        "A_fixed2560" : {
+          "allCodedMean" : 0.95948587227863358,
+          "allCodedMin" : 0.93445546393396117,
+          "allCodedP01" : 0.94021869410821846,
+          "hotExactMean" : 0.9907483955985662,
+          "hotExactMin" : 0.95670692400921331,
+          "hotExactP01" : 0.96798146177139588
+        },
+        "B_csr2268" : {
+          "allCodedMean" : 0.95978272940996234,
+          "allCodedMin" : 0.93346087734649186,
+          "allCodedP01" : 0.93957512678815891,
+          "hotExactMean" : 0.9908172392678396,
+          "hotExactMin" : 0.95733539096378661,
+          "hotExactP01" : 0.96900530073276858
+        },
+        "C_none" : {
+          "allCodedMean" : 0.95820306670976341,
+          "allCodedMin" : 0.93105817468997487,
+          "allCodedP01" : 0.93699418791191058,
+          "hotExactMean" : 0.99045631712747206,
+          "hotExactMin" : 0.95596897107804446,
+          "hotExactP01" : 0.9672146655987337
+        },
+        "D_4d1024_fixed2560" : {
+          "allCodedMean" : 0.9677046384413488,
+          "allCodedMin" : 0.94168424675712592,
+          "allCodedP01" : 0.95114721772085553,
+          "hotExactMean" : 0.99261100379025979,
+          "hotExactMin" : 0.96588145861184016,
+          "hotExactP01" : 0.97572354449872367
+        },
+        "E_4d4096_fixed2560" : {
+          "allCodedMean" : 0.98151426990536994,
+          "allCodedMin" : 0.96801857674447833,
+          "allCodedP01" : 0.97262826369037092,
+          "hotExactMean" : 0.99577638941722846,
+          "hotExactMin" : 0.97929673980374821,
+          "hotExactP01" : 0.98609514227652106
+        },
+        "G_4d2048_fixed2560" : {
+          "allCodedMean" : 0.97680742323988679,
+          "allCodedMin" : 0.96133702616078975,
+          "allCodedP01" : 0.96466901975839525,
+          "hotExactMean" : 0.99464698995477507,
+          "hotExactMin" : 0.97362819200792394,
+          "hotExactP01" : 0.98240900743868209
+        }
+      },
+      "moeOrdinal" : 27,
+      "sublayer" : 66
+    }
+  ],
+  "modelDir" : "\/Users\/node1\/Downloads\/TTDD\/models\/mistral5nano-fast\/node1",
+  "seconds" : 55.618365049362183,
+  "tokensPerBlock" : 1024,
+  "tool" : "v2-codec-bakeoff",
+  "variants" : [
+    "A_fixed2560",
+    "B_csr2268",
+    "C_none",
+    "D_4d1024_fixed2560",
+    "G_4d2048_fixed2560",
+    "E_4d4096_fixed2560"
+  ]
+}

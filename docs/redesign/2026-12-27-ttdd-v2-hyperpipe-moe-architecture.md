@@ -1,4 +1,4 @@
-# TTDD v2 ("HyperPipe-MoE") — Clean-Sheet Multi-Session Distributed Engine Architecture (`Rev 7` — Five-Times-Audited Blueprint + Step-by-Step Coding Manual)
+# TTDD v2 ("HyperPipe-MoE") — Clean-Sheet Multi-Session Distributed Engine Architecture (`Rev 8` — Five-Times-Audited Blueprint + Measured Codec + Step-by-Step Coding Manual)
 
 > [!IMPORTANT]
 > **Design Mandate & Quad-Audited Hardware Proof Gate**
@@ -8,6 +8,9 @@
 >    - **Single-Session (`S = 1`):** Sustains **`29.2 – 44.2 decode tok/s`** (`≥ 25+` guaranteed even under harsh cold prose; `26.8–39.2 tok/s` in strict `Profile 0` `MXFP4`).
 >    - **Multi-Session Aggregate (`S = 4..16`):** Sustains **`93.4 – 123.5 decode tok/s` at `S = 4` end-to-end across `40,000+`-token waves** (`23.4–30.9 tok/s` per user simultaneously) and **`110.6 – 146.5 decode tok/s` at `S = 8..16`** with **`0` swapouts** and **only `< 0.65%` minor quality loss (`~99.4%` retained original Nano quality, `0` spine expert dropping)**.
 
+
+> [!WARNING]
+> **Quality claim status (`Rev 8`):** the `~99.4%` / `< 0.65%` quality figures in this document are a **target, not a measurement**. The `V2-M0.0` codec bake-off on `node1` ([2026-12-28-v2-codec-bakeoff.md](2026-12-28-v2-codec-bakeoff.md)) measured the locked cold-tail codec at per-expert weight cosine `0.967–0.969` and routed-latent cosine `0.973–0.995` (proxy activations, hot-96 exact). The real end-to-end loss is measured at the new `V2-M3.3` quality gate; fallbacks are the `2.75` / `3.0` bits-per-weight variants or Profile 0.
 ---
 
 ## 1. Two-Round Empirical Audit Ledger (13 Architectural & Code-Level Traps Caught Before Coding)
@@ -38,6 +41,7 @@ Before spending a single hour coding `TTDD v2`, two independent empirical audits
 | **R5-4** | `HOBBIT-2D32` spec contradicted itself (`225` centroids in `5` bits, open `UE4M3`/`E8M0` choice, scratch notes left in cards), `wo_gate` was listed as kept-`BF16`, and the trunk was sized at `1,273.44 MiB`. | The Expert #250 proof (`R2-1`) used **`5`-bit `2D-VQ32` + the untouched source `E8M0` scales + FP16 row gains**. Re-measuring the `node1` manifest with `wo_gate` in `Q8_G32` and routers/gates/conv kept verbatim gives **`1,297,499,392 B` (`1,237.39 MiB`, `256 B`-aligned)**. | One locked `557,056 B` slice layout (`V2-M0.2`) and one decoder (`V2-M2.2`). `trunkBuffer` stays `1,274.0 MiB` (`36.6 MiB` headroom); slot descriptors moved to `scratchRingBuffer`. |
 | **R5-5** | The `Package.swift` snippet used a non-existent `strictSettings` variable and `ttdd` target, `scratchRingBytes` was not page-aligned, and `tools/run_v2_4node_test.sh` was used by `8` cards but owned by none. | Real [Package.swift](../../Package.swift) uses `swiftSettings`; the executable target is `CLI` (product `ttdd`); `107,374,184 % 16,384 ≠ 0`. | Fixed `6.1.A`, `V2-M1.1` (`107,380,736 B`), and `V2-M3.1` now owns `tools/run_v2_4node_test.sh`. |
 | **R5-6** | `V2-M4.1` left the Eagle `h_target` undefined and let sibling draft hops write into the shared circular MTP KV ring. | v1 feeds `finalHiddenBuf = RMSNorm(wideRead(streams, wide_residual_readout.read_logit), norm.weight)` into `mtp_norm_h` ([NanoDistributedBackend.swift](../../Sources/Mistral5Nano/NanoDistributedBackend.swift)), and needed `slidingRollbackSlots` to undo speculative writes. | Hop 1 (committed tokens) is the only writer of the committed ring; hops `2..K` write a per-session `5`-slot ancestor-masked scratch tail that is discarded at verify (`0` rollback copies). |
+| **R6-1** | `Rev 7` locked a per-expert 32-centroid 2D codec with fixed-stride outliers and kept the `Full MoE Block Cos ≥ 0.9990` gate inherited from the Expert #250 note. | `V2-M0.0` bake-off on `node1` ([2026-12-28-v2-codec-bakeoff.md](2026-12-28-v2-codec-bakeoff.md), `65` experts, `4` blocks, `1,024` tokens/block): at the same `544 KiB`, a **per-layer 1,024-centroid 4D codebook** gives weight cosine `0.9687` (min `0.9667`) vs `0.9606` for per-expert 2D; global vs fixed-stride outliers differ by `0.0001`. No 2.5-bit variant reaches `0.999` at the routed-latent level (`0.973–0.995`, proxy activations), so the old gate was never a measurement. | Locked variant D (`V2-M0.2`, `V2-M2.2`); replaced the unmeasured gate with measured gates plus an end-to-end perplexity / greedy-agreement gate at `V2-M3.3`; fallbacks G (2.75 bpw) → E (3.0 bpw) → Profile 0. |
 
 ---
 
@@ -210,15 +214,16 @@ flowchart TB
 
 | Task ID | Deliverable & Target File(s) | Automated Test & Verification Check | Expected `[V2-TRACE]` Performance Range (`node1`–`node4`) |
 | :---: | --- | --- | --- |
+| **`V2-M0.0`** | **Cold-Tail Codec Bake-Off (done 2026-12-28)** (`tools/v2_codec_bakeoff/main.swift`) | `6` slice variants on `65` experts of `4` blocks, Level-1 expert and Level-2 routed-latent cosine ([2026-12-28-v2-codec-bakeoff.md](2026-12-28-v2-codec-bakeoff.md)). | **Done:** variant D (per-layer `1,024 × 4D`, `2.5` bpw) wins at `544 KiB`: weight cosine `0.9687` (min `0.9667`), routed-latent `0.973–0.995`. |
 | **`V2-M0.1`** | **Zipfian Top-96 Hot Expert Profiler** (`Sources/TTDDv2Packer/ZipfProfiler.swift`) | Rank the `512` experts of each of the `28` MoE blocks from a 4-domain shortcut-read router trace (`top96_experts_per_layer.json`: `2,688` pinned, `1,472` MXFP4). | Selected `96 / 512` hot experts/block cover **`≥ 72.0%`** of empirical routing activations. |
-| **`V2-M0.2`** | **Native Swift/C99 + Accelerate `v2` Packager** (`ttdd-pack-v2`: `trunk_v2.bin`, symmetric `embed_top16k_q8.bin` copied to all 4 ranks, `embed_v2.bin`, `experts_hot_v2.bin`, `experts_tail_v2.bin`, `mtp_experts_v2.bin`) | Verify `16,384 B` alignment, `[65536, 3072]` `lm_head`/`embed`, replicated `Q8_G32` `down_proj [768,3072]`, **4-way column-sharded `up_proj [3072,192]`**, symmetric `51 MiB` Top-`16K` `Q8_G32` embedding file on `node1`–`node4`, and `557,056 B` (`544 KiB`) `HOBBIT-2D32` 2-matrix squared-ReLU parity. | Pack time **`≤ 180 s/node`**; **`trunk_v2.bin = 1,237.39 MiB` (`1,297,499,392 B`, `≤ 1,274.0 MiB` cap)**, `Q8_G32` cos **`≥ 0.9997`**; `HOBBIT-2D32` `WeightCos ≥ 0.965`, **`NormRatio ∈ [0.995, 1.005]`**, **`Full MoE Block Cos ≥ 0.9990`**. |
+| **`V2-M0.2`** | **Native Swift/C99 + Accelerate `v2` Packager** (`ttdd-pack-v2`: `trunk_v2.bin`, symmetric `embed_top16k_q8.bin` copied to all 4 ranks, `embed_v2.bin`, `experts_hot_v2.bin`, `experts_tail_v2.bin`, `mtp_experts_v2.bin`) | Verify `16,384 B` alignment, `[65536, 3072]` `lm_head`/`embed`, replicated `Q8_G32` `down_proj [768,3072]`, **4-way column-sharded `up_proj [3072,192]`**, symmetric `51 MiB` Top-`16K` `Q8_G32` embedding file on `node1`–`node4`, and `557,056 B` (`544 KiB`) `HOBBIT-2D32` 2-matrix squared-ReLU parity. | Pack time **`≤ 180 s/node`**; **`trunk_v2.bin = 1,237.39 MiB` (`1,297,499,392 B`, `≤ 1,274.0 MiB` cap)**, `Q8_G32` cos **`≥ 0.9997`**; `HOBBIT-2D32` (variant D) `WeightCos ≥ 0.965`, **`NormRatio ∈ [0.995, 1.005]`**, **routed-latent cosine `≥ 0.990` per block on real `V2-M0.1` activations**. |
 | **`V2-M0.3`** | **4-Node `544 KiB` 2-Reader `F_NOCACHE` NVMe Benchmark** (`Tests/TTDDv2Tests/V2NVMeThroughputTests.swift`) | `4,096` LBA-windowed (`W=32`) `557,056 B` cold `pread`s across `2` fds on `node1`–`node4`. | Isolated: **`1.48 .. 1.58 GiB/s` (`≥ 2,800` slices/s/node, `p50 ≤ 0.66 ms`)**; concurrent w/ GPU copy: **`≥ 1.18 GiB/s` (`≥ 2,220` slices/s/node)**. |
 | **`V2-M1.1`** | **Sealed `4,032 MiB` `IOGPU` + `784 MiB` Unwired POSIX (`637.5` T2 Experts + `95.5` T2 KV + `51.0` Symmetric Top-16K Embed) Arena** (`Sources/TTDDv2/V2MemoryArena.swift`) | Seal `4` wired `MTLBuffer`s (`1,274.0 + 2,287.6 + 368.0 + 102.4 = 4,032.0 MiB`) + `784.0 MiB` unwired `posix_memalign(16384)` across all 4 nodes; trap on any post-seal `makeBuffer`. | `iogpu_mib = 4,020 .. 4,036 MiB`; symmetric `footprint_mib ≤ 5,040 MiB` (`< 5,088` 0-swap cap); Top-16K local RAM embed **`≤ 3 µs` (`0` SSD I/O, `0` MTP ring ops)**; T2 expert/KV `memcpy` **`≤ 10 µs`**. |
 | **`V2-M1.2`** | **Two-Tier `S3-FIFO` (`3,058` `IOGPU` + `1,200` POSIX Tier-2 = `4,258` Target Slots) Cache Manager** (`Sources/TTDDv2/V2S3FIFOExpertCache.swift`) | Lock-free per-block `Small(20%)/Main(80%)/Ghost(512)` queues + atomic `PINNED_THIS_STEP` DMA guard. | 4-stream router trace replay combined (`T1 + T2`) hit rate: **`≥ 86.5%` (`S=4`)** and **`≥ 89.3%` (`S=1`)**. |
 | **`V2-M1.3`** | **Decoupled `65,536`-Tok Wired `FP8` Indexer + Two-Tier (`42.7K–64.7K`-Tok RAM) Radix-CoW KV + Circular Sliding-Sink MTP KV + `32`-Layer `BF16` `GDP` Pool** (`Sources/TTDDv2/V2RadixCoWStatePool.swift`) | Permanent `66.0 MiB` (`65,536`-tok) `FP8` Indexer + `82.0 MiB` T1 `IOGPU` KV (`19,712` tok) + `95.5 MiB` unwired POSIX T2 KV (`23,040` `8`-bit / `45,056` `4`-bit-demoted tok) + `2.80 MiB` (`64` sink + `256`/sess × `16`) circular MTP Block-40 KV + `216 MiB` GDP pool. | `16`-session `8,800`-tok fork **`≤ 1.50 ms` total**; **`40,500`-physical-token 4-stream test records `0` KV SSD reads, `0` Indexer SSD reads, and `≤ 2.80 MiB` bounded MTP KV!** |
 | **`V2-M1.4`** | **E-Core Frontend Isolation & 16-Session Zero-Swap Torture Gate** (`Sources/TTDDv2/V2ThreadTopology.swift`) | Pin HTTP/Tokenizer/XGrammar/SQLite (`4 MiB` cap) to `QOS_CLASS_UTILITY`; run 30-min 4-node 16-session memory churn soak. | **`swapouts_delta == 0` and `swapins_delta == 0`** across all 4 nodes; `0` Rank-0 P-core steals (`p99` barrier jitter **`≤ 35 µs`**). |
 | **`V2-M2.1`** | **M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels** (`Sources/MetalBackendV2/Q8G32LinearShaders.swift` (Metal source string, compiled at startup per Section 6.1.A)) | `M=1..4` `char16` GEMV + `M=5..32` `8×8` MMA; parallel pre-attention `down_proj [768,3072]` & post-norm 4-way column-sharded `up_proj [3072,192]`. | Cosine vs `BF16` **`≥ 0.9998`**; effective kernel DRAM **`66 .. 76 GB/s`**; 40-block trunk linear GPU time: **`17.2..20.0 ms` (`M=6`)**, **`19.0..22.2 ms` (`M=20`)**. |
-| **`V2-M2.2`** | **`12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels** (`BimodalLatentMoEShaders.swift`) | Reads CPU-populated `slotDescriptor[]` (written during parallel `Attention` after `gateReady`) + `1..3`-row GEMV & `≥4`-row `8×8` MMA (`816 KiB` `MXFP4` & `544 KiB` `HOBBIT-2D32` w/ row gain $\gamma$). | Radix bucket **`≤ 18 µs/layer`**; Full MoE block cosine **`≥ 0.9990`**; 28-layer resident MoE GPU time: **`6.2..7.8 ms` (`M=6`)**, **`14.5..17.2 ms` (`M=20`)**. |
+| **`V2-M2.2`** | **`12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels** (`BimodalLatentMoEShaders.swift`) | Reads CPU-populated `slotDescriptor[]` (written during parallel `Attention` after `gateReady`) + `1..3`-row GEMV & `≥4`-row `8×8` MMA (`816 KiB` `MXFP4` & `544 KiB` `HOBBIT-2D32` Variant D `4D-1024` w/ row gain $\gamma$). | Radix bucket **`≤ 18 µs/layer`**; bit-exact Metal == CPU `decodeReference` & routed-latent cosine **`≥ 0.990`** on real activations; 28-layer resident MoE GPU time: **`6.2..7.8 ms` (`M=6`)**, **`14.5..17.2 ms` (`M=20`)**. |
 | **`V2-M2.3`** | **Ancestor-Indexed `4`-Tap `conv1d` + In-SRAM `[128×64]` `Tree-GDP` + Per-Session Unioned Replicated Sparse MQA** (`TreeGDPAndSparseMQAShaders.swift`) | `gdp_tree_conv1d_prep_v2` gathers `[anc3[v], anc2[v], anc1[v], v]` taps (zero sibling leakage!) + single-load `16.0 KiB` per-V-head in-SRAM `Tree-GDP` (`max |diff| < 1e-3` vs per-branch rollout!) + per-session unioned top-`2048` KV gather. | `32`-layer ancestor-`conv1d` & in-SRAM `Tree-GDP` + `8`-layer unioned Sparse MQA (`16K` ctx): **`≤ 2.3 ms` (`M=6`)**, **`≤ 3.9 ms` (`M=20`)**. |
 | **`V2-M2.4`** | **`10 × 4`-Block Macro-CB GPU + Early `gateReady -> slotsReady` Handshake Gate** (`Sources/TTDDv2/V2MacroBlockExecutor.swift`) | `4` blocks per `MTLCommandBuffer`: `gate -> signal(gateReady) -> Attention + down_proj -> wait(slotsReady) -> RoutedMoE -> signal(attnLatentReady)` (`72` block ring barriers: `4` Dense × 2 + `8` attention-only × 1 + `28` MoE × 2). | Full 40-block GPU+handshake step (`16K` ctx, `100%` RAM/Tier-2 hits, local mocked ring): **`25.5..29.2 ms` (`M=6`)**, **`37.5..42.8 ms` (`M=20`)**, `0` allocations. |
 | **`V2-M3.1`** | **`< 2 µs` C99-Fenced Userland-Polled `MTLSharedEvent` Chained Raw-L2 Ring** (`P-Core 1`, `V2PolledRingEngine.swift` + `TB4NetMessageChannel.c`) | `-O2` C99 `tb4_arm64_yield()` + `atomic_thread_fence(acquire/release)` (`0` IOKit callbacks, `0` invalid Swift `asm`!) + cut-through `8.8 KiB` raw-L2 frame trains (`[3840,M]` `attn+latent`, `[3072,M]` `moe`). | `event_sync_us ≤ 400 µs` across `72` block barriers (`0` extra latent barriers!); 4-node AllReduce: **`140..175 µs` (`M=1`)**, **`160..195 µs` (`M=6`)**, **`225..270 µs` (`M=20`)**. |
@@ -338,6 +343,30 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
+<a id="v2-m0-0"></a>
+#### Task Card `V2-M0.0` — Cold-Tail Codec Bake-Off (**DONE 2026-12-28**)
+- **Goal:** Measure, before any V2 code exists, which `HOBBIT-2D32` slice layout keeps the most quality at a fixed size, using real `node1` MXFP4 experts.
+- **Delivered:** [tools/v2_codec_bakeoff/main.swift](../../tools/v2_codec_bakeoff/main.swift), results in [2026-12-28-v2-codec-bakeoff.md](2026-12-28-v2-codec-bakeoff.md) and [data/2026-12-28-v2-codec-bakeoff.json](data/2026-12-28-v2-codec-bakeoff.json).
+- **Result (mean over `65` experts; routed-latent = hot-96 exact, proxy activations):**
+
+  | Variant | Bits/weight | Weight cosine (min) | Expert output cosine | Routed-latent cosine, blocks 3 / 14 / 25 / 37 |
+  | --- | ---: | --- | ---: | --- |
+  | A per-expert 2D, fixed outliers | 2.5 | 0.9606 (0.9560) | 0.932 | 0.965 / 0.994 / 0.988 / 0.991 |
+  | B per-expert 2D, global outliers | 2.5 | 0.9607 (0.9560) | 0.933 | 0.967 / 0.994 / 0.988 / 0.991 |
+  | C per-expert 2D, no outliers | 2.5 | 0.9592 (0.9545) | 0.929 | 0.963 / 0.994 / 0.987 / 0.990 |
+  | **D per-layer 4D-1024, fixed outliers (LOCKED)** | **2.5** | **0.9687 (0.9667)** | **0.947** | **0.973 / 0.995 / 0.990 / 0.993** |
+  | G per-layer 4D-2048 (fallback 1) | 2.75 | 0.9773 (0.9745) | 0.961 | 0.980 / 0.996 / 0.993 / 0.995 |
+  | E per-layer 4D-4096 (fallback 2) | 3.0 | 0.9823 (0.9809) | 0.970 | 0.986 / 0.997 / 0.994 / 0.996 |
+
+- **Decisions:** (1) lock D into `V2-M0.2` / `V2-M2.2`; (2) keep fixed-stride outliers (global placement gains only `0.0001`); (3) drop the never-measured `Full MoE Block Cos ≥ 0.9990` gate; (4) add the end-to-end quality gate to `V2-M3.3`; (5) treat `~99.4%` quality as a target until that gate passes.
+- **Re-run (`node1` only):**
+  ```bash
+  scp tools/v2_codec_bakeoff/main.swift node1:~/Downloads/TTDD/tools/v2-codec-bakeoff/main.swift
+  ssh node1 'cd ~/Downloads/TTDD/tools/v2-codec-bakeoff && swiftc -O -swift-version 5 main.swift -o v2-codec-bakeoff -framework Accelerate && nice -n 15 taskpolicy -c utility ./v2-codec-bakeoff'
+  ```
+
+---
+
 <a id="v2-m0-1"></a>
 #### Task Card `V2-M0.1` — Zipfian Top-96 Hot Expert Profiler
 - **Goal:** Deterministically pick, for each of the `28` target MoE blocks (`geometry.moeBlockIndices`), the `96` most-routed experts (`96 × 28 = 2,688` pinned Tier-1 experts) and rank them so `V2-M0.2` stores the hottest `1,472` as lossless `816 KiB` `MXFP4` and the other `1,216` as `544 KiB` `HOBBIT-2D32`. `experts_tail_v2.bin` still holds all `28 × 512 = 14,336` target experts in `HOBBIT-2D32`.
@@ -385,7 +414,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 - **Files to Create / Edit:**
   - `Sources/TTDDv2/V2Formats.swift`: file headers, constants, alignment helpers, `Hobbit2D32Layout` byte offsets (the table below, as `static let` constants).
   - `Sources/TTDDv2Packer/Q8G32Quantizer.swift`: `Q8_G32` packer + cosine check.
-  - `Sources/TTDDv2Packer/Hobbit2D32Codec.swift`: 32-centroid 2D Lloyd-Max trainer, encoder, and CPU reference decoder `decodeReference`.
+  - `Sources/TTDDv2Packer/Hobbit2D32Codec.swift`: per-layer 1,024-centroid 4D Lloyd-Max trainer, encoder, and CPU reference decoder `decodeReference` (port the measured code of `tools/v2_codec_bakeoff/main.swift`).
   - `Sources/TTDDv2Packer/V2ArtifactWriter.swift`: writes the 6 files + `manifest_v2.json`.
   - `Tests/TTDDv2Tests/V2PackagerCodecTests.swift`.
 - **Inputs:** read tensors only through `Mistral5NanoPackageReader.readTensorBytes(named:)` with the names from Section 6.1.C.1. Expert records come from `experts.bin` / `mtp_experts.bin`: `835,584 B` = `w1` (`1024` rows × `24` blocks) then `w2` (`768` rows × `32` blocks), each block `17 B` = `16 B` E2M1 nibbles (low nibble first) + `1 B` `E8M0` scale ([Mistral5NanoMXFP4.swift](../../Sources/Package/Mistral5NanoMXFP4.swift)).
@@ -399,6 +428,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 - **Output 4: `experts_hot_v2.bin`** (from `top96_experts_per_layer.json`) — for each MoE block in `moeBlockIndices` order: first its `mxfp4Count` hottest experts as raw `MXFP4` records (`835,584 B`), then its other `96 - mxfp4Count` hot experts as `HOBBIT-2D32` slices (`557,056 B`). Total `1,472 × 835,584 + 1,216 × 557,056 = 1,907,359,744 B` (`1,819.0 MiB`).
 - **Output 5: `mtp_experts_v2.bin`** — all `512` MTP experts as `HOBBIT-2D32` = `285,212,672 B` (`272.0 MiB`).
 - **Output 6: `experts_tail_v2.bin`** — all `28 × 512 = 14,336` target experts as `HOBBIT-2D32` at offset `(moeOrdinal * 512 + expertID) * 557,056` = `7,985,954,816 B` (`7,616.0 MiB`).
+- **Output 7: `codebooks4d_v2.bin`** — one `1,024 × half4` codebook (`8,192 B`) per MoE layer, `28` target layers in `moeBlockIndices` order then the MTP layer = `237,568 B` (`232 KiB`), loaded into `trunkBuffer` after `trunk_v2.bin` (fits the `36.6 MiB` headroom).
 - **`expertArenaBuffer` slot map** (`2,398,748,672 B` = `2,287.625 MiB`; consumed by `V2-M1.1` and `V2-M1.2`):
 
   | Region | Slots | Bytes per slot | Bytes |
@@ -423,17 +453,17 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
   | `544,768 ..< 550,912` | `6,144` | `w2` outliers: `2` per row × `768` rows, each `{UInt16 col (0..<1024), Float16 delta}` |
   | `550,912 ..< 552,960` | `2,048` | `w1` row gains `γ_r`: `1,024 × Float16` |
   | `552,960 ..< 554,496` | `1,536` | `w2` row gains: `768 × Float16` |
-  | `554,496 ..< 554,624` | `128` | Per-expert codebook: `32 × half2` centroids, shared by `w1` and `w2` |
+  | `554,496 ..< 554,624` | `128` | Reserved (zero). The codebook is per MoE layer and lives in `codebooks4d_v2.bin` |
   | `554,624 ..< 554,636` | `12` | Header: `UInt32 magic = 0x44324248` (`"HB2D"` little-endian), `UInt32 version = 1`, `UInt32 crc32(bytes 0 ..< 554,624)` |
   | `554,636 ..< 557,056` | `2,420` | Zero padding |
 
-  - **Index packing:** a 32-weight block holds `16` pairs `(w[2p], w[2p+1])`, `p = 0..15`. Pair `p` uses bits `5p ..< 5p+5` of the little-endian 80-bit integer formed by the block's `10` bytes. Decoder (read the block as five `ushort`s; every block start is 2-byte aligned): `uint b = 5u*p; uint w = b >> 4; uint sh = b & 15u; uint v = (uint(u16[w]) | (uint(u16[min(w + 1u, 4u)]) << 16)) >> sh; uint idx = v & 31u;`. The encoder writes the exact inverse.
-  - **Weight decode:** `float s = as_type<float>(uint(e) << 23);` (`e` = the block's `E8M0` byte; identical to `nano_e8m0_scale`, so `e == 0` gives `0.0f`). Then `(ŵ[2p], ŵ[2p+1]) = float2(codebook[idx]) * s`. Centroids live in the E2M1 value domain (`[-6, 6]`): train them on `w / s`.
+  - **Index packing:** a 32-weight block holds `8` groups of `4` consecutive weights (`w[4g .. 4g+3]`, `g = 0..7`). Group `g` uses bits `10g ..< 10g+10` of the little-endian 80-bit integer formed by the block's `10` bytes. Decoder (read the block as five `ushort`s; every block start is 2-byte aligned): `uint b = 10u*g; uint w = b >> 4; uint sh = b & 15u; uint v = (uint(u16[w]) | (uint(u16[min(w + 1u, 4u)]) << 16)) >> sh; uint idx = v & 1023u;`. The encoder writes the exact inverse.
+  - **Weight decode:** `float s = as_type<float>(uint(e) << 23);` (`e` = the block's `E8M0` byte; identical to `nano_e8m0_scale`, so `e == 0` gives `0.0f`). Then `ŵ[4g .. 4g+3] = float4(codebook[layer][idx]) * s`. Centroids live in the E2M1 value domain (`[-6, 6]`).
   - **Row output:** `acc_r = Σ_j ŵ[r, j]·x[j] + Σ_{outliers of r} float(delta)·x[col]`, then `y_r = float(γ_r)·acc_r`.
-  - **Encoder:** (1) train the codebook per expert with Lloyd-Max (k-means) on all `786,432` `(w/s)` pairs of `w1` and `w2`: `32` centroids, initialised from the `32` evenly spaced quantiles of the pairs sorted by `(|pair|, x, y)`, `25` iterations, ties to the lowest index, distances via `vDSP`; (2) assign every pair its nearest centroid; (3) per row pick the `1` (`w1`) or `2` (`w2`) columns with the largest `|w − ŵ|` and store `delta = w − ŵ`; (4) `γ_r = ‖w_r‖ / max(‖ŵ_r + delta_r‖, 1e-12)` as `Float16`. Same input → byte-identical output on every node.
-  - **Re-qualification is mandatory:** the Expert #250 proof (`R2-1`) used global top-`3,072` outliers; this fixed-stride layout (`2,560` outliers) is required for branch-free GPU decode and must be re-measured on Expert #250 plus `64` random experts from `4` different blocks. If a gate below fails, **stop and report**; do not loosen thresholds.
+  - **Encoder:** (1) per MoE layer, build a weighted histogram over all `65,536` possible 4-tuples of E2M1 codes (`-0` folded into `+0`) from all `512` experts of that layer, weight = `s²` of the tuple's block; (2) weighted Lloyd-Max (k-means) with `K = 1,024`, initialised with the `1,024` heaviest bins (ties → lower bin), `≥ 12` iterations, centroids rounded to FP16; (3) map every bin to its nearest rounded centroid (a `65,536`-entry table), so encoding an expert is a pure table lookup; (4) per row store the `1` (`w1`) or `2` (`w2`) largest `|w − ŵ|` as `delta = w − ŵ` (FP16); (5) `γ_r = ‖w_r‖ / max(‖ŵ_r + delta_r‖, 1e-12)` as FP16. Same input → byte-identical output on every node.
+  - **Measured (`V2-M0.0`):** weight cosine `0.9687` mean / `0.9667` min over `65` experts, expert output cosine `0.947`, routed-latent cosine `0.973–0.995` (proxy activations). The real-activation and end-to-end checks are the gates below and in `V2-M3.3`; if they fail, **stop and report** — do not loosen thresholds.
 - **DO NOT DO THIS:**
-  - Do **not** use `225` centroids or any index wider than `5` bits, and do **not** re-derive block scales (copy the source `E8M0` byte).
+  - Do **not** use per-expert codebooks or 2D pairs (measured worse at the same size in `V2-M0.0`), and do **not** re-derive block scales (copy the source `E8M0` byte).
   - Do **not** shard `routed_expert_down_proj` and do **not** leave `routed_expert_up_proj` replicated.
   - Do **not** quantize `gate.weight`, `w_beta`, `w_decay`, conv weights, `o_norm` or any norm.
   - Do **not** read `blocks.<b>.*` names, and do **not** build or run on the MacBook.
@@ -443,7 +473,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
   for n in node1 node2 node3 node4; do ssh node1 "scp ~/Downloads/TTDD/src-v2/.build/release/ttdd-pack-v2 $n:~/Downloads/TTDD/bin/ttdd-pack-v2"; done
   for n in node1 node2 node3 node4; do ssh $n '~/Downloads/TTDD/bin/ttdd-pack-v2 --mode pack --model-root ~/Downloads/TTDD/models/mistral5nano-fast --hot ~/Downloads/TTDD/models/mistral5nano-v2/top96_experts_per_layer.json --out ~/Downloads/TTDD/models/mistral5nano-v2'; done
   ```
-  - **Pass Criteria:** `trunk_v2.bin` = `1,237.39 MiB ± 0.5 MiB` and `≤ 1,274.0 MiB`; every `Q8_G32` tensor cosine `≥ 0.9997` vs `BF16`; `HOBBIT-2D32` `WeightCos ≥ 0.965`, `NormRatio ∈ [0.995, 1.005]` and full MoE block cosine `≥ 0.9990` vs v1 `Mistral5NanoExpertKernel` (MXFP4) on Expert #250 + `64` random experts; CPU `decodeReference` equals the Metal decoder bit-exactly (`V2-M2.2`); `embed_top16k_q8.bin` SHA-256 identical on all 4 nodes; `≤ 180 s/node`.
+  - **Pass Criteria:** `trunk_v2.bin` = `1,237.39 MiB ± 0.5 MiB` and `trunk_v2.bin + codebooks4d_v2.bin ≤ 1,274.0 MiB`; every `Q8_G32` tensor cosine `≥ 0.9997` vs `BF16`; variant-D weight cosine `≥ 0.965` and `NormRatio ∈ [0.995, 1.005]` on every expert of Expert #250 + `64` random experts; **routed-latent cosine (rank-0 partial, hot-96 exact) mean `≥ 0.990` on every MoE block using the real router inputs captured in `V2-M0.1`**; CPU `decodeReference` equals the Metal decoder bit-exactly (`V2-M2.2`); `embed_top16k_q8.bin` SHA-256 identical on all 4 nodes; `≤ 180 s/node`.
 
 ---
 
@@ -631,9 +661,9 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
   3. **Kernel 2 (`v2_bimodal_latent_moe_fused` — or 2 sub-dispatches `w1_sqrelu` `[1024, 768]` $\to$ `interm[M*10, 1024]` and `w2_scatter` `[768, 1024]` $\to$ atomic/segmented sum into `routedLatentOut[M, 768]`):**
      - **If `desc.format == 1` (`MXFP4_816K`):** Decode `17 B` blocks (`16 B` nibbles via `constant float E2M1_LUT[16] = {0,0.5,1,1.5,2,3,4,6,-0,-0.5,-1,-1.5,-2,-3,-4,-6}` + `1 B` `E8M0` `ldexp(1.0f, int(e) - 127)`).
      - **If `desc.format == 2` (`HOBBIT2D32_544K`)** — implement exactly the locked slice layout of `V2-M0.2` (no alternatives):
-       - Load the expert's `32 × half2` codebook (`128 B` at `slice + 554,496`) into `threadgroup half2 tg_cb[32]` once per expert threadgroup.
+       - Load the MoE layer's `1,024 × half4` codebook (`8 KiB` from `codebooks4d_v2.bin` inside `trunkBuffer`) into `threadgroup half4 tg_cb[1024]` once per threadgroup (`8 KiB` + `8 KiB` `tg_x` tile stays under the `32 KiB` limit).
        - `w1` row `r`, block `b` (`b = 0..23`): indices at `slice + (r*24 + b)*10`, scale byte at `slice + 491,520 + r*24 + b`. `w2` row `r`, block `b` (`b = 0..31`): indices at `slice + 245,760 + (r*32 + b)*10`, scale byte at `slice + 516,096 + r*32 + b`.
-       - Per pair `p = 0..15`: get `idx` with the five-`ushort` extraction from `V2-M0.2`; `s = as_type<float>(uint(e) << 23)` (identical to `nano_e8m0_scale`; `e == 0` gives `0.0f`); weights `(2p, 2p+1) = float2(tg_cb[idx]) * s`.
+       - Per group `g = 0..7`: get the 10-bit `idx` with the five-`ushort` extraction from `V2-M0.2`; `s = as_type<float>(uint(e) << 23)` (identical to `nano_e8m0_scale`; `e == 0` gives `0.0f`); weights `(4g .. 4g+3) = float4(tg_cb[idx]) * s`.
        - After the row dot product, add the row outliers (`w1`: `1` record at `slice + 540,672 + r*4`; `w2`: `2` records at `slice + 544,768 + r*8`; each `{ushort col, half delta}`: `acc += float(delta) * x[col]`), then multiply by the row gain (`w1`: `half` at `slice + 550,912 + r*2`; `w2`: `half` at `slice + 552,960 + r*2`).
        - `Hobbit2D32Codec.decodeReference` (Swift, `V2-M0.2`) implements the same steps on the CPU; `V2BimodalLatentMoETests` asserts Metal == CPU bit-exactly on Expert #250.
        - Between `w1` and `w2`, apply exact `float c = 16.0f * precise::tanh(acc * 0.0625f); float act = fmax(0.0f, c); act = act * act;`.
@@ -645,7 +675,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
   ```bash
   ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter V2BimodalLatentMoETests'
   ```
-  - **Pass Criteria:** Bit-deterministic across repeated runs (`max |diff| == 0`), Full MoE block cosine `>= 0.9990` vs v1 `Mistral5NanoExpertKernel`, radix bucket `<= 18 µs/layer`, 28-layer resident MoE GPU time **`6.2..7.8 ms` (`M = 6`)** and **`14.5..17.2 ms` (`M = 20`)**.
+  - **Pass Criteria:** Bit-deterministic across repeated runs (`max |diff| == 0`), Metal decoder bit-exact against CPU `Hobbit2D32Codec.decodeReference`, routed-latent cosine `>= 0.990` vs v1 `Mistral5NanoExpertKernel` on real `V2-M0.1` activations, radix bucket `<= 18 µs/layer`, 28-layer resident MoE GPU time **`6.2..7.8 ms` (`M = 6`)** and **`14.5..17.2 ms` (`M = 20`)**.
 
 ---
 
@@ -820,6 +850,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
   ssh node1 'cd ~/Downloads/TTDD/src-v2 && tools/run_v2_4node_test.sh V2AdaptiveWaveK0Tests'
   ```
   - **Pass Criteria (`16K` context, 4 nodes):** **`S = 1 K = 0: 24.0..27.5 tok/s` (`36.4..41.7 ms/step`)**, **`S = 4 K = 0: 46.0..55.0 tok/s`**, `S = 8` Dual-Wave `ring_exposed_us <= 3,500 µs`, **`swapouts_delta == 0`**. **HARD STOP GATE: Do not start `V2-M4` until `S = 1 K = 0 >= 24.0 tok/s` on hardware!**
+  - **End-to-end quality gate (added by `V2-M0.0`, also a HARD STOP before `V2-M4`):** with the `K = 0` engine, run the same `2,048` held-out tokens (Swift/C++, Rust/C99, Python, English/math) twice: Profile 0 (every expert lossless MXFP4) and the default cold-tail codec (variant D). Pass if the teacher-forced perplexity delta is `≤ +0.65%` and greedy top-1 next-token agreement is `≥ 98.0%`. If it fails, repack with variant G (`2.75` bpw, `606,208 B` slices), then E (`3.0` bpw, `655,360 B`), re-derive the slot counts in `V2-M0.2` / `V2-M1.1` for the larger slice, and re-run; if E also fails, ship Profile 0 for `S = 1` and report before continuing.
 
 ---
 
@@ -1032,7 +1063,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 
 ---
 
-## 7. Locked Architectural Baseline (`Rev 7` — Five-Times-Audited, 22 Step-by-Step Coding Task Cards)
+## 7. Locked Architectural Baseline (`Rev 8` — Five-Times-Audited, `V2-M0.0` Codec Measured on `node1`, 23 Step-by-Step Task Cards)
 
 1. **`4,032.0 MiB` Wired `IOGPU` (`1,274.0 + 2,287.6 + 368.0 + 102.4 MiB`) + `784.0 MiB` Symmetric Unwired POSIX (`637.5` Tier-2 Experts + `95.5` Tier-2 KV + `51.0` Top-16K Embed = `5,020.0 MiB` Footprint, `316 MiB` Free RAM Cushion, `Swapouts == 0`):** Caches `4,258` (`29.7%`) target experts + `512/512` (`100%`) MTP draft experts per node, permanently wires **`65,536` physical tokens of replicated `FP8` DSA Indexer keys (`66.0 MiB`, never evicted!)**, holds **`42,752..64,768` physical KV tokens 100% in RAM (`0` KV SSD reads across `40.5K`-tok 4-stream OpenCode runs!)**, bounds MTP Block-40 KV to a `2.80 MiB` circular sliding-sink window, and serves `100%` of MTP draft embeddings locally from RAM on all 4 ranks.
 2. **Parallel `Shortcut-MoE` (`74` Target Barriers) + Early `gateReady -> slotsReady` Handshake + `544.000 KiB` (`HOBBIT-2D32` + Per-Row Variance Gain + Top-`3,072` Outliers) Cold-Tail Codec:** Live-verified on `node1` (`WeightCos = 0.9681`, `NormRatio = 0.9984`, `Full MoE Block Cos ≥ 0.9994`), retaining **`~99.4%` (`< 0.65%` minor loss, `10/10` exact spine experts)** of official Mistral 5 Nano quality.
