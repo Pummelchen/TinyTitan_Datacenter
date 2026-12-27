@@ -6002,9 +6002,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                                 fileOffset: entry.fileOffset,
                                 byteCount: entry.physAlignedBytes,
                                 destination: dest,
-                                destinationCapacityBytes: slotCap,
                                 lzmeshCompressedBytes: entry.compressedBytes,
-                                lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                                lzmeshRawOutputBytes: entry.rawUnpaddedBytes,
+                                destinationCapacityBytes: slotCap
                             ), slot, key
                         ))
                 } else {
@@ -6069,9 +6069,9 @@ public final class DistributedBackend: DistributedLayerBackend, DistributedRoute
                         fileOffset: entry.fileOffset,
                         byteCount: entry.physAlignedBytes,
                         destination: staging.contents(),
-                        destinationCapacityBytes: staging.length,
                         lzmeshCompressedBytes: entry.compressedBytes,
-                        lzmeshRawOutputBytes: entry.rawUnpaddedBytes
+                        lzmeshRawOutputBytes: entry.rawUnpaddedBytes,
+                        destinationCapacityBytes: staging.length
                     ), slot, staging, expected, key
                 )
             }

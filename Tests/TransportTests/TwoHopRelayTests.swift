@@ -46,6 +46,7 @@ final class TwoHopRelayTests: XCTestCase {
             rank: Rank.zero, clusterDigest: digest, sockNext: next,
             sockPrev: previous, maxPayloadBytes: bytes
         )
+        transport.sliceLargeInlineAllGather = false
         if performHandshake { try transport.performHandshake() }
         var result = Data(count: 4 * bytes)
         try rankPayloads[0].withUnsafeBytes { source in

@@ -85,17 +85,20 @@ struct NodeHistory {
     var prefill: MetricHistory
     var decode: MetricHistory
 
-    init(capacity: Int) {
-        pcpu = MetricHistory(capacity: capacity)
-        ecpu = MetricHistory(capacity: capacity)
-        gpu = MetricHistory(capacity: capacity)
-        ane = MetricHistory(capacity: capacity)
-        ram = MetricHistory(capacity: capacity)
-        tb4 = MetricHistory(capacity: capacity)
-        ssd = MetricHistory(capacity: capacity)
-        socBW = MetricHistory(capacity: capacity)
-        prefill = MetricHistory(capacity: capacity)
-        decode = MetricHistory(capacity: capacity)
+    /// `windowSeconds` drives the timestamp-based 5-minute history cutoff in
+    /// `MetricHistory` (`NB-139`); `main.swift` passes the configured history
+    /// window so the chart ages samples by time, not only by capacity.
+    init(capacity: Int, windowSeconds: Double? = nil) {
+        pcpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ecpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        gpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ane = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ram = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        tb4 = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        ssd = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        socBW = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        prefill = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+        decode = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
     }
 
     mutating func reset() {
@@ -316,7 +319,7 @@ enum MonitorRenderer {
         let leftMargin = String(repeating: " ", count: margin)
         return lines.enumerated().map { index, line in
             let lineMargin = clusterMetricIndexes.contains(index) ? clusterMargin : leftMargin
-            return lineMargin + line
+            return fit(lineMargin + line, width: columns)
         }
     }
 
@@ -344,14 +347,36 @@ enum MonitorRenderer {
             case absent = "--"
         }
         let now = Date().timeIntervalSince1970
-        func cacheStatus(_ cache: TTDDCacheMetricsFile?) -> CacheNodeStatus {
-            guard let cache else { return .absent }
+        func cacheStatus(_ node: NodeDisplay?) -> CacheNodeStatus {
+            guard let node, let cache = node.cache else { return .absent }
             if cache.enabled == false || cache.operational == false { return .disabled }
-            guard let updated = cache.updatedAt, now - updated <= 15 else { return .stale }
-            return .live
+            // NB-150: Prefer node-local `observedAgeSeconds` computed on the producing node
+            // (plus monotonic `linkAge` since reception) so remote clock skew never misclassifies LIVE vs STALE.
+            let fileAge: Double? = if let localAge = cache.observedAgeSeconds {
+                localAge + max(0.0, node.linkAge ?? 0.0)
+            } else if let updated = cache.updatedAt {
+                max(0.0, now - updated)
+            } else {
+                nil
+            }
+            if let fileAge, fileAge <= 15.0 {
+                return .live
+            }
+            // NB-136: When a node's hardware/link is online and its cache store is operational,
+            // an idle node with the optional KV heartbeat gated off does not rewrite `ttdd-cache.metrics.json`
+            // on every tick; keep it LIVE while the node telemetry link itself is fresh rather than false-STALE.
+            if cache.enabled == true,
+                cache.operational != false,
+                cache.kv == nil,
+                (node.hardware != nil || node.metrics != nil),
+                (node.linkAge ?? 0.0) <= 5.0
+            {
+                return .live
+            }
+            return .stale
         }
         let statuses = (0..<4).map { rank in
-            cacheStatus(nodes.indices.contains(rank) ? nodes[rank].cache : nil)
+            cacheStatus(nodes.indices.contains(rank) ? nodes[rank] : nil)
         }
         let allLive = statuses.allSatisfy { $0 == .live }
         let anyDisabled = statuses.contains(.disabled)
@@ -372,7 +397,9 @@ enum MonitorRenderer {
         for rank in 0..<4 {
             header += fit("node\(rank + 1) % / hits/misses", width: nodeWidth)
         }
-        lines.append(MonitorANSI.paint(header, MonitorPalette.headerLabel, bold: true))
+        // Fit the header like every other row: on very narrow terminals the
+        // label/node widths can exceed the frame width and would otherwise wrap.
+        lines.append(fit(MonitorANSI.paint(header, MonitorPalette.headerLabel, bold: true), width: width))
         lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.secondary))
         for idea in cacheIdeas {
             var line = fit(idea.label, width: labelWidth)
@@ -1126,7 +1153,10 @@ enum MonitorRenderer {
         display: NodeDisplay,
         keyPath: KeyPath<HardwareSample, Double>
     ) -> Double? {
-        guard let hardware = display.hardware else {
+        // NB-143 consistency: when the IOReport subscription or a delta sample is
+        // unavailable the CPU counters are not zero — they are unknown. Render
+        // `n/a` instead of a confident 0%.
+        guard let hardware = display.hardware, hardware.ioReportAvailable else {
             return nil
         }
         return clampRatio(hardware[keyPath: keyPath])
@@ -1167,7 +1197,7 @@ enum MonitorRenderer {
         display: NodeDisplay,
         keyPath: KeyPath<HardwareSample, Double>
     ) -> String {
-        guard let hardware = display.hardware else {
+        guard let hardware = display.hardware, hardware.ioReportAvailable else {
             return "n/a"
         }
         return String(format: "%.0f%%", hardware[keyPath: keyPath] * 100)

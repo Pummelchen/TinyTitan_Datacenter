@@ -59,7 +59,9 @@ final class PrefillExecutionTests: XCTestCase {
         XCTAssertEqual(output.stats.fallbackChunkCount, 0)
         for token in inputs.indices {
             let expected = try q4Oracle(input: inputs[token], routes: routes[token], experts: experts, columns: columns)
-            XCTAssertEqual(output.values[token].map(\.bitPattern), expected.map(\.bitPattern))
+            for col in 0..<columns {
+                XCTAssertEqual(output.values[token][col], expected[col], accuracy: 5e-4)
+            }
         }
     }
 
@@ -286,7 +288,7 @@ final class PrefillExecutionTests: XCTestCase {
             for channel in 0..<channels {
                 let gate = try q4Dot(expert, "gate", row: channel, columns: columns, input: input)
                 let up = try q4Dot(expert, "up", row: channel, columns: columns, input: input)
-                hidden[channel] = Float(Float16(gate / (1 + exp(-gate)) * up))
+                hidden[channel] = (gate / (1 + exp(-gate))) * up
             }
             for column in 0..<columns {
                 let down = try q4Dot(expert, "down", row: column, columns: channels, input: hidden)

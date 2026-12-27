@@ -6,12 +6,44 @@ set -euo pipefail
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-# Source optional gitignored cluster address/config runbook (`NB-86`) without overriding
-# environment variables already exported by the caller/launchd.
+
+# Source the optional gitignored cluster.env KEY=VALUE runbook (`NB-86`) WITHOUT
+# overriding variables already exported by the caller/launchd: the serve-agent
+# supervisor injects TTDD_RANK/TTDD_BIND_HOST/TTDD_ALLOW_INSECURE_NETWORK, and a
+# misconfigured cluster.env must never silently override them. Strict KEY=VALUE
+# parsing only (values are never shell-executed), mirroring the env-first
+# precedence of `_load_cluster_env_file` in ttdd-watchdog.sh and the Python
+# loaders in tools/verify_nano_*.py.
+load_cluster_env_file() {
+  local file="$1" line key value
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#value} -ge 2 && "$value" == \"*\" ]]; then value="${value:1:${#value}-2}"
+    elif [[ ${#value} -ge 2 && "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"
+    fi
+    # Never override an already-set variable (caller/launchd environment wins).
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$value"
+    fi
+  done < "$file"
+  return 0
+}
+
 for _env_file in "${TTDD_CLUSTER_ENV_FILE:-}" "$ROOT/run/cluster.env" "$ROOT/cluster.env"; do
   if [[ -n "$_env_file" && -r "$_env_file" ]]; then
-    # shellcheck disable=SC1090
-    source "$_env_file"
+    load_cluster_env_file "$_env_file"
     break
   fi
 done

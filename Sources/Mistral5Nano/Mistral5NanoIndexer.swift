@@ -793,13 +793,15 @@ public final class Mistral5NanoIndexer {
                 const float a = abs(v);
                 if (a > maxAbs) maxAbs = a;
             }
-            const float scale = maxAbs > 0.0f ? (maxAbs / 127.0f) : 1.0f;
-            const float inv = maxAbs > 0.0f ? (127.0f / maxAbs) : 0.0f;
+            const bool validScale = isfinite(maxAbs) && (maxAbs >= 1.17549435e-38f);
+            const float scale = validScale ? (maxAbs / 127.0f) : 1.0f;
+            const float inv = validScale ? (127.0f / maxAbs) : 0.0f;
             const uint dstSlot = dstBaseSlot + gid;
             device char* rowKeys = dstKeys + dstSlot * 128u;
             for (uint d = 0u; d < 128u; ++d) {
                 const float v = q8_round_bf16(values[d]);
-                float qf = rint(v * inv);
+                float prod = (validScale && isfinite(v)) ? (v * inv) : 0.0f;
+                float qf = isfinite(prod) ? rint(prod) : (prod > 0.0f ? 127.0f : (prod < 0.0f ? -127.0f : 0.0f));
                 qf = clamp(qf, -127.0f, 127.0f);
                 rowKeys[d] = char(int(qf));
             }

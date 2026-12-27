@@ -22,6 +22,23 @@ Follows AGENTS.md OpenCode CLI rules:
   - Updates `logs/opencode-reality-check/RESULTS_TABLE.md` & `LIVE_STATUS.md` after every cell
   - Saves every full untruncated session reply + reasoning + raw JSON events to `logs/opencode-reality-check/full_replies/`
   - Restores default `0%` `mistral-run/ttdd` cluster service on port 8089 in a `finally:` block on completion or SIGTERM/SIGINT.
+
+Safety guards (`NB-44`, `NB-61`..`NB-64`, `NB-86`):
+  - Pauses/bounces the production supervision stack BEFORE touching the cluster: the
+    per-node `com.pummelchen.tinytitan-serve-agent` LaunchDaemons (+ `ttdd-serve-supervisor.sh`)
+    and, on node1, `com.pummelchen.tinytitan-watchdog` (+ the `run/ttdd-watchdog.paused`
+    sentinel). Fails closed if any supervisor could relaunch ranks mid-tier.
+  - Restores production as a SINGLE verified manager (serve agents preferred, watchdog or
+    explicit direct `mistral-run/ttdd` boot as fallback) with an HTTP liveness check.
+  - `spawn_detached` and `spawn_launchd` both enforce a single-instance liveness/lock guard.
+  - Every OpenCode stream has an absolute deadline and an idle timeout; wedged CLIs are
+    terminated and wave `join()`s are bounded.
+  - The isolated OpenCode test HOME is built from a string-aware JSONC stripper and the
+    runner FAILS CLOSED (never falls back to the real `HOME`, which leaks MCP tools into
+    the prompt and invalidates the golden baseline) if that preparation fails.
+  - Node/Tailscale addresses come from the optional gitignored `cluster.env`
+    (`TTDD_CLUSTER_ENV_FILE` / `run/cluster.env` / `cluster.env`) with the proven
+    production defaults preserved when no file exists.
 """
 
 from __future__ import annotations
@@ -30,6 +47,7 @@ import argparse
 import json
 import os
 import plistlib
+import queue
 import re
 import shlex
 import shutil
@@ -47,8 +65,52 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check"
 OPENCODE_BIN = "/opt/homebrew/bin/opencode"
 OPENCODE_MODEL = "ttdd-mistral/mistral-5-nano"
-CLUSTER_BASE_URL = "http://100.121.201.101:8089"
-CLUSTER_PORT = 8089
+
+
+def _load_optional_cluster_env() -> dict[str, str]:
+    """Load optional gitignored cluster.env key=value overrides (`NB-86`).
+
+    Mirrors `verify_nano_lockstep._load_optional_cluster_env`: real environment
+    variables ALWAYS win over file values, and the proven production defaults
+    below apply seamlessly when no env file exists (MacBook + node1 deployments
+    without `cluster.env` keep working unchanged)."""
+    merged: dict[str, str] = {}
+    candidates = [
+        os.environ.get("TTDD_CLUSTER_ENV_FILE", ""),
+        str(REPO_ROOT / "run" / "cluster.env"),
+        str(REPO_ROOT / "cluster.env"),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not p.is_file():
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                if s.startswith("export "):
+                    s = s[len("export "):].strip()
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("'\"")
+                if k:
+                    merged[k] = v
+            break
+        except OSError:
+            continue
+    merged.update(os.environ)
+    return merged
+
+
+_CFG = _load_optional_cluster_env()
+
+CLUSTER_HOST = _CFG.get("TTDD_REALITY_HOST", _CFG.get("TTDD_WATCHDOG_HOST", "100.121.201.101"))
+CLUSTER_PORT = int(_CFG.get("TTDD_REALITY_PORT", _CFG.get("TTDD_WATCHDOG_PORT", "8089")))
+CLUSTER_BASE_URL = _CFG.get("TTDD_REALITY_BASE_URL", f"http://{CLUSTER_HOST}:{CLUSTER_PORT}")
+NODE1_SSH = _CFG.get("TTDD_NODE1_SSH", "node1")
 
 STREAMS_SPEC = [
     ("swift_vs_cpp", "difference swift vs c++ in detail in 10 chapters"),
@@ -57,12 +119,55 @@ STREAMS_SPEC = [
     ("go_vs_java", "difference go vs java in detail in 10 chapters"),
 ]
 
-NODES = [None, "node2@10.44.12.2", "node3@10.44.23.2", "node4@10.44.41.2"]
-USERS = ["node1", "node2", "node3", "node4"]
+NODES = [
+    None,
+    _CFG.get("TTDD_NODE2_SSH", "node2@10.44.12.2"),
+    _CFG.get("TTDD_NODE3_SSH", "node3@10.44.23.2"),
+    _CFG.get("TTDD_NODE4_SSH", "node4@10.44.41.2"),
+]
+USERS = [
+    _CFG.get("TTDD_NODE1_USER", "node1"),
+    _CFG.get("TTDD_NODE2_USER", "node2"),
+    _CFG.get("TTDD_NODE3_USER", "node3"),
+    _CFG.get("TTDD_NODE4_USER", "node4"),
+]
+# Per-rank SSH targets (rank 0 goes through the `node1` alias; ranks 1-3 are
+# nested via node1 because the MacBook cannot route the Thunderbolt subnet).
+RANK_SSH_TARGETS = [NODE1_SSH, NODES[1], NODES[2], NODES[3]]
 
 DEFAULT_LAUNCHD_LABEL = "com.pummelchen.ttdd-opencode-reality"
 STAGING_DIR = Path.home() / "Library" / "Application Support" / "ttdd-opencode-reality"
 OC_TEST_HOME = STAGING_DIR / "oc-home"
+# Neutral per-stream workdirs (outside the repository). Overridable for offline tests.
+NEUTRAL_ROOT = Path(_CFG.get("TTDD_OC_NEUTRAL_ROOT", "/tmp/oc-neutral"))
+
+# Production supervision stack (`NB-44`): per-node serve-agent LaunchDaemons run
+# `ttdd-serve-supervisor.sh --rank N` (KeepAlive, relaunches `start-ttdd.sh` ranks
+# 60 s after any exit); node1 additionally may run the cluster `ttdd-watchdog.sh`
+# LaunchDaemon. Both must be paused/bounced before the runner stops any rank.
+SERVE_AGENT_LABEL = "com.pummelchen.tinytitan-serve-agent"
+SERVE_AGENT_PLIST = "/Library/LaunchDaemons/com.pummelchen.tinytitan-serve-agent.plist"
+WATCHDOG_LABEL = "com.pummelchen.tinytitan-watchdog"
+WATCHDOG_PLIST = "/Library/LaunchDaemons/com.pummelchen.tinytitan-watchdog.plist"
+NODE1_ROOT = f"/Users/{USERS[0]}/Downloads/TTDD"
+WATCHDOG_PAUSE_SENTINEL = f"{NODE1_ROOT}/run/ttdd-watchdog.paused"
+# Bracketed patterns are self-match-safe for BOTH pkill and pgrep: the pattern text
+# `[t]tdd-...` in a remote shell's own command line never matches the regex it forms.
+SUPERVISOR_PROCESS_PATTERN = "[t]tdd-serve-supervisor[.]sh --rank"
+WATCHDOG_PROCESS_PATTERN = "[t]tdd-watchdog[.]sh"
+# Anchored, self-match-safe serve-process pattern: matches `./mistral-run/ttdd serve`,
+# `./mistral-run/ttdd-test serve`, and absolute `/Users/<u>/Downloads/TTDD/...` launch
+# forms, but never a remote `ssh`/`zsh -c`/`bash -c` wrapper carrying the pattern text.
+SERVE_PROCESS_PATTERN = r"^([.]/|/Users/[^/]+/Downloads/TTDD/)(mistral-run|bin)/ttdd(-test)? serve"
+PRODUCTION_SERVE_PATTERN = r"^([.]/|/Users/[^/]+/Downloads/TTDD/)(mistral-run|bin)/ttdd serve"
+
+# Stream liveness (`NB-62`): absolute per-stream deadline, idle-output timeout, and
+# wave-join grace. Unlimited 10-chapter replies run 10-45 min at 13-15 tok/s per
+# stream, so the defaults are deliberately generous; wedged CLIs are killed.
+DEFAULT_STREAM_TIMEOUT_SEC = 7200.0
+DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 900.0
+DEFAULT_WAVE_JOIN_GRACE_SEC = 120.0
+RESTORE_HEALTH_TIMEOUT_SEC = 420.0
 
 STOP_REQUESTED = False
 _ACTIVE_PROCS: list[subprocess.Popen[str]] = []
@@ -111,27 +216,112 @@ def terminate_active_children() -> None:
                 pass
 
 
+def strip_jsonc(text: str) -> str:
+    """String-aware JSONC stripper (`NB-63`).
+
+    Removes `//` line comments, `/* */` block comments, and trailing commas
+    (commas whose next significant token is `}` or `]`) while preserving every
+    character inside double-quoted strings — critical because real OpenCode
+    configs contain `//` inside URL values such as
+    `"baseURL": "http://100.121.201.101:8089/v1"`. Escapes inside strings are
+    handled so `"\\"` / `"\\\""` never desynchronize the scanner. Raises
+    `ValueError` on unterminated strings or block comments (fail closed)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\":
+                if i + 1 >= n:
+                    raise ValueError("unterminated escape sequence in JSONC string")
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                j = text.find("\n", i)
+                i = n if j == -1 else j  # keep the newline itself
+                continue
+            if nxt == "*":
+                j = text.find("*/", i + 2)
+                if j == -1:
+                    raise ValueError("unterminated /* */ block comment in JSONC")
+                out.append(" ")  # keep tokens separated
+                i = j + 2
+                continue
+        if ch == ",":
+            j = i + 1
+            while j < n:
+                c2 = text[j]
+                if c2 in " \t\r\n":
+                    j += 1
+                    continue
+                if c2 == "/" and j + 1 < n and text[j + 1] in "/*":
+                    if text[j + 1] == "/":
+                        k = text.find("\n", j)
+                        j = n if k == -1 else k
+                    else:
+                        k = text.find("*/", j + 2)
+                        if k == -1:
+                            raise ValueError("unterminated /* */ block comment in JSONC")
+                        j = k + 2
+                    continue
+                break
+            if j < n and text[j] in "}]":
+                i += 1  # drop the trailing comma
+                continue
+        out.append(ch)
+        i += 1
+    if in_string:
+        raise ValueError("unterminated string in JSONC")
+    return "".join(out)
+
+
 def prepare_test_opencode_config(
     source: Path | None = None, target: Path | None = None
-) -> Path | None:
+) -> Path:
     """Create a pinned OpenCode config copy with MCP servers disabled.
 
     OpenCode's MCP servers connect asynchronously and can race into the system
-    prompt, roughly doubling the prompt from ~8.7K to >18K tokens between runs.
-    Pinning `mcp: {}` keeps the real coding-agent prompt and tool catalog
-    deterministic across every stream and tier.
+    prompt, roughly doubling the prompt from ~8.7K to >18K tokens between runs
+    (invalidating the 8,668/8,737-token golden baseline!). Pinning `mcp: {}`
+    keeps the real coding-agent prompt and tool catalog deterministic across
+    every stream and tier.
+
+    `NB-63`: the `.jsonc` source is parsed with the string-aware
+    `strip_jsonc` stripper, and ANY preparation failure (missing source, invalid
+    JSONC even after stripping, non-object top level) raises instead of falling
+    open to the real `HOME`.
     """
     source = source or (Path.home() / ".config" / "opencode" / "opencode.jsonc")
     target = target or (STAGING_DIR / "opencode-test.json")
-    if not source.exists():
-        return None
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"OpenCode config source {source} not found; refusing to fall back to the "
+            f"real HOME (NB-63 fail-closed isolated-HOME requirement)")
+    raw = source.read_text(encoding="utf-8")
     try:
-        cfg = json.loads(source.read_text(encoding="utf-8"))
-    except Exception as exc:
-        log(f"WARNING: could not parse {source} for no-MCP test config: {exc}")
-        return None
-    if isinstance(cfg, dict):
-        cfg["mcp"] = {}
+        cfg = json.loads(strip_jsonc(raw))
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"OpenCode config {source} is not valid JSON/JSONC even after comment and "
+            f"trailing-comma stripping: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise ValueError(f"OpenCode config {source} top-level JSON is not an object")
+    cfg["mcp"] = {}
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     return target
@@ -139,7 +329,7 @@ def prepare_test_opencode_config(
 
 def prepare_test_opencode_home(
     source: Path | None = None, home: Path | None = None
-) -> Path | None:
+) -> Path:
     """Build an isolated HOME for deterministic OpenCode CLI runs.
 
     OpenCode ignores env-based config overlays for MCP in v2.6.7 and merges the
@@ -147,14 +337,15 @@ def prepare_test_opencode_home(
     pin `mcp: {}` is a separate HOME whose `.config/opencode/opencode.jsonc`
     has no MCP servers. Shared read-only caches/auth/skills are linked from the
     real home so the real coding-agent tool catalog and skills stay identical.
+
+    `NB-63`: raises (never returns None) when the pinned config cannot be built.
     """
     real_home = Path.home()
     home = home or OC_TEST_HOME
     config_dir = home / ".config" / "opencode"
     config_target = config_dir / "opencode.jsonc"
-    cfg_path = prepare_test_opencode_config(source=source, target=config_target)
-    if cfg_path is None:
-        return None
+    config_dir.mkdir(parents=True, exist_ok=True)
+    prepare_test_opencode_config(source=source, target=config_target)
     for rel in (".local/share/opencode", ".local/state", ".cache"):
         (home / rel).mkdir(parents=True, exist_ok=True)
     cache_link = home / ".cache" / "opencode"
@@ -162,15 +353,17 @@ def prepare_test_opencode_home(
     if real_cache.exists() and not cache_link.exists():
         try:
             cache_link.symlink_to(real_cache, target_is_directory=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            log(f"WARNING: could not link shared OpenCode cache into isolated HOME: {exc}")
     auth_src = real_home / ".local" / "share" / "opencode" / "auth.json"
     auth_dst = home / ".local" / "share" / "opencode" / "auth.json"
     if auth_src.exists() and not auth_dst.exists():
         try:
             shutil.copy2(auth_src, auth_dst)
-        except OSError:
-            pass
+        except OSError as exc:
+            log(f"WARNING: could not copy OpenCode auth.json into isolated HOME: {exc}")
+    elif not auth_dst.exists():
+        log("WARNING: no real OpenCode auth.json found; isolated HOME has no credentials")
     for rel in (".claude/skills", ".agents/skills", ".config/opencode/AGENTS.md"):
         src = real_home / rel
         dst = home / rel
@@ -178,32 +371,50 @@ def prepare_test_opencode_home(
         if src.exists() and not dst.exists():
             try:
                 dst.symlink_to(src)
-            except OSError:
-                pass
+            except OSError as exc:
+                log(f"WARNING: could not link {rel} into isolated HOME: {exc}")
     return home
 
 
+_CACHED_TEST_ENV: dict[str, str] | None = None
+
+
+def reset_opencode_test_env_cache() -> None:
+    """Test hook: drop the cached isolated-HOME env so the next call rebuilds it."""
+    global _CACHED_TEST_ENV
+    _CACHED_TEST_ENV = None
+
+
 def opencode_test_env() -> dict[str, str]:
-    env = dict(os.environ)
+    """Environment for OpenCode CLI streams using the isolated test HOME.
+
+    `NB-63`: fails closed — if the isolated HOME cannot be prepared the exception
+    propagates (previously this silently fell back to the real `HOME`, leaking MCP
+    tools into the prompt). The prepared env is cached because every stream in a
+    run must share the exact same deterministic configuration."""
+    global _CACHED_TEST_ENV
+    if _CACHED_TEST_ENV is not None:
+        return dict(_CACHED_TEST_ENV)
     home = prepare_test_opencode_home()
-    if home is not None:
-        env["HOME"] = str(home)
-        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
-        for key in (
-            "OPENCODE",
-            "OPENCODE_CLIENT",
-            "OPENCODE_TERMINAL",
-            "OPENCODE_SESSION_ID",
-            "OPENCODE_EXPERIMENTAL_FILEWATCHER",
-            "OPENCODE_EXPERIMENTAL_ICON_DISCOVERY",
-            "OPENCODE_CONFIG",
-            "OPENCODE_CONFIG_CONTENT",
-            "AI_AGENT",
-            "__CFBundleIdentifier",
-            "npm_config_user_agent",
-        ):
-            env.pop(key, None)
-    return env
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    for key in (
+        "OPENCODE",
+        "OPENCODE_CLIENT",
+        "OPENCODE_TERMINAL",
+        "OPENCODE_SESSION_ID",
+        "OPENCODE_EXPERIMENTAL_FILEWATCHER",
+        "OPENCODE_EXPERIMENTAL_ICON_DISCOVERY",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_CONTENT",
+        "AI_AGENT",
+        "__CFBundleIdentifier",
+        "npm_config_user_agent",
+    ):
+        env.pop(key, None)
+    _CACHED_TEST_ENV = env
+    return dict(env)
 
 
 def cell_is_complete(cell: dict[str, Any]) -> bool:
@@ -278,13 +489,14 @@ def backfill_stream_event_metrics(out_dir: Path, stream: dict[str, Any]) -> None
 
 def ssh_node1(cmd: str, timeout: float = 30.0, check: bool = True) -> str:
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "node1", cmd],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", NODE1_SSH, cmd],
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
     if check and proc.returncode != 0:
-        raise RuntimeError(f"ssh node1 failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+        raise RuntimeError(f"ssh {NODE1_SSH} failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
 
 
@@ -293,6 +505,39 @@ def run_rank(rank: int, cmd: str, timeout: float = 30.0, check: bool = True) -> 
         return ssh_node1(cmd, timeout=timeout, check=check)
     wrapped = f"ssh -o BatchMode=yes -o ConnectTimeout=6 {NODES[rank]} {shlex.quote(cmd)}"
     return ssh_node1(wrapped, timeout=timeout, check=check)
+
+
+def run_rank_rc(rank: int, cmd: str, timeout: float = 30.0) -> int:
+    """Runs `cmd` on `rank` and returns the SSH exit code (`NB-64`).
+
+    `255` means the SSH transport itself failed (host unreachable / auth / nested
+    ssh failure) and must NEVER be treated as a clean result."""
+    if rank == 0:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", NODE1_SSH, cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode
+    wrapped = f"ssh -o BatchMode=yes -o ConnectTimeout=6 {NODES[rank]} {shlex.quote(cmd)}"
+    return run_rank_rc(0, wrapped, timeout=timeout)
+
+
+def count_matching_processes(rank: int, pattern: str, timeout: float = 30.0) -> int:
+    """Anchored, self-match-safe remote process count (`NB-44`, `NB-64`).
+
+    Uses `pgrep -f <pattern> | wc -l` (macOS `pgrep` has no `-c` flag) and fails
+    closed on any SSH/shell error. The caller must pass an anchored (`^...`) or
+    bracketed (`[t]...`) pattern so the remote shell's own command line carrying
+    the pattern text never self-matches."""
+    cmd = f"pgrep -f {shlex.quote(pattern)} 2>/dev/null | wc -l | tr -d ' '"
+    out = run_rank(rank, cmd, timeout=timeout)
+    try:
+        return int(out.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"rank {rank}: unparseable process count {out!r}") from exc
 
 
 def read_cluster_swapouts() -> str:
@@ -306,22 +551,288 @@ def read_cluster_swapouts() -> str:
 
 
 def stop_cluster_ranks() -> None:
-    for r in range(4):
-        run_rank(
-            r,
-            'pkill -TERM -f "mistral-run/ttdd.* serve" 2>/dev/null || true; '
-            'pkill -TERM -f "bin/ttdd.* serve" 2>/dev/null || true',
-            check=False,
-        )
-    time.sleep(2.0)
-    for r in range(4):
-        run_rank(
-            r,
-            'pkill -KILL -f "mistral-run/ttdd.* serve" 2>/dev/null || true; '
-            'pkill -KILL -f "bin/ttdd.* serve" 2>/dev/null || true',
-            check=False,
-        )
+    """Stops every `ttdd`/`ttdd-test` serve rank on all four nodes (`NB-64`).
+
+    - Anchored `SERVE_PROCESS_PATTERN` (`^[.]/` or `/Users/<u>/Downloads/TTDD/`):
+      the unanchored `mistral-run/ttdd.* serve` pattern previously self-matched the
+      remote SSH `/bin/zsh -c ...` shell's own command line, killing the subshell
+      before the second `pkill` ran.
+    - Every SSH exit code is checked: the remote commands end in `|| true`, so any
+      non-zero rc means the SSH transport (e.g. 255) failed — we raise instead of
+      swallowing it and booting over a possibly-live cluster.
+    - After TERM+KILL, every rank is verified to have zero surviving serve
+      processes (fail closed).
+    """
+    for signal_name in ("TERM", "KILL"):
+        for r in range(4):
+            cmd = f"pkill -{signal_name} -f {shlex.quote(SERVE_PROCESS_PATTERN)} 2>/dev/null || true"
+            rc = run_rank_rc(r, cmd)
+            if rc != 0:
+                raise RuntimeError(
+                    f"rank {r} {signal_name} stop failed (ssh rc={rc}; 255=SSH transport "
+                    f"error); refusing to boot the test cluster over a possibly-live rank")
+        if signal_name == "TERM":
+            time.sleep(2.0)
     time.sleep(1.0)
+    for r in range(4):
+        remaining = count_matching_processes(r, SERVE_PROCESS_PATTERN)
+        if remaining:
+            raise RuntimeError(
+                f"rank {r} still has {remaining} ttdd/ttdd-test serve process(es) after "
+                f"TERM+KILL; refusing to boot the test cluster")
+
+
+_NODE_PASSWORD_CACHE: str | None = None
+
+
+def _node_password() -> str:
+    """Reads the shared node sudo password from the login keychain (once).
+
+    Mirrors `tools/shutdown_nodes.sh` (`security find-generic-password -s
+    NODE_PASSWORD -a nodes -w`). The password is only ever passed through SSH
+    stdin to `sudo -S` and is NEVER logged."""
+    global _NODE_PASSWORD_CACHE
+    if _NODE_PASSWORD_CACHE is None:
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", "NODE_PASSWORD", "-a", "nodes", "-w"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            _NODE_PASSWORD_CACHE = proc.stdout.strip() if proc.returncode == 0 else ""
+        except Exception:
+            _NODE_PASSWORD_CACHE = ""
+    return _NODE_PASSWORD_CACHE
+
+
+def node_sudo(rank: int, command: str, timeout: float = 45.0) -> tuple[int, str]:
+    """Runs `command` as root on `rank` non-interactively (`NB-44`).
+
+    Tries NOPASSWD `sudo -n` first, then falls back to the keychain
+    `NODE_PASSWORD` via `sudo -S -p ''` over SSH stdin (ranks 1-3 are nested via
+    node1 exactly like `run_rank`). Returns `(rc, output)`; never hangs waiting
+    for a TTY password prompt."""
+    quoted = shlex.quote(command)
+    if rank == 0:
+        target = NODE1_SSH
+        inner = True
+    else:
+        target = NODES[rank]
+        inner = False
+
+    def _run(prefix: str, stdin_text: str | None) -> subprocess.CompletedProcess[str]:
+        remote = f"{prefix}/bin/bash -c {quoted}"
+        if inner:
+            remote_cmd = f"ssh -o BatchMode=yes -o ConnectTimeout=6 {target} {shlex.quote(remote)}"
+            return subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", NODE1_SSH, remote_cmd],
+                capture_output=True, text=True, timeout=timeout, input=stdin_text, check=False)
+        return subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target, remote],
+            capture_output=True, text=True, timeout=timeout, input=stdin_text, check=False)
+
+    try:
+        proc = _run("sudo -n ", None)
+        if proc.returncode == 0:
+            return 0, (proc.stdout + proc.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "sudo -n attempt timed out"
+    password = _node_password()
+    if not password:
+        out = proc.stderr.strip() or proc.stdout.strip()
+        return proc.returncode, f"sudo -n failed and no NODE_PASSWORD in keychain: {out}"
+    try:
+        proc = _run("sudo -S -p '' ", password + "\n")
+    except subprocess.TimeoutExpired:
+        return 124, "sudo -S attempt timed out"
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def launchd_is_loaded(label: str, rank: int = 0) -> bool:
+    """True when a system-domain LaunchDaemon job is currently loaded.
+
+    Non-root `launchctl print system/<label>` is visible for loaded system jobs
+    (verified live on node1), so this needs no sudo."""
+    rc = run_rank_rc(rank, f"launchctl print system/{shlex.quote(label)} >/dev/null 2>&1")
+    return rc == 0
+
+
+def pause_production_supervision() -> dict[str, Any]:
+    """Pauses/bounces ALL production supervision before the runner touches ranks (`NB-44`).
+
+    Recorded + enforced per node:
+    - `com.pummelchen.tinytitan-serve-agent` LaunchDaemon (KeepAlive!) + its
+      `ttdd-serve-supervisor.sh --rank N` loop, which relaunches `start-ttdd.sh`
+      ranks 60 s after any exit — killing ranks without this restarts production
+      mid-tier and fights the test cluster for port 8089.
+    - node1 `com.pummelchen.tinytitan-watchdog` LaunchDaemon + the
+      `run/ttdd-watchdog.paused` sentinel (respected by the watchdog script itself).
+
+    FAILS CLOSED (`RuntimeError`) if any supervisor could still relaunch ranks —
+    the caller must not stop any rank in that case. Returns the recorded
+    pre-run state so `restore_default_production_cluster` can reinstate exactly
+    the supervision topology that was found.
+    """
+    state: dict[str, Any] = {
+        "serve_agents_loaded": {},
+        "watchdog_loaded": False,
+        "paused": False,
+    }
+    for r in range(4):
+        state["serve_agents_loaded"][r] = launchd_is_loaded(SERVE_AGENT_LABEL, r)
+    state["watchdog_loaded"] = launchd_is_loaded(WATCHDOG_LABEL, 0)
+
+    for r in range(4):
+        if state["serve_agents_loaded"][r]:
+            rc, out = node_sudo(r, f"launchctl bootout system/{SERVE_AGENT_LABEL} 2>&1 || true")
+            log(f"rank {r}: serve-agent bootout rc={rc} {out[:160]}")
+        # Bracketed pattern: kills both the bash supervisor and the launchd ssh
+        # wrapper without ever self-matching this remote shell's command line.
+        rc = run_rank_rc(
+            r, f"pkill -TERM -f {shlex.quote(SUPERVISOR_PROCESS_PATTERN)} 2>/dev/null || true")
+        if rc != 0:
+            raise RuntimeError(f"rank {r}: failed to stop serve supervisor (ssh rc={rc})")
+    # node1 watchdog: sentinel first (works even for stale/old watchdog builds),
+    # then bootout + process kill for the definitive bounce.
+    rc = run_rank_rc(
+        0,
+        f"mkdir -p {shlex.quote(str(Path(NODE1_ROOT) / 'run'))} && "
+        f"touch {shlex.quote(WATCHDOG_PAUSE_SENTINEL)}")
+    if rc != 0:
+        raise RuntimeError(f"rank 0: failed to create watchdog pause sentinel (ssh rc={rc})")
+    if state["watchdog_loaded"]:
+        rc, out = node_sudo(0, f"launchctl bootout system/{WATCHDOG_LABEL} 2>&1 || true")
+        log(f"rank 0: watchdog bootout rc={rc} {out[:160]}")
+    rc = run_rank_rc(
+        0, f"pkill -TERM -f {shlex.quote(WATCHDOG_PROCESS_PATTERN)} 2>/dev/null || true")
+    if rc != 0:
+        raise RuntimeError(f"rank 0: failed to stop watchdog script (ssh rc={rc})")
+    time.sleep(2.0)
+
+    # Verify quiescence: no supervisor/watchdog process and no loaded agent daemon
+    # may remain, or it would relaunch production ranks during the test tier.
+    for r in range(4):
+        supervisors = count_matching_processes(r, SUPERVISOR_PROCESS_PATTERN)
+        if supervisors:
+            raise RuntimeError(
+                f"rank {r}: {supervisors} ttdd-serve-supervisor process(es) still alive after "
+                f"pause; refusing to touch the cluster")
+        if state["serve_agents_loaded"][r] and launchd_is_loaded(SERVE_AGENT_LABEL, r):
+            raise RuntimeError(
+                f"rank {r}: {SERVE_AGENT_LABEL} still loaded after bootout; refusing to touch "
+                f"the cluster (KeepAlive would relaunch production ranks)")
+    watchdogs = count_matching_processes(0, WATCHDOG_PROCESS_PATTERN)
+    if watchdogs:
+        raise RuntimeError(
+            f"rank 0: {watchdogs} ttdd-watchdog.sh process(es) still alive after pause; "
+            f"refusing to touch the cluster")
+    if state["watchdog_loaded"] and launchd_is_loaded(WATCHDOG_LABEL, 0):
+        raise RuntimeError(
+            f"rank 0: {WATCHDOG_LABEL} still loaded after bootout; refusing to touch the cluster")
+    state["paused"] = True
+    log(
+        "Production supervision paused: serve_agents_loaded="
+        f"{ {k: v for k, v in state['serve_agents_loaded'].items()} } "
+        f"watchdog_loaded={state['watchdog_loaded']} sentinel={WATCHDOG_PAUSE_SENTINEL}")
+    return state
+
+
+def wait_for_cluster_health(timeout_sec: float) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{CLUSTER_BASE_URL}/v1/models", timeout=3.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(5.0)
+    return False
+
+
+def verify_single_production_manager() -> bool:
+    """True when every rank runs EXACTLY ONE production (`ttdd`, not `ttdd-test`) serve
+    process — the single-manager liveness verification (`NB-44`)."""
+    for r in range(4):
+        count = count_matching_processes(r, PRODUCTION_SERVE_PATTERN)
+        if count != 1:
+            log(f"WARNING: rank {r} has {count} production serve processes (expected exactly 1)")
+            return False
+    return True
+
+
+def restore_default_production_cluster(supervision_state: dict[str, Any] | None) -> None:
+    """Restores production as a SINGLE verified manager with explicit liveness (`NB-44`).
+
+    Order: drop the pause sentinel, then prefer the supervision topology actually
+    found before the run (serve agents preferred; watchdog-only topology second),
+    each verified by HTTP health + one-production-process-per-rank. If neither
+    restored manager reaches health, falls back to an explicit direct
+    `./mistral-run/ttdd` 0% boot (built-in health check) and logs exactly which
+    manager is live so operators know what to resume manually.
+    """
+    state = supervision_state or {}
+    log("Restoring default 0% production cluster on port 8089...")
+    # 1. Always drop the watchdog pause sentinel first.
+    ssh_node1(f"rm -f {shlex.quote(WATCHDOG_PAUSE_SENTINEL)}", check=False)
+
+    serve_agents_were = state.get("serve_agents_loaded") or {}
+    all_agents_were_loaded = all(bool(serve_agents_were.get(r)) for r in range(4))
+    watchdog_was_loaded = bool(state.get("watchdog_loaded"))
+
+    # 2. Preferred: the per-node serve-agent LaunchDaemons (the manager that was
+    #    actually supervising production); their supervisors relaunch start-ttdd.sh.
+    if all_agents_were_loaded:
+        booted = 0
+        for r in range(4):
+            # No `|| true` here: the rc must reflect the real bootstrap result.
+            # `Bootstrap failed: 5` (already loaded) counts as restored.
+            rc, out = node_sudo(r, f"launchctl bootstrap system/{SERVE_AGENT_PLIST} 2>&1")
+            already = "bootstrap failed: 5" in out.lower() or "already" in out.lower()
+            if rc == 0 or already:
+                booted += 1
+            else:
+                log(f"WARNING: serve-agent bootstrap failed on rank {r} (rc={rc}): {out[:200]}")
+        if booted == 4:
+            log("Waiting for serve-agent supervisors to relaunch production ranks...")
+            if wait_for_cluster_health(RESTORE_HEALTH_TIMEOUT_SEC):
+                if verify_single_production_manager():
+                    log("Production restored: com.pummelchen.tinytitan-serve-agent supervisors "
+                        "are the single live manager; http:// cluster healthy on port 8089.")
+                    if watchdog_was_loaded:
+                        _rc, _out = node_sudo(
+                            0, f"launchctl bootstrap system/{WATCHDOG_PLIST} 2>&1 || true")
+                        log(f"Watchdog re-bootstrapped to match pre-run topology (rc={_rc}).")
+                    return
+                log("WARNING: serve agents restored but production process count is not "
+                    "exactly 1 per rank; attempting fallback restore...")
+            else:
+                log("WARNING: serve-agent restore did not reach health within "
+                    f"{RESTORE_HEALTH_TIMEOUT_SEC:.0f}s; attempting fallback restore...")
+
+    # 3. Watchdog-only topology found pre-run: re-bootstrap it and let it restart ranks.
+    if watchdog_was_loaded and not all_agents_were_loaded:
+        rc, out = node_sudo(
+            0,
+            f"launchctl bootstrap system/{WATCHDOG_PLIST} 2>&1 || true; "
+            f"launchctl kickstart -k system/{WATCHDOG_LABEL} 2>&1 || true")
+        log(f"Watchdog re-bootstrap rc={rc} {out[:160]}")
+        if wait_for_cluster_health(RESTORE_HEALTH_TIMEOUT_SEC):
+            log("Production restored: com.pummelchen.tinytitan-watchdog is the single live "
+                "manager; cluster healthy on port 8089.")
+            return
+        log("WARNING: watchdog restore did not reach health; attempting fallback restore...")
+
+    # 4. Explicit single-manager fallback: direct 0% boot with built-in health check.
+    try:
+        boot_cluster_tier(0, binary_rel="./mistral-run/ttdd")
+        log("Default 0% production mistral-run/ttdd is healthy — direct boot is the single "
+            "live manager (launchd supervision remains exactly as found pre-run).")
+    except Exception as exc:
+        log(f"WARNING: Failed to auto-boot default 0% production cluster: {exc}")
+        log("WARNING: MANUAL INTERVENTION REQUIRED: production cluster may be DOWN on port 8089.")
 
 
 def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test") -> tuple[str, str, str]:
@@ -364,7 +875,7 @@ def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test") -> 
 
 
 def prime_opencode_prefix(pct: int) -> float:
-    probe_dir = Path("/tmp/oc-neutral/s1")
+    probe_dir = NEUTRAL_ROOT / "s1"
     probe_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     log(f"Priming OpenCode agent system prefix on Tier {pct}%...")
@@ -407,18 +918,58 @@ def prime_opencode_prefix(pct: int) -> float:
     return dt
 
 
+def terminate_child(proc: subprocess.Popen[str], grace_sec: float = 10.0) -> None:
+    """Cleanly terminates a wedged OpenCode CLI child (`NB-62`): TERM, bounded
+    wait, then KILL with a bounded reap so no zombie or half-dead CLI survives."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=grace_sec)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=grace_sec)
+    except Exception:
+        pass
+
+
+def join_worker_threads(threads: list[threading.Thread], budget_sec: float) -> list[int]:
+    """Bounded wave join (`NB-62`): a wedged stream thread must never be able to
+    block `join()` forever. Returns the indices of threads still alive after the
+    total budget elapsed."""
+    stuck: list[int] = []
+    deadline = time.monotonic() + max(1.0, budget_sec)
+    for idx, thread in enumerate(threads):
+        if thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            stuck.append(idx)
+    return stuck
+
+
 def run_single_opencode_stream(
     pct: int,
     n_streams: int,
     slot_idx: int,
     delay_sec: float,
     out_dir: Path,
+    stream_timeout_sec: float = DEFAULT_STREAM_TIMEOUT_SEC,
+    idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     slug, prompt = STREAMS_SPEC[slot_idx]
     if delay_sec > 0:
         time.sleep(delay_sec)
 
-    work_dir = Path(f"/tmp/oc-neutral/s{slot_idx + 1}")
+    work_dir = NEUTRAL_ROOT / f"s{slot_idx + 1}"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     t_start = time.monotonic()
@@ -463,22 +1014,65 @@ def run_single_opencode_stream(
         env=opencode_test_env(),
     )
     register_proc(proc)
-    assert proc.stdout is not None
-    assert proc.stderr is not None
+    stdout_pipe = proc.stdout
+    stderr_pipe = proc.stderr
+    if stdout_pipe is None or stderr_pipe is None:
+        unregister_proc(proc)
+        raise RuntimeError("failed to open OpenCode CLI stdout/stderr pipes")
 
     stderr_holder: list[str] = []
 
     def _drain_stderr() -> None:
-        assert proc.stderr is not None
-        stderr_holder.append(proc.stderr.read())
+        stderr_holder.append(stderr_pipe.read())
 
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
 
+    # `NB-62`: a daemon pump thread forwards stdout lines into a queue so the
+    # consumer below can enforce an absolute deadline and an idle-output timeout;
+    # a wedged OpenCode CLI can no longer block this worker (or the wave join)
+    # forever. On timeout the CLI is terminated cleanly (TERM -> KILL, reaped).
+    event_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+    def _pump_stdout() -> None:
+        try:
+            for line in stdout_pipe:
+                event_queue.put(("line", line))
+        except Exception:
+            pass
+        finally:
+            event_queue.put(("eof", None))
+
+    pump_thread = threading.Thread(target=_pump_stdout, daemon=True)
+    pump_thread.start()
+
+    deadline = time.monotonic() + max(1.0, stream_timeout_sec)
+    last_progress = time.monotonic()
+    timed_out = False
     rc = -1
     try:
-        for line in proc.stdout:
-            now = time.monotonic()
+        while True:
+            try:
+                kind, line = event_queue.get(timeout=1.0)
+            except queue.Empty:
+                now = time.monotonic()
+                if now >= deadline:
+                    timed_out = True
+                    log(
+                        f"[Tier {pct}% | {n_streams}s] S{slot_idx + 1} exceeded absolute "
+                        f"stream deadline {stream_timeout_sec:.0f}s; terminating wedged CLI")
+                    break
+                if now - last_progress >= idle_timeout_sec:
+                    timed_out = True
+                    log(
+                        f"[Tier {pct}% | {n_streams}s] S{slot_idx + 1} produced no CLI output "
+                        f"for {idle_timeout_sec:.0f}s; terminating wedged CLI")
+                    break
+                continue
+            if kind == "eof":
+                break
+            last_progress = time.monotonic()
+            now = last_progress
             s = line.strip()
             if not s:
                 continue
@@ -530,10 +1124,32 @@ def run_single_opencode_stream(
             elif ev_type in ("error", "retry"):
                 error_events.append(ev)
 
-        rc = proc.wait()
-        stderr_thread.join(timeout=5.0)
+        if timed_out:
+            terminate_child(proc, grace_sec=10.0)
+            rc = 124  # conventional timeout exit code; cell_is_complete() retries it
+            stderr_thread.join(timeout=2.0)
+        else:
+            try:
+                rc = proc.wait(timeout=30.0)
+            except subprocess.TimeoutExpired:
+                # The CLI closed its output stream but did not exit: still a wedge
+                # (`NB-62`); terminate cleanly instead of blocking the wave join.
+                log(
+                    f"[Tier {pct}% | {n_streams}s] S{slot_idx + 1} closed stdout but did not "
+                    f"exit within 30s; terminating")
+                terminate_child(proc, grace_sec=10.0)
+                rc = proc.returncode if proc.returncode is not None else 124
+            stderr_thread.join(timeout=5.0)
     finally:
         unregister_proc(proc)
+        # Close the CLI pipes explicitly: this runner is a long-lived detached
+        # process spawning up to 24+ CLIs, and relying on GC finalization to
+        # reclaim stdout/stderr fds leaks descriptors under load.
+        for pipe in (stdout_pipe, stderr_pipe):
+            try:
+                pipe.close()
+            except Exception:
+                pass
     t_end = time.monotonic()
 
     full_text = "".join(text_parts)
@@ -568,7 +1184,7 @@ def run_single_opencode_stream(
         "",
         f"- **Prompt:** `{prompt}`",
         f"- **Session ID:** `{session_id}`",
-        f"- **Exit Code:** `{rc}`",
+        f"- **Exit Code:** `{rc}`" + (" **(stream deadline/idle timeout — CLI terminated)**" if timed_out else ""),
         f"- **Started:** `{started_iso}`",
         f"- **Wall Time:** `{wall_s:.2f} s` (`Prefill/step_start`: `{prefill_s:.2f} s`, `Decode`: `{decode_s:.2f} s`)",
         f"- **Tokens (`step_finish`):** input=`{usage_tokens['input']}`, cache_read=`{usage_tokens['cache_read']}`, output=`{out_toks}` (reasoning=`{usage_tokens['reasoning']}`)",
@@ -586,7 +1202,8 @@ def run_single_opencode_stream(
     raw_path.write_text("\n".join(raw_lines) + ("\n" if raw_lines else ""), encoding="utf-8")
 
     log(
-        f"[Tier {pct}% | {n_streams}s] Finished S{slot_idx + 1} ({slug}): rc={rc} "
+        f"[Tier {pct}% | {n_streams}s] Finished S{slot_idx + 1} ({slug}): rc={rc}"
+        f"{' TIMED-OUT' if timed_out else ''} "
         f"out_tok={out_toks} chars={len(full_text)} chapters={len(chapter_matches)} "
         f"wall={wall_s:.1f}s prefill={prefill_s:.1f}s decode={tok_per_s_decode:.2f} tok/s"
     )
@@ -606,6 +1223,7 @@ def run_single_opencode_stream(
         "delay_sec": delay_sec,
         "session_id": session_id,
         "exit_code": rc,
+        "timed_out": timed_out,
         "t_start_rel": delay_sec,
         "wall_s": round(wall_s, 3),
         "ttft_s": round(ttft_s, 3),
@@ -634,7 +1252,7 @@ def write_summary_files(out_dir: Path, all_cells: list[dict[str, Any]], current_
         f"- **Status:** {current_status}",
         f"- **Completed Cells:** `{len(all_cells)} / 24`",
         f"- **Model & CLI:** `{OPENCODE_BIN} run --standalone --agent plan --archived --thinking --format json -m {OPENCODE_MODEL}`",
-        f"- **Output Limit:** **Unlimited** (full 10-chapter agent responses)",
+        "- **Output Limit:** **Unlimited** (full 10-chapter agent responses)",
         "",
         "## Results Overview Table",
         "",
@@ -681,42 +1299,15 @@ def write_summary_files(out_dir: Path, all_cells: list[dict[str, Any]], current_
     (out_dir / "results.json").write_text(json.dumps(all_cells, indent=2), encoding="utf-8")
 
 
-def restore_default_production_cluster() -> None:
-    log("Restoring default 0% production cluster on port 8089...")
-    try:
-        # First try reloading launchd watchdog if passwordless sudo is available; otherwise boot default 0% mistral-run/ttdd directly
-        rc_wd = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "node1",
-                "sudo -n launchctl bootstrap system /Library/LaunchDaemons/com.pummelchen.tinytitan-watchdog.plist "
-                "&& sudo -n launchctl kickstart -k system/com.pummelchen.tinytitan-watchdog",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20.0,
-        ).returncode
-        if rc_wd == 0:
-            log("Reloaded com.pummelchen.tinytitan-watchdog via launchd.")
-            return
-    except Exception as exc:
-        log(f"Watchdog sudo-n reload skipped ({exc}); booting default 0% mistral-run/ttdd directly.")
-
-    try:
-        boot_cluster_tier(0, binary_rel="./mistral-run/ttdd")
-        log("Default 0% production mistral-run/ttdd is healthy on http://100.121.201.101:8089/v1.")
-    except Exception as exc:
-        log(f"WARNING: Failed to auto-boot default 0% production cluster in finally block: {exc}")
-
-
 def run_suite(
     out_dir: Path,
     tiers: list[int],
     stream_counts: list[int],
     stagger_sec: float,
     test_binary_rel: str = "./mistral-run/ttdd-test",
+    stream_timeout_sec: float = DEFAULT_STREAM_TIMEOUT_SEC,
+    idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+    wave_join_grace_sec: float = DEFAULT_WAVE_JOIN_GRACE_SEC,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     pid_file = out_dir / "runner.pid"
@@ -774,8 +1365,21 @@ def run_suite(
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
+    # `NB-63`: build (and cache) the isolated OpenCode test HOME BEFORE touching the
+    # cluster. This fails closed (raises) if the real config is missing or invalid
+    # JSONC, instead of silently running streams against the real HOME whose MCP
+    # servers would leak into the prompt and invalidate the golden baseline.
+    opencode_test_env()
+
     cluster_touched = False
+    supervision_state: dict[str, Any] | None = None
     try:
+        # `NB-44`: pause/bounce ALL production supervision (per-node serve agents +
+        # node1 watchdog) and verify quiescence BEFORE stopping any rank, or the
+        # KeepAlive supervisors would relaunch production mid-tier and fight the
+        # test cluster for port 8089. Raises (cluster untouched) if it cannot.
+        supervision_state = pause_production_supervision()
+        cluster_touched = True
         for pct in tiers:
             if STOP_REQUESTED:
                 break
@@ -803,24 +1407,47 @@ def run_suite(
                 slot_results: list[dict[str, Any] | None] = [None] * n_streams
                 slot_errors: list[str] = []
 
-                def _worker(idx: int) -> None:
+                def _worker(
+                    idx: int,
+                    _results: list = slot_results,
+                    _errors: list = slot_errors,
+                    _pct: int = pct,
+                    _n_streams: int = n_streams,
+                ) -> None:
                     try:
-                        slot_results[idx] = run_single_opencode_stream(
-                            pct=pct,
-                            n_streams=n_streams,
+                        _results[idx] = run_single_opencode_stream(
+                            pct=_pct,
+                            n_streams=_n_streams,
                             slot_idx=idx,
                             delay_sec=idx * stagger_sec,
                             out_dir=out_dir,
+                            stream_timeout_sec=stream_timeout_sec,
+                            idle_timeout_sec=idle_timeout_sec,
                         )
                     except Exception as exc:
-                        slot_errors.append(f"S{idx + 1}: {exc}")
-                        log(f"ERROR in Tier {pct}% n={n_streams} S{idx + 1}: {exc}")
+                        _errors.append(f"S{idx + 1}: {exc}")
+                        log(f"ERROR in Tier {_pct}% n={_n_streams} S{idx + 1}: {exc}")
 
                 threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(n_streams)]
                 for t in threads:
                     t.start()
-                for t in threads:
-                    t.join()
+                # `NB-62`: bounded wave join — a wedged OpenCode CLI can no longer
+                # block `join()` forever. Stagger delays consume part of the budget.
+                join_budget = (
+                    stream_timeout_sec
+                    + stagger_sec * max(0, n_streams - 1)
+                    + wave_join_grace_sec
+                )
+                stuck = join_worker_threads(threads, join_budget)
+                if stuck:
+                    for idx in stuck:
+                        slot_errors.append(
+                            f"S{idx + 1}: worker thread still alive after {join_budget:.0f}s "
+                            f"join budget; terminating its CLI child")
+                    log(
+                        f"WARNING: Tier {pct}% n={n_streams} wave join budget exhausted with "
+                        f"{len(stuck)} stuck worker thread(s); killing wedged CLI children")
+                    terminate_active_children()
 
                 if STOP_REQUESTED:
                     log(f"Interrupted during Tier {pct}% n={n_streams}; partial cell not recorded and will be retried.")
@@ -869,25 +1496,37 @@ def run_suite(
         write_summary_files(out_dir, all_cells, final_msg)
     finally:
         if cluster_touched:
-            restore_default_production_cluster()
+            restore_default_production_cluster(supervision_state)
             final_msg = (
                 "STOPPED EARLY — Default `0%` production cluster restored."
                 if STOP_REQUESTED
                 else "ALL 24 OPENCODE RUNS COMPLETE — Default `0%` production cluster restored."
             )
         else:
-            log("No cluster work was started (all requested cells already complete); leaving production cluster untouched.")
+            log("No cluster work was started (all requested cells already complete or supervision "
+                "pause failed); leaving production cluster untouched.")
             final_msg = "ALL REQUESTED CELLS ALREADY COMPLETE — Default `0%` production cluster untouched."
         write_summary_files(out_dir, all_cells, final_msg)
 
 
-def spawn_detached(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log_file = out_dir / "runner.log"
-    pid_file = out_dir / "runner.pid"
+def _pid_alive(pid: int) -> bool:
+    """True when `pid` refers to a live process (`NB-61` liveness guard)."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Exists but owned by another user: still alive.
+        return True
+    except OSError:
+        return False
+    return True
 
-    cmd = [
+
+def _worker_cmdline(args: argparse.Namespace, out_dir: Path) -> list[str]:
+    return [
         sys.executable,
         "-u",
         str(Path(__file__).resolve()),
@@ -902,24 +1541,117 @@ def spawn_detached(args: argparse.Namespace) -> int:
         str(args.stagger_sec),
         "--test-binary",
         args.test_binary,
+        "--stream-timeout-sec",
+        str(args.stream_timeout_sec),
+        "--stream-idle-timeout-sec",
+        str(args.stream_idle_timeout_sec),
+        "--wave-join-grace-sec",
+        str(args.wave_join_grace_sec),
     ]
-    with open(log_file, "a", encoding="utf-8") as lf:
-        lf.write(f"\n=== Launching detached OpenCode Reality Check at {utc_now()} ===\n")
-        lf.flush()
-        proc = subprocess.Popen(
-            cmd,
-            cwd="/tmp",
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
-    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
-    print(f"DETACHED_PID={proc.pid}")
-    print(f"RUNNER_LOG={log_file}")
-    print(f"RESULTS_TABLE={out_dir / 'RESULTS_TABLE.md'}")
-    return 0
+
+
+def spawn_detached(args: argparse.Namespace) -> int:
+    """Spawn a detached worker with the SAME single-instance guard as `spawn_launchd` (`NB-61`).
+
+    Two concurrent invocations must never interleave cluster stop/boot:
+    1. A live `runner.pid` (previous worker still running) refuses the launch (rc 2).
+    2. An atomic `runner.spawn.lock` (O_CREAT|O_EXCL, holder PID + mtime staleness
+       recovery) serializes concurrent spawners themselves.
+    3. The spawned worker's liveness is verified right after launch.
+    """
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_file = out_dir / "runner.log"
+    pid_file = out_dir / "runner.pid"
+    lock_file = out_dir / "runner.spawn.lock"
+
+    if pid_file.exists():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            old_pid = -1
+        if _pid_alive(old_pid):
+            print(
+                f"ERROR: runner PID {old_pid} is still alive; refusing duplicate launch "
+                f"(single-instance guard, NB-61).",
+                file=sys.stderr,
+            )
+            return 2
+
+    # Atomic spawn lock: prevents two concurrent spawn_detached calls from racing
+    # the pidfile/port and interleaving cluster stop/boot.
+    lock_fd: int | None = None
+    try:
+        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.write(lock_fd, f"{os.getpid()}\n".encode())
+    except FileExistsError:
+        try:
+            age = time.time() - lock_file.stat().st_mtime
+            holder = int(lock_file.read_text(encoding="utf-8").strip() or "-1")
+        except (OSError, ValueError):
+            age, holder = 0.0, -1
+        if age < 300.0 or _pid_alive(holder):
+            print(
+                f"ERROR: another spawn_detached holds {lock_file} (holder pid {holder}, "
+                f"age {age:.0f}s); refusing concurrent launch.",
+                file=sys.stderr,
+            )
+            if lock_fd is not None:
+                os.close(lock_fd)
+            return 2
+        lock_file.unlink(missing_ok=True)
+        try:
+            lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.write(lock_fd, f"{os.getpid()}\n".encode())
+        except FileExistsError:
+            print(f"ERROR: could not acquire spawn lock {lock_file}; refusing launch.",
+                  file=sys.stderr)
+            if lock_fd is not None:
+                os.close(lock_fd)
+            return 2
+    except OSError as exc:
+        print(f"ERROR: could not create spawn lock {lock_file}: {exc}", file=sys.stderr)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        return 2
+
+    try:
+        cmd = _worker_cmdline(args, out_dir)
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(f"\n=== Launching detached OpenCode Reality Check at {utc_now()} ===\n")
+            lf.flush()
+            proc = subprocess.Popen(
+                cmd,
+                cwd="/tmp",
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        # Verify the worker actually survived launch before claiming success.
+        time.sleep(0.5)
+        if not _pid_alive(proc.pid):
+            tail = ""
+            try:
+                tail = log_file.read_text(encoding="utf-8")[-800:]
+            except OSError:
+                pass
+            print(
+                f"ERROR: detached worker pid {proc.pid} exited immediately during launch; "
+                f"log tail:\n{tail}",
+                file=sys.stderr,
+            )
+            return 1
+        pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+        print(f"DETACHED_PID={proc.pid}")
+        print(f"RUNNER_LOG={log_file}")
+        print(f"RESULTS_TABLE={out_dir / 'RESULTS_TABLE.md'}")
+        return 0
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+            lock_file.unlink(missing_ok=True)
 
 
 def spawn_launchd(args: argparse.Namespace) -> int:
@@ -942,20 +1674,24 @@ def spawn_launchd(args: argparse.Namespace) -> int:
     if pid_file.exists():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(old_pid, 0)
-            print(f"ERROR: runner PID {old_pid} is still alive; refusing duplicate launch.", file=sys.stderr)
+        except ValueError:
+            old_pid = -1
+        if _pid_alive(old_pid):
+            print(
+                f"ERROR: runner PID {old_pid} is still alive; refusing duplicate launch "
+                f"(single-instance guard, NB-61).",
+                file=sys.stderr,
+            )
             return 2
-        except (ProcessLookupError, ValueError):
-            pass
-        except PermissionError:
-            pass
-    check = subprocess.run(["launchctl", "print", domain_label], capture_output=True, text=True)
+    check = subprocess.run(["launchctl", "print", domain_label], capture_output=True, text=True,
+                           check=False)
     if check.returncode == 0:
         if "state = running" in check.stdout:
             print(f"ERROR: LaunchAgent {domain_label} is already running; bootout it before relaunching.", file=sys.stderr)
             return 2
         if "state = not running" in check.stdout or "state = exited" in check.stdout:
-            subprocess.run(["launchctl", "bootout", domain_label], capture_output=True, text=True)
+            subprocess.run(["launchctl", "bootout", domain_label], capture_output=True, text=True,
+                           check=False)
         else:
             print(f"ERROR: LaunchAgent {domain_label} is loaded in an unknown state; inspect with launchctl print.", file=sys.stderr)
             return 2
@@ -988,6 +1724,12 @@ def spawn_launchd(args: argparse.Namespace) -> int:
         str(args.stagger_sec),
         "--test-binary",
         args.test_binary,
+        "--stream-timeout-sec",
+        str(args.stream_timeout_sec),
+        "--stream-idle-timeout-sec",
+        str(args.stream_idle_timeout_sec),
+        "--wave-join-grace-sec",
+        str(args.wave_join_grace_sec),
         "--launchd-label",
         label,
         "--launchd-plist",
@@ -1012,11 +1754,13 @@ def spawn_launchd(args: argparse.Namespace) -> int:
     with open(plist_path, "wb") as fh:
         plistlib.dump(plist, fh)
 
-    subprocess.run(["launchctl", "bootout", domain_label], capture_output=True, text=True)
+    subprocess.run(["launchctl", "bootout", domain_label], capture_output=True, text=True,
+                   check=False)
     boot = subprocess.run(
         ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
         capture_output=True,
         text=True,
+        check=False,
     )
     if boot.returncode != 0:
         print(f"ERROR: launchctl bootstrap failed: {boot.stderr.strip() or boot.stdout.strip()}", file=sys.stderr)
@@ -1058,7 +1802,33 @@ def main() -> int:
         default="./mistral-run/ttdd-test",
         help="Cluster test binary path (relative to ~/Downloads/TTDD on each node)",
     )
+    parser.add_argument(
+        "--stream-timeout-sec",
+        type=float,
+        default=DEFAULT_STREAM_TIMEOUT_SEC,
+        help="Absolute per-stream OpenCode CLI deadline; wedged CLIs are terminated (NB-62)",
+    )
+    parser.add_argument(
+        "--stream-idle-timeout-sec",
+        type=float,
+        default=DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+        help="Per-stream idle-output timeout; a CLI silent longer than this is terminated (NB-62)",
+    )
+    parser.add_argument(
+        "--wave-join-grace-sec",
+        type=float,
+        default=DEFAULT_WAVE_JOIN_GRACE_SEC,
+        help="Grace added on top of the stream deadline for the bounded wave join (NB-62)",
+    )
     args = parser.parse_args()
+
+    if args.stream_timeout_sec <= 0 or args.stream_idle_timeout_sec <= 0:
+        print("ERROR: --stream-timeout-sec and --stream-idle-timeout-sec must be > 0",
+              file=sys.stderr)
+        return 64
+    if args.wave_join_grace_sec < 0:
+        print("ERROR: --wave-join-grace-sec must be >= 0", file=sys.stderr)
+        return 64
 
     if args.launchd and not args.worker:
         return spawn_launchd(args)
@@ -1074,6 +1844,9 @@ def main() -> int:
             stream_counts=stream_counts,
             stagger_sec=args.stagger_sec,
             test_binary_rel=args.test_binary,
+            stream_timeout_sec=args.stream_timeout_sec,
+            idle_timeout_sec=args.stream_idle_timeout_sec,
+            wave_join_grace_sec=args.wave_join_grace_sec,
         )
     finally:
         if args.worker and args.launchd_label:

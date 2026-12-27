@@ -10,11 +10,42 @@ set -u
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-# Source optional gitignored cluster address/config runbook (`NB-86`) if present.
+
+# Source the optional gitignored cluster.env KEY=VALUE runbook (`NB-86`) WITHOUT
+# overriding variables already exported by the caller/launchd: a misconfigured
+# cluster.env must never silently override a launchd-injected TTDD_RANK/TTDD_BIND_HOST.
+# Strict KEY=VALUE parsing only (values are never shell-executed), mirroring the
+# env-first precedence of `_load_optional_cluster_env` in tools/verify_nano_lockstep.py.
+load_cluster_env_file() {
+  local file="$1" line key value
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#value} -ge 2 && "$value" == \"*\" ]]; then value="${value:1:${#value}-2}"
+    elif [[ ${#value} -ge 2 && "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"
+    fi
+    # Never override an already-set variable (caller/launchd environment wins).
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$value"
+    fi
+  done < "$file"
+  return 0
+}
+
 for _env_file in "${TTDD_CLUSTER_ENV_FILE:-}" "$ROOT/run/cluster.env" "$ROOT/cluster.env"; do
   if [[ -n "$_env_file" && -r "$_env_file" ]]; then
-    # shellcheck disable=SC1090
-    source "$_env_file"
+    load_cluster_env_file "$_env_file"
     break
   fi
 done
@@ -151,10 +182,8 @@ health_ok() {
 }
 
 read_metrics() {
-  if [[ ! -f "$METRICS" ]]; then
-    echo "missing 0 0"
-    return
-  fi
+  # The caller only invokes this when `$METRICS` exists (absent-file streaks are
+  # counted separately); a file deleted mid-read races into the `corrupt` fallback.
   python3 - "$METRICS" <<'PY'
 import json, pathlib, sys
 try:
@@ -229,10 +258,14 @@ restart_all() {
   return 1
 }
 
-# Single-instance guard.
+# Single-instance guard (stale-pid safe: never calls `kill -0 ""` on a missing/empty pid).
 LOCK_DIR="/tmp/ttdd-watchdog.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  if [[ -f "$LOCK_DIR/pid" ]] && kill -0 "$(cat "$LOCK_DIR/pid" 2>/dev/null)" 2>/dev/null; then
+  lock_pid=""
+  if [[ -f "$LOCK_DIR/pid" ]]; then
+    lock_pid="$(tr -dc '0-9' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+  fi
+  if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
     exit 0
   fi
   rm -rf "$LOCK_DIR"

@@ -11,16 +11,16 @@
 
 - SQLite WAL (`synchronous=NORMAL`, `busy_timeout=5000`) at `~/Downloads/TTDD/run/ttdd-cache/cache.sqlite` (`TTDD_CACHE_DIR` override), large blobs in `blobs/`.
 - **Combined 16 GiB per-node quota** across SQLite values + blob files with LRU eviction (`TTDD_CACHE_QUOTA_BYTES` override).
-- Tables: `cache_entries` (kind, key, token_count, token_ids, value/file_path, bytes, created/last_used, expires_at), `cache_stats` (cumulative hits, misses, entries, bytes per kind).
-- Fingerprint `TTDDCacheKey.fingerprint()` includes model tag, `TTDD_NANO_QUALITY_LOSS_PCT`, `TTDD_NANO_KV_BITS`, MTP flags (`TTDD_CACHE_FINGERPRINT` override).
-- Atomic metrics JSON at `~/Downloads/TTDD/run/ttdd-cache.metrics.json` written immediately on every hit/miss/put so the monitor page is current.
+- Tables: `cache_entries` (kind, key, token_count, token_ids, value/file_path, bytes, created/last_used, expires_at), `cache_stats` (cumulative hits, misses, entries, bytes per kind), `cache_substats` (per-sub-kind hits/misses for `chatwire`/`tokseg`/`tok`/`toolrender`, schema `user_version=3`).
+- Fingerprint `TTDDCacheKey.fingerprint()` (`ttdd-cache-v3`) is built from runtime-verified identity, not raw env strings: `model|manifest=<cluster+node manifest SHA-256>|binary=<sha256 content digest of the executable>|tok=tekken-<vocab>-<special>-<tokenizer SHA-256 prefix>|tpl=<template tag>|engine=<canonical NanoQualityLossProfile profile tag with exact Float bit patterns>|rank|world`, registered via `TTDDCacheKey.configureRuntimeIdentity(...)` by `NanoDistributedBackend.init` (manifest + engine tag) and `Mistral5NanoServeCommand.configureCacheIdentity` (rank/world/binary/tokenizer/template). `TTDD_CACHE_FINGERPRINT` remains a test/CLI override only.
+- Atomic metrics JSON at `~/Downloads/TTDD/run/ttdd-cache.metrics.json`, written by a coalesced async writer (0.5 s cadence, encoded/written off the store lock on a utility queue). Hit/miss and sub-kind counters accumulate in memory (`pendingHits`/`pendingMisses`/`pendingSub`) and are persisted transactionally by `flushPendingStatsLocked` (`BEGIN IMMEDIATE` … `COMMIT`; counters zeroed **only after** a clean `COMMIT`, `NB-112`), flushed with each metrics publication; no SQLite `UPDATE` runs per lookup on the inference hot path.
 - Disable switch: `TTDD_CACHE_DISABLED=1`.
 
 ### The nine implemented cache layers
 
 | # | Kind ID | Implementation | License / key |
 |---:|---|---|---|
-| 1 | `prefix_snapshot` | `NanoPrefixCachePersistence` binary-plist snapshot codec + SQLite/blob persistence of self-contained pinned snapshots (`2,048` / `8,576` tokens), restored across restarts/slots | Token IDs SHA-256 + engine fingerprint; verified token IDs; loaded lazily in `restoreSlotPrefixIfAvailable` / `restoreLongestPrefixIfAvailable` |
+| 1 | `prefix_snapshot` | `NanoPrefixCachePersistence` `TTDDPX03` streaming binary snapshot codec + SQLite/blob persistence of self-contained pinned snapshots (initially `2,048` / `8,576` tokens; milestone set now also includes the dynamic TTDD boundary and client breakpoints, all filtered to the self-contained cap `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS`, default 16,384, opt-in up to 131,072), restored across restarts/slots | Token IDs SHA-256 + engine fingerprint; verified token IDs; loaded lazily in `restoreSlotPrefixIfAvailable` / `restoreLongestPrefixIfAvailable` |
 | 2 | `prefix_trie` | Block-level checkpoints every `2,048` tokens (`TTDD_CACHE_BLOCK_TOKENS`), persisted SSD-only and **not retained in RAM** (avoided 8 GB node swapout), longest-prefix lookup | Same token-ID hash + kind; `defer` drops reloaded checkpoints after restore |
 | 3 | `expert_warm` | On snapshot capture, persist L1-resident expert IDs grouped by MoE block (`residentKeys()`, max 64/block); on restore async `enqueueLookaheadPrefetch` up to 32 experts | Same prefix key; lookup records hit/miss |
 | 4 | `expert_hotness` | `TTDDExpertHotness` records routed expert IDs in `prepareTopK` / `beginPrefillUnionLoad`; flushes top-64/block to SQLite; startup injects stored seeds ahead of router priors during `prewarmFromRouterPriors`; tracks seeded hits/misses | `hotness-v1|fingerprint`; `TTDDExpertHotness.shared.activateSeeds()` |
@@ -31,6 +31,15 @@
 | 9 | `tool_catalog` | `OpenAIToolCatalogBuilder.build` caches normalized `OpenAIToolCatalog` JSON keyed by canonical sorted tool JSON + `allowNamespaces` + fingerprint | `toolcat-v1|fingerprint|ns|base64(canonical tools)` |
 
 The new file `Sources/Core/TTDDExpertHotness.swift` implements #4; `Sources/Mistral5Nano/NanoPrefixCachePersistence.swift` implements #1/#2/#3 codec and persistence.
+
+> **Post-closure key/codec updates (2026-12-26 follow-up passes):** the table above shows the
+> initial licenses; current key versions are `chatwire-v2` (typed binary encoding), `tok-v3`,
+> `tokseg-v1`, `toolrender-v2`, `xg-v3`, `toolcat-v2`, `resp-v2`, `hotness-v2`, `trunk-v2`, all
+> bound to the `ttdd-cache-v3` fingerprint. The snapshot codec is the `TTDDPX03` streaming binary
+> format (format v3: explicit little-endian arrays, persisted `createdAt`, SHA-256 payload digest,
+> 16 KiB alignment/padding), not binary plist. Full chat-wire prompts no longer persist `tok-v3`
+> rows to SQLite (bounded process-local RAM LRU only); `recordSubKind` publishes `chatwire`/`tokseg`/
+> `tok`/`toolrender` sub-kind counters into `cache_substats` and the metrics JSON `sub_caches`.
 
 ## 2. TTDD Monitor Cache Page (`v77`)
 
@@ -100,7 +109,8 @@ CACHE DISK  4.18 / 16.00 GiB   ENTRIES 41
 
 - Cache page now renders five additional per-node rows:
   - `KV STATS` (`<kvBits>b/<indexerBits>b <sessions>s <context>`, e.g. `8b/8b 4s 1M`)
-  - `KV RAM` (resident KV hot rings + replicated buffers)
+  - `KV RAM` (per-store `residentMemoryBytes`: GPU replicated KV buffers + CPU hot rings **+ C3
+    cold-row working-set cache**, `NB-129`)
   - `IDX RAM` (allocated DSA indexer key state)
   - `KV DISK` (on-disk `nano-kv-*.bin` bytes / configured 4-session max-context capacity in GiB)
   - `DISK FREE` (free/total data-volume GiB from `statfs`, or free GiB on narrow terminals)

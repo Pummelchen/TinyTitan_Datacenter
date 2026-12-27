@@ -127,7 +127,8 @@ public enum ThunderboltLinkDiscoverer {
     }
 
     public static func discoverAll() throws -> [ThunderboltLink] {
-        guard let rawInterfaces = SCNetworkInterfaceCopyAll() else {
+        let rawInterfacesOpt: CFArray? = SCNetworkInterfaceCopyAll()
+        guard let rawInterfaces = rawInterfacesOpt else {
             throw ThunderboltDiscoveryError.systemConfigurationUnavailable
         }
         var names: [String: String] = [:]
@@ -178,7 +179,8 @@ public enum ThunderboltLinkDiscoverer {
     /// hardware MAC addresses, without depending on IPv4 assignment or
     /// interface naming order. Used by TB4Net cable auto-detection at start.
     public static func discoverHardwareInterfaces() throws -> [ThunderboltHardwareInterface] {
-        guard let rawInterfaces = SCNetworkInterfaceCopyAll() else {
+        let rawInterfacesOpt: CFArray? = SCNetworkInterfaceCopyAll()
+        guard let rawInterfaces = rawInterfacesOpt else {
             throw ThunderboltDiscoveryError.systemConfigurationUnavailable
         }
         var names: [String] = []

@@ -3312,6 +3312,8 @@ public enum Mistral5NanoServeCommand {
             && ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
             && mediaRows == nil
         var agreedRestoreTokenCount: Int? = nil
+        var lockstepProposedTokenCount = -1
+        var lockstepAllAvailableFlag = 0
         if allowPrefixCache, let control {
             let localProposal = backend.proposeLongestPrefixRestoreLength(promptTokens: prompt)
             let proposals = try control.allGatherUInt32(UInt32(clamping: localProposal))
@@ -3328,6 +3330,8 @@ public enum Mistral5NanoServeCommand {
                     promptTokens: prompt, tokenCount: candidate)
                 : false
             let allAvailable = try control.allTrue(available)
+            lockstepProposedTokenCount = candidate
+            lockstepAllAvailableFlag = allAvailable ? 1 : 0
             agreedRestoreTokenCount = (candidate > 0 && allAvailable) ? candidate : 0
         }
         let restored: Int
@@ -3361,9 +3365,8 @@ public enum Mistral5NanoServeCommand {
             throw error
         }
         if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
-            let proposed = agreedRestoreTokenCount ?? -1
             FileHandle.standardError.write(Data(
-                "MISTRAL_LOCKSTEP role=single rank=\(backend.rank) action=restore slot=0 proposed=\(proposed) all=\(proposed >= 0 ? 1 : 0) restored=\(restored)\n".utf8))
+                "MISTRAL_LOCKSTEP role=single rank=\(backend.rank) action=restore slot=0 proposed=\(lockstepProposedTokenCount) all=\(lockstepAllAvailableFlag) restored=\(restored)\n".utf8))
         }
         let prefillComputedTokens = max(0, prompt.count - restored)
         if !startedMetrics {

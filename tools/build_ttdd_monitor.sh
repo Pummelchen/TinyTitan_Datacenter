@@ -45,6 +45,22 @@ cd "$ROOT"
 export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD 2>/dev/null || date +%s)"
 export ZERO_AR_DATE=1
 
+# NB-137: Run the monitor unit tests before shipping a new version. This must
+# stay in the DEBUG configuration: `@testable import TTDDMonitor` requires
+# testability enabled, and release builds disable it. `--filter` still builds
+# every test target, so a broken unrelated target blocks the release too —
+# intended, since node1 integration builds the whole package anyway. Skippable
+# only via explicit `TTDD_MONITOR_SKIP_TESTS=1`.
+if [[ "${TTDD_MONITOR_SKIP_TESTS:-0}" == "1" ]]; then
+  echo "warning: TTDD_MONITOR_SKIP_TESTS=1 — skipping TTDDMonitorTests" >&2
+else
+  swift test \
+    --filter TTDDMonitorTests \
+    --scratch-path "$SCRATCH" \
+    --triple "$TARGET" \
+    --disable-automatic-resolution
+fi
+
 swift build \
   --configuration release \
   --product ttdd-monitor \

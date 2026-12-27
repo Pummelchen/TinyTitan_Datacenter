@@ -169,13 +169,12 @@ package enum VideoFrameSampler {
             let output = directory.appendingPathComponent("output-\(tool).mp4")
             do {
                 try run(tool: tool, input: input, output: output)
-                let size =
-                    (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                let size = fileSizeBytes(atPath: output.path)
                 guard size > 0, size <= maximumTranscodeBytes else {
                     throw Failure.unreadable("\(tool) output exceeded the size limit")
                 }
                 let transcoded = try Data(contentsOf: output)
-                guard transcoded.count <= maximumTranscodeBytes else {
+                guard !transcoded.isEmpty, transcoded.count <= maximumTranscodeBytes else {
                     throw Failure.unreadable("\(tool) output exceeded the size limit")
                 }
                 return transcoded
@@ -239,8 +238,7 @@ package enum VideoFrameSampler {
                 timedOut = true
                 break
             }
-            let size =
-                (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            let size = fileSizeBytes(atPath: output.path)
             if size > maximumTranscodeBytes {
                 outputTooLarge = true
                 break
@@ -266,7 +264,7 @@ package enum VideoFrameSampler {
         guard FileManager.default.fileExists(atPath: output.path) else {
             throw Failure.unreadable("\(tool) produced no output")
         }
-        let size = (try? output.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        let size = fileSizeBytes(atPath: output.path)
         guard size > 0 else {
             throw Failure.unreadable("\(tool) produced no output")
         }
@@ -278,6 +276,13 @@ package enum VideoFrameSampler {
 
     private static let maximumTranscodeBytes = 512 * 1024 * 1024
     private static let maximumTranscodeSeconds = 60
+
+    private static func fileSizeBytes(atPath path: String) -> Int {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let num = attrs[.size] as? NSNumber
+        else { return 0 }
+        return max(0, num.intValue)
+    }
 
     private static func roundedInt(_ value: Double) -> Int? {
         guard value.isFinite else { return nil }

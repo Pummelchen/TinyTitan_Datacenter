@@ -42,7 +42,7 @@ final class OpenAIBackgroundResponseStore: @unchecked Sendable {
         let envMaxBytes = Int(env["TTDD_BACKGROUND_RESPONSE_MAX_BYTES"] ?? "")
         let envTTL = Double(env["TTDD_BACKGROUND_RESPONSE_TTL_SECONDS"] ?? "")
         self.maxJobs = max(1, envMaxJobs ?? maxJobs)
-        self.maxPendingBytes = max(1024, envMaxBytes ?? maxPendingBytes)
+        self.maxPendingBytes = max(1, envMaxBytes ?? maxPendingBytes)
         self.ttlSeconds = max(1, envTTL ?? ttlSeconds)
     }
 

@@ -565,15 +565,16 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertTrue(flight.claim(key))
 
         let waiterDone = expectation(description: "waiter unblocked after owner finish")
-        var waiterClaimedOwnership = true
+        final class ClaimBox: @unchecked Sendable { var value = true }
+        let waiterClaimedOwnership = ClaimBox()
         DispatchQueue.global(qos: .userInitiated).async {
-            waiterClaimedOwnership = flight.claim(key)
+            waiterClaimedOwnership.value = flight.claim(key)
             waiterDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.05)
         flight.finish(key)
         wait(for: [waiterDone], timeout: 2.0)
-        XCTAssertFalse(waiterClaimedOwnership)
+        XCTAssertFalse(waiterClaimedOwnership.value)
 
         // Distinct presence/frequency/repetition penalties or logit_bias must produce distinct keys.
         let svc = Mistral5NanoServeSampling(

@@ -299,11 +299,12 @@ public final class BPFChannel: @unchecked Sendable {
         case .anySourceToLocalOrBroadcast:
             return [
                 bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 12),
-                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 8, k: UInt32(etherType)),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 9, k: UInt32(etherType)),
                 bpf_insn(code: UInt16(BPF_LD | BPF_W | BPF_ABS), jt: 0, jf: 0, k: 0),
-                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 2, k: macHi),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 3, k: macHi),
                 bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 4),
-                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 3, jf: 4, k: macLo),
+                bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 4, jf: 0, k: macLo),
+                bpf_insn(code: UInt16(BPF_LD | BPF_W | BPF_ABS), jt: 0, jf: 0, k: 0),
                 bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 3, k: 0xFFFF_FFFF),
                 bpf_insn(code: UInt16(BPF_LD | BPF_H | BPF_ABS), jt: 0, jf: 0, k: 4),
                 bpf_insn(code: UInt16(BPF_JMP | BPF_JEQ | BPF_K), jt: 0, jf: 1, k: 0xFFFF),

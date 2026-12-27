@@ -58,7 +58,7 @@ final class TB4NetImportTests: XCTestCase {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey])
             guard values.isRegularFile == true else { continue }
             let path = url.path.replacingOccurrences(of: vendor.path + "/", with: "")
-            guard path != "PROVENANCE.json" else { continue }
+            guard path != "PROVENANCE.json", url.lastPathComponent != ".DS_Store" else { continue }
             actual.insert(path)
             XCTAssertFalse(url.pathExtension == "o", "Imported object file: \(path)")
             XCTAssertFalse(url.pathExtension == "a", "Imported static library: \(path)")
@@ -77,9 +77,9 @@ final class TB4NetImportTests: XCTestCase {
         let manifest = try String(
             contentsOf: repositoryRoot.appending(path: "Package.swift"), encoding: .utf8
         )
-        XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC""#))
+        XCTAssertTrue(manifest.contains(#"name: "TB4NetC""#))
         XCTAssertTrue(manifest.contains(#".target(name: "TB4Net""#))
         XCTAssertTrue(manifest.contains(#"dependencies: ["TB4NetC", "Transport"]"#))
-        XCTAssertTrue(manifest.contains(#".target(name: "TB4NetC", cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)])"#))
+        XCTAssertTrue(manifest.contains(#"cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)]"#))
     }
 }

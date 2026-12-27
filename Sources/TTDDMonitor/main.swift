@@ -324,10 +324,17 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         return copy
     }
 
+    /// Runs the destructive usage reset and the follow-up refresh on the worker's
+    /// serial queue (`NB-138`, `NB-147`). The render thread must never touch the
+    /// file readers concurrently with the timer-driven `refreshSync` (shared,
+    /// non-lock-protected reader caches), and the reset must not stall the UI.
     func requestUsageReset() {
-        let live = localReader.isServeProcessRunning()
-        _ = usageReader.requestReset(serveIsLive: live)
-        refreshSync(blockingLatency: false)
+        queue.async { [weak self] in
+            guard let self else { return }
+            let live = localReader.isServeProcessRunning()
+            _ = usageReader.requestReset(serveIsLive: live)
+            refreshSync(blockingLatency: false)
+        }
     }
 
     private func refreshSync(blockingLatency: Bool) {

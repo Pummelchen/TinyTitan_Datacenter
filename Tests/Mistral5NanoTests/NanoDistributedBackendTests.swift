@@ -508,7 +508,15 @@ final class NanoDistributedBackendTests: XCTestCase {
         let coldLogits = Array(
             UnsafeBufferPointer(start: coldPtr, count: backend.trunk.topLevel.lmHeadLocalRows))
 
-        let warmRestored = try backend.prefill(tokens: extendedPrompt, allowPrefixCache: true)
+        let proposedLen = backend.proposeLongestPrefixRestoreLength(promptTokens: extendedPrompt)
+        XCTAssertEqual(proposedLen, extendedPrompt.count - 1)
+        XCTAssertTrue(
+            backend.canRestoreLongestPrefixExact(
+                promptTokens: extendedPrompt, tokenCount: proposedLen))
+        let warmRestored = try backend.prefill(
+            tokens: extendedPrompt,
+            allowPrefixCache: true,
+            agreedRestoreTokenCount: proposedLen)
         XCTAssertEqual(warmRestored, extendedPrompt.count - 1)
         let warmPtr = try backend.computeLocalLogitsPointer()
         let warmLogits = Array(

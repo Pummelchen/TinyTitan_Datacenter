@@ -16,8 +16,11 @@ compile/tests/memory qualification/release completed** (see §4–§6).
   - `.q8` precision: 128 B signed INT8 keys + 4 B FP32 scale = **132 B/row** (`-48.4%` vs 256 B
     BF16); demand-grown keys/scales buffers; trim on slot release; `preallocateRows` verification
     hook.
-  - Deterministic quantization: BF16-round first, `scale = maxAbs / 127` (or `1` for all-zero),
-    `q = clamp(rint(v / scale), -127, 127)` with round-to-nearest-even on both CPU and GPU.
+  - Deterministic quantization: BF16-round first, then reciprocal-multiply symmetric INT8 —
+    `scale = maxAbs / 127.0` (or `1.0` for all-zero), `inv = 127.0 / maxAbs` (or `0.0`),
+    `q = clamp(rint(v * inv), -127, 127)` with round-to-nearest-even (`rint` /
+    `.rounded(.toNearestOrEven)`) on both CPU and GPU. Score-kernel dequantization `q * scale` is
+    an approximate reconstruction, not an exact inversion.
   - Exact q8 snapshots packed into the existing `[UInt16]` shape (`rowCount * 128` words per
     block; 64 key words + 2 scale words = 66 used per row), preserving `validateSnapshotShape` and
     `NanoPrefixCachePersistence` wire compatibility; BF16 snapshots remain byte-identical.
@@ -56,9 +59,17 @@ compile/tests/memory qualification/release completed** (see §4–§6).
    `setBuffer(offset:)` bindings. BF16 direct pack still uses the existing `slot * 256` offset.
 3. **GPU/CPU parity:** both CPU (`quantizeBF16Row`/`quantizeFloatRow`) and GPU
    (`nano_indexer_q8_pack_f32_rows`, `nano_indexer_q8_pack_bf16_indexed`,
-   `indexer_q8_pack_f32`) round to BF16 first, use the same `maxAbs/127` scale, and use
-   round-to-nearest-even (`rint` / `.rounded(.toNearestOrEven)`). Added unit test compares CPU vs GPU
-   packed snapshot bytes bit-for-bit.
+   `indexer_q8_pack_f32`) round to BF16 first (GPU `nano_round_bf16_f32` inside both the `maxAbs`
+   and quantization passes for the FP32 kernel; the BF16-indexed kernel consumes already-rounded
+   `nano_bf16_to_f32` inputs), derive the identical per-row pair `scale = maxAbs > 0 ? maxAbs/127.0 : 1.0`
+   and `inv = maxAbs > 0 ? 127.0/maxAbs : 0.0`, quantize by reciprocal multiply
+   `rint(v * inv)` (not `v / scale`) clamped to `[-127, 127]` with round-to-nearest-even, and store
+   the FP32 `scale` verbatim. Dequantization in the score kernels is `float(key) * scale` — an
+   approximate reconstruction rather than an exact inverse of the quantizer. Added unit tests
+   compare CPU vs GPU packed snapshot bytes bit-for-bit, including the `NB-134` adversarial set
+   (`testAdversarialQ8CPUAndGPUByteParityForTiesSubnormalsAndZeros`: all-zero rows incl. `-0.0`,
+   exact half-way rounding ties, subnormal/near-`Float.leastNormalMagnitude` magnitudes, and
+   large dynamic-range outliers at `±16,384`).
 4. **Snapshot exactness:** q8 `packQ8Rows`/`unpackQ8Rows` store raw INT8 bytes plus exact FP32
    scale bits, with no BF16-dequantization round trip; restore/clone tests verify
    `snapshotRows().data` equality. `restoreRows` copies bytes via `Data.copyBytes` to avoid
@@ -96,8 +107,10 @@ compile/tests/memory qualification/release completed** (see §4–§6).
 1. Golden baseline runner PID `13811` completed all 24/24 cells and restored production before
    node build/test work began.
 2. Node1 tests:
-   - `Mistral5NanoIndexerKeyStorageQ8Tests` 1/1 (CPU/GPU q8 pack byte parity + score tolerance +
-     exact snapshot/clone/trim/preallocate)
+   - `Mistral5NanoIndexerKeyStorageQ8Tests` 1/1 at audit time (CPU/GPU q8 pack byte parity + score
+     tolerance + exact snapshot/clone/trim/preallocate); the `NB-134` reciprocal-multiply follow-up
+     added `testAdversarialQ8CPUAndGPUByteParityForTiesSubnormalsAndZeros` (zeros/`-0.0`, exact
+     rounding ties, subnormals, large dynamic range) to the same test class
    - `NanoSharedKVTests` 3/3 (capacity arithmetic, precision/cache-tag rules, `NanoMetalPipelines`
      q8 shader compile + pack/score execution)
    - `Mistral5NanoIndexerKeyStorageTests` 1/1, `Mistral5NanoContextCapacityTests` 2/2,

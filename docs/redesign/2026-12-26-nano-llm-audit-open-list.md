@@ -72,8 +72,10 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
       in-memory coalesced main/sub hit-miss counters flushed with the 0.5 s metrics writer instead
       of a SQLite UPDATE per lookup.
 - [x] **O7 residual** `Mistral5NanoRingCollectives.broadcastRaw` using the transport's
-      unidirectional 2-hop `broadcastFast`; both single-stream and multi-slot grammar masks now
-      broadcast 32 KiB from rank 0 instead of 4× 32 KiB allGather.
+      unidirectional 2-hop `broadcastFast` (3 ring messages, auto-chunked at `maxPayloadBytes`;
+      grammar masks use ring layer `0xFB`); both single-stream and multi-slot grammar masks now
+      broadcast the 32 KiB mask (262,144-vocab / 32 × 4 B) from rank 0 instead of 4× 32 KiB
+      allGather.
 - [x] **B5 residual** `prompt_cache_retention: in_memory` / `prompt_cache_options` in-memory now
       suppresses persistent prefix-cache reuse/capture for that request (OpenAI chat/completions
       TLS plumbing), so no snapshot is written to SSD under an in-memory policy.
@@ -150,8 +152,9 @@ Audited report base: `3ba5dd61`; checked against `6ec6aa9e` and implemented on t
 - C6 main/sub hit-miss deltas are coalesced in memory, visible immediately in `snapshotMetrics()`
   for tests, flushed transactionally with the 0.5 s metrics writer, and persisted to
   `cache_substats` (schema `user_version=3`).
-- O7 raw broadcast uses the unidirectional 2-hop transport broadcast and copies only 32 KiB per
-  constrained decode token instead of 4× allGather.
+- O7 raw broadcast uses the unidirectional 2-hop transport broadcast (`broadcastFast`, 3 messages
+  instead of 12) and copies only the 32 KiB mask per constrained decode token instead of 4× 32 KiB
+  allGather; `broadcastRaw` chunks any payload larger than `transport.maxPayloadBytes`.
 - B5 `in_memory` disables persistent prefix cache reuse/capture for the request; B6 coalesces
   1-token tails and drops <64-token-near breakpoint stops; B7 skips duplicate metadata captures.
 - Node1 verification: `TTDDCacheStoreTests` 8/8, `NanoPrefixCachePersistenceTests` 4/4,

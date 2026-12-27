@@ -1,4 +1,5 @@
 import Foundation
+import Package
 import Transport
 
 /// Per-sequence sampling parameters in a serve request.
@@ -481,7 +482,7 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
                 try sendSlice.withUnsafeBytes { sRaw in
                     try recvSlice.withUnsafeMutableBytes { rRaw in
                         guard let sBase = sRaw.baseAddress, let rBase = rRaw.baseAddress else { return }
-                        try transport.allGather(local: sBase, output: rBase, chunkBytes: chunkBytes, layer: 0xFE)
+                        try self.transport.allGather(local: sBase, output: rBase, chunkBytes: chunkBytes, layer: 0xFE)
                     }
                 }
             }

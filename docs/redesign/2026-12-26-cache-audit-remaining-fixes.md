@@ -21,12 +21,26 @@ identity, streaming checksummed snapshots, atomic blob writes, resident expert b
   target/slot/MTP atomically, records one miss and returns fail-closed 0. The continuous worker
   `.restorePrefix` handler catches cache errors and recovers instead of throwing out of the lockstep
   loop.
-- **P0-3 Resolved engine fingerprint.** `TTDDCacheKey.fingerprint()` is now `ttdd-cache-v3` with an
-  `engine=<canonical profile>` component configured by `NanoDistributedBackend.init` after resolving
-  `NanoQualityLossProfile`, MTP enable and shard flags. `canonicalCacheTag` covers every profile field
-  including `q8TrunkScope`, top-K/prefill top-K/max-unique, router mass, DSA window, MTP relax/prob/K/top-K,
-  skipped MoE blocks, shard flags and MTP enable; model manifest, tokenizer, template and binary tag
-  are part of the fingerprint too. Raw env strings are gone from the key.
+- **P0-3 Resolved engine fingerprint.** `TTDDCacheKey.fingerprint()` is now
+  `ttdd-cache-v3|<model>|manifest=<…>|binary=<…>|tok=<…>|tpl=<…>|engine=<…>|rank=<…>|world=<…>`,
+  composed exclusively from runtime-verified identity registered through
+  `TTDDCacheKey.configureRuntimeIdentity(...)` (raw env strings are gone from the key;
+  `TTDD_CACHE_*` variables remain test/CLI overrides only). Registration order:
+  `NanoDistributedBackend.init` configures `modelManifestHash` (SHA-256 hex of the cluster+node
+  manifest under the `TTDD.mistral5nano.node-manifest.v1` domain) and
+  `engineProfileTag = NanoQualityLossProfile.canonicalCacheTag(...)` after resolving
+  `NanoQualityLossProfile`, MTP enable and shard flags; `Mistral5NanoServeCommand`
+  (`configureCacheIdentity`, also invoked by `Mistral5NanoRunCommand`) then sets the
+  `TTDD_CACHE_RANK`/`TTDD_CACHE_WORLD_SIZE` envs and configures the binary tag
+  (`sha256-<hex>` content SHA-256 of the executable, `size-mtime` fallback only if the read
+  fails), tokenizer tag (`tekken-<vocabSize>-<specialCount>-<first 16 hex of the tokenizer file
+  SHA-256>`) and template tag. `canonicalCacheTag` emits every resolved profile field in fixed
+  order — `loss`, `q8`, `topk`, `pftopk`, `pfmaxu`, `pfchunk`, `mass`, `kv`, `dsa`, `mtprelax`,
+  `mtpprob`, `mtpk`, `mtptopk`, `skip`, `shardd`, `shardu`, `mtp`, plus `idx=<bits>` only when
+  indexer precision is not BF16 — with `mass`/`mtprelax`/`mtpprob` serialized as exact 8-hex-digit
+  IEEE-754 Float bit patterns (canonicalized `-0.0`→`+0.0`, NaN→quiet NaN), so semantically
+  identical settings share a fingerprint and any effective configuration change separates keys.
+  The result is memoized only once identity is configured and no per-call env override is active.
 - **P0-4 Bounded RAM metadata snapshots restored.** End-of-prompt, cancel/resume and new slot-release
   turn-end captures retain metadata-only GDP/wide/cursor snapshots in a bounded 8-entry RAM LRU while
   self-contained KV blobs remain SSD-only. Loaded SSD blobs are dropped from RAM after restore; RAM
@@ -96,12 +110,24 @@ identity, streaming checksummed snapshots, atomic blob writes, resident expert b
 - **P2-10 I/O.** Snapshot writer buffers into 1 MiB sequential writes and closes via `defer`; snapshot,
   file-cache and trunk reads use `F_NOCACHE` pread rather than mmap/UBC.
 - **O1/O3/O4/O5** addressed through the metadata snapshot, warm-tie/accounting, decayed prior and
-  existing RAM segment/wire caches; **O7** word-level `memcpy` mask transfer and regex cache implemented
-  (full rank-0 broadcast deferred until a tested ring broadcast primitive is wired).
+  existing RAM segment/wire caches; **O7** word-level `memcpy` mask transfer, regex cache, and the
+  rank-0 grammar-mask broadcast are implemented (`Mistral5NanoRingCollectives.broadcastRaw` on the
+  transport's unidirectional 2-hop `broadcastFast`).
 
-## Remaining boundary
+## Remaining boundary (architectural scope, current post-`cac80f4f` state)
 
-- Full prefix-chained/delta SSD checkpoint format for 128K–1M contexts remains future work; current
-  self-contained checkpoints are bounded by `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` (default 16,384).
-- Grammar mask ring transfer still uses `allGatherRaw` (only rank 0's mask is consumed); replacing it
-  with a raw-L2 broadcast needs a new tested collective primitive.
+Two distinct storage tiers must not be conflated:
+
+1. **Disk-backed sparse KV rows scale to 1M context.** `NanoSparseKVStore` stores owned DCP rows in
+   `F_NOCACHE` per-block SSD files with a bounded power-of-two RAM hot ring, so working context
+   scales to 1,048,576 tokens per session and 4×1M in shared-KV mode without heap growth.
+2. **Persistent self-contained SQLite prefix snapshots are intentionally bounded.**
+   `NanoPrefixCachePersistence` snapshots are self-contained (full GDP/wide/cursor state in one
+   blob) and capped by `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` (default 16,384; opt-in clamp
+   `64...131,072`). There is **no** disk-streamed delta/chained 128K–1M persistent prefix
+   checkpoint format; a full-chain segment/delta KV format is not adopted (it would require a new
+   on-disk KV composition format and physical 8 GB zero-swap revalidation). Bounded snapshots must
+   never be represented as full 1M persistent prefix checkpointing.
+
+- Grammar mask ring transfer uses `Mistral5NanoRingCollectives.broadcastRaw` (unidirectional 2-hop
+  `broadcastFast` from rank 0, 32 KiB mask per constrained decode token), not `allGatherRaw`.

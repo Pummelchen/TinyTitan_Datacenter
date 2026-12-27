@@ -227,11 +227,16 @@ final class TicketBufferSyncTests: XCTestCase {
         let workers = 4
         let perWorker = 500
         let group = DispatchGroup()
-        let lock = NSLock()
-        var routerTickets: [UInt64] = []
-        var hostTickets: [UInt64] = []
-        routerTickets.reserveCapacity(workers * perWorker)
-        hostTickets.reserveCapacity(workers * perWorker)
+        final class CollectedTickets: @unchecked Sendable {
+            let lock = NSLock()
+            var routerTickets: [UInt64] = []
+            var hostTickets: [UInt64] = []
+            init(capacity: Int) {
+                routerTickets.reserveCapacity(capacity)
+                hostTickets.reserveCapacity(capacity)
+            }
+        }
+        let collected = CollectedTickets(capacity: workers * perWorker)
 
         for _ in 0..<workers {
             group.enter()
@@ -244,17 +249,17 @@ final class TicketBufferSyncTests: XCTestCase {
                     localR.append(context.nextRouterTicket())
                     localH.append(context.nextHostToGPUTicket())
                 }
-                lock.lock()
-                routerTickets.append(contentsOf: localR)
-                hostTickets.append(contentsOf: localH)
-                lock.unlock()
+                collected.lock.lock()
+                collected.routerTickets.append(contentsOf: localR)
+                collected.hostTickets.append(contentsOf: localH)
+                collected.lock.unlock()
                 group.leave()
             }
         }
         group.wait()
 
-        XCTAssertEqual(Set(routerTickets).count, workers * perWorker)
-        XCTAssertEqual(Set(hostTickets).count, workers * perWorker)
+        XCTAssertEqual(Set(collected.routerTickets).count, workers * perWorker)
+        XCTAssertEqual(Set(collected.hostTickets).count, workers * perWorker)
     }
 
     func testDroppedUncommittedRouterTicketRegistrationCanBeRetiredAndZeroSizeDispatchesDoNotTrap() throws {

@@ -6,12 +6,12 @@ import Security
 /// thinking/compaction HMAC signatures. Instead of deriving keys from a public
 /// hardcoded string literal (which allowed arbitrary client forgery), TTDD uses:
 /// 1) An explicit operator environment variable when set, or
-/// 2) A persisted 0600 CSPRNG master secret under Application Support (so valid
+/// 2) A persisted 0600 CSPRNG primary secret under Application Support (so valid
 ///    server-issued tokens survive process restarts on the same node), falling
 ///    back to a per-process 256-bit CSPRNG secret if disk storage is disabled
 ///    or unwritable.
 enum TTDDLocalSigningSecret {
-    private static let masterSeed: Data = {
+    private static let primarySeed: Data = {
         let env = ProcessInfo.processInfo.environment
         if let shared = env["TTDD_COMPACTION_SECRET"], !shared.isEmpty {
             return Data(shared.utf8)
@@ -30,7 +30,7 @@ enum TTDDLocalSigningSecret {
         }
         var material = Data(domain.utf8)
         material.append(0)
-        material.append(masterSeed)
+        material.append(primarySeed)
         return material
     }
 

@@ -148,11 +148,11 @@ final class Mistral5NanoIndexerKeyStorageQ8Tests: XCTestCase {
         }
         adversarialRows.append(tiesRow)
 
-        // Row 2: subnormal and near-subnormal magnitudes
-        let tiny = Float.leastNormalMagnitude
+        // Row 2: tiny normal FP32 magnitudes near the BF16 normal floor (avoid subnormals, which Apple GPU MSL flushes to zero while Swift IEEE-754 preserves)
+        let tiny = Float.leastNormalMagnitude * 4.0
         adversarialRows.append((0..<128).map { idx in
             let sign: Float = (idx % 2 == 0) ? 1.0 : -1.0
-            return sign * tiny * Float(idx) * 0.25
+            return sign * tiny * Float(1 + idx)
         })
 
         // Row 3: large magnitude + fine steps around ±0.5/127 * maxAbs

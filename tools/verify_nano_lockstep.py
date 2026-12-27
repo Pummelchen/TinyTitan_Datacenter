@@ -89,7 +89,13 @@ NODES: list[str | None] = [
 CANDIDATE_BIN = _CFG.get("TTDD_VERIFY_CANDIDATE_BIN", "./mistral-run/ttdd-opt")
 DEFAULT_PORT = int(_CFG.get("TTDD_VERIFY_PORT", "8090"))
 DEFAULT_CACHE_DIR_NAME = "ttdd-cache-verify"
-DEFAULT_KV_DIR_PREFIX = "nano-kv-verify-rank"
+# `NanoDistributedBackend` always resolves the disk-KV directory to
+# `~/Downloads/TTDD/run/nano-kv-rank<rank>` (the `serve` path passes no `kvDirectory`
+# override and `NanoSparseKVStore` names files `nano-kv-r<N>-b<B>.bin`,
+# `nano-kv-s<S>-r<N>-b<B>.bin`, `nano-kv-mtp-r<N>-b<B>.bin` there), so fault
+# injection, inspection, and inter-run cache cleaning MUST target exactly that
+# directory name (`NB-07`, `NB-25`).
+DEFAULT_KV_DIR_PREFIX = "nano-kv-rank"
 
 
 def run_rank(rank: int, cmd: str, timeout: float = 60.0, check: bool = True,
@@ -100,7 +106,8 @@ def run_rank(rank: int, cmd: str, timeout: float = 60.0, check: bool = True,
         wrapped = f"ssh -T -o BatchMode=yes -o ConnectTimeout=6 {NODES[rank]} {shlex.quote(cmd)}"
         shell_cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PRIMARY_SSH_HOST, wrapped]
     proc = subprocess.run(
-        shell_cmd, capture_output=True, text=True, timeout=timeout, input=input_text)
+        shell_cmd, capture_output=True, text=True, timeout=timeout, input=input_text,
+        check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"rank {rank} command failed ({proc.returncode}): {cmd}\n{proc.stderr.strip()}")
@@ -245,24 +252,45 @@ def clean_cache(clean_kv: bool = True) -> None:
         run_rank(rank, " && ".join(cmds), check=True)
 
 
-def inspect_rank_kv_files(rank: int, directory: str | None = None) -> list[dict]:
-    """Independently inspects `nano-kv-*.bin` backing files on `rank` (`NB-07`, `NB-09`)."""
+def inspect_rank_kv_files(rank: int, directory: str | None = None,
+                          full_hash_max_bytes: int = 0) -> list[dict]:
+    """Independently inspects `nano-kv-*.bin` backing files on `rank` (`NB-07`, `NB-09`).
+
+    Every file reports `name`, `bytes`, and a head+tail `edge_sha256`. When
+    `full_hash_max_bytes > 0`, files at or below that size additionally carry a
+    `full_sha256` complete-file SHA-256 as an independent content proof (`NB-09`);
+    larger files keep edge hashing only to bound SSH/IO cost.
+    """
     target_dir = directory or kv_dir(rank)
+    cap = int(full_hash_max_bytes)
     py = (
         "import hashlib,json,pathlib\n"
         f"root=pathlib.Path({target_dir!r})\n"
+        f"full_cap={cap}\n"
         "items=[]\n"
         "if root.is_dir():\n"
         "    for p in sorted(root.glob('nano-kv-*.bin')):\n"
         "        st=p.stat()\n"
         "        h=hashlib.sha256()\n"
+        "        full=None\n"
         "        if st.st_size>0:\n"
         "            with p.open('rb') as f:\n"
         "                h.update(f.read(min(st.st_size, 65536)))\n"
         "                if st.st_size>65536:\n"
         "                    f.seek(max(0, st.st_size-65536))\n"
         "                    h.update(f.read(65536))\n"
-        "        items.append({'name':p.name,'bytes':st.st_size,'edge_sha256':h.hexdigest()})\n"
+        "            if full_cap>0 and st.st_size<=full_cap:\n"
+        "                full=hashlib.sha256()\n"
+        "                with p.open('rb') as f:\n"
+        "                    while True:\n"
+        "                        blk=f.read(1048576)\n"
+        "                        if not blk:\n"
+        "                            break\n"
+        "                        full.update(blk)\n"
+        "        item={'name':p.name,'bytes':st.st_size,'edge_sha256':h.hexdigest()}\n"
+        "        if full is not None:\n"
+        "            item['full_sha256']=full.hexdigest()\n"
+        "        items.append(item)\n"
         "print(json.dumps(items))\n"
     )
     raw = run_rank(rank, f"python3 -c {shlex.quote(py)}", check=True)
@@ -322,6 +350,15 @@ def inject_live_kv_row_faults(hot_rows: int = 512, row_bytes: int = 544) -> dict
         "print(json.dumps({'fault':'truncate_short_read','files':touched}))\n"
     )
     report[3] = json.loads(run_rank(3, f"python3 -c {shlex.quote(py_truncate)}", check=True))
+    # `NB-07`: fail closed when a rank has no spilled `nano-kv-*.bin` bytes at all —
+    # a vacuous "injected 0 faults" report must never pass as fault coverage.
+    for fault_rank in (1, 2, 3):
+        touched = report[fault_rank].get("files") or []
+        if not touched:
+            raise RuntimeError(
+                f"kv fault injection rank {fault_rank} touched 0 nano-kv-*.bin files in "
+                f"{kv_dir(fault_rank)} (no spilled disk-KV present; refusing to report a "
+                f"vacuous fault-injection pass)")
     return report
 
 
@@ -396,7 +433,7 @@ def post_json(port: int, path: str, payload: dict, timeout: float = 300.0,
         f"{auth_hdr}-H 'Content-Type: application/json' --data-binary @-")
     proc = subprocess.run(
         ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", PRIMARY_SSH_HOST, cmd],
-        capture_output=True, text=True, timeout=timeout + 20, input=body)
+        capture_output=True, text=True, timeout=timeout + 20, input=body, check=False)
     if proc.returncode != 0:
         return 0, proc.stderr.strip()
     text = proc.stdout
@@ -434,12 +471,21 @@ def fetch_logs(tag: str) -> dict[int, str]:
 
 
 def parse_lockstep_prefill(log: str) -> list[tuple[int, int]]:
+    """Parses `(cursor, n)` prefill chunks, failing closed on the `cursor=-1`
+    error sentinel the lockstep worker emits when `sessionSlot(...)` throws
+    (`(try? ...processedTokens) ?? -1`, `NB-25`): a sentinel must never be
+    silently dropped or compared as if it were a real chunk position."""
     out = []
     pattern = re.compile(
         r"MISTRAL_LOCKSTEP[^\n]*rank=(\d+)[^\n]*action=prefill[^\n]*"
-        r"cursor=(\d+) n=(\d+)")
+        r"cursor=(-?\d+) n=(\d+)")
     for match in pattern.finditer(log):
-        out.append((int(match.group(2)), int(match.group(3))))
+        cursor = int(match.group(2))
+        if cursor < 0:
+            raise AssertionError(
+                f"lockstep prefill line carries error-sentinel cursor=-1 "
+                f"(refusing to compare/ignore it, NB-25): {match.group(0)!r}")
+        out.append((cursor, int(match.group(3))))
     return out
 
 
@@ -481,8 +527,15 @@ def assert_restores_agree(logs: dict[int, str], label: str,
        and matches `expected_count` when specified.
     2. At every event index, the full agreement tuple `(proposed, all, restored)` is IDENTICAL
        across all four ranks (not just `restored`), and fail-closed consistency holds:
-       if `all == 0` or `proposed <= 0`, then `restored == 0`; if `all == 1` and `proposed > 0`,
-       then `restored == proposed`.
+       - `restored` must never be negative: the `-1` error sentinel must NEVER compare
+         equal across ranks (`-1 == -1` fails closed, `NB-25`).
+       - `all` must be exactly `0` or `1`.
+       - `proposed == -1` is the legitimate `role=single` no-candidate sentinel
+         (`agreedRestoreTokenCount ?? -1`); it MUST be paired with `all=0` and
+         `restored=0` and is reported as a no-restore sentinel event, never as a
+         real restore agreement.
+       - if `all == 0`, then `restored == 0`; if `all == 1` and `proposed > 0`,
+         then `restored == proposed`.
     """
     per_rank: dict[int, list[dict]] = {}
     for rank in range(4):
@@ -513,10 +566,28 @@ def assert_restores_agree(logs: dict[int, str], label: str,
             raise AssertionError(
                 f"{label}: restore event #{index} tuple (proposed, all, restored) diverges across ranks: {tuples}")
         proposed, all_flag, restored = tuples[0]
-        if all_flag == 0 and restored != 0:
+        if restored < 0:
+            # `restored` is a real restored-token count (>= 0) on every role; a
+            # negative value is an error sentinel and `-1 == -1` must NEVER pass
+            # as agreement (`NB-25`).
+            raise AssertionError(
+                f"{label}: restore event #{index} carries error-sentinel restored={restored} "
+                f"(sentinels must never compare equal, NB-25): {tuples}")
+        if all_flag not in (0, 1):
+            raise AssertionError(
+                f"{label}: restore event #{index} has invalid all={all_flag} (expected 0 or 1): {tuples}")
+        if proposed < 0:
+            # Legitimate `role=single` no-candidate sentinel (`agreedRestoreTokenCount ?? -1`):
+            # it must be paired with all=0/restored=0 and never counted as a real
+            # restore agreement.
+            if all_flag != 0 or restored != 0:
+                raise AssertionError(
+                    f"{label}: restore event #{index} sentinel proposed={proposed} paired with "
+                    f"all={all_flag}/restored={restored} (expected all=0 restored=0)")
+        elif all_flag == 0 and restored != 0:
             raise AssertionError(
                 f"{label}: restore event #{index} violated fail-closed agreement (all=0 but restored={restored})")
-        if proposed > 0 and all_flag == 1 and restored != proposed:
+        elif proposed > 0 and all_flag == 1 and restored != proposed:
             raise AssertionError(
                 f"{label}: restore event #{index} inconsistent (proposed={proposed}, all=1, restored={restored})")
         agreed_events.append([per_rank[r][index] for r in range(4)])
@@ -585,6 +656,12 @@ def run_kv_disk_fault_subtest(port: int, serving: str) -> dict:
         if code != 200 or not isinstance(base_resp, dict):
             raise AssertionError(f"kv disk baseline ({serving}) failed HTTP {code}: {base_resp}")
         base_sha = response_content_sha(base_resp)
+        # `NB-08`: capture the baseline lockstep sequence BEFORE fault injection so
+        # it contains exactly the baseline request's chunks (the post-fault request
+        # would otherwise append its own chunks to the same tag's log).
+        base_logs = fetch_logs(tag)
+        base_seq = assert_lockstep_sequences(base_logs, f"kv disk baseline {serving}")
+        assert_logs_zero_swapout(base_logs, f"kv disk baseline {serving}")
         kv_files_before = {r: inspect_rank_kv_files(r) for r in range(4)}
         for r in range(4):
             non_empty = [f for f in kv_files_before[r] if f["bytes"] > 0]
@@ -596,18 +673,26 @@ def run_kv_disk_fault_subtest(port: int, serving: str) -> dict:
         # Fresh request resets per-request `NanoSparseKVStore` (`ftruncate(0)` + fresh cold spill) when
         # `TTDD_PREFIX_CACHE=0`, except unlinked open fds which continue on unlinked inode or fail closed if
         # reopened; reboot/reset recovery must match `base_sha` bit-identically with 0 swapouts.
+        # A non-200 here is an acceptable fail-closed outcome; a 200 with a different
+        # content hash would be silent corruption.
         code_after, resp_after = post_json(port, "/v1/chat/completions", spill_payload, timeout=360)
+        after_status = code_after
         if code_after == 200 and isinstance(resp_after, dict):
             after_sha = response_content_sha(resp_after)
             if after_sha != base_sha:
                 raise AssertionError(
                     f"kv disk fault ({serving}) returned silent corrupted output! {after_sha} != {base_sha}")
+        elif code_after == 200:
+            raise AssertionError(
+                f"kv disk fault ({serving}) returned non-JSON 200 payload after injection: {resp_after!r}")
         sw_after = [swapouts(r) for r in range(4)]
         assert_zero_swap_delta(boot_info["sw_boot"], sw_after, f"kv_disk_fault_{serving}")
     finally:
         stop_candidate_cluster()
 
     # Reboot cleanly and verify fresh recovery matches `base_sha` identically across all 4 ranks.
+    # `NB-08`: the recovery run's prefill chunk sequence must also match the baseline
+    # sequence chunk-for-chunk (same env, same prompt, `TTDD_PREFIX_CACHE=0` cold path).
     tag_rec = f"kv_disk_recover_{serving}"
     boot_rec = boot_cluster(tag_rec, serving, port, env)
     try:
@@ -623,11 +708,18 @@ def run_kv_disk_fault_subtest(port: int, serving: str) -> dict:
     finally:
         stop_candidate_cluster()
     rec_logs = fetch_logs(tag_rec)
-    assert_lockstep_sequences(rec_logs, f"kv disk recovery {serving}")
+    rec_seq = assert_lockstep_sequences(rec_logs, f"kv disk recovery {serving}")
+    if rec_seq != base_seq:
+        raise AssertionError(
+            f"kv disk recovery ({serving}) prefill chunk sequence differs from baseline: "
+            f"{rec_seq[:8]} vs {base_seq[:8]}")
     assert_logs_zero_swapout(rec_logs, f"kv disk recovery {serving}")
     return {
         "baseline_sha": base_sha,
         "injected_faults": injected,
+        "post_fault_http_status": after_status,
+        "baseline_prefill_chunks": len(base_seq),
+        "recovery_prefill_chunks": len(rec_seq),
         "recovered_sha": rec_sha,
     }
 

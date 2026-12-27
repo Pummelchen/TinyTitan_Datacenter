@@ -10,10 +10,40 @@ set -euo pipefail
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source the optional gitignored cluster.env KEY=VALUE runbook (`NB-86`) WITHOUT
+# overriding variables already exported by the caller (env-first precedence,
+# strict KEY=VALUE parsing; mirrors tools/verify_nano_lockstep.py and the node
+# scripts). Production defaults apply seamlessly when no env file exists.
+load_cluster_env_file() {
+  local file="$1" line key value
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == export\ * ]] && line="${line#export }"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#value} -ge 2 && "$value" == \"*\" ]]; then value="${value:1:${#value}-2}"
+    elif [[ ${#value} -ge 2 && "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$value"
+    fi
+  done < "$file"
+  return 0
+}
+
 for _env_file in "${TTDD_CLUSTER_ENV_FILE:-}" "$ROOT/run/cluster.env" "$ROOT/cluster.env"; do
   if [[ -n "$_env_file" && -r "$_env_file" ]]; then
-    # shellcheck disable=SC1090
-    source "$_env_file"
+    load_cluster_env_file "$_env_file"
     break
   fi
 done
@@ -29,6 +59,9 @@ if [[ "${#NODES[@]}" -ne 4 ]]; then
 fi
 PRIMARY_NODE="${NODES[0]}"
 PEER_NODES=("${NODES[@]:1}")
+# Watchdog/metrics paths live under the primary node's checkout; overridable for
+# non-default topologies (`NB-86`), defaulting to the proven production path.
+PRIMARY_ROOT="${TTDD_PRIMARY_ROOT:-/Users/${PRIMARY_NODE}/Downloads/TTDD}"
 
 YES=0
 DRAIN_SECONDS="${TTDD_SHUTDOWN_DRAIN_SECONDS:-0}"
@@ -105,8 +138,11 @@ for node in "${NODES[@]}"; do
 done
 
 echo "[$(date '+%F %T')] stopping the ${PRIMARY_NODE} cluster watchdog"
+# NB-66: bracketed `[t]tdd-watchdog[.]sh` pattern — the unbracketed pattern only
+# avoided self-matching the remote shell by accident (a literal backslash in the
+# command text); the bracket trick makes it structurally self-match-safe.
 remote_sudo "$PRIMARY_NODE" \
-  "touch /Users/node1/Downloads/TTDD/run/ttdd-watchdog.paused 2>/dev/null || true; launchctl bootout system/com.pummelchen.tinytitan-watchdog 2>/dev/null || true; pkill -TERM -f 'ttdd-watchdog\\.sh' 2>/dev/null || true"
+  "touch $(printf '%q' "$PRIMARY_ROOT/run/ttdd-watchdog.paused") 2>/dev/null || true; launchctl bootout system/com.pummelchen.tinytitan-watchdog 2>/dev/null || true; pkill -TERM -f '[t]tdd-watchdog[.]sh' 2>/dev/null || true"
 
 echo "[$(date '+%F %T')] stopping serve agents so ranks do not relaunch"
 for node in "${NODES[@]}"; do
@@ -118,7 +154,7 @@ if [[ "$DRAIN_SECONDS" -gt 0 ]]; then
   echo "[$(date '+%F %T')] waiting up to ${DRAIN_SECONDS}s for an active TTDD request to finish"
   deadline=$(( $(date +%s) + DRAIN_SECONDS ))
   while [[ $(date +%s) -lt $deadline ]]; do
-    metrics="$(ssh -T -o BatchMode=yes "$PRIMARY_NODE" cat /Users/node1/Downloads/TTDD/run/ttdd-rank0.metrics.json 2>/dev/null || true)"
+    metrics="$(ssh -T -o BatchMode=yes "$PRIMARY_NODE" cat "$(printf '%q' "$PRIMARY_ROOT/run/ttdd-rank0.metrics.json")" 2>/dev/null || true)"
     state="$(printf '%s' "$metrics" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state","missing"))' 2>/dev/null || echo missing)"
     if [[ "$state" != "prefill" && "$state" != "decode" ]]; then
       echo "  active request drained (state=${state:-missing})"

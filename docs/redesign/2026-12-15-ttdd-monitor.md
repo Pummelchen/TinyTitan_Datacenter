@@ -5,7 +5,7 @@
 `ttdd-monitor` is a standalone terminal executable in this repository. One
 instance runs on node1 and displays four labelled node panels.
 
-The monitor has two switchable views:
+The monitor has three switchable views:
 
 - **NOW**: a 2×2 grid of rounded, translucent-looking dark cards. Each card
   has a `nodeN • SSH • Swap used/total` or `nodeN • TB4 • Swap used/total`
@@ -22,13 +22,27 @@ The monitor has two switchable views:
   (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
   state/age row is rendered. Each hardware gauge has 20 cells (filled count is
   ceil(ratio × 20)), no brackets, and a right-aligned integer percentage;
-  CPU/GPU/ANE power readouts are not displayed. Below the four cards are two
-  full-width rolling-usage lines: one for the 365/12-day token totals and
-  cache-hit percentage, and one for the Qwen3.8 Flash cost.
+  CPU/GPU/ANE power readouts are not displayed. When the IOReport subscription
+  or a delta sample is unavailable, the CPU gauges render `n/a` rather than a
+  confident 0% (same rule as the GPU gauge). Below the four cards are two
+  full-width rolling-usage lines: one `TOKENS (1 Month)` line for the 365/12-day
+  token totals and cache-hit percentage, and one `Cost USD` line priced with
+  the served (or latest-recorded) model's rates.
 - **HISTORY**: a large vertical-bar chart of the last five minutes for one
   selected 100%-ceiling metric per node, with a current-values summary line and
-  the same text readouts. Keys `1`–`7` select P-CPU, E-CPU, GPU, TB4Net, SSD,
-  ANE, or RAM. Percentage readouts are whole integers.
+  the same text readouts. Keys `1`–`8` select RAM, SOC, GPU, ANE, P-CPU,
+  E-CPU, TB4Net, or SSD. Percentage readouts are whole integers.
+- **CACHE**: the nine SQLite cache layers (persistent KV snapshot, block prefix
+  trie, expert warm-preload, expert hotness seed, tokenization/template,
+  XGrammar grammar, quantized weights, exact response, tool catalog) with
+  per-node hit rate and hits/misses, plus cache disk usage, cache entries, KV
+  stats (bits/sessions/context), KV RAM, indexer RAM, KV disk storage, and
+  free disk per node. Each node cell reports `LIVE`, `DISABLED` (cache store
+  explicitly off or non-operational), `STALE` (heartbeat older than 15 s), or
+  `--` (no cache file). An idle node whose KV heartbeat is gated off stays
+  `LIVE` while its telemetry link is fresh (NB-136), and freshness is computed
+  from the producing node's local age plus the monotonic link age so remote
+  NTP skew never misreports the state (NB-150).
 
 The visual palette is truecolor: global background `#090F17`, card background
 `#101624`, card border `#000000` (black), summary rules `#A9B2CB`, card rules
@@ -71,7 +85,7 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v65 · SERVING <model>`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v89 · SERVING <model>`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46. The remaining blank line between the title rule and the cards
@@ -79,8 +93,8 @@ was removed in v54, so the four cards start immediately below the title rule
 and their two panel rows move up one more line. v55 inserts a blank row between
 the four cards and the rolling usage lines, moving those two lines down one
 line while the footer remains anchored. The footer shows
-`[n] Now  [h] 5m History  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v65`. The
+`[n] Now  [h] 5m History  [c] Cache  [r] Reset  [q] Quit  [t] Theme` and
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v89`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -89,18 +103,22 @@ workaround is described below.
 TTDD writes the active model ID into `ttdd-rankN.metrics.json` from
 `TTDDLiveMetrics`. The monitor reads that field from the local live metrics file
 without guessing or calling the HTTP API. Its title line renders
-`v65 · SERVING Mistral 5 Nano` or `v65 · SERVING Qwen 3.8`; the dot is the
+`v89 · SERVING Mistral 5 Nano` or `v89 · SERVING Qwen 3.8`; the dot is the
 spacer after the build number. One blank row now sits above the node1 card row
-so the node block starts one line lower. Only the matching model's
-cost row is rendered, marked `[served]`. When another model becomes active, that
-row is replaced automatically. Both models still accumulate in the shared
-rolling ledger; the hidden model's totals return if it becomes the served model.
-If the live metrics file has no model ID, the monitor falls back to showing both
-rows.
+so the node block starts one line lower. The single `Cost USD` row is priced
+with the served model's rates (falling back to the latest recorded ledger
+model, then Qwen 3.8); when another model becomes active, the row is re-priced
+automatically. Both models still accumulate in the shared rolling ledger
+(`ttdd-usage.jsonl`); per-model totals are derived from the ledger, and if it
+is unavailable the summary totals are billed under the served (or
+latest-recorded) model, defaulting to Qwen 3.8. Model detection spawns no
+subprocesses: it reads the live metrics file, the watchdog service/pidfile
+markers, and a rate-limited (5 s) structured `sysctl(KERN_PROCARGS2)` process
+scan instead of forking `/usr/bin/pgrep` every tick (NB-141).
 
 Verified with the Mistral server: the metrics file reported
 `model: "mistral-5-nano"` and the monitor rendered `SERVING Mistral 5 Nano`
-with `COST MISTRAL NANO (USD)  [served]`.
+with the `Cost USD` row priced at Mistral 5 Nano rates.
 
 ## Rolling token and cost lines
 
@@ -111,16 +129,17 @@ requests fall out, the totals are recomputed, and the JSON is atomically
 replaced. The same ledger now backs `/v1/usage`, so a restart keeps the retained
 window. `--usage-file PATH` overrides the default local summary lookup.
 
-The monitor renders three lines below the four cards:
+The monitor renders two lines below the four cards:
 
 ```text
-TOKENS (1 Month)  Total 1.86M   Cache Hit 21%  Input 1.23M  Output 234.57K  Cache Read 345.68K  Cache Write 45.68K
-COST QWEN 3.8 (USD)      Total $0.31                     Input $0.18    Output $0.11    Cache Read $0.01    Cache Write $0.01
-COST MISTRAL NANO (USD)  Total $0.00                     Input $0.00    Output $0.00    Cache Read $0.00    Cache Write $0.00
+TOKENS (1 Month)  Total 1.35M   Input 1.25M   Cache Hit 16%   Cached Input 200K   Cached Write 50K   Output 100K
+Cost USD          Total $0.14   Input $0.11              Cached Input $0.00              Output $0.03
 ```
 
-The category labels are column-aligned across all three lines; each cost line
-leaves the Cache Hit column blank. The rolling `365/12`-day window is displayed as
+The category labels are column-aligned across both lines; the cost line leaves
+the Cache Hit and Cached Write columns blank, and its `Input` column bills
+input plus internal cache-write tokens at the normal input rate. The rolling
+`365/12`-day window is displayed as
 `(1 Month)`. Token counts above 999 use compact `K`, `M`, `B`,
 `T`, `P`, or `E` units with trailing zeros removed (`1K`, `1M`, `1.86M`), so
 the columns stay aligned as counts grow. Cost values remain two-decimal dollars.
@@ -136,9 +155,10 @@ creation). Mistral 5 Nano per 1M tokens: input $0.105, output $0.300, cache
 read $0.0125, and cache write $0.105. Mistral has no separate cache-creation
 fee; its cache-write tokens use the normal uncached-input rate. The monitor
 derives per-model totals from the `ttdd-usage.jsonl` records, filtered to the
-summary's rolling window; the model name selects `MISTRAL NANO` when it
-contains `mistral` or `nemochonk`, otherwise `QWEN 3.8`. If the per-request
-ledger is unavailable, the aggregate is billed as Qwen 3.8 as before. No
+summary's rolling window; the served/recorded model name selects Mistral 5
+Nano pricing when it contains `mistral` or `nemochonk`, otherwise Qwen 3.8
+pricing. If the per-request ledger is unavailable, the summary totals are
+billed under the served (or latest-recorded) model, defaulting to Qwen 3.8. No
 historical per-request usage existed before this deployment, so
 the rolling window starts with the first persisted request. The monitor reads
 the local summary and its sibling ledger, not the HTTP service, preserving the
@@ -168,8 +188,8 @@ latency sample shows `-- ms`.
 The 2×2 grid is recomputed from the terminal size on every refresh. At the
 target width the app leaves a two-column margin and a two-column center gap;
 the remaining 130 columns split into two 64-column cards. Panel heights split
-the rows left after the five-row header, the one-row cluster line, the one-row
-center gap and the footer. NOW cards use a 12-row cap; HISTORY retains the
+the rows left after the header rows, the cluster section (two metric lines plus
+three spacing rows), and the five-row footer allowance. NOW cards use a 12-row cap; HISTORY retains the
 15-row cap and expands its focused chart. Extra vertical space expands the
 focused HISTORY chart; the NOW gauges also stretch to the terminal width with
 spacing that fills the panel height.
@@ -219,9 +239,16 @@ No external monitor such as macmon is invoked. The sampler is compiled into
 - **Memory / swap**: `sysctl` and `host_statistics64`. The RAM gauge divides
   live used memory by the memory size detected from `hw.memsize`; the ceiling is
   not hardcoded. Swap remains text.
-- **TB4 links**: `getifaddrs` byte counters for `en2` and `en3`, sampled as
-  rates. The default percentage ceiling is the aggregate 2 × 40 Gb/s ring
-  capacity; override with `--tb4-gbps`.
+- **TB4 links**: `getifaddrs` byte counters for the two resolved Thunderbolt
+  interfaces, sampled as rates. Resolution (NB-145) is dynamic and validated:
+  `TTDD_TB4_INTERFACES=enX,enY` env override first, then SystemConfiguration
+  discovery of physical (non-Bridge) Thunderbolt ports, then a validated
+  `en2`/`en3` fallback for hosts where discovery finds a different candidate
+  count (Mac mini M2 nodes expose three TB4 ports). When no pair can be
+  resolved — or a resolved interface disappears/renumbers — the gauges report
+  `n/a` (`network_available` false) instead of a confident 0 rate; discovery
+  retries at most every 10 s. The default percentage ceiling is the aggregate
+  2 × 40 Gb/s ring capacity; override with `--tb4-gbps`.
 - **SSD read/write**: IOKit `IOBlockStorageDriver` `Statistics`. The default
   read-percentage ceiling is 1.5 GB/s (the 256 GB single-NAND M2 Mac mini SSD
   ceiling); override with `--ssd-max-gb-s`.
@@ -388,6 +415,65 @@ alignment. `ttdd` and `ttdd-test` remained unchanged. Swap-out counters during
 deployment were node1 `3647913`, node2 `1924588`, node3 `2166653`, and node4
 `2111249`, with no delta during installation or agent restarts.
 
+## Audit hardening NB-136..NB-150 + reserve shard R1 (2026-12-27)
+
+The interrupted `cac80f4f` audit pass was completed by Reserve Shard R1 on top
+of the v89 layout commits (`2473abd6`, `98d5dfa4`), whose cluster-gauge
+alignment and label indentation are preserved unchanged:
+
+- **NB-136/NB-150 cache freshness**: `TTDDCacheMetricsReader` selects the
+  freshest valid `ttdd-cache.metrics.json` across all search directories by
+  decoded `updated_at` (falling back to file mtime), so an older stale file can
+  never shadow a newer live one; an explicit `--cache-metrics-file` path is
+  authoritative. The CACHE view computes node status from the producing node's
+  local `observedAgeSeconds` plus monotonic link age (NTP-skew safe), keeps an
+  idle node with the KV heartbeat gated off `LIVE` while its link is fresh,
+  and reports `DISABLED`/`STALE`/`--` cleanly.
+- **NB-137 tests**: `Tests/TTDDMonitorTests` covers the renderer (bounds,
+  v89 cluster indentation, themes, usage lines), cache freshness (stale-file,
+  idle-node, skew), telemetry frame encode/decode/oversized/skew/ring-auth,
+  history timestamp windowing, escape-sequence parsing, usage-reset
+  timeout/no-mkdir, and the native sampler. `tools/build_ttdd_monitor.sh`
+  runs `swift test --filter TTDDMonitorTests` (debug configuration — required
+  for `@testable import TTDDMonitor`) before building a new version;
+  `TTDD_MONITOR_SKIP_TESTS=1` skips it only when explicitly requested.
+- **NB-138 async local I/O**: node1 file/KV-directory/usage/SSH-RTT polling
+  runs on a background serial queue; the BPF read loops serve pre-sampled
+  in-memory telemetry (no file reads or KV scans on the relay thread); the
+  `r` usage-reset keypress is dispatched onto that same queue so the render
+  thread never races the readers' internal caches.
+- **NB-139 scheduling**: deadline-based tick advancement skips missed
+  intervals with a 25 ms floor (no CPU burn when a tick overruns the poll
+  interval); history uses timestamp-based windowing
+  (`MetricHistory`/`NodeHistory(windowSeconds:)`).
+- **NB-140..NB-145, NB-149 native sampler**: the IOReport `previous_sample`
+  is retained until after all delta channels are consumed, then released;
+  absent `Device Utilization %` (and absent IOReport CPU channels) render
+  `n/a` instead of a confident 0%; TB4 interfaces resolve dynamically with a
+  validated `en2`/`en3` fallback and report `n/a` when missing (see Native
+  metric sources); `IOReportCopyAllChannels(0, 0)` plus a proper channel
+  dictionary and `CFRelease` with soft failure; `mach_host_self()` ports are
+  deallocated; the file compiles warning-free under
+  `-std=c99 -pedantic-errors -Werror -Wall -Wextra -Wshadow -Wconversion
+  -Wsign-conversion -Wcast-qual -Wwrite-strings -Wformat=2
+  -Wstrict-prototypes -Wmissing-prototypes -O2`.
+- **NB-146 input**: bare `ESC`, `q`, and Ctrl-C quit; arrow keys, function
+  keys, Alt chords, and other CSI/SS3 sequences are parsed and consumed
+  without quitting.
+- **NB-147 usage reset**: rank-0-unconsumed `.request` files expire after 5 s;
+  offline resets clear the ledger in place; read-only actions never create the
+  run directory.
+- **NB-148 cleanup**: no `subheaderLine` dead code remains; the usage summary
+  is read once per tick; this document matches the v89 UI (eight hardware
+  gauges, CACHE page, `r` reset, key map).
+- **NB-142/NB-150 telemetry robustness**: frames above 8,984 bytes (jumbo
+  payload limit) are dropped with a rate-limited stderr diagnostic instead of
+  silent truncation; `NodeTelemetry` decodes build-skew payloads with safe
+  defaults (`rank`/`hardware` stay required); frames are authorized by the
+  ring MAC allowlist, origin rank, and TTL rules, deduplicated by
+  kind/origin/sequence, and freshness uses node-local ages so remote NTP skew
+  or bogus frames cannot misreport live state.
+
 ## Usage
 
 Build:
@@ -396,8 +482,10 @@ Build:
 tools/build_ttdd_monitor.sh
 ```
 
-That script increments `MonitorVersion.current` before compiling and verifies
-`ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
+That script first runs `swift test --filter TTDDMonitorTests` (skippable only
+via explicit `TTDD_MONITOR_SKIP_TESTS=1`), then increments
+`MonitorVersion.current` before compiling and verifies `ttdd-monitor
+--version`. A bare `swift build --product ttdd-monitor` is not the
 supported path: it would silently ship a stale `vNN`. The current source and
 deployed build is `v89`. Each build advances the version by one.
 
@@ -431,22 +519,33 @@ Useful options:
 | `--ane-max-gb-s N` | `64` | ANE bandwidth fallback ceiling (only when PMP/power signals are absent) |
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--usage-file PATH` | latest local `ttdd-usage-monthly.json` | rolling monthly token/cost summary |
+| `--cache-metrics-file PATH` | latest local `ttdd-cache.metrics.json` | local cache hit-rate metrics (NB-136: an explicit path is authoritative and never falls back to the search directories) |
+| `--soc-max-gb-s N` | `100` | SoC unified memory bandwidth ceiling for the % gauge |
 | `--once` | off | print one colored frame without the alternate screen |
-| `--view now\|history` | `now` | start in NOW or HISTORY view |
-| `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
+| `--view now\|history\|cache` | `now` | start in NOW, HISTORY, or CACHE view |
+| `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram`, `soc` (alias `socbw`) |
 | `--version` | — | print `TTDD Monitor v89` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 
-Keys: `n` selects NOW; `h` selects HISTORY; `1`–`7` select the HISTORY metric;
+Keys: `n` selects NOW; `h` selects HISTORY; `c` selects CACHE; `1`–`8` select
+the HISTORY metric (1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net,
+8 SSD);
 `t` toggles the default black/neon-green theme and the truecolor layout theme;
 `r` clears the five-minute histories and writes `ttdd-usage-reset.request` beside
-the rolling usage summary. TTDD rank 0 consumes that request on its one-second
+the rolling usage summary (NB-147: if rank 0 does not consume the request
+within 5 s it is removed so the display never wedges at zero; when rank 0 is
+not running, existing ledger files are reset directly in place and no `run/`
+directory is ever created by read-only actions). TTDD rank 0 consumes that
+request on its one-second
 ledger tick, truncates `ttdd-usage.jsonl`, zeros the in-memory and persisted
 monthly totals, and rewrites `ttdd-usage-monthly.json`; `/v1/usage` therefore
 returns no records and zero totals. While the request file exists, the monitor
 renders zero tokens and cost immediately. This is destructive: it removes all
-stored token/cost history for the rolling window. `q` or Escape quits. The app
+stored token/cost history for the rolling window. `q`, Ctrl-C, or a bare
+Escape quits; arrow keys, function keys, Alt chords, and other ANSI
+CSI/SS3/OSC escape sequences are parsed and consumed without quitting
+(NB-146). The app
 uses the
 alternate screen and restores the terminal on exit.
 

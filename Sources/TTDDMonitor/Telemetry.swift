@@ -316,6 +316,42 @@ struct NodeTelemetry: Codable, Sendable {
     var ttddAgeSeconds: Double? = nil
     let cache: TTDDCacheMetricsFile?
     let kvDisk: NanoKVDiskSample?
+
+    init(
+        rank: Int,
+        hostname: String,
+        capturedAt: Double,
+        hardware: HardwareSample,
+        ttdd: TTDDMetricsFile?,
+        ttddAgeSeconds: Double? = nil,
+        cache: TTDDCacheMetricsFile?,
+        kvDisk: NanoKVDiskSample?
+    ) {
+        self.rank = rank
+        self.hostname = hostname
+        self.capturedAt = capturedAt
+        self.hardware = hardware
+        self.ttdd = ttdd
+        self.ttddAgeSeconds = ttddAgeSeconds
+        self.cache = cache
+        self.kvDisk = kvDisk
+    }
+
+    /// Build-skew tolerant decode (`NB-142`): telemetry-metadata fields fall back to
+    /// safe defaults when an agent build omits or adds JSON keys, while `rank` and
+    /// `hardware` stay required because the collector rejects mismatched ranks and
+    /// an empty hardware sample would misreport every gauge.
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rank = try c.decode(Int.self, forKey: .rank)
+        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        capturedAt = try c.decodeIfPresent(Double.self, forKey: .capturedAt) ?? 0
+        hardware = try c.decode(HardwareSample.self, forKey: .hardware)
+        ttdd = try c.decodeIfPresent(TTDDMetricsFile.self, forKey: .ttdd)
+        ttddAgeSeconds = try c.decodeIfPresent(Double.self, forKey: .ttddAgeSeconds)
+        cache = try c.decodeIfPresent(TTDDCacheMetricsFile.self, forKey: .cache)
+        kvDisk = try c.decodeIfPresent(NanoKVDiskSample.self, forKey: .kvDisk)
+    }
 }
 
 final class TelemetryAgent: @unchecked Sendable {

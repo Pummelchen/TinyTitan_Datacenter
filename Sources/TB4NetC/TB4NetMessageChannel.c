@@ -2284,9 +2284,9 @@ static int32_t wt_tb4_message_channel_open_internal(
     uint32_t chunk_size, uint32_t fec_k, uint32_t timeout_ms, uint32_t max_message_bytes,
     uint32_t max_queued_messages, const char *l2_ifname, const uint8_t *l2_local_mac,
     const uint8_t *l2_peer_mac, wt_tb4_message_channel_t **out_channel) {
-  if (out_channel == NULL || local_port == 0U || peer_port == 0U || chunk_size < 64U ||
-      chunk_size > WTB4_DEFAULT_CHUNK_SIZE || fec_k == 0U || fec_k > 1024U || timeout_ms == 0U ||
-      max_message_bytes < 32U || max_queued_messages == 0U) {
+  if (out_channel == NULL || peer_port == 0U || (l2_ifname != NULL && local_port == 0U) ||
+      chunk_size < 64U || chunk_size > WTB4_DEFAULT_CHUNK_SIZE || fec_k == 0U || fec_k > 1024U ||
+      timeout_ms == 0U || max_message_bytes < 32U || max_queued_messages == 0U) {
     return WT_ERR_INVALID_ARGUMENT;
   }
   const int l2_override = l2_ifname != NULL;

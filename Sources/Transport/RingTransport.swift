@@ -19,6 +19,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
         return String(cString: value) == "1"
     }
     private static let syncInlineEnabled = ProcessInfo.processInfo.environment["TTDD_SYNC_RING"] != "0"
+    public var sliceLargeInlineAllGather: Bool = true
     public static func trace(_ message: String) {
         FileHandle.standardError.write(Data("RINGTRACE \(message)\n".utf8))
     }
@@ -1112,6 +1113,7 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
     ) throws {
         try validatePayloadBytes(chunkBytes)
         if Self.syncInlineEnabled,
+            sliceLargeInlineAllGather,
             chunkBytes > Self.inlinePayloadLimit,
             sockNext.supportsNonBlockingInlineSend,
             sockPrev.supportsNonBlockingInlineSend
@@ -1539,8 +1541,10 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
             defer { grp.leave() }
             do { try sockPrev.sendFrame(header: firstHeader, payload: pLocal.ptr) } catch { errBox.record(error) }
         }
+        let sendPrevWorker = wSendPrev
+        let sendPrevQueue = qSendPrev
         grp.enter()
-        dispatchRecvNext { [weak self, sockNext, digestPrefix, pBNext, pBOpp, rank] in
+        dispatchRecvNext { [sockNext, sockPrev, digestPrefix, pBNext, pBOpp, rank] in
             defer { grp.leave() }
             do {
                 _ = try sockNext.recvFrame(
@@ -1550,14 +1554,18 @@ public final class BidirectionalRingTransport: @unchecked Sendable {
                     payloadBuffer: pBNext.ptr, expectedSenderRank: (rank.rawValue + 1) & 3
                 )
                 let relay = SendableRawPtr(pBNext.ptr.advanced(by: half))
-                if let strongSelf = self {
-                    grp.enter()
-                    strongSelf.dispatchSendPrev { [sockPrev] in
-                        defer { grp.leave() }
-                        do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
-                    }
+                grp.enter()
+                let sendSecondHop: @Sendable () -> Void = { [sockPrev] in
+                    defer { grp.leave() }
+                    do { try sockPrev.sendFrame(header: secondHeader, payload: relay.ptr) } catch { errBox.record(error) }
+                }
+                if let sendPrevWorker {
+                    sendPrevWorker.async(sendSecondHop)
                 } else {
-                    throw TransportError.peerClosed
+                    sendPrevQueue.async {
+                        AppleSiliconThreading.pinCurrentThreadToPCore(affinityTag: 3)
+                        sendSecondHop()
+                    }
                 }
                 try errBox.throwIfPresent()
                 _ = try sockNext.recvFrame(

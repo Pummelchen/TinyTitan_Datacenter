@@ -269,11 +269,13 @@ public final class Mistral5NanoIndexerKeyStorage: @unchecked Sendable {
             let a = abs(v)
             if a > maxAbs { maxAbs = a }
         }
-        let scale: Float = maxAbs > 0 ? maxAbs / 127.0 : 1.0
-        let inv = maxAbs > 0 ? 127.0 / maxAbs : 0.0
+        let hasValidScale = maxAbs.isFinite && maxAbs >= Float.leastNormalMagnitude
+        let scale: Float = hasValidScale ? maxAbs / 127.0 : 1.0
+        let inv: Float = hasValidScale ? 127.0 / maxAbs : 0.0
         for i in 0..<Self.keyColumns {
             let v = BF16.toFloat(src[i])
-            var q = (v * inv).rounded(.toNearestOrEven)
+            let prod = hasValidScale && v.isFinite ? (v * inv) : 0.0
+            var q = prod.isFinite ? prod.rounded(.toNearestOrEven) : (prod > 0 ? 127.0 : (prod < 0 ? -127.0 : 0.0))
             if q > 127 { q = 127 }
             if q < -127 { q = -127 }
             keysDst[i] = Int8(clamping: Int(q))
@@ -294,10 +296,13 @@ public final class Mistral5NanoIndexerKeyStorage: @unchecked Sendable {
             let a = abs(v)
             if a > maxAbs { maxAbs = a }
         }
-        let scale: Float = maxAbs > 0 ? maxAbs / 127.0 : 1.0
-        let inv = maxAbs > 0 ? 127.0 / maxAbs : 0.0
+        let hasValidScale = maxAbs.isFinite && maxAbs >= Float.leastNormalMagnitude
+        let scale: Float = hasValidScale ? maxAbs / 127.0 : 1.0
+        let inv: Float = hasValidScale ? 127.0 / maxAbs : 0.0
         for i in 0..<Self.keyColumns {
-            var q = (rounded[i] * inv).rounded(.toNearestOrEven)
+            let v = rounded[i]
+            let prod = hasValidScale && v.isFinite ? (v * inv) : 0.0
+            var q = prod.isFinite ? prod.rounded(.toNearestOrEven) : (prod > 0 ? 127.0 : (prod < 0 ? -127.0 : 0.0))
             if q > 127 { q = 127 }
             if q < -127 { q = -127 }
             keysDst[i] = Int8(clamping: Int(q))

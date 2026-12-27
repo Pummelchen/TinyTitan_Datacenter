@@ -3204,10 +3204,10 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
                     UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000
                 ))
             var descriptor = pollfd(
-                fd: client, events: Int16(POLLOUT | POLLHUP | POLLERR), revents: 0)
+                fd: client, events: Int16(POLLOUT), revents: 0)
             let result = Darwin.poll(&descriptor, 1, remainingMilliseconds)
             if result > 0 {
-                if descriptor.revents & Int16(POLLHUP | POLLERR) != 0,
+                if descriptor.revents & Int16(POLLERR | POLLNVAL) != 0,
                     descriptor.revents & Int16(POLLOUT) == 0
                 {
                     throw OpenAIServerError.socketFailed("write", EPIPE)

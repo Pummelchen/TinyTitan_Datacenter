@@ -108,7 +108,7 @@ public enum PipelineQ3Packer {
         let reader = try SSDAIReader(rootDirectory: sourceDirectory)
         let verifiedSourceDigest: String?
         if verifySource {
-            verifiedSourceDigest = try reader.verifySource()
+            verifiedSourceDigest = try reader.verifySource().hex
         } else {
             verifiedSourceDigest = nil
         }

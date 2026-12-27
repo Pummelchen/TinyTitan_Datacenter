@@ -1715,7 +1715,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         nonisolated(unsafe) let okFlags = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, restoreItems.count))
         defer { okFlags.deallocate() }
         for i in 0..<max(1, restoreItems.count) { okFlags[i] = 1 }
-        func restoreItemBody(_ idx: Int) {
+        @Sendable func restoreItemBody(_ idx: Int) {
             let item = restoreItems[idx]
             if item.isGDP {
                 let g = snap.gdpSnapshots[item.cursor]
@@ -1798,7 +1798,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             return 0
         }
         do {
-            guard snap.finalWideStreamsBF16.count * 2 == state.wideStreamsBuf.length else {
+            let singleTokenWideBytes = 3 * Mistral5NanoModelGeometry.hiddenSize * MemoryLayout<UInt16>.stride
+            guard snap.finalWideStreamsBF16.count * MemoryLayout<UInt16>.stride == singleTokenWideBytes,
+                state.wideStreamsBuf.length >= singleTokenWideBytes
+            else {
                 if let key = loadedPersistentKey, let kind = loadedPersistentKind {
                     NanoPrefixCachePersistence.discardInvalidEntry(kind: kind, key: key)
                 }
@@ -1808,7 +1811,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
             snap.finalWideStreamsBF16.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
-                    memcpy(state.wideStreamsBuf.contents(), base, snap.finalWideStreamsBF16.count * 2)
+                    memcpy(state.wideStreamsBuf.contents(), base, singleTokenWideBytes)
                 }
             }
             deferredFinalTail = nil

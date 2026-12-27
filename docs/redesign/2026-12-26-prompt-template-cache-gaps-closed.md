@@ -21,7 +21,7 @@ This change closes the gaps identified for the four prompt layers:
 | TTDD system milestone hardcoded at 2,048 (slightly inside ~2,087-token prompt) | All ranks load the compact tokenizer at serve startup and register the runtime-measured **exact TTDD system-prompt token boundary** via `NanoDistributedBackend.registerDynamicPinnedMilestones`. `TTDD_NANO_PREFIX_MILESTONES` can override the base list. |
 | Invisible system+tools boundary not aligned to exact token end | `tokenizePromptDetailed` returns the exact `leadingSystemEnd` boundary from `encodeChatWithBoundaries`; it is captured as a per-request pinned snapshot (safe across slots/restarts) even when the client prompt length differs from 8,576. |
 | Client prompt-cache breakpoints/TTLs parsed but ignored by Mistral serve | Mistral serve adapter now wires `applyPromptCacheTTL`, `applyPromptCacheBreakpoints`, and `applyPromptCacheBreakpointTTLs`; positions are captured as pinned snapshots (continuous-four via new `.capturePinnedSnapshot` control action across ranks; single-stream via `Mistral5NanoServeRequest.prefixMilestones` header fields). Custom TTLs are honored by `NanoPrefixCachePersistence.store`. |
-| Block checkpoints capped at 8,576 tokens, limiting large user templates | Self-contained snapshot limit raised to **16,384 tokens** default (`TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` override, max 32,768). |
+| Block checkpoints capped at 8,576 tokens, limiting large user templates | Self-contained snapshot limit raised to **16,384 tokens** default (`TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` opt-in override, clamped `64...131,072`). |
 | Coarse 2,048-token checkpoint stride | Optional **dense checkpoint stride** (`TTDD_CACHE_DENSE_BLOCK_TOKENS`, e.g. 512/1024, limited by `TTDD_CACHE_DENSE_LIMIT_TOKENS` default 32,768). Default 2,048 remains because each checkpoint carries ~19 MiB fixed GDP state. |
 | Prompt layout guidance missing | Guidance below. |
 
@@ -44,8 +44,18 @@ For large initialization/user templates:
 
 ## New/updated environment controls
 
-- `TTDD_NANO_PREFIX_MILESTONES` — comma-separated pinned milestone token counts (default `2048,8576` plus dynamic TTDD boundary).
-- `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` — max tokens for self-contained snapshots (default `16384`, clamp `64...32768`).
+- `TTDD_NANO_PREFIX_MILESTONES` — comma-separated pinned milestone token counts (parsed values
+  filtered to `64...32768`; default `2048` plus the extended `8576` milestone and the dynamic
+  TTDD boundary, also filtered to `64...32768` at registration).
+- `TTDD_NANO_MAX_SELF_CONTAINED_TOKENS` — max tokens for self-contained snapshots and block
+  checkpoints (default `16384`, clamp `64...131072`, resolved once at backend init by
+  `PrefixEnvironmentConfig.resolve`). Static pinned milestones, client breakpoint milestones, and
+  block-checkpoint boundaries are all filtered to `<= maxSelfContainedSnapshotTokens`
+  (`NanoDistributedBackend`, `Mistral5NanoServeCommand`, and
+  `NanoPrefixCachePersistence.nextBlockCheckpointBoundary`), so raising the cap never splits
+  prefill at uncapturable positions.
+  Note: raising the cap does **not** enlarge the `TTDD_NANO_PREFIX_MILESTONES` parse range, which
+  stays `64...32768`.
 - `TTDD_CACHE_DENSE_BLOCK_TOKENS` — optional dense checkpoint stride below 2048 (off by default).
 - `TTDD_CACHE_DENSE_LIMIT_TOKENS` — max token position for dense checkpoints (default `32768`).
 

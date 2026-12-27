@@ -534,6 +534,25 @@ static bool read_disk_totals(uint64_t *read_bytes, uint64_t *write_bytes) {
     return true;
 }
 
+static bool interface_exists(const char *name) {
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) != 0) {
+        return false;
+    }
+    bool found = false;
+    for (struct ifaddrs *interface = interfaces; interface != NULL;
+         interface = interface->ifa_next) {
+        if (interface->ifa_addr != NULL
+            && interface->ifa_addr->sa_family == AF_LINK
+            && strcmp(interface->ifa_name, name) == 0) {
+            found = true;
+            break;
+        }
+    }
+    freeifaddrs(interfaces);
+    return found;
+}
+
 static bool resolve_tb4_interfaces(TTDMonitorNativeSampler *sampler, uint64_t now_ns) {
     if (sampler->tb4_ifnames_resolved) {
         return true;
@@ -603,6 +622,18 @@ static bool resolve_tb4_interfaces(TTDMonitorNativeSampler *sampler, uint64_t no
     }
     CFRelease(interfaces);
     if (candidate_count != 2) {
+        /* NB-145 deployment fallback: Mac mini M2 nodes expose three TB4 ports, so
+         * discovery above can legitimately find three candidates. When that happens,
+         * fall back to the ring's hardcoded en2/en3 pair — but only after validating
+         * that both still exist as AF_LINK interfaces. Renumbered hosts are handled
+         * by discovery; a host where neither exists reports n/a (network_available
+         * stays false) instead of a confident 0 rate. */
+        if (interface_exists("en2") && interface_exists("en3")) {
+            snprintf(sampler->tb4_ifnames[0], IFNAMSIZ, "en2");
+            snprintf(sampler->tb4_ifnames[1], IFNAMSIZ, "en3");
+            sampler->tb4_ifnames_resolved = true;
+            return true;
+        }
         return false;
     }
     if (strcmp(candidates[0], candidates[1]) > 0) {

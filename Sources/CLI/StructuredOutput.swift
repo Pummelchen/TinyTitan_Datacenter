@@ -94,12 +94,33 @@ struct StructuredOutputSpec: Equatable, Sendable {
     }
 
     private static func encode(_ value: SendableJSON) -> String? {
-        guard
-            let data = try? JSONSerialization.data(
-                withJSONObject: value.anyValue, options: [.sortedKeys]),
-            let text = String(data: data, encoding: .utf8)
-        else { return nil }
-        return text
+        switch value {
+        case .null:
+            return "null"
+        case .bool(let flag):
+            return flag ? "true" : "false"
+        case .number(let number):
+            guard number.isFinite else { return nil }
+            if let integer = Int64(exactly: number) {
+                return String(integer)
+            }
+            return String(number)
+        case .string(let string):
+            guard
+                let data = try? JSONSerialization.data(
+                    withJSONObject: [string], options: []),
+                let text = String(data: data, encoding: .utf8),
+                text.count >= 2
+            else { return nil }
+            return String(text.dropFirst().dropLast())
+        case .array, .object:
+            guard JSONSerialization.isValidJSONObject(value.anyValue),
+                let data = try? JSONSerialization.data(
+                    withJSONObject: value.anyValue, options: [.sortedKeys]),
+                let text = String(data: data, encoding: .utf8)
+            else { return nil }
+            return text
+        }
     }
 
     private static func extractJSON(_ text: String) -> String? {

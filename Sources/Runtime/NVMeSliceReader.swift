@@ -276,16 +276,22 @@ public final class NVMeSliceReader: @unchecked Sendable {
         ioQueue != nil && ioHandle != nil
     }
 
-    private func validateReadRange(offset: UInt64, byteCount: Int) throws {
+    private func validateReadRange(offset: UInt64, byteCount: Int, requireWithinInitFileSize: Bool = false) throws {
         guard byteCount >= 0 else {
             throw NVMeReaderError.invalidRequest("negative byte count")
         }
         guard offset <= UInt64(Int64.max) else {
             throw NVMeReaderError.invalidRequest("file offset exceeds off_t")
         }
-        let length = UInt64(byteCount)
-        guard length <= fileSize, offset <= fileSize - length else {
-            throw NVMeReaderError.invalidRequest("read range exceeds file size")
+        let (end, overflow) = offset.addingReportingOverflow(UInt64(byteCount))
+        guard !overflow, end <= UInt64(Int64.max) else {
+            throw NVMeReaderError.invalidRequest("read range overflows off_t")
+        }
+        if requireWithinInitFileSize {
+            let length = UInt64(byteCount)
+            guard length <= fileSize, offset <= fileSize - length else {
+                throw NVMeReaderError.invalidRequest("read range exceeds file size")
+            }
         }
     }
 
@@ -323,7 +329,7 @@ public final class NVMeSliceReader: @unchecked Sendable {
         guard bufferLength >= 0 else {
             throw NVMeReaderError.invalidRequest("negative destination buffer length")
         }
-        try validateReadRange(offset: UInt64(req.fileOffset), byteCount: req.byteCount)
+        try validateReadRange(offset: UInt64(req.fileOffset), byteCount: req.byteCount, requireWithinInitFileSize: true)
         guard req.byteCount <= bufferLength, req.bufferOffset <= bufferLength - req.byteCount else {
             throw NVMeReaderError.invalidRequest("Metal I/O destination capacity exceeded")
         }

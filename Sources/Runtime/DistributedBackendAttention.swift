@@ -1170,7 +1170,7 @@ extension DistributedBackend: DistributedQSAObserving {
         return output
     }
 
-    private static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
+    static let gdnLayerMask = Array(repeating: [2, 2, 2, 1], count: 12).flatMap { $0 }
 
     /// Attention hybrid: HC grouped norm, down, and SiLU-scale
     /// stay on Metal, the hcUp projection runs on the verified ANE partition,

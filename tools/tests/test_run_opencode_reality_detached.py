@@ -47,9 +47,9 @@ class CellCompletionTests(unittest.TestCase):
             "total_output_tokens": 10,
             "streams": [{"exit_code": 0, "output_tokens": 10}],
         }
-        self.assertTrue(runner.cell_is_complete(complete))
-        self.assertFalse(runner.cell_is_complete(interrupted))
-        self.assertFalse(runner.cell_is_complete(missing_stream))
+        assert runner.cell_is_complete(complete)
+        assert not runner.cell_is_complete(interrupted)
+        assert not runner.cell_is_complete(missing_stream)
 
 
 class BackfillTests(unittest.TestCase):
@@ -73,10 +73,10 @@ class BackfillTests(unittest.TestCase):
                 "markdown_file": "full_replies/loss0_streams1_s1_swift_vs_cpp.md",
             }
             runner.backfill_stream_event_metrics(out_dir, stream)
-            self.assertAlmostEqual(stream["decode_s"], 400.0, places=3)
-            self.assertAlmostEqual(stream["prefill_s"], 50.0, places=3)
-            self.assertAlmostEqual(stream["ttft_s"], 50.0, places=3)
-            self.assertAlmostEqual(stream["tok_per_s_decode"], 1.0, places=3)
+            assert abs(stream["decode_s"] - 400.0) < 5e-4
+            assert abs(stream["prefill_s"] - 50.0) < 5e-4
+            assert abs(stream["ttft_s"] - 50.0) < 5e-4
+            assert abs(stream["tok_per_s_decode"] - 1.0) < 5e-4
 
 
 class TestConfigTests(unittest.TestCase):
@@ -95,10 +95,10 @@ class TestConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
             out = runner.prepare_test_opencode_config(source=source, target=target)
-            self.assertEqual(out, target)
+            assert out == target
             cfg = json.loads(target.read_text(encoding="utf-8"))
-            self.assertEqual(cfg["mcp"], {})
-            self.assertEqual(cfg["provider"], {"ttdd-mistral": {"name": "TTDD"}})
+            assert cfg["mcp"] == {}
+            assert cfg["provider"] == {"ttdd-mistral": {"name": "TTDD"}}
 
 
 if __name__ == "__main__":

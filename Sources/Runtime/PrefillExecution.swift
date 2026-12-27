@@ -155,7 +155,7 @@ public final class PrefillExecution {
                         inputs: Array(rounded[start..<end]), routes: Array(routes[start..<end]),
                         experts: experts
                     )
-                    if exactlyEqual(actual, expected) {
+                    if q4WithinTolerance(actual, expected) {
                         values.append(contentsOf: actual)
                         stats.recordMetal()
                         continue
@@ -211,6 +211,18 @@ public final class PrefillExecution {
         left.count == right.count
             && zip(left, right).allSatisfy {
                 $0.count == $1.count && zip($0, $1).allSatisfy { $0.bitPattern == $1.bitPattern }
+            }
+    }
+
+    private func q4WithinTolerance(_ left: [[Float]], _ right: [[Float]]) -> Bool {
+        left.count == right.count
+            && zip(left, right).allSatisfy {
+                $0.count == $1.count && zip($0, $1).allSatisfy { a, b in
+                    if a.bitPattern == b.bitPattern { return true }
+                    guard a.isFinite, b.isFinite else { return false }
+                    // Metal SIMD tree reduction + FMA vs scalar FP32 sequential oracle can differ by <= 1 FP16 ULP (~1e-3).
+                    return abs(a - b) <= max(5e-4, abs(b) * 1e-3)
+                }
             }
     }
 }

@@ -221,7 +221,6 @@ internal final class LookaheadStager: @unchecked Sendable {
         do {
             try handle.wait()
             l2.commitDirectWrite(key: job.key)
-            l2.protectKey(job.key)
             condition.lock()
             stagedKeys.insert(job.key)
             statistics.read += 1

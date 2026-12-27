@@ -304,7 +304,7 @@ final class NanoSharedKVTests: XCTestCase {
     }
 }
 
-private struct Mistral5NanoSingleRankStubCollectives: Mistral5NanoCollectives {
+private final class Mistral5NanoSingleRankStubCollectives: Mistral5NanoCollectives {
     var rank: Int { 0 }
     var worldSize: Int { 1 }
     func allReduce(_ values: [Float], layer: Int, phase: Mistral5NanoReductionPhase) throws -> [Float] { values }

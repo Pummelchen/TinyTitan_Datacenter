@@ -63,9 +63,6 @@ public struct MTPBF16TensorDescriptor: Equatable, Sendable {
     }
 }
 
-import Foundation
-import os
-
 public struct MTPBF16Tensor: Equatable, Sendable {
     public let descriptor: MTPBF16TensorDescriptor
     public let bytes: Data

@@ -10,10 +10,12 @@ Upgraded for `NB-09`, `NB-10`, and `NB-25`:
    Lowers `TTDD_NANO_KV_HOT_ROWS=512` & `TTDD_NANO_SLOT_KV_HOT=512` so 4 concurrent staggered long
    prompts spill cold owned KV rows to `nano-kv-r*-b*.bin` and `nano-kv-s{1..3}-r*-b*.bin` across all
    4 ranks and all 8 sparse blocks (`32` backing files/rank = `128` cluster files), independently
-   verifying file counts, row-aligned byte sizes (`size % 544 == 0`), non-zero SHA-256 digests,
-   per-rank physical footprint (`<= 5,222.4 MiB`), and zero swapouts across all 4 nodes — plus
-   optional `--full-row-io-bytes` direct `F_NOCACHE` 4.35 GiB/node row-file I/O qualification.
-3. q8 vs BF16 Indexer-Key Runtime Output Parity Gate (`NB-10`, `--compare-bf16-oracle`):
+   verifying file counts, per-rank filename ownership, row-aligned byte sizes (`size % 544 == 0`),
+   non-zero SHA-256 digests (all-zero preallocated-but-unwritten files are rejected, and files
+   <= 64 MiB additionally get a full-file SHA-256), per-rank physical footprint
+   (`<= 5,222.4 MiB`), and zero swapouts across all 4 nodes — plus optional `--full-row-io-bytes`
+   direct `F_NOCACHE` 4.35 GiB/node row-file I/O qualification.
+3. q8 vs BF16 Indexer-Key Runtime Output Parity Gate (`NB-10`, `--compare-bf16-oracle` / `--q8-parity`):
    Runs identical greedy long-context (`> 2,048` DSA active!) prompts under `TTDD_NANO_INDEXER_BITS=8`
    (`shared_kv=1`) and `TTDD_NANO_INDEXER_BITS=16` (`BF16` oracle) across all 4 nodes and compares exact
    greedy token/SHA parity and lockstep chunk agreement.
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import re
 import shlex
@@ -39,10 +42,42 @@ import verify_nano_lockstep as v  # noqa: E402
 SPARSE_BLOCKS = (3, 7, 12, 17, 22, 27, 32, 36)
 Q8_KV_ROW_BYTES = 544
 MAX_NODE_FOOTPRINT_MIB = 5222.4
+# Spill-stress backing files here are ~1 MiB each; full-hash anything up to 64 MiB
+# as an independent content proof (`NB-09`) while bounding IO cost.
+FULL_HASH_MAX_BYTES = 64 * 1024 * 1024
+_ZERO_DIGEST_CACHE: dict[tuple[int, str], str] = {}
+
+
+def _zeros_digest(size: int, mode: str) -> str:
+    """SHA-256 of `size` zero bytes, either full (`mode="full"`) or in the
+    head+tail 64 KiB edge form `inspect_rank_kv_files` hashes (`mode="edge"`).
+    Used to reject preallocated-but-never-written all-zero KV backing files."""
+    key = (size, mode)
+    if key not in _ZERO_DIGEST_CACHE:
+        h = hashlib.sha256()
+        if mode == "edge":
+            h.update(b"\x00" * min(size, 65536))
+            if size > 65536:
+                h.update(b"\x00" * 65536)
+        else:
+            remaining = size
+            while remaining > 0:
+                blk = min(remaining, 1 << 20)
+                h.update(b"\x00" * blk)
+                remaining -= blk
+        _ZERO_DIGEST_CACHE[key] = h.hexdigest()
+    return _ZERO_DIGEST_CACHE[key]
 
 
 def parse_shared_kv(lines: str, rank: int) -> dict[str, str]:
-    pattern = re.compile(r"\[nano-shared-kv rank=(\d+)\s+([^\n\]]+)\]")
+    """Parses the engine's `[nano-shared-kv rank=N ...]` telemetry line.
+
+    `NanoDistributedBackend` emits `[nano-shared-kv rank=%d ... mtp=%d\n` WITHOUT a
+    closing bracket (verified against `Sources/Mistral5Nano/NanoDistributedBackend.swift`),
+    so the field group must run to end-of-line and must NOT require a trailing bracket
+    (an earlier revision required one and therefore never matched, failing the whole
+    gate on every run)."""
+    pattern = re.compile(r"\[nano-shared-kv rank=(\d+)\s+([^\n]+)")
     found = None
     for match in pattern.finditer(lines):
         if int(match.group(1)) != rank:
@@ -95,13 +130,36 @@ def inspect_rank_memory_and_disk(rank: int) -> dict[str, float]:
 
 
 def validate_spilled_kv_files(expected_slots: int, row_bytes: int = Q8_KV_ROW_BYTES) -> dict[int, dict]:
-    """Independently validates `nano-kv-*.bin` existence, row-multiple sizes, and hashes on all 4 ranks (`NB-09`)."""
+    """Independently validates `nano-kv-*.bin` existence, rank ownership, row-multiple
+    sizes, and non-zero content hashes on all 4 ranks (`NB-09`).
+
+    Checks per rank:
+    1. Every expected slot/block backing file exists (slot 0 -> `nano-kv-r<N>-b<B>.bin`,
+       slots 1..3 -> `nano-kv-s<S>-r<N>-b<B>.bin`, matching `NanoSparseKVStore` init).
+    2. Rank ownership: every file present on the rank belongs to THIS rank's naming
+       namespace (a foreign-rank file means misrouted DCP ownership).
+    3. Row alignment: `bytes % row_bytes == 0` (rows are written/flushed in whole
+       `encodedFullRowBytes` units, so a non-multiple means torn writes).
+    4. Non-zero content: a non-empty file whose edge (and, when hashed, full) SHA-256
+       equals the all-zeros digest was allocated but never written with KV data —
+       rejected instead of trusted as "spill evidence".
+    5. Full spill: every slot has all 8 sparse blocks non-zero, and all
+       `expected_slots` session slots spilled.
+    """
     summary: dict[int, dict] = {}
     for rank in range(4):
-        files = v.inspect_rank_kv_files(rank)
+        own_re = re.compile(r"^nano-kv-(?:mtp-)?(?:s\d+-)?r" + str(rank) + r"-b\d+\.bin$")
+        files = v.inspect_rank_kv_files(rank, full_hash_max_bytes=FULL_HASH_MAX_BYTES)
         by_name = {f["name"]: f for f in files}
+        for f in files:
+            name = str(f.get("name", ""))
+            if not own_re.match(name):
+                raise AssertionError(
+                    f"rank {rank}: foreign KV backing file {name!r} does not belong to this "
+                    f"rank's nano-kv namespace (DCP ownership violation)")
         spilled_slots = 0
         total_bytes = 0
+        full_hashed = 0
         for slot in range(expected_slots):
             slot_nonempty = 0
             for block in SPARSE_BLOCKS:
@@ -117,6 +175,19 @@ def validate_spilled_kv_files(expected_slots: int, row_bytes: int = Q8_KV_ROW_BY
                 if bcount % row_bytes != 0:
                     raise AssertionError(
                         f"rank {rank}: {fname} size {bcount} is not a multiple of {row_bytes} B/row")
+                edge = str(entry.get("edge_sha256") or "")
+                if not edge:
+                    raise AssertionError(f"rank {rank}: {fname} reported no edge_sha256")
+                if edge == _zeros_digest(bcount, "edge"):
+                    raise AssertionError(
+                        f"rank {rank}: {fname} is {bcount} B of all-zero bytes (allocated but "
+                        f"never written with KV data; not valid spill evidence)")
+                full_sha = entry.get("full_sha256")
+                if full_sha:
+                    full_hashed += 1
+                    if str(full_sha) == _zeros_digest(bcount, "full"):
+                        raise AssertionError(
+                            f"rank {rank}: {fname} full-file SHA-256 is all-zero content")
                 if bcount > 0:
                     slot_nonempty += 1
                     total_bytes += bcount
@@ -132,6 +203,7 @@ def validate_spilled_kv_files(expected_slots: int, row_bytes: int = Q8_KV_ROW_BY
             "file_count": len(files),
             "spilled_slots": spilled_slots,
             "total_disk_bytes": total_bytes,
+            "full_hashed_files": full_hashed,
             "sample_hashes": files[:4],
         }
     return summary
@@ -285,7 +357,7 @@ def run_q8_vs_bf16_indexer_oracle_gate(port: int, l1_slots: int, max_tokens: int
     q8_words = runs["q8"]["text"].split()
     bf16_words = runs["bf16"]["text"].split()
     common_prefix = 0
-    for a, b in zip(q8_words, bf16_words):
+    for a, b in zip(q8_words, bf16_words, strict=False):
         if a == b:
             common_prefix += 1
         else:
@@ -324,6 +396,11 @@ def main() -> int:
         "--compare-bf16-oracle",
         action="store_true",
         help="Run >2K-token DSA greedy parity comparison between q8 and BF16 indexer keys across all 4 nodes (NB-10)",
+    )
+    parser.add_argument(
+        "--q8-parity",
+        action="store_true",
+        help="Alias for --compare-bf16-oracle: live q8-vs-BF16 indexer-key greedy parity gate (NB-10)",
     )
     parser.add_argument("--out", default="", help="Optional JSON report path")
     args = parser.parse_args()
@@ -424,7 +501,7 @@ def main() -> int:
         print(f"== running F_NOCACHE full-row I/O probe ({args.full_row_io_bytes} B/node) ==", flush=True)
         report["full_row_io"] = run_direct_full_row_nocache_io_probe(args.full_row_io_bytes)
 
-    if args.compare_bf16_oracle:
+    if args.compare_bf16_oracle or args.q8_parity:
         print("== running q8 vs BF16 DSA indexer runtime parity gate (NB-10) ==", flush=True)
         report["bf16_oracle"] = run_q8_vs_bf16_indexer_oracle_gate(
             args.port, args.l1_slots, min(args.max_tokens, 32))

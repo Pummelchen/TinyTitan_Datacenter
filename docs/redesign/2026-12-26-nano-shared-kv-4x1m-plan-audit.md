@@ -45,11 +45,17 @@ TB4Net only exchanges the stage/partial records. Any row-level cross-node transf
    valid because q8 snapshots pack 128 INT8 + FP32 scale into the first 66 `UInt16` of each row.
    Snapshot round-trip must be bit-exact (packed q8, not BF16-dequantized).
 3. **Quantization rule must be identical on CPU and GPU.** Round the normalized key to BF16
-   precision first (`nano_round_bf16_f32` on GPU, BF16 UInt16 input on CPU), then symmetric INT8:
-   `scale = maxAbs / 127` (or `1` for all-zero), `q = clamp(rint(v / scale), -127, 127)` using
-   round-to-nearest-even (`rint` in Metal, `.rounded(.toNearestOrEven)` in Swift). GPU kernels read
-   FP32 `sparseIdxKeyNormBuf` directly for decode (replacing the old `bf16PackRowsPSO` write, so no
-   extra dispatch) and BF16 staging for indexed/batch paths.
+   precision first (`nano_round_bf16_f32` on GPU — including inside the `maxAbs` pass —, BF16
+   UInt16 input on CPU; the FP32 CPU path rounds via `BF16.fromFloat`/`BF16.toFloat`), then
+   symmetric INT8 by **reciprocal multiply** (as implemented, not divide-by-scale):
+   `scale = maxAbs / 127.0` (or `1.0` for all-zero), `inv = 127.0 / maxAbs` (or `0.0`),
+   `q = clamp(rint(v * inv), -127, 127)` using round-to-nearest-even (`rint` in Metal,
+   `.rounded(.toNearestOrEven)` in Swift). Quantizing with `v * (127.0/maxAbs)` rather than
+   `v / scale` is deliberate — it is a single division per row instead of per element and is the
+   exact formulation the CPU/GPU byte-parity tests validate. Dequantization `q * scale` in the
+   score kernels is an **approximate reconstruction**, not an exact inversion (INT8 rounding plus
+   FP32 scale rounding). GPU kernels read FP32 `sparseIdxKeyNormBuf` directly for decode (replacing
+   the old `bf16PackRowsPSO` write, so no extra dispatch) and BF16 staging for indexed/batch paths.
 4. **Bind q8 buffers at offset 0**; pass destination row indices via constants (avoid
    non-256-byte-aligned `setBuffer(offset:)` bindings). `keysBuffer` stride 128 B, `scalesBuffer`
    stride 4 B.
@@ -59,7 +65,7 @@ TB4Net only exchanges the stage/partial records. Any row-level cross-node transf
      `appendOwnedRowBF16(_:)`.
    - GPU pack writes: `NanoDistributedBackend.swift` 4434/8397 (direct store write) and
      9171/9231 + `copyBF16RowsIndexedPSO` → q8 pack kernels; `Mistral5NanoSparseMQADCP.swift`
-     226/298/367/429 → `nano_indexer_q8_pack_f32_row`.
+     226/298/367/429 → `nano_indexer_q8_pack_f32_rows`.
    - Score sites: `NanoDistributedBackend.swift` 4529/6740/7204/9171/9231;
      `NanoMultiSessionEngine.swift` 3126/3497/3963/4133; `NanoMTPDraftEngine.swift` 1845/2064;
      `Mistral5NanoSparseMQADCP.swift` 437 (`Mistral5NanoIndexer.encodeCandidates` q8 overload).

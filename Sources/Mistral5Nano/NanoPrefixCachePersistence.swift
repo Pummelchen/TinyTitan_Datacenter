@@ -169,16 +169,20 @@ enum NanoPrefixCachePersistence {
     /// Next deterministic checkpoint boundary strictly after `cursor` (identical on every rank).
     static func nextBlockCheckpointBoundary(after cursor: Int, limit: Int) -> Int? {
         let stride = blockTokens
-        let nextRegular = ((cursor / stride) + 1) * stride
-        var best: Int?
-        if !NanoDistributedBackend.pinnedPrefixMilestones.contains(nextRegular) {
-            best = nextRegular
+        var nextRegular = ((cursor / stride) + 1) * stride
+        while NanoDistributedBackend.pinnedPrefixMilestones.contains(nextRegular) {
+            nextRegular += stride
         }
+        var best: Int? = nextRegular
         if let dense = denseBlockTokens {
-            let nextDense = ((cursor / dense) + 1) * dense
+            var nextDense = ((cursor / dense) + 1) * dense
+            while nextDense <= denseBlockLimitTokens,
+                NanoDistributedBackend.pinnedPrefixMilestones.contains(nextDense)
+            {
+                nextDense += dense
+            }
             if nextDense <= denseBlockLimitTokens,
-                nextDense <= limit - 1,
-                !NanoDistributedBackend.pinnedPrefixMilestones.contains(nextDense)
+                nextDense <= limit - 1
             {
                 best = best.map { min($0, nextDense) } ?? nextDense
             }

@@ -569,7 +569,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         // OpenAI Responses SSE, and OpenAI Chat SSE (forced tool) — verifying true 4-way concurrency and isolation:
         let group = DispatchGroup()
         let resLock = NSLock()
-        var outcomes: [String: (status: Int, body: String, error: String?)] = [:]
+        nonisolated(unsafe) var outcomes: [String: (status: Int, body: String, error: String?)] = [:]
 
         func launchPOST(tag: String, path: String, headers: [String: String] = [:], jsonBody: String) {
             group.enter()

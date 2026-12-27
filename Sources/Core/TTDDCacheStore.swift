@@ -1058,7 +1058,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         var st = stat()
         let maxCap = min(maximumBytes, Int64(Int32.max))
         guard Darwin.fstat(fd, &st) == 0,
-            S_ISREG(st.st_mode),
+            (st.st_mode & S_IFMT) == S_IFREG,
             st.st_size > 0,
             Int64(st.st_size) <= maxCap
         else { return nil }
@@ -1412,7 +1412,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         guard let path else { return nil }
         var st = stat()
         guard path.withCString({ lstat($0, &st) }) == 0,
-            S_ISREG(st.st_mode),
+            (st.st_mode & S_IFMT) == S_IFREG,
             st.st_size > 0,
             (expectedBytes <= 0 || Int64(st.st_size) == expectedBytes)
         else {
