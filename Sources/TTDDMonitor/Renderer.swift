@@ -85,17 +85,17 @@ struct NodeHistory {
     var prefill: MetricHistory
     var decode: MetricHistory
 
-    init(capacity: Int, windowSeconds: Double? = nil) {
-        pcpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        ecpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        gpu = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        ane = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        ram = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        tb4 = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        ssd = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        socBW = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        prefill = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
-        decode = MetricHistory(capacity: capacity, windowSeconds: windowSeconds)
+    init(capacity: Int) {
+        pcpu = MetricHistory(capacity: capacity)
+        ecpu = MetricHistory(capacity: capacity)
+        gpu = MetricHistory(capacity: capacity)
+        ane = MetricHistory(capacity: capacity)
+        ram = MetricHistory(capacity: capacity)
+        tb4 = MetricHistory(capacity: capacity)
+        ssd = MetricHistory(capacity: capacity)
+        socBW = MetricHistory(capacity: capacity)
+        prefill = MetricHistory(capacity: capacity)
+        decode = MetricHistory(capacity: capacity)
     }
 
     mutating func reset() {
@@ -198,7 +198,20 @@ enum MonitorRenderer {
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
         let footerHeight = 5
-        let clusterLines = clusterMetricLines(metrics: nodes.first?.metrics, inner: width)
+        let leftWidth = max(4, (width - gap) / 2)
+        let rightWidth = max(4, width - gap - leftWidth)
+        let panelInner = max(1, leftWidth - 2)
+        let nodeGaugeStyle = gaugeStyle(for: panelInner)
+        let clusterIndent = 2
+        let clusterMargin = String(repeating: " ", count: clusterIndent)
+        let preferredClusterLabelWidth = max(
+            1,
+            margin + nodeGaugeStyle.leadingWidth + nodeGaugeStyle.labelWidth
+                + nodeGaugeStyle.valueWidth - clusterIndent
+        )
+        let clusterLines = clusterMetricLines(
+            metrics: nodes.first?.metrics, inner: width, style: nodeGaugeStyle,
+            preferredLabelWidth: preferredClusterLabelWidth)
         let clusterSectionHeight = clusterLines.count + 3
         let clusterMetricIndexes = 3..<(3 + clusterLines.count)
         let panelArea = max(0, rows - headerHeight - footerHeight - clusterSectionHeight)
@@ -206,8 +219,6 @@ enum MonitorRenderer {
         let topHeight = min(maximumCardHeight, max(2, (panelArea + 1) / 2))
         let bottomHeight = min(maximumCardHeight, max(2, panelArea - topHeight))
         let targetRows = max(1, rows)
-        let leftWidth = max(4, (width - gap) / 2)
-        let rightWidth = max(4, width - gap - leftWidth)
         let online = nodes.filter { $0.hardware != nil || $0.metrics != nil }.count
 
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
@@ -304,7 +315,7 @@ enum MonitorRenderer {
         }
         let leftMargin = String(repeating: " ", count: margin)
         return lines.enumerated().map { index, line in
-            let lineMargin = clusterMetricIndexes.contains(index) ? "  " : leftMargin
+            let lineMargin = clusterMetricIndexes.contains(index) ? clusterMargin : leftMargin
             return lineMargin + line
         }
     }
@@ -333,36 +344,14 @@ enum MonitorRenderer {
             case absent = "--"
         }
         let now = Date().timeIntervalSince1970
-        func cacheStatus(_ node: NodeDisplay?) -> CacheNodeStatus {
-            guard let node, let cache = node.cache else { return .absent }
+        func cacheStatus(_ cache: TTDDCacheMetricsFile?) -> CacheNodeStatus {
+            guard let cache else { return .absent }
             if cache.enabled == false || cache.operational == false { return .disabled }
-            // NB-150: Prefer node-local `observedAgeSeconds` computed on the producing node
-            // (plus monotonic `linkAge` since reception) so remote clock skew never misclassifies LIVE vs STALE.
-            let fileAge: Double? = if let localAge = cache.observedAgeSeconds {
-                localAge + max(0.0, node.linkAge ?? 0.0)
-            } else if let updated = cache.updatedAt {
-                max(0.0, now - updated)
-            } else {
-                nil
-            }
-            if let fileAge, fileAge <= 15.0 {
-                return .live
-            }
-            // NB-136: When a node's hardware/link is online and its cache store is operational,
-            // an idle node with the optional KV heartbeat gated off does not rewrite `ttdd-cache.metrics.json`
-            // on every tick; keep it LIVE while the node telemetry link itself is fresh rather than false-STALE.
-            if cache.enabled == true,
-                cache.operational != false,
-                cache.kv == nil,
-                (node.hardware != nil || node.metrics != nil),
-                (node.linkAge ?? 0.0) <= 5.0
-            {
-                return .live
-            }
-            return .stale
+            guard let updated = cache.updatedAt, now - updated <= 15 else { return .stale }
+            return .live
         }
         let statuses = (0..<4).map { rank in
-            cacheStatus(nodes.indices.contains(rank) ? nodes[rank] : nil)
+            cacheStatus(nodes.indices.contains(rank) ? nodes[rank].cache : nil)
         }
         let allLive = statuses.allSatisfy { $0 == .live }
         let anyDisabled = statuses.contains(.disabled)
@@ -997,23 +986,25 @@ enum MonitorRenderer {
         return fit(prefix + gauge + String(repeating: " ", count: remaining) + percentPart, width: inner)
     }
 
-    private static func clusterMetricLines(metrics: TTDDMetricsSnapshot?, inner: Int) -> [String] {
+    private static func clusterMetricLines(
+        metrics: TTDDMetricsSnapshot?, inner: Int, style: GaugeStyle,
+        preferredLabelWidth: Int
+    ) -> [String] {
         let prefillRate = metrics?.file.prefillTokPerSec ?? 0
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
         } ?? 0
 
         func line(label: String, shortLabel: String, rate: Double, color: MonitorRGB) -> String {
-            let style = gaugeStyle(for: inner)
             let value = String(format: "%.0f", rate)
             let valueWidth = max(3, value.count)
             let rateGap = 1
-            let fullLabelWidth = 15
-            // Keep cluster labels and rates aligned with the node gauges.
-            let fullLabelAvailable = inner - fullLabelWidth - 1 - valueWidth - rateGap
-            let useFullLabel = fullLabelAvailable >= 20
+            let useFullLabel = preferredLabelWidth >= label.count
+                && inner - preferredLabelWidth - 1 - valueWidth - rateGap >= 20
+            let useShortLabel = !useFullLabel && preferredLabelWidth >= shortLabel.count
             let labelText = useFullLabel ? label : shortLabel
-            let labelWidth = useFullLabel ? fullLabelWidth : max(style.labelWidth, shortLabel.count)
+            let labelWidth = (useFullLabel || useShortLabel)
+                ? preferredLabelWidth : max(style.labelWidth, shortLabel.count)
             let available = inner - labelWidth - 1 - valueWidth - rateGap
             let labelPart = MonitorANSI.paint(fit(labelText, width: labelWidth), color)
             let valuePart = MonitorANSI.paint(padLeading(value, valueWidth), color)
