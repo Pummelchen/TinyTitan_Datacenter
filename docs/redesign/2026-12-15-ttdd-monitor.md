@@ -13,8 +13,7 @@ The monitor has two switchable views:
   gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. A single
   full-width line above the grid shows `Cluster Prefill` and `Cluster Decode`
   together, using rank-0 metrics and hardware-style bars with a 25 tok/s maximum
-  (`v84` source candidate) and numeric rates. The deployed v82 binary retains
-  the earlier compact bars. NOW cards are capped at 12 rows with eight content
+  (`v84`) and numeric rates. NOW cards are capped at 12 rows with eight content
   rows, so the duplicate per-card cluster rows are removed and the layout uses
   fewer vertical lines. Group separators remain after ANE, E-CPU and TB4Net
   (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
@@ -239,10 +238,8 @@ run on every rank.
 The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON. The renderer shows one full-width `Cluster Prefill` / `Cluster
 Decode` line above the node grid, using rank-0 metrics and hardware-style bars
-against a 25 tok/s maximum (`v84` source candidate), with the real tok/s values
-right-aligned in each segment. The deployed v82 binary retains the earlier
-compact rendering. Per-card cluster rows and state or stale-age lines are not
-drawn.
+against a 25 tok/s maximum (`v84`), with the real tok/s values right-aligned in
+each segment. Per-card cluster rows and state or stale-age lines are not drawn.
 
 ## Live-data rules (v18)
 
@@ -309,9 +306,13 @@ terminals, and right-aligned numeric rates. `--once --no-color` and synthetic
 decode-state metrics were checked at 20, 40, 60, 80, 100, 134, and 160 columns,
 including filled and empty cells and narrow-screen rate preservation.
 
-The candidate was **not deployed**. Nodes 2–4 had approximately 4,000 free
-pages and existing swap activity during deployment preflight, so production
-remains on v82 pending a memory-safe deployment decision.
+The binary was deployed to `bin/ttdd-monitor` on node1–node4 on 2026-12-27.
+Nodes 2–4 restarted their monitor agents through the existing `KeepAlive`
+LaunchDaemon; node1's detached monitor was started in `screen` (`ttdd-monitor`).
+The deployed one-shot snapshot showed `4/4 ONLINE` and the spaced cluster bars.
+All four nodes reported the expected v84 SHA-256; `ttdd` and `ttdd-test` remained
+unchanged. Swap-out counters were unchanged during installation and agent
+restarts (node1 `3647913`, node2 `1923636`, node3 `2166653`, node4 `2111249`).
 
 ## Usage
 
@@ -323,9 +324,8 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. The current source build
-is `v84`; the deployed production binary remains `v82` pending a memory-safe
-deployment decision. Each build advances the version by one.
+supported path: it would silently ship a stale `vNN`. The current source and
+deployed build is `v84`. Each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
