@@ -76,14 +76,14 @@
           ]
         },
         // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]` and accepts
-        // reasoning_effort low, high, or max (default high). There is no off
+        // reasoning_effort low, high, or max (default max). There is no off
         // mode; asking for `none` falls back to low. This entry requires a
         // Mistral-capable TTDD OpenAI-compatible endpoint at the same base URL.
         "mistral5nano": {
           "modelID": "mistral5nano",
           "name": "Mistral 5 Nano 95B-A7B (4-Node TTDD)",
           "body": {
-            "reasoning_effort": "high",
+            "reasoning_effort": "max",
             "temperature": 1.0,
             "top_p": 0.95,
             "top_k": 20,

@@ -55,7 +55,7 @@ opencode run -m ttdd/mistral5nano#low "difference swift vs c++ in detail in 10 c
 | `#off` | `enable_thinking: false` — the template prefills a closed scratchpad, the answer starts immediately |
 | `#low` / `#medium` / `#xhigh` | `reasoning_effort`; `xhigh` is the default |
 
-Mistral 5 Nano uses `#low`, `#high`, or `#max`; its default is `#high` and it
+Mistral 5 Nano uses `#low`, `#high`, or `#max`; its default is `#max` and it
 has no `#off` mode. The model always emits reasoning between `[THINK]` and
 `[/THINK]`; its runner default of 64 tokens is too short to reach the final
 answer, so use a large output budget. The entry requires a Mistral-capable
@@ -107,8 +107,9 @@ The hosted surfaces are:
 
 ## Limits worth knowing
 
-- Only the **32 K** context window has a zero-swap qualification at the 3,392
-  cache budget. `limit.context` is set to the server's 262,144 ceiling, so a
-  prompt near it will page; keep agent sessions compact.
+- Nano's `limit.context` is **1,048,576** and its default reasoning variant is
+  `#max`. The **32 K** window remains the conservative zero-swap qualification
+  baseline at the 3,392 cache budget; larger contexts can page, so keep agent
+  sessions compact and qualify longer contexts before relying on them.
 - The engine decodes greedily unless temperature > 0; the defaults above sample.
   A seeded request reproduces from a settled state, not across a prompt change.
