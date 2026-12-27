@@ -8,6 +8,7 @@ struct MonitorOptions {
     var metricsFile: String?
     var usageFile: String?
     var cacheMetricsFile: String?
+    var configFile: String?
     var once = false
     var noColor = false
     var tb4Gbps = 80.0
@@ -16,6 +17,10 @@ struct MonitorOptions {
     var ssdMaxGBs = 1.5
     var aneMaxGBs = 64.0
     var socMaxGBs = 100.0
+    var hasExplicitTb4Gbps = false
+    var hasExplicitSsdMaxGBs = false
+    var hasExplicitAneMaxGBs = false
+    var hasExplicitSocMaxGBs = false
 
     var intervalSeconds: Double {
         Double(intervalMilliseconds) / 1_000.0
@@ -27,6 +32,23 @@ struct MonitorOptions {
 
     var ssdMaxBytesPerSecond: Double {
         ssdMaxGBs * 1_000_000_000.0
+    }
+
+    func applying(dynamicConfig: MonitorDynamicConfig) -> MonitorOptions {
+        var resolved = self
+        if !hasExplicitTb4Gbps {
+            resolved.tb4Gbps = dynamicConfig.gauges.tb4GbpsMax
+        }
+        if !hasExplicitSsdMaxGBs {
+            resolved.ssdMaxGBs = dynamicConfig.gauges.ssdMaxGBs
+        }
+        if !hasExplicitAneMaxGBs {
+            resolved.aneMaxGBs = dynamicConfig.gauges.aneMaxGBs
+        }
+        if !hasExplicitSocMaxGBs {
+            resolved.socMaxGBs = dynamicConfig.gauges.socMaxGBs
+        }
+        return resolved
     }
 }
 
@@ -56,6 +78,7 @@ func usage() -> String {
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
       --usage-file PATH         local monthly usage summary JSON (default: latest ttdd-usage-monthly.json)
       --cache-metrics-file PATH local cache hit-rate metrics JSON (default: run/ttdd-cache.metrics.json)
+      --config-file PATH       dynamic gauge/cache maxima JSON, SHA-256 checked every 60 s (default: run/ttdd-monitor-config.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
       --view now|history|cache start in live NOW, 5-minute HISTORY, or CACHE view (default now)
@@ -148,29 +171,39 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             options.cacheMetricsFile = arguments[index]
             index += 1
+        case "--config-file":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --config-file")
+            }
+            options.configFile = arguments[index]
+            index += 1
         case "--tb4-gbps":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --tb4-gbps")
             }
             options.tb4Gbps = try parseDouble(arguments[index], name: "--tb4-gbps")
+            options.hasExplicitTb4Gbps = true
             index += 1
         case "--ssd-max-gb-s":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --ssd-max-gb-s")
             }
             options.ssdMaxGBs = try parseDouble(arguments[index], name: "--ssd-max-gb-s")
+            options.hasExplicitSsdMaxGBs = true
             index += 1
         case "--ane-max-gb-s":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --ane-max-gb-s")
             }
             options.aneMaxGBs = try parseDouble(arguments[index], name: "--ane-max-gb-s")
+            options.hasExplicitAneMaxGBs = true
             index += 1
         case "--soc-max-gb-s":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --soc-max-gb-s")
             }
             options.socMaxGBs = try parseDouble(arguments[index], name: "--soc-max-gb-s")
+            options.hasExplicitSocMaxGBs = true
             index += 1
         case "--view":
             guard index < arguments.count else {
@@ -273,11 +306,13 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         var cache: TTDDCacheMetricsFile?
         var kvDisk: NanoKVDiskSample?
         var latencyMilliseconds: Double?
+        var dynamicConfig: MonitorDynamicConfig = .default
     }
 
     private let localReader: TTDDMetricsReader
     private let usageReader: TTDDUsageReader
     private let cacheReader: TTDDCacheMetricsReader
+    private let configLoader: MonitorConfigLoader
     private let localLatency: SSHLatencySampler
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "ttdd.monitor.local-io", qos: .utility)
@@ -288,11 +323,13 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         localReader: TTDDMetricsReader,
         usageReader: TTDDUsageReader,
         cacheReader: TTDDCacheMetricsReader,
+        configLoader: MonitorConfigLoader,
         localLatency: SSHLatencySampler
     ) {
         self.localReader = localReader
         self.usageReader = usageReader
         self.cacheReader = cacheReader
+        self.configLoader = configLoader
         self.localLatency = localLatency
     }
 
@@ -353,6 +390,7 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
             ? nil
             : NanoKVDiskScanner.scan(rank: 0)
         let rtt = localLatency.sampleMilliseconds(blockingFirstSample: blockingLatency)
+        let dynamicConfig = configLoader.refreshIfNeeded(force: blockingLatency).config
 
         let next = Snapshot(
             metrics: metrics,
@@ -361,7 +399,8 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
             resetPending: pending,
             cache: cache,
             kvDisk: kvDisk,
-            latencyMilliseconds: rtt
+            latencyMilliseconds: rtt,
+            dynamicConfig: dynamicConfig
         )
         lock.lock()
         snapshot = next
@@ -396,12 +435,17 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let usageReader = TTDDUsageReader(explicitPath: options.usageFile)
     let cacheReader = TTDDCacheMetricsReader(explicitPath: options.cacheMetricsFile)
+    let configLoader = MonitorConfigLoader(
+        explicitPath: options.configFile,
+        bootstrapIfMissing: true
+    )
     let collector = try TelemetryCollector(rank: 0)
     let localLatency = SSHLatencySampler()
     let localWorker = LocalMonitorTelemetryWorker(
         localReader: localReader,
         usageReader: usageReader,
         cacheReader: cacheReader,
+        configLoader: configLoader,
         localLatency: localLatency
     )
     collector.start()
@@ -511,10 +555,12 @@ func runMonitor(_ options: MonitorOptions) throws {
                             kvDisk: nil))
                 }
             }
+            let dynConfig = localSnap.dynamicConfig
+            let effectiveOptions = options.applying(dynamicConfig: dynConfig)
             updateHistories(
                 displays: displays,
                 histories: &histories,
-                options: options,
+                options: effectiveOptions,
                 timestampSeconds: nowMonoSec
             )
 
@@ -528,16 +574,19 @@ func runMonitor(_ options: MonitorOptions) throws {
                 columns: size.columns,
                 rows: size.rows,
                 options: MonitorRenderOptions(
-                    tb4MaxBytesPerSecond: options.tb4MaxBytesPerSecond,
-                    ssdMaxBytesPerSecond: options.ssdMaxBytesPerSecond,
-                    pollIntervalSeconds: options.intervalSeconds,
-                    historySeconds: options.historySeconds,
-                    color: !options.noColor,
+                    tb4MaxBytesPerSecond: effectiveOptions.tb4MaxBytesPerSecond,
+                    ssdMaxBytesPerSecond: effectiveOptions.ssdMaxBytesPerSecond,
+                    pollIntervalSeconds: effectiveOptions.intervalSeconds,
+                    historySeconds: effectiveOptions.historySeconds,
+                    color: !effectiveOptions.noColor,
                     view: view,
                     historyMetric: historyMetric,
-                    aneMaxGBs: options.aneMaxGBs,
-                    socMaxGBs: options.socMaxGBs,
-                    theme: theme
+                    aneMaxGBs: effectiveOptions.aneMaxGBs,
+                    socMaxGBs: effectiveOptions.socMaxGBs,
+                    theme: theme,
+                    prefillMaxTokPerSec: dynConfig.gauges.prefillTokPerSecMax,
+                    decodeMaxTokPerSec: dynConfig.gauges.decodeTokPerSecMax,
+                    cacheMaxima: dynConfig.cache
                 )
             )
             if options.once {

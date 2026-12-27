@@ -1582,8 +1582,194 @@ final class MonitorArgumentTests: XCTestCase {
         let text = usage()
         XCTAssertTrue(text.contains("--view"))
         XCTAssertTrue(text.contains("--cache-metrics-file"))
+        XCTAssertTrue(text.contains("--config-file"))
         XCTAssertTrue(text.contains("--soc-max-gb-s"))
         XCTAssertTrue(text.contains("CACHE"))
         XCTAssertTrue(text.contains("Keys:"))
+    }
+
+    func testConfigFileArgumentAndExplicitCliOverridePrecedence() throws {
+        var dyn = MonitorDynamicConfig.default
+        dyn.gauges.tb4GbpsMax = 120.0
+        dyn.gauges.ssdMaxGBs = 3.0
+        dyn.gauges.socMaxGBs = 200.0
+        dyn.gauges.aneMaxGBs = 32.0
+
+        let implicit = try parseArguments(["--config-file", "/tmp/monitor-cfg.json"])
+        XCTAssertEqual(implicit.configFile, "/tmp/monitor-cfg.json")
+        let resolvedImplicit = implicit.applying(dynamicConfig: dyn)
+        XCTAssertEqual(resolvedImplicit.tb4Gbps, 120.0, accuracy: 1e-9)
+        XCTAssertEqual(resolvedImplicit.ssdMaxGBs, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(resolvedImplicit.socMaxGBs, 200.0, accuracy: 1e-9)
+        XCTAssertEqual(resolvedImplicit.aneMaxGBs, 32.0, accuracy: 1e-9)
+
+        let explicit = try parseArguments(["--ssd-max-gb-s", "1.8", "--tb4-gbps", "40"])
+        let resolvedExplicit = explicit.applying(dynamicConfig: dyn)
+        XCTAssertEqual(resolvedExplicit.ssdMaxGBs, 1.8, accuracy: 1e-9, "CLI flag overrides dynamic config")
+        XCTAssertEqual(resolvedExplicit.tb4Gbps, 40.0, accuracy: 1e-9, "CLI flag overrides dynamic config")
+        XCTAssertEqual(resolvedExplicit.socMaxGBs, 200.0, accuracy: 1e-9, "unspecified flags adopt dynamic config")
+    }
+}
+
+// MARK: - Dynamic SHA-256 config loader & power-of-2 cache maxima
+
+final class MonitorDynamicConfigTests: XCTestCase {
+    private var tempDirectories: [URL] = []
+
+    override func tearDown() {
+        removeMonitorTempDirectories(tempDirectories)
+        tempDirectories.removeAll()
+    }
+
+    func testPowerOfTwoDefaultsAndDefaultJSONRoundTrip() throws {
+        let cfg = MonitorDynamicConfig.default
+        XCTAssertEqual(cfg.reloadIntervalSeconds, 60.0, accuracy: 1e-9)
+        XCTAssertEqual(cfg.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
+        XCTAssertEqual(cfg.cache.resolvedSqliteClusterMaxBytes, 128.0 * 1_073_741_824.0, accuracy: 1.0)
+        XCTAssertEqual(cfg.cache.kvRamDcpNodeMaxMiB, 512.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            cfg.cache.resolvedClusterKvRamMaxBytes(anySharedMode: false),
+            2.0 * 1_073_741_824.0, accuracy: 1.0)
+        XCTAssertEqual(cfg.cache.kvRamSharedNodeMaxMiB, 2048.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            cfg.cache.resolvedClusterKvRamMaxBytes(anySharedMode: true),
+            8.0 * 1_073_741_824.0, accuracy: 1.0)
+        XCTAssertEqual(cfg.cache.kvDiskDcpNodeMaxGiB, 8.0, accuracy: 1e-9)
+        XCTAssertEqual(cfg.cache.kvDiskSharedNodeMaxGiB, 16.0, accuracy: 1e-9)
+
+        let decoded = try MonitorDynamicConfig.decodeMerged(from: MonitorDynamicConfig.defaultJSONData())
+        XCTAssertEqual(decoded.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
+        XCTAssertEqual(decoded.cache.sqliteClusterMaxGiB, 128.0)
+        XCTAssertEqual(decoded.cache.kvRamDcpNodeMaxMiB, 512.0, accuracy: 1e-9)
+        XCTAssertEqual(decoded.cache.kvRamSharedNodeMaxMiB, 2048.0, accuracy: 1e-9)
+    }
+
+    func testLoaderChecksEveryMinuteViaSHA256AndHandlesMalformedEdits() throws {
+        let dir = try makeMonitorTempDirectory("monitor-config")
+        tempDirectories = [dir]
+        let fileURL = dir.appending(path: MonitorDynamicConfig.defaultFileName)
+
+        let loader = MonitorConfigLoader(
+            explicitPath: nil,
+            searchDirectoriesOverride: [dir],
+            bootstrapIfMissing: true
+        )
+        // t=0: bootstraps missing file and loads initial SHA-256.
+        let initial = loader.refreshIfNeeded(nowMonotonicSeconds: 0.0, force: true)
+        XCTAssertTrue(initial.reloaded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        let firstSHA = try XCTUnwrap(loader.currentSHA256())
+        XCTAssertEqual(initial.config.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
+
+        // Modify file on disk to 64 GiB node / 256 GiB cluster.
+        let updatedJSON = """
+            {
+              "reload_interval_seconds": 60,
+              "cache": {
+                "sqlite_node_max_gib": 64.0,
+                "sqlite_cluster_max_gib": 256.0,
+                "kv_disk_dcp_node_max_gib": 16.0
+              }
+            }
+            """
+        try Data(updatedJSON.utf8).write(to: fileURL, options: .atomic)
+
+        // t=30s (< 60s reload interval): skipped without reading disk.
+        let skipped = loader.refreshIfNeeded(nowMonotonicSeconds: 30.0)
+        XCTAssertFalse(skipped.reloaded)
+        XCTAssertEqual(skipped.config.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
+
+        // t=60s: interval reached -> SHA-256 changed -> reloads 64/256 GiB maxima!
+        let reloaded = loader.refreshIfNeeded(nowMonotonicSeconds: 60.0)
+        XCTAssertTrue(reloaded.reloaded)
+        XCTAssertEqual(reloaded.config.cache.sqliteNodeMaxGiB, 64.0, accuracy: 1e-9)
+        XCTAssertEqual(reloaded.config.cache.sqliteClusterMaxGiB, 256.0)
+        XCTAssertEqual(reloaded.config.cache.kvDiskDcpNodeMaxGiB, 16.0, accuracy: 1e-9)
+        let secondSHA = try XCTUnwrap(loader.currentSHA256())
+        XCTAssertNotEqual(firstSHA, secondSHA)
+
+        // t=120s with identical file bytes (same SHA-256): no reload.
+        let unchanged = loader.refreshIfNeeded(nowMonotonicSeconds: 120.0)
+        XCTAssertFalse(unchanged.reloaded)
+        XCTAssertEqual(loader.currentSHA256(), secondSHA)
+
+        // t=180s with malformed partial JSON: preserves 64/256 GiB and does not latch broken SHA.
+        try Data("{ broken json".utf8).write(to: fileURL, options: .atomic)
+        let malformed = loader.refreshIfNeeded(nowMonotonicSeconds: 180.0)
+        XCTAssertFalse(malformed.reloaded)
+        XCTAssertEqual(malformed.config.cache.sqliteNodeMaxGiB, 64.0, accuracy: 1e-9)
+        XCTAssertEqual(loader.currentSHA256(), secondSHA)
+    }
+
+    func testCacheViewReflectsDynamicMaximaWithoutRecompile() throws {
+        let now = Date().timeIntervalSince1970
+        let kv = TTDDKVStatsFile(
+            kvBits: 8, indexerBits: 16, sessions: 4, contextLimit: 1_048_576,
+            hotBytes: 128 * 1_048_576, indexerBytes: 16 * 1_048_576,
+            diskBytes: 1 * 1_073_741_824, diskFiles: 32,
+            maxContextBytes: 4_563_402_752, sharedMode: false, updatedAt: now)
+        let cache = TTDDCacheMetricsFile(
+            rank: 0, enabled: true, operational: true,
+            quotaBytes: 16 * 1_073_741_824,
+            usedBytes: 16 * 1_073_741_824,
+            actualBytes: 16 * 1_073_741_824,
+            updatedAt: now,
+            caches: [
+                "prefix_snapshot": TTDDCacheStatFile(
+                    id: "prefix_snapshot", kindId: 0, label: nil,
+                    hits: 10, misses: 2, entries: 8, bytes: 1 << 20)
+            ],
+            subCaches: nil,
+            kv: kv,
+            observedAgeSeconds: 1.0)
+        let hw = HardwareSample(
+            diskTotalBytes: 228 * 1_073_741_824,
+            diskFreeBytes: 128 * 1_073_741_824,
+            memoryAvailable: true)
+        let nodes = (0..<4).map { rank in
+            NodeDisplay(
+                rank: rank, hardware: hw, metrics: nil, linkAge: 0.1,
+                latencyMilliseconds: 0.5, isLocal: rank == 0, cache: cache, kvDisk: nil)
+        }
+
+        // Render with default 32G/node (128G cluster) & 8G/node (32G cluster) KV disk maxima.
+        let defaultText = MonitorRenderer.render(
+            nodes: nodes,
+            histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil,
+            servedModel: "mistral-5-nano",
+            columns: 140,
+            rows: 38,
+            options: MonitorRenderOptions(
+                tb4MaxBytesPerSecond: 10e9, ssdMaxBytesPerSecond: 1.5e9,
+                pollIntervalSeconds: 1.0, historySeconds: 300, color: false,
+                view: .cache, historyMetric: .pcpu, aneMaxGBs: 64, socMaxGBs: 100,
+                theme: .neonGreen)
+        ).joined(separator: "\n")
+        XCTAssertTrue(defaultText.contains("64.0/128G"), "cluster SQLite uses 128G default: \(defaultText)")
+        XCTAssertTrue(defaultText.contains("16.0/32G"), "node SQLite uses 32G default: \(defaultText)")
+        XCTAssertTrue(defaultText.contains("1.00/8G"), "node KV disk uses 8G DCP default: \(defaultText)")
+
+        // Dynamically update config maxima to 64G/node (256G cluster) & 16G/node KV disk.
+        var customCache = MonitorCacheMaxima()
+        customCache.sqliteNodeMaxGiB = 64.0
+        customCache.sqliteClusterMaxGiB = 256.0
+        customCache.kvDiskDcpNodeMaxGiB = 16.0
+        let updatedText = MonitorRenderer.render(
+            nodes: nodes,
+            histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil,
+            servedModel: "mistral-5-nano",
+            columns: 140,
+            rows: 38,
+            options: MonitorRenderOptions(
+                tb4MaxBytesPerSecond: 10e9, ssdMaxBytesPerSecond: 1.5e9,
+                pollIntervalSeconds: 1.0, historySeconds: 300, color: false,
+                view: .cache, historyMetric: .pcpu, aneMaxGBs: 64, socMaxGBs: 100,
+                theme: .neonGreen, cacheMaxima: customCache)
+        ).joined(separator: "\n")
+        XCTAssertTrue(updatedText.contains("64.0/256G"), "cluster SQLite updates to 256G: \(updatedText)")
+        XCTAssertTrue(updatedText.contains("16.0/64G"), "node SQLite updates to 64G: \(updatedText)")
+        XCTAssertTrue(updatedText.contains("1.00/16G"), "node KV disk updates to 16G: \(updatedText)")
     }
 }

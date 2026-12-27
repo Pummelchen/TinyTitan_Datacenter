@@ -282,9 +282,9 @@ public enum TTDDCacheKey {
 }
 
 /// SQLite-indexed, node-local cache store shared by all nine TTDD cache layers.
-/// Enforces one combined per-node quota (default 16 GiB) across SQLite values/token IDs and blob files.
+/// Enforces one combined per-node power-of-2 quota (default 32 GiB) across SQLite values/token IDs and blob files.
 public final class TTDDCacheStore: @unchecked Sendable {
-    public static let defaultQuotaBytes: Int64 = 16 * 1024 * 1024 * 1024
+    public static let defaultQuotaBytes: Int64 = 32 * 1024 * 1024 * 1024
     /// Maximum blob byte size loaded into a single in-memory `Data` by `fetchData`/`lookupData`/`longestPrefixMatch`
     /// (`512 MiB`; larger quantized trunk slabs stream directly into `MTLBuffer` pointers via `fetchFile`).
     public static let maxInMemoryBlobReadBytes: Int64 = 512 * 1024 * 1024

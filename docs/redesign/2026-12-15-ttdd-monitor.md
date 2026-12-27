@@ -528,11 +528,12 @@ Useful options:
 | `--metrics-file PATH` | latest local `ttdd-rank*.metrics.json` | local TTDD overlay |
 | `--usage-file PATH` | latest local `ttdd-usage-monthly.json` | rolling monthly token/cost summary |
 | `--cache-metrics-file PATH` | latest local `ttdd-cache.metrics.json` | local cache hit-rate metrics (NB-136: an explicit path is authoritative and never falls back to the search directories) |
+| `--config-file PATH` | `run/ttdd-monitor-config.json` | dynamic gauge & cache-page maxima JSON, SHA-256 checked every 60 s (power-of-2 cache defaults: `32 GiB`/node `128 GiB`/cluster SQLite, `512 MiB`/node `2 GiB`/cluster DCP KV+Idx RAM, `2048 MiB`/node `8 GiB`/cluster shared KV+Idx RAM, `8 GiB`/`16 GiB` KV disk; auto-bootstrapped if missing; reference template at `config/ttdd-monitor-config.json`) |
 | `--soc-max-gb-s N` | `100` | SoC unified memory bandwidth ceiling for the % gauge |
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history\|cache` | `now` | start in NOW, HISTORY, or CACHE view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram`, `soc` (alias `socbw`) |
-| `--version` | — | print `TTDD Monitor v89` and exit |
+| `--version` | — | print `TTDD Monitor v91` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

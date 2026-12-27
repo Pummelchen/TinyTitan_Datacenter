@@ -60,6 +60,9 @@ struct MonitorRenderOptions {
     let aneMaxGBs: Double
     let socMaxGBs: Double
     let theme: MonitorTheme
+    var prefillMaxTokPerSec: Double = 25.0
+    var decodeMaxTokPerSec: Double = 25.0
+    var cacheMaxima: MonitorCacheMaxima = MonitorCacheMaxima()
 }
 
 struct NodeDisplay {
@@ -214,7 +217,9 @@ enum MonitorRenderer {
         )
         let clusterLines = clusterMetricLines(
             metrics: nodes.first?.metrics, inner: width, style: nodeGaugeStyle,
-            preferredLabelWidth: preferredClusterLabelWidth)
+            preferredLabelWidth: preferredClusterLabelWidth,
+            prefillMaxTokPerSec: options.prefillMaxTokPerSec,
+            decodeMaxTokPerSec: options.decodeMaxTokPerSec)
         let clusterSectionHeight = clusterLines.count + 3
         let clusterMetricIndexes = 3..<(3 + clusterLines.count)
         let panelArea = max(0, rows - headerHeight - footerHeight - clusterSectionHeight)
@@ -425,6 +430,8 @@ enum MonitorRenderer {
             case stale = "STALE"
             case absent = "--"
         }
+        let cacheMax = options.cacheMaxima
+        let hitRateScale = max(0.01, min(1.0, cacheMax.hitRateMaxPercent / 100.0))
         let now = Date().timeIntervalSince1970
         func cacheStatus(_ node: NodeDisplay?) -> CacheNodeStatus {
             guard let node, let cache = node.cache else { return .absent }
@@ -438,7 +445,7 @@ enum MonitorRenderer {
             } else {
                 nil
             }
-            if let fileAge, fileAge <= 15.0 {
+            if let fileAge, fileAge <= cacheMax.staleAfterSeconds {
                 return .live
             }
             // NB-136: When a node's hardware/link is online and its cache store is operational,
@@ -510,13 +517,15 @@ enum MonitorRenderer {
                 }
             }
             let total = hitsSum &+ missesSum
-            let ratio: Double? = total > 0 ? Double(hitsSum) / Double(total) : nil
+            let rawRatio: Double? = total > 0 ? Double(hitsSum) / Double(total) : nil
+            let ratio: Double? = rawRatio.map { $0 / hitRateScale }
             let detail = total > 0 ? "\(compactCount(hitsSum))/\(compactCount(missesSum))" : "0/0"
             clusterGroupGauges.append(
                 gaugeLine(
                     label: group.shortTitle,
                     detail: detail,
                     ratio: ratio,
+                    percentOverride: rawRatio,
                     color: groupColor(group.colorKind),
                     inner: leftColW,
                     style: leftStyle
@@ -524,54 +533,64 @@ enum MonitorRenderer {
         }
 
         var sqlUsedCluster: Int64 = 0
-        var sqlQuotaCluster: Int64 = 0
+        var liveCacheNodes = 0
         var kvHotCluster: Int64 = 0
         var idxCluster: Int64 = 0
         var kvDiskCluster: Int64 = 0
-        var kvMaxCluster: Int64 = 0
+        var hasKvNodes = false
         var ssdUsedCluster: UInt64 = 0
         var ssdTotalCluster: UInt64 = 0
         var anySharedKV = false
         for rank in 0..<4 {
             let node = nodes.indices.contains(rank) ? nodes[rank] : nil
             if statuses[rank] == .live, let cache = node?.cache {
+                liveCacheNodes += 1
                 sqlUsedCluster += cache.actualBytes ?? cache.usedBytes ?? 0
-                sqlQuotaCluster += cache.quotaBytes ?? 0
                 if let kv = cache.kv {
+                    hasKvNodes = true
                     kvHotCluster += kv.hotBytes ?? 0
                     idxCluster += kv.indexerBytes ?? 0
                     kvDiskCluster += kv.diskBytes ?? 0
-                    kvMaxCluster += kv.maxContextBytes ?? 0
                     if kv.sharedMode == true { anySharedKV = true }
                 } else if let fb = node?.kvDisk {
+                    hasKvNodes = true
                     kvDiskCluster += fb.diskBytes
                 }
             } else if let fb = node?.kvDisk {
+                hasKvNodes = true
                 kvDiskCluster += fb.diskBytes
             }
             if let hw = node?.hardware, let free = hw.diskFreeBytes, let total = hw.diskTotalBytes, total >= free {
-                ssdUsedCluster &+= (total &- free)
-                ssdTotalCluster &+= total
+                let used = total &- free
+                let configuredTotal = cacheMax.ssdNodeMaxGiB.map {
+                    max(used, UInt64($0 * 1_073_741_824.0))
+                } ?? total
+                ssdUsedCluster &+= used
+                ssdTotalCluster &+= configuredTotal
             }
         }
-        let sqlRatio: Double? = sqlQuotaCluster > 0 ? Double(sqlUsedCluster) / Double(sqlQuotaCluster) : nil
-        let sqlDetail = sqlQuotaCluster > 0
+        let sqlClusterCapBytes = cacheMax.resolvedSqliteClusterMaxBytes
+        let sqlRatio: Double? = (liveCacheNodes > 0 && sqlClusterCapBytes > 0)
+            ? Double(sqlUsedCluster) / sqlClusterCapBytes : nil
+        let sqlDetail = (liveCacheNodes > 0 && sqlClusterCapBytes > 0)
             ? String(
                 format: "%.1f/%.0fG",
                 Double(sqlUsedCluster) / 1_073_741_824.0,
-                Double(sqlQuotaCluster) / 1_073_741_824.0)
+                sqlClusterCapBytes / 1_073_741_824.0)
             : "n/a"
         let kvIdxBytes = kvHotCluster + idxCluster
-        // Reference ceiling for 4-node KV+Indexer RAM bar: 4.5 GiB cluster in shared 4x1M q8 mode, 1.0 GiB in default mode.
-        let kvRamCapBytes: Double = anySharedKV ? (4.5 * 1_073_741_824.0) : (1.0 * 1_073_741_824.0)
-        let kvRamRatio: Double? = kvIdxBytes > 0 ? Double(kvIdxBytes) / kvRamCapBytes : (online > 0 ? 0.0 : nil)
+        let kvRamCapBytes = cacheMax.resolvedClusterKvRamMaxBytes(anySharedMode: anySharedKV)
+        let kvRamRatio: Double? = kvIdxBytes > 0
+            ? Double(kvIdxBytes) / kvRamCapBytes : (online > 0 ? 0.0 : nil)
         let kvRamDetail = "\(formatKVBytes(kvHotCluster))+\(formatKVBytes(idxCluster))"
-        let kvDiskRatio: Double? = kvMaxCluster > 0 ? Double(kvDiskCluster) / Double(kvMaxCluster) : nil
-        let kvDiskDetail = kvMaxCluster > 0
+        let kvDiskClusterCapBytes = 4.0 * cacheMax.resolvedNodeKvDiskMaxBytes(sharedMode: anySharedKV)
+        let kvDiskRatio: Double? = (hasKvNodes && kvDiskClusterCapBytes > 0)
+            ? Double(kvDiskCluster) / kvDiskClusterCapBytes : nil
+        let kvDiskDetail = (hasKvNodes && kvDiskClusterCapBytes > 0)
             ? String(
                 format: "%.1f/%.0fG",
                 Double(kvDiskCluster) / 1_073_741_824.0,
-                Double(kvMaxCluster) / 1_073_741_824.0)
+                kvDiskClusterCapBytes / 1_073_741_824.0)
             : String(format: "%.2fG", Double(kvDiskCluster) / 1_073_741_824.0)
         let ssdRatio: Double? = ssdTotalCluster > 0 ? Double(ssdUsedCluster) / Double(ssdTotalCluster) : nil
         let ssdFreeGiB = ssdTotalCluster >= ssdUsedCluster
@@ -640,7 +659,8 @@ enum MonitorRenderer {
                             let color = rate > 0.05 ? gColor : MonitorPalette.amber
                             let hm = "\(compactCount(stat.hits))/\(compactCount(stat.misses))"
                             if miniBarSlots > 0 {
-                                let bar = barStrip(ratio: rate, slots: miniBarSlots, color: color)
+                                let bar = barStrip(
+                                    ratio: rate / hitRateScale, slots: miniBarSlots, color: color)
                                 let pct = String(format: "%5.1f%%", rate * 100)
                                 let cell = bar + " " + MonitorANSI.paint("\(pct) \(hm)", color)
                                 line += fit(cell, width: nodeWidth)
@@ -712,13 +732,14 @@ enum MonitorRenderer {
                     statuses[rank] == .live
                 {
                     let usedBytes = cache.actualBytes ?? cache.usedBytes ?? 0
-                    let quotaBytes = cache.quotaBytes ?? 0
+                    let nodeSqlCapBytes = cacheMax.resolvedSqliteNodeMaxBytes
                     let usedGiB = Double(usedBytes) / 1_073_741_824.0
-                    let quotaGiB = Double(quotaBytes) / 1_073_741_824.0
+                    let quotaGiB = nodeSqlCapBytes / 1_073_741_824.0
                     let entries = cacheIdeas.compactMap {
                         cache.stat(for: $0.kindId, fallbackID: $0.id)
                     }.reduce(0) { $0 + ($1.entries ?? 0) }
-                    let ratio: Double? = quotaBytes > 0 ? Double(usedBytes) / Double(quotaBytes) : nil
+                    let ratio: Double? = nodeSqlCapBytes > 0
+                        ? Double(usedBytes) / nodeSqlCapBytes : nil
                     let txt = String(format: "%.1f/%.0fG (%de)", usedGiB, quotaGiB, entries)
                     if miniBarSlots > 0 {
                         let bar = barStrip(ratio: ratio, slots: miniBarSlots, color: MonitorPalette.amber)
@@ -760,19 +781,17 @@ enum MonitorRenderer {
             let diskColor: MonitorRGB
 
             if let kv {
+                let isShared = kv.sharedMode == true
                 profileText = Self.kvStatsText(kv)
                 let hot = kv.hotBytes ?? 0
                 let idx = kv.indexerBytes ?? 0
                 ramText = "\(Self.formatKVBytes(kv.hotBytes)) + \(Self.formatKVBytes(kv.indexerBytes))"
-                let nodeRamCap: Double = (kv.sharedMode == true)
-                    ? (1_280.0 * 1_048_576.0) : (256.0 * 1_048_576.0)
-                ramRatio = Double(hot + idx) / nodeRamCap
-                diskText = Self.formatKVDisk(kv)
-                if let maxB = kv.maxContextBytes, maxB > 0 {
-                    diskRatio = Double(kv.diskBytes ?? 0) / Double(maxB)
-                } else {
-                    diskRatio = 0.0
-                }
+                let nodeRamCap = cacheMax.resolvedNodeKvRamMaxBytes(sharedMode: isShared)
+                ramRatio = nodeRamCap > 0 ? Double(hot + idx) / nodeRamCap : 0.0
+                let nodeDiskCapBytes = cacheMax.resolvedNodeKvDiskMaxBytes(sharedMode: isShared)
+                diskText = Self.formatKVDisk(kv, maxBytesOverride: nodeDiskCapBytes)
+                diskRatio = nodeDiskCapBytes > 0
+                    ? Double(kv.diskBytes ?? 0) / nodeDiskCapBytes : 0.0
                 diskColor = liveKV ? MonitorPalette.teal : MonitorPalette.amber
             } else if let fallbackDisk = node?.kvDisk {
                 profileText = "--"
@@ -796,19 +815,25 @@ enum MonitorRenderer {
             let freeColor: MonitorRGB
             if let hardware = node?.hardware,
                 let free = hardware.diskFreeBytes,
-                let total = hardware.diskTotalBytes,
-                total > 0
+                let hwTotal = hardware.diskTotalBytes,
+                hwTotal > 0
             {
-                let freeGiB = Double(free) / 1_073_741_824.0
-                let totalGiB = Double(total) / 1_073_741_824.0
+                let used = hwTotal >= free ? (hwTotal &- free) : 0
+                let effectiveTotal = cacheMax.ssdNodeMaxGiB.map {
+                    max(used, UInt64($0 * 1_073_741_824.0))
+                } ?? hwTotal
+                let effectiveFree = effectiveTotal >= used ? (effectiveTotal &- used) : 0
+                let freeGiB = Double(effectiveFree) / 1_073_741_824.0
+                let totalGiB = Double(effectiveTotal) / 1_073_741_824.0
                 if nodeWidth >= 18 {
                     freeText = String(format: "%.0f/%.0fG free", freeGiB, totalGiB)
                 } else {
                     freeText = String(format: "%.1fG", freeGiB)
                 }
-                let freeShare = Double(free) / Double(total)
+                let freeShare = effectiveTotal > 0 ? Double(effectiveFree) / Double(effectiveTotal) : 0.0
                 freeUsedRatio = 1.0 - freeShare
-                freeColor = freeShare < 0.10 ? MonitorPalette.amber : MonitorPalette.green
+                freeColor = freeShare < cacheMax.ssdLowFreeWarnRatio
+                    ? MonitorPalette.amber : MonitorPalette.green
             } else if let hardware = node?.hardware,
                 let free = hardware.diskFreeBytes
             {
@@ -909,8 +934,14 @@ enum MonitorRenderer {
         return String(format: "%.1fM", mib)
     }
 
-    private static func formatKVDisk(_ kv: TTDDKVStatsFile) -> String {
+    private static func formatKVDisk(_ kv: TTDDKVStatsFile, maxBytesOverride: Double? = nil) -> String {
         let used = Double(kv.diskBytes ?? 0) / 1_073_741_824.0
+        if let maxOverride = maxBytesOverride, maxOverride > 0 {
+            let maxGiB = maxOverride / 1_073_741_824.0
+            let fmt = maxGiB.truncatingRemainder(dividingBy: 1.0) == 0
+                ? "%.2f/%.0fG" : "%.2f/%.2fG"
+            return String(format: fmt, used, maxGiB)
+        }
         if let maxBytes = kv.maxContextBytes, maxBytes > 0 {
             let maxGiB = Double(maxBytes) / 1_073_741_824.0
             return String(format: "%.2f/%.2fG", used, maxGiB)
@@ -1307,6 +1338,7 @@ enum MonitorRenderer {
         label: String,
         detail: String,
         ratio: Double?,
+        percentOverride: Double? = nil,
         color: MonitorRGB,
         inner: Int,
         style: GaugeStyle
@@ -1323,7 +1355,8 @@ enum MonitorRenderer {
         } else {
             detailPart = MonitorANSI.paint(fit(detailText, width: style.valueWidth), color)
         }
-        let percent = ratio.map { "\(Int((clampRatio($0) * 100.0).rounded()))%" } ?? "n/a"
+        let pctSource = percentOverride ?? ratio
+        let percent = pctSource.map { "\(Int((clampRatio($0) * 100.0).rounded()))%" } ?? "n/a"
         let percentPart = MonitorANSI.paint(padLeading(percent, style.percentWidth), color)
         let prefix = String(repeating: " ", count: style.leadingWidth) + labelPart + detailPart
         let remaining = max(0, inner - visibleWidth(prefix) - style.gaugeWidth - style.percentWidth)
@@ -1332,14 +1365,18 @@ enum MonitorRenderer {
 
     private static func clusterMetricLines(
         metrics: TTDDMetricsSnapshot?, inner: Int, style: GaugeStyle,
-        preferredLabelWidth: Int
+        preferredLabelWidth: Int,
+        prefillMaxTokPerSec: Double = 25.0,
+        decodeMaxTokPerSec: Double = 25.0
     ) -> [String] {
         let prefillRate = metrics?.file.prefillTokPerSec ?? 0
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
         } ?? 0
 
-        func line(label: String, shortLabel: String, rate: Double, color: MonitorRGB) -> String {
+        func line(
+            label: String, shortLabel: String, rate: Double, barMax: Double, color: MonitorRGB
+        ) -> String {
             let value = String(format: "%.0f", rate)
             let valueWidth = max(3, value.count)
             let rateGap = 1
@@ -1366,8 +1403,9 @@ enum MonitorRenderer {
             }
 
             let gaugeWidth = min(style.gaugeWidth, available)
+            let safeMax = barMax > 0 ? barMax : tokenRateBarMaximum
             let gauge = gaugeString(
-                ratio: rate / tokenRateBarMaximum, width: gaugeWidth, color: color)
+                ratio: rate / safeMax, width: gaugeWidth, color: color)
             let prefix = labelPart + " " + gauge
             // Keep the numeric rate beside the right end of the bar.
             let gap = rateGap
@@ -1377,10 +1415,10 @@ enum MonitorRenderer {
         return [
             line(
                 label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate,
-                color: MonitorPalette.cyan),
+                barMax: prefillMaxTokPerSec, color: MonitorPalette.cyan),
             line(
                 label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate,
-                color: MonitorPalette.teal),
+                barMax: decodeMaxTokPerSec, color: MonitorPalette.teal),
         ]
     }
 

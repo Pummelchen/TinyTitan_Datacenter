@@ -162,12 +162,17 @@ SERVE_PROCESS_PATTERN = r"^([.]/|/Users/[^/]+/Downloads/TTDD/)(mistral-run|bin)/
 PRODUCTION_SERVE_PATTERN = r"^([.]/|/Users/[^/]+/Downloads/TTDD/)(mistral-run|bin)/ttdd serve"
 
 # Stream liveness (`NB-62`): absolute per-stream deadline, idle-output timeout, and
-# wave-join grace. Unlimited 10-chapter replies run 10-45 min at 13-15 tok/s per
-# stream, so the defaults are deliberately generous; wedged CLIs are killed.
+# wave-join grace. Note that `opencode run --format json` emits `step_start` on TTFT
+# and buffers `reasoning` + `text` + `step_finish` until the entire response completes
+# (up to ~35-45 min in 3-4 stream 0% waves), so `DEFAULT_STREAM_IDLE_TIMEOUT_SEC`
+# must be 3600s (60 min) so healthy multi-stream waves are never falsely killed at 900s.
 DEFAULT_STREAM_TIMEOUT_SEC = 7200.0
-DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 900.0
+DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 3600.0
 DEFAULT_WAVE_JOIN_GRACE_SEC = 120.0
 RESTORE_HEALTH_TIMEOUT_SEC = 420.0
+# Power-of-2 32 GiB per-node SQLite/blob cache quota (`128 GiB` cluster) so multi-tier
+# `quantized_weights` (~14.4 GiB) never evicts `prefix_trie`, `tokenization`, or `tool_catalog`.
+DEFAULT_CACHE_QUOTA_BYTES = 32 * 1024 * 1024 * 1024
 
 STOP_REQUESTED = False
 _ACTIVE_PROCS: list[subprocess.Popen[str]] = []
@@ -845,6 +850,7 @@ def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test") -> 
         cmd = (
             f"cd /Users/{u}/Downloads/TTDD && "
             f"( nohup env TTDD_NANO_QUALITY_LOSS_PCT={pct} TTDD_NANO_KV_BITS=8 "
+            f"TTDD_CACHE_QUOTA_BYTES={DEFAULT_CACHE_QUOTA_BYTES} "
             f"{binary_rel} serve --engine mistral --mistral-serving continuous-four "
             f"--rank {r} --packages /Users/{u}/Downloads/TTDD/models/mistral5nano-fast "
             f"--port {CLUSTER_PORT} --timeout 600 >{log_path} 2>&1 </dev/null & )"

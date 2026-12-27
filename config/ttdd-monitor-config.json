@@ -1,0 +1,25 @@
+{
+  "reload_interval_seconds": 60,
+  "gauges": {
+    "prefill_tok_per_sec_max": 25.0,
+    "decode_tok_per_sec_max": 25.0,
+    "tb4_gbps_max": 80.0,
+    "ssd_max_gb_s": 1.5,
+    "soc_max_gb_s": 100.0,
+    "ane_max_gb_s": 64.0
+  },
+  "cache": {
+    "sqlite_node_max_gib": 32.0,
+    "sqlite_cluster_max_gib": 128.0,
+    "kv_ram_dcp_node_max_mib": 512.0,
+    "kv_ram_dcp_cluster_max_gib": 2.0,
+    "kv_ram_shared_node_max_mib": 2048.0,
+    "kv_ram_shared_cluster_max_gib": 8.0,
+    "kv_disk_dcp_node_max_gib": 8.0,
+    "kv_disk_shared_node_max_gib": 16.0,
+    "ssd_node_max_gib": null,
+    "ssd_low_free_warn_ratio": 0.10,
+    "hit_rate_max_percent": 100.0,
+    "stale_after_seconds": 15.0
+  }
+}
