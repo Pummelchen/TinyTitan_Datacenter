@@ -12,8 +12,9 @@ The monitor has two switchable views:
   header and a green latency status (`● 0.8 ms`), followed by the eight hardware
   gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. A single
   full-width line above the grid shows `Cluster Prefill` and `Cluster Decode`
-  together, using rank-0 metrics and compact bars with a 25 tok/s maximum
-  (`v82`) and numeric rates. NOW cards are capped at 12 rows with eight content
+  together, using rank-0 metrics and hardware-style bars with a 25 tok/s maximum
+  (`v84` source candidate) and numeric rates. The deployed v82 binary retains
+  the earlier compact bars. NOW cards are capped at 12 rows with eight content
   rows, so the duplicate per-card cluster rows are removed and the layout uses
   fewer vertical lines. Group separators remain after ANE, E-CPU and TB4Net
   (omitted in the monochrome theme). P-CPU and E-CPU are adjacent. No TTDD
@@ -237,9 +238,11 @@ run on every rank.
 
 The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON. The renderer shows one full-width `Cluster Prefill` / `Cluster
-Decode` line above the node grid, using rank-0 metrics and compact bars against
-a 25 tok/s maximum (`v82`), with the real tok/s values at the right. Per-card
-cluster rows and state or stale-age lines are not drawn.
+Decode` line above the node grid, using rank-0 metrics and hardware-style bars
+against a 25 tok/s maximum (`v84` source candidate), with the real tok/s values
+right-aligned in each segment. The deployed v82 binary retains the earlier
+compact rendering. Per-card cluster rows and state or stale-age lines are not
+drawn.
 
 ## Live-data rules (v18)
 
@@ -296,6 +299,20 @@ LaunchDaemon; node1 had no monitor process running and was left stopped. Node2
 recorded +628 swap-out pages during the deployment work; the other nodes'
 counters were unchanged.
 
+## v84 cluster gauge styling verification (2026-12-27)
+
+`tools/build_ttdd_monitor.sh` built `ttdd-monitor` v84 on node1 with SHA-256
+`f0992851729ce9914809d4806f28ab087d633b4607152e1746db5efb694683b2`.
+The combined cluster line now uses the existing gauge style: spaced 20-cell
+bars, metric colors, full labels when space permits, short labels on narrower
+terminals, and right-aligned numeric rates. `--once --no-color` and synthetic
+decode-state metrics were checked at 20, 40, 60, 80, 100, 134, and 160 columns,
+including filled and empty cells and narrow-screen rate preservation.
+
+The candidate was **not deployed**. Nodes 2–4 had approximately 4,000 free
+pages and existing swap activity during deployment preflight, so production
+remains on v82 pending a memory-safe deployment decision.
+
 ## Usage
 
 Build:
@@ -306,8 +323,9 @@ tools/build_ttdd_monitor.sh
 
 That script increments `MonitorVersion.current` before compiling and verifies
 `ttdd-monitor --version`. A bare `swift build --product ttdd-monitor` is not the
-supported path: it would silently ship a stale `vNN`. The current build is
-`v82`; each build advances the version by one.
+supported path: it would silently ship a stale `vNN`. The current source build
+is `v84`; the deployed production binary remains `v82` pending a memory-safe
+deployment decision. Each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
@@ -342,7 +360,7 @@ Useful options:
 | `--once` | off | print one colored frame without the alternate screen |
 | `--view now\|history` | `now` | start in NOW or HISTORY view |
 | `--history-metric M` | `pcpu` | HISTORY metric: `pcpu`, `ecpu`, `gpu`, `tb4`, `ssd`, `ane`, `ram` |
-| `--version` | — | print `TTDD Monitor v82` and exit |
+| `--version` | — | print `TTDD Monitor v84` and exit |
 | `--no-color` | off | strip all ANSI color/background styling |
 | `--agent --rank N` | — | headless TB4 telemetry responder |
 

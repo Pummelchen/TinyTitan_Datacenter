@@ -976,29 +976,49 @@ enum MonitorRenderer {
         let decodeRate = metrics.flatMap { snapshot in
             snapshot.file.state == "decode" ? snapshot.file.decodeTokPerSec : nil
         } ?? 0
-        let gaugeWidth = inner >= 100 ? 20 : (inner >= 70 ? 12 : 0)
+        let separatorWidth = 3
+        let leftWidth = max(1, (inner - separatorWidth) / 2)
+        let rightWidth = max(1, inner - separatorWidth - leftWidth)
 
-        func segment(label: String, shortLabel: String, rate: Double) -> String {
+        func segment(
+            label: String, shortLabel: String, rate: Double, width: Int, color: MonitorRGB
+        ) -> String {
+            let style = gaugeStyle(for: width)
             let value = String(format: "%.0f", rate)
-            let labelText = inner >= 70 ? label : shortLabel
-            let labelWidth = inner >= 70 ? 15 : 8
-            let labelPart = MonitorANSI.paint(
-                fit(labelText, width: labelWidth), MonitorPalette.text)
-            let valuePart = MonitorANSI.paint(
-                padLeading(value, max(3, value.count)), MonitorPalette.text)
-            guard gaugeWidth > 0 else {
-                return labelPart + " " + valuePart
+            let valueWidth = max(3, value.count)
+            let fullLabelWidth = 15
+            let fullLabelAvailable = width - style.leadingWidth - fullLabelWidth - 1 - valueWidth
+            let useFullLabel = fullLabelAvailable >= 20
+            let labelText = useFullLabel ? label : shortLabel
+            let labelWidth = useFullLabel ? fullLabelWidth : max(style.labelWidth, shortLabel.count)
+            let available = width - style.leadingWidth - labelWidth - 1 - valueWidth
+            let labelPart = MonitorANSI.paint(fit(labelText, width: labelWidth), color)
+            let valuePart = MonitorANSI.paint(padLeading(value, valueWidth), color)
+
+            guard available >= 20 else {
+                // Keep narrow terminals readable instead of truncating a gauge
+                // or dropping the numeric rate.
+                let fallbackLabelWidth = min(labelWidth, max(1, width - valueWidth - 1))
+                let fallbackLabel = MonitorANSI.paint(
+                    fit(labelText, width: fallbackLabelWidth), color)
+                return leftRight(fallbackLabel, valuePart, width: width)
             }
+
+            let gaugeWidth = min(style.gaugeWidth, available)
             let gauge = gaugeString(
-                ratio: rate / tokenRateBarMaximum, width: gaugeWidth,
-                color: MonitorPalette.text)
-            return labelPart + " " + gauge + " " + valuePart
+                ratio: rate / tokenRateBarMaximum, width: gaugeWidth, color: color)
+            let prefix = String(repeating: " ", count: style.leadingWidth)
+                + labelPart + " " + gauge
+            let gap = max(0, width - visibleWidth(prefix) - valueWidth)
+            return fit(prefix + String(repeating: " ", count: gap) + valuePart, width: width)
         }
 
         let prefill = segment(
-            label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate)
+            label: "Cluster Prefill", shortLabel: "Prefill", rate: prefillRate,
+            width: leftWidth, color: MonitorPalette.cyan)
         let decode = segment(
-            label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate)
+            label: "Cluster Decode", shortLabel: "Decode", rate: decodeRate,
+            width: rightWidth, color: MonitorPalette.teal)
         return fit(
             prefill + MonitorANSI.paint(" | ", MonitorPalette.secondary) + decode,
             width: inner)
