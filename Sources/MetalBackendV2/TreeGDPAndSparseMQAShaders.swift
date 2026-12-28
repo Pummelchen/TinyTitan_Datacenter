@@ -307,7 +307,7 @@ public enum TreeGDPAndSparseMQAShaders {
         const uint rowBase = simdId << 4u;
 
         threadgroup uint   tg_checkpoint[128][32]; // 16,384 B
-        threadgroup float2 pTile[8][32];           //  2,048 B -> 18,432 B exact!
+        threadgroup float2 pTile[2][8][32];        //  4,096 B double-buffered -> 20,480 B
 
         float2 sReg[16]; // 32 scalar registers -> ZERO spill!
         int cachedNode = -999;
@@ -341,10 +341,10 @@ public enum TreeGDPAndSparseMQAShaders {
                     sReg[r] = float2(as_type<float>((packed & 0xFFFFu) << 16u), as_type<float>(packed & 0xFFFF0000u));
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // 2. Run 3 sequential Householder updates (`hh = 0, 1, 2`) using `simd_broadcast` + `pTile` reduction
+            // 2. Run 3 sequential Householder updates (`hh = 0, 1, 2`) using `simd_broadcast` + ping-pong `pTile` reduction
             for (uint hh = 0u; hh < 3u; ++hh) {
+                const uint buf = hh & 1u;
                 const float dec  = decayIn[(ulong(m) * 3ul + ulong(hh)) * 6ul + ulong(h)];
                 const float beta = betaIn[(ulong(m) * 3ul + ulong(hh)) * 6ul + ulong(h)];
                 const float kv   = (lane < 16u) ? kNormIn[((ulong(m) * 3ul + ulong(hh)) * 6ul + ulong(h)) * 128ul + ulong(rowBase + lane)] : 0.0f;
@@ -361,20 +361,17 @@ public enum TreeGDPAndSparseMQAShaders {
                         part = fma(sReg[l], float2(simd_broadcast(kv, l)), part);
                     }
                 }
-                pTile[simdId][lane] = part;
+                pTile[buf][simdId][lane] = part;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                const float2 pred = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
-                                       + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                const float2 pred = ((((((pTile[buf][0][lane] + pTile[buf][1][lane]) + pTile[buf][2][lane]) + pTile[buf][3][lane])
+                                       + pTile[buf][4][lane]) + pTile[buf][5][lane]) + pTile[buf][6][lane]) + pTile[buf][7][lane];
                 const ulong vOff = ulong(m) * 1152ul + (ulong(h) * 3ul + ulong(hh)) * 64ul;
                 const uint vPacked = *((device const uint*)(vConvBF16 + vOff) + lane);
                 const float2 v2 = float2(as_type<float>((vPacked & 0xFFFFu) << 16u), as_type<float>(vPacked & 0xFFFF0000u));
                 const float2 delta = (v2 - pred) * beta;
                 for (ushort l = 0; l < 16; ++l) {
                     sReg[l] = fma(float2(simd_broadcast(kv, l)), delta, sReg[l]);
-                }
-                if (hh < 2u) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
 
@@ -402,12 +399,12 @@ public enum TreeGDPAndSparseMQAShaders {
             if (cacheInSRAM) {
                 cachedNode = int(v);
             }
-            pTile[simdId][lane] = outPart;
+            pTile[1][simdId][lane] = outPart;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (simdId == 0u) {
-                const float2 rawOut = ((((((pTile[0][lane] + pTile[1][lane]) + pTile[2][lane]) + pTile[3][lane])
-                                         + pTile[4][lane]) + pTile[5][lane]) + pTile[6][lane]) + pTile[7][lane];
+                const float2 rawOut = ((((((pTile[1][0][lane] + pTile[1][1][lane]) + pTile[1][2][lane]) + pTile[1][3][lane])
+                                         + pTile[1][4][lane]) + pTile[1][5][lane]) + pTile[1][6][lane]) + pTile[1][7][lane];
                 const ulong gBase = ulong(m) * 384ul + ulong(h) * 64ul;
                 const uint gPacked = *((device const uint*)(woGateBF16 + gBase) + lane);
                 const float gl0 = as_type<float>((gPacked & 0xFFFFu) << 16u);
@@ -420,9 +417,6 @@ public enum TreeGDPAndSparseMQAShaders {
                 const ushort ob0 = v2_f32_to_bf16_rne(g0 * invRms * as_type<float>((oPacked & 0xFFFFu) << 16u));
                 const ushort ob1 = v2_f32_to_bf16_rne(g1 * invRms * as_type<float>(oPacked & 0xFFFF0000u));
                 *((device uint*)(gatedOutBF16 + gBase) + lane) = uint(ob0) | (uint(ob1) << 16u);
-            }
-            if (v + 1u < p.treeWidthV) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -449,36 +443,31 @@ public enum TreeGDPAndSparseMQAShaders {
         device const ushort*          treeVBF16      [[buffer(5)]], // [S, V, 256]
         device const uchar*           treeMask       [[buffer(6)]], // [V * V]
         device float*                 partMaxSum     [[buffer(7)]], // [S, V, 4, 16, 2] (`max, sum`)
-        device float*                 partAccV       [[buffer(8)]], // [S, V, 4, 16, 256]
+        device half*                  partAccV       [[buffer(8)]], // [S, V, 4, 16, 256] (`half`)
         constant V2SparseMQAParams&   p              [[buffer(9)]],
-        uint3 tgid   [[threadgroup_position_in_grid]], // x = chunk in 0..<16, y = vPass in 0..<(V+1)/2, z = s in 0..<S
-        uint  simdId [[simdgroup_index_in_threadgroup]], // h in 0..3
+        uint3 tgid   [[threadgroup_position_in_grid]], // x = chunk, y = 0, z = s
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]], // v query in 0..<V (up to 6 SGs = 192 threads)
         uint  lane   [[thread_index_in_simdgroup]]
     ) {
         const uint chunk = tgid.x;
-        const uint vBase = tgid.y * 2u;
-        const uint h     = simdId;
+        const uint v     = simdId;
         const uint s     = tgid.z;
-        if (chunk >= p.splitKChunks || s >= p.sessionsS || h >= 4u || vBase >= p.treeWidthV) return;
-        const bool hasQ1 = (vBase + 1u < p.treeWidthV);
+        if (chunk >= p.splitKChunks || s >= p.sessionsS || v >= p.treeWidthV) return;
 
-        const uint d0    = lane << 3u;
-        const uint grp   = lane >> 3u;
-        const uint inGrp = (lane & 7u) << 3u;
-        const uint kvOff = grp * 68u + inGrp;
-        const uint sbOff = grp * 68u + 64u;
+        threadgroup half4 tgK[8][64]; // 8 rows * 256 dims * 2 B = 4,096 B dequantized K
+        threadgroup half4 tgV[8][64]; // 4,096 B dequantized V
 
-        device const ulong* qp0 = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 0u)) * 4ul + ulong(h)) * 256ul + ulong(d0));
+        const uint lane4 = lane << 1u;
+        const ulong qBase = ((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul) * 256ul + ulong(lane << 3u);
+        device const ulong* qp0 = (device const ulong*)(qBF16 + qBase + 0ul * 256ul);
+        device const ulong* qp1 = (device const ulong*)(qBF16 + qBase + 1ul * 256ul);
+        device const ulong* qp2 = (device const ulong*)(qBF16 + qBase + 2ul * 256ul);
+        device const ulong* qp3 = (device const ulong*)(qBF16 + qBase + 3ul * 256ul);
         const half4 q0a = half4(v2_bf16x4_to_f32(qp0[0]) * p.scale), q0b = half4(v2_bf16x4_to_f32(qp0[1]) * p.scale);
-        const half  q0S = ((q0a.x + q0a.y) + (q0a.z + q0a.w)) + ((q0b.x + q0b.y) + (q0b.z + q0b.w));
-
-        half4 q1a = half4(0.0h), q1b = half4(0.0h);
-        half  q1S = 0.0h;
-        if (hasQ1) {
-            device const ulong* qp1 = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 1u)) * 4ul + ulong(h)) * 256ul + ulong(d0));
-            q1a = half4(v2_bf16x4_to_f32(qp1[0]) * p.scale); q1b = half4(v2_bf16x4_to_f32(qp1[1]) * p.scale);
-            q1S = ((q1a.x + q1a.y) + (q1a.z + q1a.w)) + ((q1b.x + q1b.y) + (q1b.z + q1b.w));
-        }
+        const half4 q1a = half4(v2_bf16x4_to_f32(qp1[0]) * p.scale), q1b = half4(v2_bf16x4_to_f32(qp1[1]) * p.scale);
+        const half4 q2a = half4(v2_bf16x4_to_f32(qp2[0]) * p.scale), q2b = half4(v2_bf16x4_to_f32(qp2[1]) * p.scale);
+        const half4 q3a = half4(v2_bf16x4_to_f32(qp3[0]) * p.scale), q3b = half4(v2_bf16x4_to_f32(qp3[1]) * p.scale);
 
         const uint U      = min(selectedCounts[s], p.prefixSelectedCount);
         const uint perChk = (U + p.splitKChunks - 1u) / p.splitKChunks;
@@ -486,106 +475,115 @@ public enum TreeGDPAndSparseMQAShaders {
         const uint uEnd   = min(U, uStart + perChk);
         device const uint* selRowList = selectedRows + ulong(s) * ulong(p.prefixSelectedCount);
 
-        float m0 = -INFINITY, m1 = -INFINITY;
-        float s0 = 0.0f,      s1 = 0.0f;
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        float s0 = 0.0f,      s1 = 0.0f,      s2 = 0.0f,      s3 = 0.0f;
         half4 a0a = half4(0.0h), a0b = half4(0.0h);
         half4 a1a = half4(0.0h), a1b = half4(0.0h);
+        half4 a2a = half4(0.0h), a2b = half4(0.0h);
+        half4 a3a = half4(0.0h), a3b = half4(0.0h);
 
-        for (uint u = uStart; u < uEnd; ++u) {
-            const uint physRow = selRowList[u];
-            device const uchar* rowBase = tier1KVPool + ulong(physRow) * 544ul;
-
-            const uint kSB = *(device const uint*)(rowBase + sbOff);
-            const half ks = half(as_type<float>((kSB & 0xFFFFu) << 16u));
-            const half kb = half(as_type<float>(kSB & 0xFFFF0000u));
-            device const uchar4* kQ4 = (device const uchar4*)(rowBase + kvOff);
-            const half4 k0 = half4(kQ4[0]), k1 = half4(kQ4[1]);
-
-            device const uchar* vBasePtr = rowBase + 272u;
-            const uint vSB = *(device const uint*)(vBasePtr + sbOff);
-            const half vs = half(as_type<float>((vSB & 0xFFFFu) << 16u));
-            const half vb = half(as_type<float>(vSB & 0xFFFF0000u));
-            device const uchar4* vQ4 = (device const uchar4*)(vBasePtr + kvOff);
-            const half4 va  = fma(half4(vQ4[0]), half4(vs), half4(vb));
-            const half4 vbv = fma(half4(vQ4[1]), half4(vs), half4(vb));
-
-            {
-                const float p0 = float(fma(dot(q0a, k0) + dot(q0b, k1), ks, q0S * kb));
-                const float sc = simd_sum(p0);
-                const float nm = fmax(m0, sc);
-                const float al = (m0 == -INFINITY) ? 0.0f : fast::exp(m0 - nm);
-                const float be = fast::exp(sc - nm);
-                m0 = nm; s0 = fma(s0, al, be);
-                a0a = fma(half4(half(be)), va,  a0a * half(al));
-                a0b = fma(half4(half(be)), vbv, a0b * half(al));
+        #define V2_MQA_HEAD(QA, QB, MV, SV, AA, AB, K0, K1, VA, VB) \
+            { \
+                const float sc = simd_sum(float(dot(QA, K0) + dot(QB, K1))); \
+                const float d = MV - sc; \
+                const float e = fast::exp(-fabs(d)); \
+                const float al = (d >= 0.0f) ? 1.0f : e; \
+                const float be = (d >= 0.0f) ? e : 1.0f; \
+                MV = fmax(MV, sc); SV = fma(SV, al, be); \
+                AA = fma(half4(half(be)), VA, AA * half(al)); \
+                AB = fma(half4(half(be)), VB, AB * half(al)); \
             }
-            if (hasQ1) {
-                const float p1 = float(fma(dot(q1a, k0) + dot(q1b, k1), ks, q1S * kb));
-                const float sc = simd_sum(p1);
-                const float nm = fmax(m1, sc);
-                const float al = (m1 == -INFINITY) ? 0.0f : fast::exp(m1 - nm);
-                const float be = fast::exp(sc - nm);
-                m1 = nm; s1 = fma(s1, al, be);
-                a1a = fma(half4(half(be)), va,  a1a * half(al));
-                a1b = fma(half4(half(be)), vbv, a1b * half(al));
+
+        const uint nThreads = p.treeWidthV * 32u;
+        for (uint tStart = uStart; tStart < uEnd; tStart += 8u) {
+            const uint nRows = min(8u, uEnd - tStart);
+            const uint totalItems = nRows * 128u;
+            for (uint idx = tid; idx < totalItems; idx += nThreads) {
+                const uint r = idx >> 7u;
+                const uint which = (idx >> 6u) & 1u;
+                const uint inner = idx & 63u;
+                const uint gg = inner >> 4u;
+                const uint jj = inner & 15u;
+                const uint physRow = selRowList[tStart + r];
+                device const uchar* raw = tier1KVPool + ulong(physRow) * 544ul + (which ? 272ul : 0ul) + ulong(gg) * 68ul;
+                const uint sb = *(device const uint*)(raw + 64u);
+                const half ks = half(as_type<float>((sb & 0xFFFFu) << 16u));
+                const half kb = half(as_type<float>(sb & 0xFFFF0000u));
+                const half4 qb = half4(*(device const uchar4*)(raw + jj * 4u));
+                const half4 val = fma(qb, half4(ks), half4(kb));
+                if (which) { tgV[r][gg * 16u + jj] = val; } else { tgK[r][gg * 16u + jj] = val; }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint r = 0u; r < nRows; ++r) {
+                const half4 k0 = tgK[r][lane4 + 0u];
+                const half4 k1 = tgK[r][lane4 + 1u];
+                const half4 va = tgV[r][lane4 + 0u];
+                const half4 vbv = tgV[r][lane4 + 1u];
+                V2_MQA_HEAD(q0a, q0b, m0, s0, a0a, a0b, k0, k1, va, vbv)
+                V2_MQA_HEAD(q1a, q1b, m1, s1, a1a, a1b, k0, k1, va, vbv)
+                V2_MQA_HEAD(q2a, q2b, m2, s2, a2a, a2b, k0, k1, va, vbv)
+                V2_MQA_HEAD(q3a, q3b, m3, s3, a3a, a3b, k0, k1, va, vbv)
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         if (chunk == 0u) {
+            #define V2_MQA_RAW(QA, QB, MV, SV, AA, AB, KA, KBV, VA, VB) \
+                { \
+                    const float sc = simd_sum(float(dot(QA, KA) + dot(QB, KBV))); \
+                    const float d = MV - sc; \
+                    const float e = fast::exp(-fabs(d)); \
+                    const float al = (d >= 0.0f) ? 1.0f : e; \
+                    const float be = (d >= 0.0f) ? e : 1.0f; \
+                    MV = fmax(MV, sc); SV = fma(SV, al, be); \
+                    AA = fma(half4(half(be)), VA, AA * half(al)); \
+                    AB = fma(half4(half(be)), VB, AB * half(al)); \
+                }
+            const uint d0 = lane << 3u;
             for (uint v_k = 0u; v_k < p.treeWidthV; ++v_k) {
-                device const ulong* tk = (device const ulong*)(treeKBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0));
+                if (treeMask[v * p.treeWidthV + v_k] == 0u) continue;
+                const ulong tkSlot = (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0);
+                device const ulong* tk = (device const ulong*)(treeKBF16 + tkSlot);
                 const half4 ka  = half4(v2_bf16x4_to_f32(tk[0]));
                 const half4 kbv = half4(v2_bf16x4_to_f32(tk[1]));
-                device const ulong* tv = (device const ulong*)(treeVBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0));
+                device const ulong* tv = (device const ulong*)(treeVBF16 + tkSlot);
                 const half4 va  = half4(v2_bf16x4_to_f32(tv[0]));
                 const half4 vbv = half4(v2_bf16x4_to_f32(tv[1]));
+                V2_MQA_RAW(q0a, q0b, m0, s0, a0a, a0b, ka, kbv, va, vbv)
+                V2_MQA_RAW(q1a, q1b, m1, s1, a1a, a1b, ka, kbv, va, vbv)
+                V2_MQA_RAW(q2a, q2b, m2, s2, a2a, a2b, ka, kbv, va, vbv)
+                V2_MQA_RAW(q3a, q3b, m3, s3, a3a, a3b, ka, kbv, va, vbv)
+            }
+            #undef V2_MQA_RAW
+        }
+        #undef V2_MQA_HEAD
 
-                if (treeMask[(vBase + 0u) * p.treeWidthV + v_k] != 0u) {
-                    const float sc = simd_sum(float(dot(q0a, ka) + dot(q0b, kbv)));
-                    const float nm = fmax(m0, sc);
-                    const float al = (m0 == -INFINITY) ? 0.0f : fast::exp(m0 - nm);
-                    const float be = fast::exp(sc - nm);
-                    m0 = nm; s0 = fma(s0, al, be);
-                    a0a = fma(half4(half(be)), va,  a0a * half(al));
-                    a0b = fma(half4(half(be)), vbv, a0b * half(al));
-                }
-                if (hasQ1 && treeMask[(vBase + 1u) * p.treeWidthV + v_k] != 0u) {
-                    const float sc = simd_sum(float(dot(q1a, ka) + dot(q1b, kbv)));
-                    const float nm = fmax(m1, sc);
-                    const float al = (m1 == -INFINITY) ? 0.0f : fast::exp(m1 - nm);
-                    const float be = fast::exp(sc - nm);
-                    m1 = nm; s1 = fma(s1, al, be);
-                    a1a = fma(half4(half(be)), va,  a1a * half(al));
-                    a1b = fma(half4(half(be)), vbv, a1b * half(al));
-                }
-            }
+        const ulong baseSlot = ((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul) * 16ul + ulong(chunk);
+        const uint d0 = lane << 3u;
+        if (lane == 0u) {
+            partMaxSum[(baseSlot + 0ul * 16ul) * 2ul + 0ul] = m0;
+            partMaxSum[(baseSlot + 0ul * 16ul) * 2ul + 1ul] = s0;
+            partMaxSum[(baseSlot + 1ul * 16ul) * 2ul + 0ul] = m1;
+            partMaxSum[(baseSlot + 1ul * 16ul) * 2ul + 1ul] = s1;
+            partMaxSum[(baseSlot + 2ul * 16ul) * 2ul + 0ul] = m2;
+            partMaxSum[(baseSlot + 2ul * 16ul) * 2ul + 1ul] = s2;
+            partMaxSum[(baseSlot + 3ul * 16ul) * 2ul + 0ul] = m3;
+            partMaxSum[(baseSlot + 3ul * 16ul) * 2ul + 1ul] = s3;
         }
-
-        {
-            const ulong slot0 = (((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 0u)) * 4ul + ulong(h)) * 16ul + ulong(chunk));
-            if (lane == 0u) {
-                partMaxSum[slot0 * 2ul + 0ul] = m0;
-                partMaxSum[slot0 * 2ul + 1ul] = s0;
-            }
-            device float4* out0 = (device float4*)(partAccV + slot0 * 256ul + ulong(d0));
-            out0[0] = float4(a0a);
-            out0[1] = float4(a0b);
-        }
-        if (hasQ1) {
-            const ulong slot1 = (((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 1u)) * 4ul + ulong(h)) * 16ul + ulong(chunk));
-            if (lane == 0u) {
-                partMaxSum[slot1 * 2ul + 0ul] = m1;
-                partMaxSum[slot1 * 2ul + 1ul] = s1;
-            }
-            device float4* out1 = (device float4*)(partAccV + slot1 * 256ul + ulong(d0));
-            out1[0] = float4(a1a);
-            out1[1] = float4(a1b);
-        }
+        device half4* out0 = (device half4*)(partAccV + (baseSlot + 0ul * 16ul) * 256ul + ulong(d0));
+        device half4* out1 = (device half4*)(partAccV + (baseSlot + 1ul * 16ul) * 256ul + ulong(d0));
+        device half4* out2 = (device half4*)(partAccV + (baseSlot + 2ul * 16ul) * 256ul + ulong(d0));
+        device half4* out3 = (device half4*)(partAccV + (baseSlot + 3ul * 16ul) * 256ul + ulong(d0));
+        out0[0] = a0a; out0[1] = a0b;
+        out1[0] = a1a; out1[1] = a1b;
+        out2[0] = a2a; out2[1] = a2b;
+        out3[0] = a3a; out3[1] = a3b;
     }
 
     kernel void v2_sparse_mqa_nope_unioned_q8(
         device const float*           partMaxSum  [[buffer(0)]], // [S, V, 4, 16, 2]
-        device const float*           partAccV    [[buffer(1)]], // [S, V, 4, 16, 256]
+        device const half*            partAccV    [[buffer(1)]], // [S, V, 4, 16, 256]
         device ushort*                attnOutBF16 [[buffer(2)]], // [S, V, 4, 256]
         constant V2SparseMQAParams&   p           [[buffer(3)]],
         uint3 tgid [[threadgroup_position_in_grid]], // x = qCombo in 0..<(4*V), y = s in 0..<S
@@ -611,7 +609,7 @@ public enum TreeGDPAndSparseMQAShaders {
             if (cs > 0.0f && cm > -INFINITY) {
                 const float w = fast::exp(cm - gMax);
                 totSum += cs * w;
-                totVal += partAccV[(baseSlot + c) * 256ul + d] * w;
+                totVal += float(partAccV[(baseSlot + c) * 256ul + d]) * w;
             }
         }
         const float out = totVal / fmax(totSum, 1e-20f);
