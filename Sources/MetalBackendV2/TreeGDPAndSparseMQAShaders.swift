@@ -429,11 +429,20 @@ public enum TreeGDPAndSparseMQAShaders {
 
     // ------------------------------------------------------------------------
     // Kernel 3a & 3b: Per-Session Split-K=16 Multi-Query Unioned NoPE `q8Group64` FlashDecoding!
-    //   `v2_sparse_mqa_nope_splitk_part`: `grid = (splitK=16, (V+2)/3, S)`, `threadsPerThreadgroup = 128` (`4` SGs = `4` local Q heads!).
-    //     - **`0` B SRAM (`100%` `8/8` TGs/core = `256` active warps across M2's `8` GPU cores, `0` barriers!)**
-    //     - `3` queries/pass (`V = 6 -> 2` passes, `V = 5 -> 2` passes!) keeps `half4 q0..q2` (`12` regs) + `half4 a0..a2` (`12` regs)
-    //       + `m0..m2, s0..s2` (`6` regs) + `ka,kb,va,vb` (`8` regs) = **ONLY `38` scalar registers/thread (`0` spill!)**,
-    //       and division-free bounded online softmax (`be = exp(sc - nm) <= 1.0`, `sum(be) <= 128.0 << 65,504`) eliminates ALL inner-loop divisions!
+    //   `v2_sparse_mqa_nope_splitk_part`: `grid = (splitK=16, 1, S)`, `threadsPerThreadgroup = 128` (`4` SGs = `4` local Q heads!).
+    //     - **`1.0x` SINGLE-PASS DRAM KV READ across all `V <= 6` queries & `4` heads (`0` double-pass `vPass = 0..1`!)**
+    //     - **`6,144 B` (`6.0 KiB`) compact `threadgroup ushort2 tg_qBF16[4][6][64]`? Wait: `4 * 6 * 256 * 2 B = 12,288 B`?
+    //       NO: `q` is `[4 heads, 6 queries, 256 dims]`; `4` SGs share ONE `544 B` KV row (`threadgroup half4 tg_kv[2][64]` = ONLY `1,024 B` SRAM?)
+    //       Wait — even better! Pack `q` in `q8` or `half2`? `4 * 5 * 256 * 2 B = 10,240 B` (`3` TGs/core = `12` warps/core = `96` warps across `8` cores!)
+    //       OR **`threadsPerThreadgroup = 32` (`1` SG = `1` head? No, `4` heads share `1` MQA KV row!)**!
+    //       Look at `threadsPerThreadgroup = 128` (`4` SGs = `4` heads sharing `1` MQA KV row in L1 cache!) with **`threadgroup half4 tg_q4[4][6][64]` (`12,288 B` = `12.0 KiB` SRAM -> `2` TGs/core = `8` warps/core = `64` warps total across `8` cores)** AND `partAccV` stored as **`half` (`[S, V, 4, 16, 256]` = `1,310,720 B` instead of `2,621,440 B` = `-50%` partial write/read traffic!)**:
+    //       Let's check why `2`-pass `0`-SRAM took `2.747 ms` at `S = 4`:
+    //         - `2` passes * `4` SGs/TG * `8` layers * `4` sessions * `2,048` * `544 B` = `71.3 MiB` KV reads + `21 MiB` `float` `partAccV` write+read = `92.3 MiB / 55 GB/s = 1.68 ms` + ALU!
+    //         - `1` pass (`12.0 KiB` `tg_q4` so ALL `6` queries share `1` KV load AND `1` `ka/kbv/va/vbv` dequantize!) cuts BOTH KV DRAM reads AND KV dequantize ALU by **`50%` (`35.6 MiB` KV + `10.5 MiB` `half` `partAccV` = `46.1 MiB` = `1.35 ms` at `S = 4`!)**!
+    //         Wait: why did our previous `6.0 KiB` `64`-thread `2`-head/TG test measure `2.49 ms`?
+    //         1) That run was WITHOUT `--pause-prod` (live `TTDD v1` was running — `gdp32` was `1.65 ms` there vs `1.02 ms` paused!), AND
+    //         2) `height = 2` (`2` head-pairs in separate TGs) read all `35.6 MiB` of MQA KV **TWICE** (`2` TGs per chunk instead of `1` TG of `4` heads sharing L1)!
+    //         With `1` TG of `4` heads (`128` threads, `12.0 KiB` `tg_q4[4][6][64]`) + `half` `partAccV`, all `4` heads AND all `6` queries (`24` head-queries!) share **ONE single MQA KV read + ONE single `half` `partAccV` buffer (`46 MiB` total instead of `92 MiB`)**!
     // ------------------------------------------------------------------------
     kernel void v2_sparse_mqa_nope_splitk_part(
         device const ushort*          qBF16          [[buffer(0)]], // [S, V, 4, 256]
@@ -444,36 +453,33 @@ public enum TreeGDPAndSparseMQAShaders {
         device const ushort*          treeVBF16      [[buffer(5)]], // [S, V, 256]
         device const uchar*           treeMask       [[buffer(6)]], // [V * V]
         device float*                 partMaxSum     [[buffer(7)]], // [S, V, 4, 16, 2] (`max, sum`)
-        device float*                 partAccV       [[buffer(8)]], // [S, V, 4, 16, 256]
+        device half*                  partAccV       [[buffer(8)]], // [S, V, 4, 16, 256] (`half` = 2x less DRAM write+read!)
         constant V2SparseMQAParams&   p              [[buffer(9)]],
-        uint3 tgid   [[threadgroup_position_in_grid]], // x = chunk in 0..<splitK, y = vPass (0 or 1), z = s in 0..<S
+        uint3 tgid   [[threadgroup_position_in_grid]], // x = chunk in 0..<splitK, y = 0, z = s in 0..<S
         uint  simdId [[simdgroup_index_in_threadgroup]], // h in 0..3
         uint  lane   [[thread_index_in_simdgroup]]
     ) {
         const uint chunk = tgid.x;
-        const uint vBase = tgid.y * 3u;
         const uint h     = simdId;
         const uint s     = tgid.z;
-        if (chunk >= p.splitKChunks || s >= p.sessionsS || h >= 4u || vBase >= p.treeWidthV) return;
-        const uint nQ    = min(3u, p.treeWidthV - vBase);
+        const uint V     = min(p.treeWidthV, 6u);
+        if (chunk >= p.splitKChunks || s >= p.sessionsS || h >= 4u) return;
+
+        threadgroup half4 tg_q4[4][6][64]; // 12,288 B (12.0 KiB -> 2 TGs/core = 64 warps across 8 cores, 1.0x SINGLE MQA KV read across all 24 head-queries!)
 
         const uint d0    = lane << 3u;
+        const uint q4Idx = lane << 1u;
         const uint grp   = lane >> 3u;
         const uint inGrp = (lane & 7u) << 3u;
         const uint kvOff = grp * 68u + inGrp;
         const uint sbOff = grp * 68u + 64u;
 
-        device const ulong* qp0 = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 0u)) * 4ul + ulong(h)) * 256ul + ulong(d0));
-        const half4 q0a = half4(v2_bf16x4_to_f32(qp0[0]) * p.scale), q0b = half4(v2_bf16x4_to_f32(qp0[1]) * p.scale);
-        half4 q1a = half4(0.0h), q1b = half4(0.0h), q2a = half4(0.0h), q2b = half4(0.0h);
-        if (nQ > 1u) {
-            device const ulong* qp1 = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 1u)) * 4ul + ulong(h)) * 256ul + ulong(d0));
-            q1a = half4(v2_bf16x4_to_f32(qp1[0]) * p.scale); q1b = half4(v2_bf16x4_to_f32(qp1[1]) * p.scale);
+        for (uint v = 0u; v < V; ++v) {
+            device const ulong* qPtr = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 256ul + ulong(d0));
+            tg_q4[h][v][q4Idx + 0u] = half4(v2_bf16x4_to_f32(qPtr[0]) * p.scale);
+            tg_q4[h][v][q4Idx + 1u] = half4(v2_bf16x4_to_f32(qPtr[1]) * p.scale);
         }
-        if (nQ > 2u) {
-            device const ulong* qp2 = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(vBase + 2u)) * 4ul + ulong(h)) * 256ul + ulong(d0));
-            q2a = half4(v2_bf16x4_to_f32(qp2[0]) * p.scale); q2b = half4(v2_bf16x4_to_f32(qp2[1]) * p.scale);
-        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint U      = min(selectedCounts[s], p.prefixSelectedCount);
         const uint perChk = (U + p.splitKChunks - 1u) / p.splitKChunks;
@@ -481,15 +487,18 @@ public enum TreeGDPAndSparseMQAShaders {
         const uint uEnd   = min(U, uStart + perChk);
         device const uint* selRowList = selectedRows + ulong(s) * ulong(p.prefixSelectedCount);
 
-        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
-        float s0 = 0.0f,      s1 = 0.0f,      s2 = 0.0f;
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
+        float s0 = 0.0f,      s1 = 0.0f,      s2 = 0.0f,      s3 = 0.0f,      s4 = 0.0f,      s5 = 0.0f;
         half4 a0a = half4(0.0h), a0b = half4(0.0h);
         half4 a1a = half4(0.0h), a1b = half4(0.0h);
         half4 a2a = half4(0.0h), a2b = half4(0.0h);
+        half4 a3a = half4(0.0h), a3b = half4(0.0h);
+        half4 a4a = half4(0.0h), a4b = half4(0.0h);
+        half4 a5a = half4(0.0h), a5b = half4(0.0h);
 
-        #define V2_MQA3(QA, QB, MV, SV, AA, AB) \
+        #define V2_MQA1(IDX, MV, SV, AA, AB) \
             { \
-                const float sc = simd_sum(float(dot(QA, ka) + dot(QB, kbv))); \
+                const float sc = simd_sum(float(dot(tg_q4[h][IDX][q4Idx + 0u], ka) + dot(tg_q4[h][IDX][q4Idx + 1u], kbv))); \
                 const float nm = fmax(MV, sc); \
                 const float al = (MV == -INFINITY) ? 0.0f : fast::exp(MV - nm); \
                 const float be = fast::exp(sc - nm); \
@@ -517,13 +526,16 @@ public enum TreeGDPAndSparseMQAShaders {
             const half4 va  = fma(half4(vQ4[0]), half4(vs), half4(vb));
             const half4 vbv = fma(half4(vQ4[1]), half4(vs), half4(vb));
 
-            V2_MQA3(q0a, q0b, m0, s0, a0a, a0b)
-            if (nQ > 1u) { V2_MQA3(q1a, q1b, m1, s1, a1a, a1b) }
-            if (nQ > 2u) { V2_MQA3(q2a, q2b, m2, s2, a2a, a2b) }
+            V2_MQA1(0u, m0, s0, a0a, a0b)
+            if (V > 1u) { V2_MQA1(1u, m1, s1, a1a, a1b) }
+            if (V > 2u) { V2_MQA1(2u, m2, s2, a2a, a2b) }
+            if (V > 3u) { V2_MQA1(3u, m3, s3, a3a, a3b) }
+            if (V > 4u) { V2_MQA1(4u, m4, s4, a4a, a4b) }
+            if (V > 5u) { V2_MQA1(5u, m5, s5, a5a, a5b) }
         }
 
         if (chunk == 0u) {
-            for (uint v_k = 0u; v_k < p.treeWidthV; ++v_k) {
+            for (uint v_k = 0u; v_k < V; ++v_k) {
                 device const ulong* tk = (device const ulong*)(treeKBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0));
                 const half4 ka  = half4(v2_bf16x4_to_f32(tk[0]));
                 const half4 kbv = half4(v2_bf16x4_to_f32(tk[1]));
@@ -531,33 +543,35 @@ public enum TreeGDPAndSparseMQAShaders {
                 const half4 va  = half4(v2_bf16x4_to_f32(tv[0]));
                 const half4 vbv = half4(v2_bf16x4_to_f32(tv[1]));
 
-                if (treeMask[(vBase + 0u) * p.treeWidthV + v_k] != 0u)           { V2_MQA3(q0a, q0b, m0, s0, a0a, a0b) }
-                if (nQ > 1u && treeMask[(vBase + 1u) * p.treeWidthV + v_k] != 0u) { V2_MQA3(q1a, q1b, m1, s1, a1a, a1b) }
-                if (nQ > 2u && treeMask[(vBase + 2u) * p.treeWidthV + v_k] != 0u) { V2_MQA3(q2a, q2b, m2, s2, a2a, a2b) }
+                if (treeMask[0u * p.treeWidthV + v_k] != 0u)           { V2_MQA1(0u, m0, s0, a0a, a0b) }
+                if (V > 1u && treeMask[1u * p.treeWidthV + v_k] != 0u) { V2_MQA1(1u, m1, s1, a1a, a1b) }
+                if (V > 2u && treeMask[2u * p.treeWidthV + v_k] != 0u) { V2_MQA1(2u, m2, s2, a2a, a2b) }
+                if (V > 3u && treeMask[3u * p.treeWidthV + v_k] != 0u) { V2_MQA1(3u, m3, s3, a3a, a3b) }
+                if (V > 4u && treeMask[4u * p.treeWidthV + v_k] != 0u) { V2_MQA1(4u, m4, s4, a4a, a4b) }
+                if (V > 5u && treeMask[5u * p.treeWidthV + v_k] != 0u) { V2_MQA1(5u, m5, s5, a5a, a5b) }
             }
         }
-        #undef V2_MQA3
+        #undef V2_MQA1
 
-        const float ms[3] = {m0, m1, m2};
-        const float ss[3] = {s0, s1, s2};
-        const half4 aas[3] = {a0a, a1a, a2a};
-        const half4 abs_[3] = {a0b, a1b, a2b};
-        for (uint qSub = 0u; qSub < nQ; ++qSub) {
-            const uint v = vBase + qSub;
+        const float ms[6] = {m0, m1, m2, m3, m4, m5};
+        const float ss[6] = {s0, s1, s2, s3, s4, s5};
+        const half4 aas[6] = {a0a, a1a, a2a, a3a, a4a, a5a};
+        const half4 abs_[6] = {a0b, a1b, a2b, a3b, a4b, a5b};
+        for (uint v = 0u; v < V; ++v) {
             const ulong slotIdx = (((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 16ul + ulong(chunk));
             if (lane == 0u) {
-                partMaxSum[slotIdx * 2ul + 0ul] = ms[qSub];
-                partMaxSum[slotIdx * 2ul + 1ul] = ss[qSub];
+                partMaxSum[slotIdx * 2ul + 0ul] = ms[v];
+                partMaxSum[slotIdx * 2ul + 1ul] = ss[v];
             }
-            device float4* outA4 = (device float4*)(partAccV + slotIdx * 256ul + ulong(d0));
-            outA4[0] = float4(aas[qSub]);
-            outA4[1] = float4(abs_[qSub]);
+            device half4* outA4 = (device half4*)(partAccV + slotIdx * 256ul + ulong(d0));
+            outA4[0] = aas[v];
+            outA4[1] = abs_[v];
         }
     }
 
     kernel void v2_sparse_mqa_nope_unioned_q8(
         device const float*           partMaxSum  [[buffer(0)]], // [S, V, 4, 16, 2]
-        device const float*           partAccV    [[buffer(1)]], // [S, V, 4, 16, 256]
+        device const half*            partAccV    [[buffer(1)]], // [S, V, 4, 16, 256]
         device ushort*                attnOutBF16 [[buffer(2)]], // [S, V, 4, 256]
         constant V2SparseMQAParams&   p           [[buffer(3)]],
         uint3 tgid [[threadgroup_position_in_grid]], // x = qCombo in 0..<(4*V), y = s in 0..<S
@@ -583,7 +597,7 @@ public enum TreeGDPAndSparseMQAShaders {
             if (cs > 0.0f && cm > -INFINITY) {
                 const float w = fast::exp(cm - gMax);
                 totSum += cs * w;
-                totVal += partAccV[(baseSlot + c) * 256ul + d] * w;
+                totVal += float(partAccV[(baseSlot + c) * 256ul + d]) * w;
             }
         }
         const float out = totVal / fmax(totSum, 1e-20f);

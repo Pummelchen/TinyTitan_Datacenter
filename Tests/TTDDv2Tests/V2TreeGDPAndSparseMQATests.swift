@@ -360,7 +360,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                   let treeVBuf = device.makeBuffer(length: M * 256 * 2, options: .storageModeShared),
                   let maskBuf = device.makeBuffer(length: treeV * treeV, options: .storageModeShared),
                   let partMS  = device.makeBuffer(length: M * 4 * 16 * 2 * 4, options: .storageModeShared),
-                  let partAcc = device.makeBuffer(length: M * 4 * 16 * 256 * 4, options: .storageModeShared),
+                  let partAcc = device.makeBuffer(length: M * 4 * 16 * 256 * 2, options: .storageModeShared),
                   let spOut   = device.makeBuffer(length: M * 4 * 256 * 2, options: .storageModeShared),
                   let bSpecs  = device.makeBuffer(length: M * MemoryLayout<TreeGDPAndSparseMQAShaders.TreeNodeSpec>.stride, options: .storageModeShared),
                   let bQNorm  = device.makeBuffer(length: M * 6 * 128 * 4, options: .storageModeShared),
@@ -458,7 +458,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                         enc.setBuffer(partAcc, offset: 0, index: 8)
                         enc.setBytes(&sp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.SparseMQAParams>.stride, index: 9)
                         enc.dispatchThreadgroups(
-                            MTLSize(width: splitK, height: (treeV + 2) / 3, depth: sessionsS),
+                            MTLSize(width: splitK, height: 1, depth: sessionsS),
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                         )
 
