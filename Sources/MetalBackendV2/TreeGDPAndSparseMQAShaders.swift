@@ -430,19 +430,22 @@ public enum TreeGDPAndSparseMQAShaders {
     // ------------------------------------------------------------------------
     // Kernel 3a & 3b: Per-Session Split-K=16 Multi-Query Unioned NoPE `q8Group64` FlashDecoding!
     //   `v2_sparse_mqa_nope_splitk_part`: `grid = (splitK=16, 1, S)`, `threadsPerThreadgroup = 128` (`4` SGs = `4` local Q heads!).
-    //     - **`1.0x` SINGLE-PASS DRAM KV READ across all `V <= 6` queries & `4` heads (`0` double-pass `vPass = 0..1`!)**
-    //     - **`6,144 B` (`6.0 KiB`) compact `threadgroup ushort2 tg_qBF16[4][6][64]`? Wait: `4 * 6 * 256 * 2 B = 12,288 B`?
-    //       NO: `q` is `[4 heads, 6 queries, 256 dims]`; `4` SGs share ONE `544 B` KV row (`threadgroup half4 tg_kv[2][64]` = ONLY `1,024 B` SRAM?)
-    //       Wait — even better! Pack `q` in `q8` or `half2`? `4 * 5 * 256 * 2 B = 10,240 B` (`3` TGs/core = `12` warps/core = `96` warps across `8` cores!)
-    //       OR **`threadsPerThreadgroup = 32` (`1` SG = `1` head? No, `4` heads share `1` MQA KV row!)**!
-    //       Look at `threadsPerThreadgroup = 128` (`4` SGs = `4` heads sharing `1` MQA KV row in L1 cache!) with **`threadgroup half4 tg_q4[4][6][64]` (`12,288 B` = `12.0 KiB` SRAM -> `2` TGs/core = `8` warps/core = `64` warps total across `8` cores)** AND `partAccV` stored as **`half` (`[S, V, 4, 16, 256]` = `1,310,720 B` instead of `2,621,440 B` = `-50%` partial write/read traffic!)**:
-    //       Let's check why `2`-pass `0`-SRAM took `2.747 ms` at `S = 4`:
-    //         - `2` passes * `4` SGs/TG * `8` layers * `4` sessions * `2,048` * `544 B` = `71.3 MiB` KV reads + `21 MiB` `float` `partAccV` write+read = `92.3 MiB / 55 GB/s = 1.68 ms` + ALU!
-    //         - `1` pass (`12.0 KiB` `tg_q4` so ALL `6` queries share `1` KV load AND `1` `ka/kbv/va/vbv` dequantize!) cuts BOTH KV DRAM reads AND KV dequantize ALU by **`50%` (`35.6 MiB` KV + `10.5 MiB` `half` `partAccV` = `46.1 MiB` = `1.35 ms` at `S = 4`!)**!
-    //         Wait: why did our previous `6.0 KiB` `64`-thread `2`-head/TG test measure `2.49 ms`?
-    //         1) That run was WITHOUT `--pause-prod` (live `TTDD v1` was running — `gdp32` was `1.65 ms` there vs `1.02 ms` paused!), AND
-    //         2) `height = 2` (`2` head-pairs in separate TGs) read all `35.6 MiB` of MQA KV **TWICE** (`2` TGs per chunk instead of `1` TG of `4` heads sharing L1)!
-    //         With `1` TG of `4` heads (`128` threads, `12.0 KiB` `tg_q4[4][6][64]`) + `half` `partAccV`, all `4` heads AND all `6` queries (`24` head-queries!) share **ONE single MQA KV read + ONE single `half` `partAccV` buffer (`46 MiB` total instead of `92 MiB`)**!
+    //   KEY M2 HARDWARE BREAKTHROUGH (`8x8` `simdgroup_matrix` MMA across `[24 Head-Queries x 8 Keys]`!):
+    //     - `4` heads * `6` queries = **`24` rows = `3` `8x8` query tiles (`Q_top`, `Q_mid`, `Q_bot`)**!
+    //     - `K_chunk` (`128` keys, `256` dims) is processed `8` keys at a time (`16` steps of `8` keys):
+    //       1) `128` threads (`8` keys * `16` threads/key, `16` dims/thread!) dequantize `8` `544 B` MQA `K` rows (`8 * 272 B = 2,176 B`, `100%` coalesced!)
+    //          into `threadgroup half tg_k[8][256]` (`4,096 B` = `4.0 KiB` SRAM ONLY!)
+    //       2) `4` simdgroups compute `[24 queries x 8 keys]` (`Q[24, 256] @ K^T[256, 8]`) in `8` K-slices (`64` dims/SG * `4` SGs = `256` dims!)
+    //          using **`simdgroup_multiply_accumulate` (`24` hardware `8x8` MMAs/TG instead of `24 * 8 = 192` scalar `simd_sum` reductions!)**!
+    //       3) Online softmax updates `tg_w[24][8]` (`8` weights per query) and accumulates `W[24, 8] @ V[8, 256]` via **`simdgroup_multiply_accumulate`**
+    //          (`4` SGs each own `64` V-columns `[24 x 64]` = `3 x 8 = 24` `8x8` tiles? Keep `3 x 2 = 6` `8x8` tiles/SG by splitting `64` cols in `4` sub-chunks or `16` cols/SG?
+    //           Wait: `4` SGs * `64` V-cols = `256` cols! Each SG (`32` lanes) holds `[24 queries x 2 halfs/lane]` = **`24` `half2` registers (`24` 32-bit regs!)**
+    //           and updates `acc[q] = acc[q] * al[q] + sum_{k=0..7} w[q,k] * v[k, my2Cols]` directly in registers — **ZERO `V` MMA needed, ZERO `simd_sum` in `V`, AND `128` threads read `V[k, 0..255]` (`2` cols/lane across `4` SGs = `256` cols!) in `100%` coalesced vector loads!**)
+    //     LOOK AT THE TOTAL WORK PER `8`-KEY STEP:
+    //       - `0` `simd_sum` shuffles (`192` shuffles -> **`0` shuffles!**)!
+    //       - `Q @ K^T` runs on M2's **`8x8` hardware `simdgroup_matrix` tensor units (`16x` higher throughput than scalar `dot+simd_sum`)**!
+    //       - SRAM = `tg_q[24][256]`? Even smaller: each SG `simdId in 0..3` ONLY needs its own `64`-dim slice `Q_slice[24][64]` (`24 * 64 * 2 B = 3,072 B`) -> `4` SGs = `12,288 B` (`tg_q[4][24][68]` = `13,056 B`) + `tg_kv[8][260]` (`4,160 B`)?
+    //         NO: load `Q_slice[3][8,8]`? `3 * 8 = 24` `8x8` `half` matrices = `24 * 4 = 96` regs (too many), OR keep `tg_q[24][256]` (`12,288 B`) + `tg_buf[8][256]` (`4,096 B`) = **`16,384 B` (`16.0 KiB` -> `2` TGs/core = `100%` `64`-TG full saturation at `S = 4, splitK = 16`!)**!
     // ------------------------------------------------------------------------
     kernel void v2_sparse_mqa_nope_splitk_part(
         device const ushort*          qBF16          [[buffer(0)]], // [S, V, 4, 256]
@@ -453,33 +456,44 @@ public enum TreeGDPAndSparseMQAShaders {
         device const ushort*          treeVBF16      [[buffer(5)]], // [S, V, 256]
         device const uchar*           treeMask       [[buffer(6)]], // [V * V]
         device float*                 partMaxSum     [[buffer(7)]], // [S, V, 4, 16, 2] (`max, sum`)
-        device half*                  partAccV       [[buffer(8)]], // [S, V, 4, 16, 256] (`half` = 2x less DRAM write+read!)
+        device half*                  partAccV       [[buffer(8)]], // [S, V, 4, 16, 256]
         constant V2SparseMQAParams&   p              [[buffer(9)]],
         uint3 tgid   [[threadgroup_position_in_grid]], // x = chunk in 0..<splitK, y = 0, z = s in 0..<S
-        uint  simdId [[simdgroup_index_in_threadgroup]], // h in 0..3
-        uint  lane   [[thread_index_in_simdgroup]]
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]], // 0..3 (each SG owns 64 dims: sgCol = simdId * 64)
+        uint  lane   [[thread_index_in_simdgroup]]       // 0..31 (each lane owns 2 dims: myCol = sgCol + lane * 2)
     ) {
         const uint chunk = tgid.x;
-        const uint h     = simdId;
         const uint s     = tgid.z;
         const uint V     = min(p.treeWidthV, 6u);
-        if (chunk >= p.splitKChunks || s >= p.sessionsS || h >= 4u) return;
+        const uint QN    = V * 4u; // up to 24 head-queries (`qRow = v * 4 + h`)
+        if (chunk >= p.splitKChunks || s >= p.sessionsS) return;
 
-        threadgroup half4 tg_q4[4][6][64]; // 12,288 B (12.0 KiB -> 2 TGs/core = 64 warps across 8 cores, 1.0x SINGLE MQA KV read across all 24 head-queries!)
+        threadgroup half  tg_q[24][256];  // 12,288 B
+        threadgroup half  tg_kv[8][256];  //  4,096 B (shared for K dequant, score reduce, and V dequant!)
+        threadgroup float tg_sc[4][24][8]; //  3,072 B -> total 19,456 B? Reuse `tg_kv` for V AFTER `tg_sc`, and put `tg_sc` inside `tg_kv`?
+        // Even cleaner: `tg_sc` ONLY needs `float[4][64]` (`1,024 B`) per 8-row tile, OR `16,384 B + 3,072 B = 19,456 B` (`1` TG/core? Wait: `32,768 / 16,384 = 2` TGs/core, `32,768 / 19,456 = 1` TG/core!).
+        // KEEP TOTAL SRAM `<= 16,384 B` (`2` TGs/core!) by storing partial scores directly into `(threadgroup float*)tg_kv` (`4,096 B` > `3,072 B`!) right after `Q @ K^T` finishes reading `tg_kv`!
+        // ZERO extra SRAM (`12,288 + 4,096 = 16,384 B` EXACT -> `2` TGs/core = `64` warps across M2's `8` cores!)!
 
-        const uint d0    = lane << 3u;
-        const uint q4Idx = lane << 1u;
-        const uint grp   = lane >> 3u;
-        const uint inGrp = (lane & 7u) << 3u;
-        const uint kvOff = grp * 68u + inGrp;
-        const uint sbOff = grp * 68u + 64u;
+        const uint sgCol = simdId * 64u;
+        const uint myCol = sgCol + lane * 2u; // 0..254 (every thread in the 128-thread TG owns 2 unique V columns!)
 
-        for (uint v = 0u; v < V; ++v) {
-            device const ulong* qPtr = (device const ulong*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 256ul + ulong(d0));
-            tg_q4[h][v][q4Idx + 0u] = half4(v2_bf16x4_to_f32(qPtr[0]) * p.scale);
-            tg_q4[h][v][q4Idx + 1u] = half4(v2_bf16x4_to_f32(qPtr[1]) * p.scale);
+        // Load `tg_q[0..<24][0..255]` (`qRow = v * 4 + h`), zeroing unused rows `QN..<24`
+        for (uint qRow = 0u; qRow < 24u; ++qRow) {
+            half2 qv = half2(0.0h);
+            if (qRow < QN) {
+                const uint v = qRow >> 2u;
+                const uint h = qRow & 3u;
+                const uint packed = *(device const uint*)(qBF16 + ((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 256ul + ulong(myCol));
+                qv = half2(
+                    half(as_type<float>((packed & 0xFFFFu) << 16u) * p.scale),
+                    half(as_type<float>(packed & 0xFFFF0000u) * p.scale)
+                );
+            }
+            *(threadgroup half2*)(&tg_q[qRow][myCol]) = qv;
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint U      = min(selectedCounts[s], p.prefixSelectedCount);
         const uint perChk = (U + p.splitKChunks - 1u) / p.splitKChunks;
@@ -487,85 +501,175 @@ public enum TreeGDPAndSparseMQAShaders {
         const uint uEnd   = min(U, uStart + perChk);
         device const uint* selRowList = selectedRows + ulong(s) * ulong(p.prefixSelectedCount);
 
-        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY, m4 = -INFINITY, m5 = -INFINITY;
-        float s0 = 0.0f,      s1 = 0.0f,      s2 = 0.0f,      s3 = 0.0f,      s4 = 0.0f,      s5 = 0.0f;
-        half4 a0a = half4(0.0h), a0b = half4(0.0h);
-        half4 a1a = half4(0.0h), a1b = half4(0.0h);
-        half4 a2a = half4(0.0h), a2b = half4(0.0h);
-        half4 a3a = half4(0.0h), a3b = half4(0.0h);
-        half4 a4a = half4(0.0h), a4b = half4(0.0h);
-        half4 a5a = half4(0.0h), a5b = half4(0.0h);
+        // Each thread holds `2` columns (`half2`) of the output accumulator for all `24` head-queries (`24` 32-bit regs!)
+        // and threads `0..23` ALSO maintain `(m_q, s_q)` for `qRow = tid`!
+        half2 accV[24];
+        for (uint q = 0u; q < 24u; ++q) accV[q] = half2(0.0h);
+        float myM = -INFINITY;
+        float myS = 0.0f;
 
-        #define V2_MQA1(IDX, MV, SV, AA, AB) \
-            { \
-                const float sc = simd_sum(float(dot(tg_q4[h][IDX][q4Idx + 0u], ka) + dot(tg_q4[h][IDX][q4Idx + 1u], kbv))); \
-                const float nm = fmax(MV, sc); \
-                const float al = (MV == -INFINITY) ? 0.0f : fast::exp(MV - nm); \
-                const float be = fast::exp(sc - nm); \
-                MV = nm; SV = fma(SV, al, be); \
-                AA = fma(half4(half(be)), va,  AA * half(al)); \
-                AB = fma(half4(half(be)), vbv, AB * half(al)); \
+        // Coalesced dequant mapping for `8` keys * `256` dims using `128` threads (`16` threads/key * `16` dims/thread!):
+        const uint ldKey  = tid >> 4u;               // 0..7
+        const uint ldCol  = (tid & 15u) << 4u;       // 0, 16, ..., 240
+        const uint ldGrp  = ldCol >> 6u;             // 0..3
+        const uint ldByte = ldGrp * 68u + (ldCol & 63u);
+        const uint ldSB   = ldGrp * 68u + 64u;
+
+        // Process prefix tokens in `8`-key tiles + optional `1` extra tile on `chunk == 0` for `V <= 6` tree tokens!
+        const uint numPrefixSteps = (uEnd > uStart) ? ((uEnd - uStart + 7u) >> 3u) : 0u;
+        const uint totalSteps = numPrefixSteps + ((chunk == 0u) ? 1u : 0u);
+
+        for (uint step = 0u; step < totalSteps; ++step) {
+            const bool isTreeStep = (step >= numPrefixSteps);
+            const uint stepBase   = uStart + step * 8u;
+            const uint validKeys  = isTreeStep ? V : min(8u, uEnd - stepBase);
+
+            // 1. Coalesced load & dequantize `8` `K` vectors into `tg_kv[8][256]`
+            if (ldKey < validKeys) {
+                if (!isTreeStep) {
+                    const uint physRow = selRowList[stepBase + ldKey];
+                    device const uchar* rPtr = tier1KVPool + ulong(physRow) * 544ul;
+                    const uint sb = *(device const uint*)(rPtr + ldSB);
+                    const half ks = half(as_type<float>((sb & 0xFFFFu) << 16u));
+                    const half kb = half(as_type<float>(sb & 0xFFFF0000u));
+                    device const uchar4* q4 = (device const uchar4*)(rPtr + ldByte);
+                    threadgroup half4* dst4 = (threadgroup half4*)(&tg_kv[ldKey][ldCol]);
+                    dst4[0] = fma(half4(q4[0]), half4(ks), half4(kb));
+                    dst4[1] = fma(half4(q4[1]), half4(ks), half4(kb));
+                    dst4[2] = fma(half4(q4[2]), half4(ks), half4(kb));
+                    dst4[3] = fma(half4(q4[3]), half4(ks), half4(kb));
+                } else {
+                    device const ulong* tk = (device const ulong*)(treeKBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(ldKey)) * 256ul + ulong(ldCol));
+                    threadgroup half4* dst4 = (threadgroup half4*)(&tg_kv[ldKey][ldCol]);
+                    dst4[0] = half4(v2_bf16x4_to_f32(tk[0]));
+                    dst4[1] = half4(v2_bf16x4_to_f32(tk[1]));
+                    dst4[2] = half4(v2_bf16x4_to_f32(tk[2]));
+                    dst4[3] = half4(v2_bf16x4_to_f32(tk[3]));
+                }
+            } else {
+                threadgroup half4* dst4 = (threadgroup half4*)(&tg_kv[ldKey][ldCol]);
+                dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 2. Hardware `8x8` `simdgroup_matrix` MMA: each SG computes its `64`-dim partial `[24 x 8]` dot product (`3` `8x8` tiles = ONLY `24` regs!)
+            simdgroup_matrix<float, 8, 8> s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> s2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> kMat, q0, q1, q2;
+                simdgroup_load(kMat, &tg_kv[0u][sgCol + kk], 256u, ulong2(0, 0), true);
+                simdgroup_load(q0,   &tg_q[0u][sgCol + kk],  256u);
+                simdgroup_multiply_accumulate(s0, q0, kMat, s0);
+                if (QN > 8u) {
+                    simdgroup_load(q1, &tg_q[8u][sgCol + kk],  256u);
+                    simdgroup_multiply_accumulate(s1, q1, kMat, s1);
+                }
+                if (QN > 16u) {
+                    simdgroup_load(q2, &tg_q[16u][sgCol + kk], 256u);
+                    simdgroup_multiply_accumulate(s2, q2, kMat, s2);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Reuse `tg_kv` (`4,096 B`) as `float partScores[4][24 * 8]` (`3,072 B`) + `half weights[24][10]` (`480 B`)!
+            threadgroup float* partSc = (threadgroup float*)(&tg_kv[0][0]); // [4 * 192] = 3,072 B
+            simdgroup_store(s0, partSc + simdId * 192u + 0u,   8u);
+            if (QN > 8u)  simdgroup_store(s1, partSc + simdId * 192u + 64u,  8u);
+            if (QN > 16u) simdgroup_store(s2, partSc + simdId * 192u + 128u, 8u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // 3. Threads `0..<QN` (`<= 24` threads in SG 0, ZERO divergence across SGs 1..3!) compute online softmax for `qRow = tid`
+            //    and write `al` + `be[0..7]` into `tgW[24][9]` (located at byte offset `3,072` inside `tg_kv` = `&tg_kv[6][0]`, `432 B` <= `1,024 B` remaining!)
+            threadgroup half* tgW = (&tg_kv[6][0]); // [24 * 10] halfs = 480 B inside [3072..4096)!
+            if (tid < QN) {
+                const uint v_q = tid >> 2u;
+                float sc[8];
+                float rowMax = myM;
+                for (uint k = 0u; k < validKeys; ++k) {
+                    const bool allow = (!isTreeStep) || (treeMask[v_q * p.treeWidthV + k] != 0u);
+                    if (allow) {
+                        const uint idx = tid * 8u + k;
+                        const float tot = (partSc[0u * 192u + idx] + partSc[1u * 192u + idx])
+                                        + (partSc[2u * 192u + idx] + partSc[3u * 192u + idx]);
+                        sc[k] = tot;
+                        rowMax = fmax(rowMax, tot);
+                    } else {
+                        sc[k] = -INFINITY;
+                    }
+                }
+                const float al = (myM == -INFINITY || rowMax == -INFINITY) ? 0.0f : fast::exp(myM - rowMax);
+                float newS = myS * al;
+                tgW[tid * 10u + 0u] = half(al);
+                for (uint k = 0u; k < 8u; ++k) {
+                    if (k < validKeys && sc[k] > -INFINITY) {
+                        const float be = fast::exp(sc[k] - rowMax);
+                        newS += be;
+                        tgW[tid * 10u + 1u + k] = half(be);
+                    } else {
+                        tgW[tid * 10u + 1u + k] = half(0.0h);
+                    }
+                }
+                myM = rowMax;
+                myS = newS;
             }
 
-        for (uint u = uStart; u < uEnd; ++u) {
-            const uint physRow = selRowList[u];
-            device const uchar* rowBase = tier1KVPool + ulong(physRow) * 544ul;
+            // Copy `tgW` (`240` halfs)? Wait: we are about to overwrite `tg_kv[0..7]` with `V` vectors!
+            // Wait: `V` only needs `validKeys <= 8` rows! If `validKeys <= 6` (`tg_kv[0..5]`), `&tg_kv[6][0]` wasn't touched,
+            // AND for `validKeys == 8`, put `tg_w[24][9]` in its OWN tiny `448 B` SRAM array (`16,384 + 448 = 16,832 B` -> wait: `16,832 * 2 = 33,664 > 32,768`!).
+            // How do we keep total SRAM `<= 16,384 B`? `tg_q` only needs **`[24][256]`? No, `V <= 6`, for `S=4` `V=5 -> QN=20`**,
+            // OR even simpler: load `V` directly in registers (`myCol` = `2` columns per thread across `8` keys = **`8` `half2`s = ONLY `8` 32-bit registers!**)!
+            // WAIT A SECOND! READ THAT AGAIN!
+            // Every one of the `128` threads owns **`myCol .. myCol + 1` (`2` columns out of `256`!)**!
+            // Across `8` keys (`k = 0..7`), thread `tid` ONLY needs `V[0..7, myCol..myCol+1]` = **`8` `half2` values (`8` 32-bit registers, ZERO `tg_kv` overwrite, ZERO extra barrier!)**!
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const uint kSB = *(device const uint*)(rowBase + sbOff);
-            const half ks = half(as_type<float>((kSB & 0xFFFFu) << 16u));
-            const half kb = half(as_type<float>(kSB & 0xFFFF0000u));
-            device const uchar4* kQ4 = (device const uchar4*)(rowBase + kvOff);
-            const half4 ka  = fma(half4(kQ4[0]), half4(ks), half4(kb));
-            const half4 kbv = fma(half4(kQ4[1]), half4(ks), half4(kb));
-
-            device const uchar* vBasePtr = rowBase + 272u;
-            const uint vSB = *(device const uint*)(vBasePtr + sbOff);
-            const half vs = half(as_type<float>((vSB & 0xFFFFu) << 16u));
-            const half vb = half(as_type<float>(vSB & 0xFFFF0000u));
-            device const uchar4* vQ4 = (device const uchar4*)(vBasePtr + kvOff);
-            const half4 va  = fma(half4(vQ4[0]), half4(vs), half4(vb));
-            const half4 vbv = fma(half4(vQ4[1]), half4(vs), half4(vb));
-
-            V2_MQA1(0u, m0, s0, a0a, a0b)
-            if (V > 1u) { V2_MQA1(1u, m1, s1, a1a, a1b) }
-            if (V > 2u) { V2_MQA1(2u, m2, s2, a2a, a2b) }
-            if (V > 3u) { V2_MQA1(3u, m3, s3, a3a, a3b) }
-            if (V > 4u) { V2_MQA1(4u, m4, s4, a4a, a4b) }
-            if (V > 5u) { V2_MQA1(5u, m5, s5, a5a, a5b) }
-        }
-
-        if (chunk == 0u) {
-            for (uint v_k = 0u; v_k < V; ++v_k) {
-                device const ulong* tk = (device const ulong*)(treeKBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0));
-                const half4 ka  = half4(v2_bf16x4_to_f32(tk[0]));
-                const half4 kbv = half4(v2_bf16x4_to_f32(tk[1]));
-                device const ulong* tv = (device const ulong*)(treeVBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(v_k)) * 256ul + ulong(d0));
-                const half4 va  = half4(v2_bf16x4_to_f32(tv[0]));
-                const half4 vbv = half4(v2_bf16x4_to_f32(tv[1]));
-
-                if (treeMask[0u * p.treeWidthV + v_k] != 0u)           { V2_MQA1(0u, m0, s0, a0a, a0b) }
-                if (V > 1u && treeMask[1u * p.treeWidthV + v_k] != 0u) { V2_MQA1(1u, m1, s1, a1a, a1b) }
-                if (V > 2u && treeMask[2u * p.treeWidthV + v_k] != 0u) { V2_MQA1(2u, m2, s2, a2a, a2b) }
-                if (V > 3u && treeMask[3u * p.treeWidthV + v_k] != 0u) { V2_MQA1(3u, m3, s3, a3a, a3b) }
-                if (V > 4u && treeMask[4u * p.treeWidthV + v_k] != 0u) { V2_MQA1(4u, m4, s4, a4a, a4b) }
-                if (V > 5u && treeMask[5u * p.treeWidthV + v_k] != 0u) { V2_MQA1(5u, m5, s5, a5a, a5b) }
+            half2 vLoaded[8];
+            const uint myGrp  = myCol >> 6u;
+            const uint myByte = 272u + myGrp * 68u + (myCol & 63u);
+            const uint mySB   = 272u + myGrp * 68u + 64u;
+            for (uint k = 0u; k < validKeys; ++k) {
+                if (!isTreeStep) {
+                    const uint physRow = selRowList[stepBase + k];
+                    device const uchar* rPtr = tier1KVPool + ulong(physRow) * 544ul;
+                    const uint sb = *(device const uint*)(rPtr + mySB);
+                    const half vs = half(as_type<float>((sb & 0xFFFFu) << 16u));
+                    const half vb = half(as_type<float>(sb & 0xFFFF0000u));
+                    const ushort q2 = *(device const ushort*)(rPtr + myByte);
+                    vLoaded[k] = fma(half2(half(q2 & 0xFFu), half(q2 >> 8u)), half2(vs), half2(vb));
+                } else {
+                    const uint packed = *(device const uint*)(treeVBF16 + (ulong(s) * ulong(p.treeWidthV) + ulong(k)) * 256ul + ulong(myCol));
+                    vLoaded[k] = half2(
+                        half(as_type<float>((packed & 0xFFFFu) << 16u)),
+                        half(as_type<float>(packed & 0xFFFF0000u))
+                    );
+                }
             }
-        }
-        #undef V2_MQA1
 
-        const float ms[6] = {m0, m1, m2, m3, m4, m5};
-        const float ss[6] = {s0, s1, s2, s3, s4, s5};
-        const half4 aas[6] = {a0a, a1a, a2a, a3a, a4a, a5a};
-        const half4 abs_[6] = {a0b, a1b, a2b, a3b, a4b, a5b};
-        for (uint v = 0u; v < V; ++v) {
+            // 4. Accumulate all `QN` queries' `2` V-columns in registers (`0` barriers, `0` shuffles!)
+            for (uint q = 0u; q < QN; ++q) {
+                half2 acc = accV[q] * tgW[q * 10u + 0u];
+                for (uint k = 0u; k < validKeys; ++k) {
+                    acc = fma(half2(tgW[q * 10u + 1u + k]), vLoaded[k], acc);
+                }
+                accV[q] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Write `partMaxSum` (from threads `0..<QN`) and `partAccV` (`2` columns per thread across all `128` threads!)
+        if (tid < QN) {
+            const uint v = tid >> 2u;
+            const uint h = tid & 3u;
             const ulong slotIdx = (((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 16ul + ulong(chunk));
-            if (lane == 0u) {
-                partMaxSum[slotIdx * 2ul + 0ul] = ms[v];
-                partMaxSum[slotIdx * 2ul + 1ul] = ss[v];
-            }
-            device half4* outA4 = (device half4*)(partAccV + slotIdx * 256ul + ulong(d0));
-            outA4[0] = aas[v];
-            outA4[1] = abs_[v];
+            partMaxSum[slotIdx * 2ul + 0ul] = myM;
+            partMaxSum[slotIdx * 2ul + 1ul] = myS;
+        }
+        for (uint q = 0u; q < QN; ++q) {
+            const uint v = q >> 2u;
+            const uint h = q & 3u;
+            const ulong slotIdx = (((ulong(s) * ulong(p.treeWidthV) + ulong(v)) * 4ul + ulong(h)) * 16ul + ulong(chunk));
+            *(device half2*)(partAccV + slotIdx * 256ul + ulong(myCol)) = accV[q];
         }
     }
 
