@@ -13,7 +13,7 @@ The monitor has three switchable views:
   gauge rows: RAM, SOC, GPU, ANE, P-CPU, E-CPU, TB4Net and SSD. The cluster
   section above the grid shows `Cluster Prefill` and `Cluster Decode` on separate
   lines indented two columns, with one blank line above Prefill and two blank lines
-  below Decode. The v89 renderer uses rank-0 metrics and hardware-style bars with
+  below Decode. The v91 renderer uses rank-0 metrics and hardware-style bars with
   a 25 tok/s maximum and numeric rates beside the right end of each bar. Cluster
   label text is indented two additional spaces to align with node1’s header, while
   gauge columns and rate indicators remain unchanged. NOW cards are capped at 12 rows with eight content
@@ -93,7 +93,7 @@ another. With the monochrome theme active, neon frames contain only foreground
 `#39FF14`; no `SGR 2`, `SGR 4`, or `SGR 58` remains.
 
 The lower pair of panels shows node3 and node4. The app does not use SSH, HTTP,
-or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v90 · SERVING <model>`, with
+or Wi-Fi for telemetry. The top line shows `TTDD / CLUSTER MONITOR v91 · SERVING <model>`, with
 the live dot, `N/4 ONLINE` and poll interval at the right. The former
 `NODE`/`TRANSPORT`/`HISTORY`/`TB4 MAX`/`SSD MAX` subheader and its rule were
 removed in v46. The remaining blank line between the title rule and the cards
@@ -102,7 +102,7 @@ and their two panel rows move up one more line. v55 inserts a blank row between
 the four cards and the rolling usage lines, moving those two lines down one
 line while the footer remains anchored. The footer shows
 `[n] Now  [h] 5m History  [c] Cache  [r] Reset  [q] Quit  [t] Theme` and
-`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v90`. The
+`TB4 polling • Wi-Fi disabled`. `--version` prints `TTDD Monitor v91`. The
 per-node agent supervisors use a loopback SSH launch (not telemetry); that
 workaround is described below.
 
@@ -111,7 +111,7 @@ workaround is described below.
 TTDD writes the active model ID into `ttdd-rankN.metrics.json` from
 `TTDDLiveMetrics`. The monitor reads that field from the local live metrics file
 without guessing or calling the HTTP API. Its title line renders
-`v90 · SERVING Mistral 5 Nano` or `v90 · SERVING Qwen 3.8`; the dot is the
+`v91 · SERVING Mistral 5 Nano` or `v91 · SERVING Qwen 3.8`; the dot is the
 spacer after the build number. One blank row now sits above the node1 card row
 so the node block starts one line lower. The single `Cost USD` row is priced
 with the served model's rates (falling back to the latest recorded ledger
@@ -276,7 +276,7 @@ run on every rank.
 The monitor refreshes each node row after each pull. TTDD state remains in the
 metrics JSON. The renderer shows `Cluster Prefill` and `Cluster Decode` on
 separate lines indented two columns above the node grid, with one blank line
-above Prefill and two blank lines below Decode. The v89 renderer uses rank-0
+above Prefill and two blank lines below Decode. The v91 renderer uses rank-0
 metrics and hardware-style bars against a 25 tok/s maximum, with the real tok/s
 values beside the right end of each bar and gauge columns aligned to node1’s
 measurement gauges. Cluster label text is indented two additional spaces to
@@ -472,7 +472,7 @@ alignment and label indentation are preserved unchanged:
   offline resets clear the ledger in place; read-only actions never create the
   run directory.
 - **NB-148 cleanup**: no `subheaderLine` dead code remains; the usage summary
-  is read once per tick; this document matches the v89 UI (eight hardware
+  is read once per tick; this document matches the v91 UI (eight hardware
   gauges, CACHE page, `r` reset, key map).
 - **NB-142/NB-150 telemetry robustness**: frames above 8,984 bytes (jumbo
   payload limit) are dropped with a rate-limited stderr diagnostic instead of
@@ -495,7 +495,7 @@ via explicit `TTDD_MONITOR_SKIP_TESTS=1`), then increments
 `MonitorVersion.current` before compiling and verifies `ttdd-monitor
 --version`. A bare `swift build --product ttdd-monitor` is not the
 supported path: it would silently ship a stale `vNN`. The current source and
-deployed build is `v89`. Each build advances the version by one.
+deployed build is `v91`. Each build advances the version by one.
 
 Install on the nodes as `~/Downloads/TTDD/bin/ttdd-monitor`. Install a freshly
 named file and rename it into place (`mv`), rather than overwriting the existing
