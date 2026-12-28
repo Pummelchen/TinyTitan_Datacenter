@@ -360,7 +360,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                   let treeVBuf = device.makeBuffer(length: M * 256 * 2, options: .storageModeShared),
                   let maskBuf = device.makeBuffer(length: treeV * treeV, options: .storageModeShared),
                   let partMS  = device.makeBuffer(length: M * 4 * 16 * 2 * 4, options: .storageModeShared),
-                  let partAcc = device.makeBuffer(length: M * 4 * 16 * 256 * 2, options: .storageModeShared),
+                  let partAcc = device.makeBuffer(length: M * 4 * 16 * 256 * 4, options: .storageModeShared),
                   let spOut   = device.makeBuffer(length: M * 4 * 256 * 2, options: .storageModeShared),
                   let bSpecs  = device.makeBuffer(length: M * MemoryLayout<TreeGDPAndSparseMQAShaders.TreeNodeSpec>.stride, options: .storageModeShared),
                   let bQNorm  = device.makeBuffer(length: M * 6 * 128 * 4, options: .storageModeShared),
@@ -399,7 +399,8 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
 
             var gdpTimesMs: [Double] = []
             var spTimesMs: [Double] = []
-            for run in 0..<4 {
+            // Warmup GPU DVFS clock (`2` passes) before measuring `4` steady-state passes!
+            for run in 0..<6 {
                 // Measure 32-layer Tree-GDP
                 do {
                     guard let cb = queue.makeCommandBuffer(),
@@ -433,7 +434,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                     cb.commit()
                     cb.waitUntilCompleted()
                     XCTAssertEqual(cb.status, .completed)
-                    if run >= 1 { gdpTimesMs.append((cb.gpuEndTime - cb.gpuStartTime) * 1_000.0) }
+                    if run >= 2 { gdpTimesMs.append((cb.gpuEndTime - cb.gpuStartTime) * 1_000.0) }
                 }
 
                 // Measure 8-layer Split-K=16 Multi-Query Unioned Top-2048 NoPE Sparse MQA
@@ -441,7 +442,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                     guard let cb = queue.makeCommandBuffer(),
                           let enc = cb.makeComputeCommandEncoder()
                     else { return 0 }
-                    let splitK = (sessionsS >= 4) ? 4 : 16
+                    let splitK = 16
                     var sp = TreeGDPAndSparseMQAShaders.SparseMQAParams(
                         sessionsS: sessionsS, treeWidthV: treeV, prefixSelectedCount: U, splitKChunks: splitK
                     )
@@ -458,7 +459,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                         enc.setBuffer(partAcc, offset: 0, index: 8)
                         enc.setBytes(&sp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.SparseMQAParams>.stride, index: 9)
                         enc.dispatchThreadgroups(
-                            MTLSize(width: splitK, height: (treeV + 2) / 3, depth: sessionsS),
+                            MTLSize(width: splitK, height: (treeV + 1) / 2, depth: sessionsS),
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                         )
 
@@ -476,7 +477,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                     cb.commit()
                     cb.waitUntilCompleted()
                     XCTAssertEqual(cb.status, .completed)
-                    if run >= 1 { spTimesMs.append((cb.gpuEndTime - cb.gpuStartTime) * 1_000.0) }
+                    if run >= 2 { spTimesMs.append((cb.gpuEndTime - cb.gpuStartTime) * 1_000.0) }
                 }
             }
             let gBest = gdpTimesMs.min() ?? 0.0
