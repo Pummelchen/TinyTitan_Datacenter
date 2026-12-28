@@ -441,7 +441,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                     guard let cb = queue.makeCommandBuffer(),
                           let enc = cb.makeComputeCommandEncoder()
                     else { return 0 }
-                    let splitK = 16
+                    let splitK = (sessionsS >= 4) ? 4 : 16
                     var sp = TreeGDPAndSparseMQAShaders.SparseMQAParams(
                         sessionsS: sessionsS, treeWidthV: treeV, prefixSelectedCount: U, splitKChunks: splitK
                     )
@@ -458,7 +458,7 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                         enc.setBuffer(partAcc, offset: 0, index: 8)
                         enc.setBytes(&sp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.SparseMQAParams>.stride, index: 9)
                         enc.dispatchThreadgroups(
-                            MTLSize(width: splitK, height: 1, depth: sessionsS),
+                            MTLSize(width: splitK, height: (treeV + 2) / 3, depth: sessionsS),
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                         )
 
