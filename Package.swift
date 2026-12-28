@@ -129,10 +129,16 @@ let package = Package(
             name: "TTDDv2",
             dependencies: [
                 "Core", "Package", "Mistral5Nano", "MetalBackend", "MetalBackendV2",
-                "Transport", "TB4Net", "TB4NetC", "TTDDMemoryBandwidth"
+                "Transport", "TB4Net", "TB4NetC", "TTDDMemoryBandwidth", "Runtime"
             ],
             path: "Sources/TTDDv2",
-            swiftSettings: swiftSettings
+            swiftSettings: swiftSettings,
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreVideo")
+            ]
         ),
         .executableTarget(
             name: "TTDDv2Packer",
@@ -224,7 +230,10 @@ let package = Package(
         ),
         .testTarget(
             name: "TTDDv2Tests",
-            dependencies: ["TTDDv2", "MetalBackendV2", "Mistral5Nano", "Package", "Core"],
+            dependencies: [
+                "TTDDv2", "TTDDv2Packer", "MetalBackendV2", "Mistral5Nano", "Package", "Core",
+                "CLI", "Runtime", .product(name: "XGrammar", package: "swift-xgrammar")
+            ],
             path: "Tests/TTDDv2Tests",
             swiftSettings: swiftSettings
         )

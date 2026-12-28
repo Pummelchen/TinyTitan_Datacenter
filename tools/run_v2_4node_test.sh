@@ -3,44 +3,112 @@
 #
 # Safety & Invariants:
 # 1. NEVER touches, modifies, or promotes `bin/ttdd-test` or `mistral-run/ttdd-test`.
-# 2. When `--pause-prod` is passed, cleanly pauses `com.pummelchen.tinytitan-watchdog`,
+# 2. Supports BOTH:
+#    - Explicit command / XCTest filter mode (`--pause-prod`, `--node1-only`, `--sequential`, `<filter>` or `-- <cmd>`)
+#    - Structured M1 mode (`--dry-run`, `--mode unit|arena|soak`, `--all-nodes`, `--hardware-preflight-ok`, `--soak-seconds N`)
+# 3. When `--pause-prod` is passed, cleanly pauses `com.pummelchen.tinytitan-watchdog`,
 #    per-node serve agents, and `ttdd serve` across `node1`–`node4` so V2 tests can
-#    wire the `4,032.0 MiB` `IOGPU` arena without double-wiring `8 GiB`, and installs
-#    an `EXIT` (`INT`/`TERM`/`EXIT`) trap that ALWAYS restores production `TTDD v1`
-#    and verifies `http://100.121.201.101:8089/v1/models` returns `200 OK`!
-#
-# Usage:
-#   tools/run_v2_4node_test.sh [--pause-prod] [--node1-only] [--sequential] -- <command-run-on-each-node-in-src-v2>
-#
-# Within `<command>`, `$TTDD_RANK` is exported as `0` (`node1`), `1` (`node2`), `2` (`node3`), `3` (`node4`).
+#    wire the `4,032.0 MiB` (`4,160.0 MiB` shifted) `IOGPU` arena without double-wiring `8 GiB`,
+#    and installs an `EXIT` (`INT`/`TERM`/`EXIT`) trap that ALWAYS restores production
+#    and verifies `/health` returns `200 OK`!
 set -euo pipefail
 export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 NODES=(node1 node2 node3 node4)
 PAUSE_PROD=0
 NODE1_ONLY=0
+ALL_NODES=0
 SEQUENTIAL=0
+DRY_RUN=0
+PREFLIGHT_OK=0
+MODE=""
+SOAK_SECONDS=60
+ARENA_PROFILE="baseline-4032"
 HEALTH_URL="${TTDD_HEALTH_URL:-http://100.121.201.101:8089/health}"
+FILTER=""
+EXPLICIT_COMMAND=0
+SOURCE_DIR="${TTDD_V2_SOURCE_DIR:-src-v2}"
+if [[ "$SOURCE_DIR" != /* ]]; then
+  SOURCE_DIR="~/Downloads/TTDD/${SOURCE_DIR}"
+fi
+
+if [[ $# -gt 0 && "$1" != --* ]]; then
+  FILTER="$1"
+  shift
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pause-prod) PAUSE_PROD=1; shift ;;
     --node1-only) NODE1_ONLY=1; shift ;;
+    --all-nodes) ALL_NODES=1; shift ;;
     --sequential) SEQUENTIAL=1; shift ;;
-    --) shift; break ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --hardware-preflight-ok) PREFLIGHT_OK=1; shift ;;
+    --mode) MODE="${2:?missing mode}"; shift 2 ;;
+    --soak-seconds) SOAK_SECONDS="${2:?missing seconds}"; shift 2 ;;
+    --arena-profile) ARENA_PROFILE="${2:?missing arena profile}"; shift 2 ;;
+    --) shift; EXPLICIT_COMMAND=1; break ;;
     --help|-h)
-      echo "Usage: $0 [--pause-prod] [--node1-only] [--sequential] -- <remote-command>"
+      echo "Usage: $0 [--pause-prod] [--node1-only|--all-nodes] [--sequential] [--dry-run] [--mode unit|arena|soak] [--soak-seconds N] [--arena-profile baseline-4032|shifted-4160] [-- <remote-command> | <XCTest-filter>]"
       exit 0 ;;
     *)
       break ;;
   esac
 done
 
-if [[ $# -eq 0 ]]; then
-  echo "error: missing remote command after --" >&2
+if [[ -n "$MODE" ]]; then
+  [[ "$MODE" == "unit" || "$MODE" == "arena" || "$MODE" == "soak" ]] || {
+    echo "error: invalid mode $MODE" >&2; exit 64
+  }
+  SEQUENTIAL=1
+  if [[ "$MODE" == "unit" && "$NODE1_ONLY" == "0" && "$ALL_NODES" == "0" ]]; then
+    NODE1_ONLY=1
+  fi
+  if [[ "$MODE" == "unit" ]]; then
+    REMOTE_CMD="swift test -c release --filter 'V2MemoryArenaTests|V2S3FIFOExpertCacheTests|V2RadixCoWStatePoolTests|V2ZeroSwapTortureTests'"
+  elif [[ "$MODE" == "arena" ]]; then
+    REMOTE_CMD="TTDD_V2_RUN_ARENA_GATE=1 TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test -c release --filter V2MemoryArenaTests"
+  elif [[ "$MODE" == "soak" ]]; then
+    REMOTE_CMD="TTDD_V2_RUN_SOAK=1 TTDD_V2_SOAK_SECONDS=${SOAK_SECONDS} TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test -c release --filter V2ZeroSwapTortureTests"
+  fi
+else
+  if [[ "$EXPLICIT_COMMAND" == "0" && -z "$FILTER" && $# -eq 1 && "$1" != --* ]]; then
+    FILTER="$1"
+    shift
+  fi
+  if [[ $# -eq 0 ]]; then
+    if [[ -n "$FILTER" ]]; then
+      if [[ ! "$FILTER" =~ ^[A-Za-z0-9_.|]+$ ]]; then
+        echo "error: invalid XCTest filter: $FILTER" >&2
+        exit 64
+      fi
+      REMOTE_CMD="swift test -c release --filter '$FILTER'"
+    else
+      echo "error: missing remote command after -- or XCTest filter" >&2
+      exit 64
+    fi
+  else
+    REMOTE_CMD="$*"
+  fi
+fi
+
+if [[ "$NODE1_ONLY" == "1" && "$PAUSE_PROD" == "1" ]]; then
+  echo "error: --node1-only cannot safely pause the four-node production ring" >&2
   exit 64
 fi
-REMOTE_CMD="$*"
+
+ACTIVE_NODES=("${NODES[@]}")
+if [[ "$NODE1_ONLY" == "1" ]]; then
+  ACTIVE_NODES=(node1)
+fi
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  for rank in "${!ACTIVE_NODES[@]}"; do
+    echo "[dry-run] ${ACTIVE_NODES[$rank]} rank=${rank} dir=${SOURCE_DIR} cmd=${REMOTE_CMD}"
+  done
+  exit 0
+fi
 
 SUDO_PASSWORD="${NODE_PASSWORD:-}"
 if [[ -z "$SUDO_PASSWORD" ]] && command -v security >/dev/null 2>&1; then
@@ -63,7 +131,7 @@ PROD_WAS_PAUSED=0
 restore_prod() {
   local exit_rc=$?
   if [[ "$PROD_WAS_PAUSED" == "1" ]]; then
-    echo "[run_v2_4node_test] launching production TTDD v1 ranks 1..3 then 0 simultaneously (wrapping in subshell so SSH never blocks on open FDs!)..."
+    echo "[run_v2_4node_test] launching production TTDD ranks 1..3 then 0 simultaneously..."
     local rank user
     for rank in 1 2 3; do
       user="node$((rank + 1))"
@@ -85,14 +153,14 @@ restore_prod() {
       sleep 2
     done
 
-    echo "[run_v2_4node_test] re-enabling production TTDD v1 watchdog on node1..."
+    echo "[run_v2_4node_test] re-enabling production TTDD watchdog on node1..."
     ssh -T -o BatchMode=yes -o ConnectTimeout=8 node1 \
       "rm -f ~/Downloads/TTDD/run/ttdd-watchdog.paused /tmp/ttdd-watchdog.lock" || true
     remote_sudo node1 \
       "launchctl bootstrap system /Library/LaunchDaemons/com.pummelchen.tinytitan-watchdog.plist 2>/dev/null || true; launchctl kickstart -k system/com.pummelchen.tinytitan-watchdog 2>/dev/null || true" || true
 
     if [[ "$ok" == "1" ]]; then
-      echo "[run_v2_4node_test] production TTDD v1 healthy at ${HEALTH_URL}"
+      echo "[run_v2_4node_test] production TTDD healthy at ${HEALTH_URL}"
     else
       echo "[run_v2_4node_test] WARNING: ${HEALTH_URL} did not respond within 90s; watchdog active" >&2
     fi
@@ -102,12 +170,23 @@ restore_prod() {
 
 trap restore_prod EXIT INT TERM
 
-for node in "${NODES[@]}"; do
+for node in "${ACTIVE_NODES[@]}"; do
   ssh -T -o BatchMode=yes -o ConnectTimeout=6 "$node" true
 done
 
+if [[ "$NODE1_ONLY" == "0" && "$PAUSE_PROD" == "0" ]]; then
+  for rank in 0 1 2 3; do
+    node="${NODES[$rank]}"
+    if ssh -T -o BatchMode=yes -o ConnectTimeout=6 "$node" \
+      "pgrep -f '^\\./(mistral-run|bin)/ttdd serve' >/dev/null 2>&1"; then
+      echo "error: production ttdd serve is active on $node; use --pause-prod explicitly" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [[ "$PAUSE_PROD" == "1" ]]; then
-  echo "[run_v2_4node_test] pausing production TTDD v1 across ${NODES[*]}..."
+  echo "[run_v2_4node_test] pausing production TTDD across ${NODES[*]}..."
   PROD_WAS_PAUSED=1
   remote_sudo node1 \
     "touch /Users/node1/Downloads/TTDD/run/ttdd-watchdog.paused 2>/dev/null || true; launchctl bootout system/com.pummelchen.tinytitan-watchdog 2>/dev/null || true; pkill -TERM -f '[t]tdd-watchdog[.]sh' 2>/dev/null || true; rm -rf /tmp/ttdd-watchdog.lock"
@@ -123,11 +202,27 @@ if [[ "$PAUSE_PROD" == "1" ]]; then
   sleep 1
 fi
 
+if [[ "$NODE1_ONLY" == "0" ]]; then
+  for rank in 0 1 2 3; do
+    node="${NODES[$rank]}"
+    if ! peers="$(ssh -T -o BatchMode=yes -o ConnectTimeout=15 "$node" \
+      "cd ~/Downloads/TTDD && ./mistral-run/ttdd tb4-detect --rank ${rank}")"; then
+      echo "error: TB4 discovery failed on $node" >&2
+      exit 1
+    fi
+    peer_count="$(awk '/->/ { print $NF }' <<<"$peers" | sort -u | wc -l)"
+    if [[ "$peer_count" -lt 2 ]]; then
+      echo "error: $node does not report both raw-L2 ring peers: $peers" >&2
+      exit 1
+    fi
+  done
+fi
+
 run_on_rank() {
   local rank="$1"
   local node="${NODES[$rank]}"
   ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$node" \
-    "export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TTDD_RANK=${rank}; cd ~/Downloads/TTDD/src-v2 2>/dev/null || cd ~/Downloads/TTDD; ${REMOTE_CMD}"
+    "export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TTDD_RANK=${rank} TTDD_V2_RANK=${rank} TTDD_V2_RANKS=4 TTDD_V2_NODE_DIR=\$HOME/Downloads/TTDD/models/mistral5nano-v2/node$((rank + 1)); cd ${SOURCE_DIR} || exit 78; ${REMOTE_CMD}"
 }
 
 if [[ "$NODE1_ONLY" == "1" ]]; then

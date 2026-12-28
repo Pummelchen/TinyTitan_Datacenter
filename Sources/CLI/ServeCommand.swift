@@ -7,6 +7,7 @@ import Runtime
 public enum ServeEngine: String, Equatable, Sendable {
     case qwen
     case mistral
+    case mistralV2 = "mistral-v2"
 }
 
 /// Mistral serving paths. Four-session continuous batching on `NanoDistributedBackend`
@@ -19,6 +20,8 @@ public enum MistralServingPath: String, Equatable, Sendable {
     /// Default zero-swap 4-session continuous batching on `NanoDistributedBackend`
     /// (`D in 1..4` variable-width decode + interleaved `B = 64` non-polluting prefill).
     case continuousFour = "continuous-four"
+    /// V2 `Continuous-16`: sixteen native slots with 1-Wave/2-Wave scheduling.
+    case continuousSixteen = "continuous-sixteen"
     /// Legacy batched server: coalesce up to 8 concurrent requests and decode all
     /// active sequences together.
     case parallelEight = "parallel-eight"
@@ -54,6 +57,9 @@ public struct ServeOptions: Equatable, Sendable {
     public let apiKey: String?
     /// When true, fail startup unless an API key is configured.
     public let requireAuth: Bool
+    /// V2 packed-artifact root. Required for `--engine mistral-v2`; the original
+    /// package root remains the tokenizer/Pixtral sidecar source.
+    public var v2ArtifactsDirectory: URL? = nil
 
     /// A single request is a whole generation, so the watchdog is **opt-in**:
     /// `0` (the default) runs a request to completion or EOS, bounded only by
@@ -63,10 +69,25 @@ public struct ServeOptions: Equatable, Sendable {
     /// `--host` remains the explicit override.
     public static let defaultHost = "100.121.201.101"
 
-    public static func parse(_ args: [String]) throws -> ServeOptions {
-        let env = ProcessInfo.processInfo.environment
+    public static func parse(
+        _ args: [String],
+        environment: [String: String]? = nil
+    ) throws -> ServeOptions {
+        let env = environment ?? ProcessInfo.processInfo.environment
         var engine: ServeEngine = .qwen
+        switch env["TTDD_ENGINE"]?.lowercased() ?? "" {
+        case "", "qwen":
+            engine = .qwen
+        case "mistral", "mistral-v1":
+            engine = .mistral
+        case "v2", "mistral-v2":
+            engine = .mistralV2
+        default:
+            throw RunModelCLIError.invalidOptionValue(
+                "TTDD_ENGINE", "expected qwen, mistral, v2, or mistral-v2")
+        }
         var mistralServingPath: MistralServingPath = .continuousFour
+        var mistralServingPathExplicit = false
         var rank: Rank?
         var packages: String?
         var tokenizer: String?
@@ -77,6 +98,7 @@ public struct ServeOptions: Equatable, Sendable {
         var mtpDraftK = 0
         var timeoutSeconds: Double = ServeOptions.defaultRequestTimeoutSeconds
         var anePrefillRoot: URL?
+        var v2Artifacts: String? = env["TTDD_V2_ARTIFACTS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         var anePrefillBatchMode: ANEPrefillBatchMode = .off
         var anePrefillBandwidthCapGBs: Double?
         var apiKey: String? = {
@@ -100,21 +122,24 @@ public struct ServeOptions: Equatable, Sendable {
                 let v = try nextValue()
                 guard let parsed = ServeEngine(rawValue: v.lowercased()) else {
                     throw RunModelCLIError.invalidOptionValue(
-                        arg, "expected qwen or mistral")
+                        arg, "expected qwen, mistral, or mistral-v2")
                 }
                 engine = parsed
             case "--mistral-serving":
+                mistralServingPathExplicit = true
                 let v = try nextValue().lowercased()
                 switch v {
                 case "single-stream", "single":
                     mistralServingPath = .singleStream
                 case "continuous-four", "parallel-four", "four":
                     mistralServingPath = .continuousFour
+                case "continuous-sixteen", "continuous-16", "sixteen":
+                    mistralServingPath = .continuousSixteen
                 case "parallel-eight", "parallel":
                     mistralServingPath = .parallelEight
                 default:
                     throw RunModelCLIError.invalidOptionValue(
-                        arg, "expected single-stream, continuous-four (parallel-four), or parallel-eight")
+                        arg, "expected single-stream, continuous-four, continuous-sixteen, or parallel-eight")
                 }
             case "--rank":
                 let v = try nextValue()
@@ -152,6 +177,8 @@ public struct ServeOptions: Equatable, Sendable {
                     throw RunModelCLIError.invalidOptionValue(arg, "expected 0...3")
                 }
                 mtpDraftK = k
+            case "--v2-artifacts":
+                v2Artifacts = try nextValue().trimmingCharacters(in: .whitespacesAndNewlines)
             case "--ane-prefill":
                 let v = try nextValue()
                 guard !v.isEmpty else {
@@ -199,9 +226,31 @@ public struct ServeOptions: Equatable, Sendable {
                 "--require-auth",
                 "authentication required (--require-auth or TTDD_REQUIRE_AUTH=1), but neither --api-key nor TTDD_API_KEY was provided")
         }
-        let contextLimit = engine == .mistral
-            ? Mistral5NanoModelGeometry.contextLength
-            : ServeCommand.maxPromptTokens
+        if engine == .mistralV2 {
+            if mistralServingPathExplicit && mistralServingPath != .continuousSixteen {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--mistral-serving", "mistral-v2 supports only continuous-sixteen")
+            }
+            if !mistralServingPathExplicit { mistralServingPath = .continuousSixteen }
+            guard let v2Artifacts, !v2Artifacts.isEmpty else {
+                throw RunModelCLIError.invalidOptionValue(
+                    "--v2-artifacts", "required for mistral-v2 (or set TTDD_V2_ARTIFACTS)")
+            }
+        } else if mistralServingPath == .continuousSixteen {
+            throw RunModelCLIError.invalidOptionValue(
+                "--mistral-serving", "continuous-sixteen requires --engine mistral-v2")
+        }
+        let contextLimit: Int
+        switch engine {
+        case .mistral:
+            contextLimit = Mistral5NanoModelGeometry.contextLength
+        case .mistralV2:
+            // Only the wired 65,536-token indexer is implemented at this base.
+            // Larger DCP contexts require a separate qualified V2 state design.
+            contextLimit = 65_536
+        case .qwen:
+            contextLimit = ServeCommand.maxPromptTokens
+        }
         let resolvedMaxContext: Int
         if let requested = maxContextLength {
             guard (1...contextLimit).contains(requested) else {
@@ -232,7 +281,8 @@ public struct ServeOptions: Equatable, Sendable {
             anePrefillBatchMode: anePrefillBatchMode,
             anePrefillBandwidthCapGBs: anePrefillBandwidthCapGBs,
             apiKey: apiKey,
-            requireAuth: requireAuth
+            requireAuth: requireAuth,
+            v2ArtifactsDirectory: v2Artifacts.map { URL(fileURLWithPath: $0, isDirectory: true) }
         )
     }
 }
@@ -1321,6 +1371,10 @@ public enum ServeCommand {
     }
 
     public static func run(options: ServeOptions) async throws {
+        if options.engine == .mistralV2 {
+            try await V2ServeCommand.run(options: options)
+            return
+        }
         if options.engine == .mistral {
             try await Mistral5NanoServeCommand.run(options: options)
             return

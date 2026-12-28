@@ -63,7 +63,10 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check"
+DEFAULT_V2_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check-v2"
 OPENCODE_BIN = "/opt/homebrew/bin/opencode"
+V2_FALLBACK_SHA256 = "a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8"
+V2_ALLOWED_BINARIES = {"./mistral-run/ttdd", "./bin/ttdd"}
 OPENCODE_MODEL = "ttdd/mistral-5-nano"
 
 
@@ -117,6 +120,11 @@ STREAMS_SPEC = [
     ("rust_vs_c99", "difference rust vs c99 in detail in 10 chapters"),
     ("python_vs_csharp", "difference python vs c# in detail in 10 chapters"),
     ("go_vs_java", "difference go vs java in detail in 10 chapters"),
+    # Explicit eight-agent swarm smoke prompts; the first four remain the golden baseline.
+    ("swift_testing", "difference swift vs c++ in testing in 10 chapters"),
+    ("rust_ownership", "difference rust vs c99 in ownership in 10 chapters"),
+    ("python_asyncio", "difference python vs c# in asyncio in 10 chapters"),
+    ("go_concurrency", "difference go vs java in concurrency in 10 chapters"),
 ]
 
 NODES = [
@@ -441,6 +449,65 @@ def cell_is_complete(cell: dict[str, Any]) -> bool:
         return False
 
 
+def validate_profile_binary(profile: str, binary_rel: str) -> str:
+    """Fail closed on unsafe profile/binary combinations before any SSH command."""
+    if profile not in {"v1", "v2"}:
+        raise ValueError(f"unknown reality profile {profile!r}")
+    if profile == "v2":
+        if "ttdd-test" in Path(binary_rel).name or binary_rel not in V2_ALLOWED_BINARIES:
+            raise ValueError(
+                "V2 requires an explicit production/candidate binary: "
+                "./mistral-run/ttdd or ./bin/ttdd (ttdd-test is forbidden)"
+            )
+        if any(char in binary_rel for char in ";|&`$(){}[]*?"):
+            raise ValueError("V2 binary path contains shell metacharacters")
+    return binary_rel
+
+
+def select_profile_cells(raw_cells: list[dict[str, Any]], profile: str) -> list[dict[str, Any]]:
+    """Select one profile and reject accidental cross-profile output reuse."""
+    if any(not isinstance(cell, dict) for cell in raw_cells):
+        raise ValueError("results.json contains a non-object cell")
+    existing = {str(cell.get("profile", "v1")) for cell in raw_cells}
+    if existing and profile not in existing:
+        raise RuntimeError(
+            f"output directory belongs to profile(s) {sorted(existing)}, not {profile}; "
+            "choose a profile-specific --out-dir"
+        )
+    return [cell for cell in raw_cells if str(cell.get("profile", "v1")) == profile]
+
+
+def reality_log_path(profile: str, pct: int, rank: int) -> str:
+    prefix = "v2_" if profile == "v2" else ""
+    return f"/tmp/oc_reality_{prefix}loss{pct}_r{rank}.log"
+
+
+def serve_command_for_tier(pct: int, binary_rel: str, rank: int, user: str, log_path: str,
+                           profile: str = "v1") -> str:
+    """Construct a rank launch command without executing it."""
+    validate_profile_binary(profile, binary_rel)
+    root = f"/Users/{user}/Downloads/TTDD"
+    if profile == "v1":
+        return (
+            f"cd {shlex.quote(root)} && "
+            f"( nohup env TTDD_NANO_QUALITY_LOSS_PCT={pct} TTDD_NANO_KV_BITS=8 "
+            f"TTDD_CACHE_QUOTA_BYTES={DEFAULT_CACHE_QUOTA_BYTES} "
+            f"{binary_rel} serve --engine mistral --mistral-serving continuous-four "
+            f"--rank {rank} --packages {shlex.quote(root + '/models/mistral5nano-fast')} "
+            f"--port {CLUSTER_PORT} --timeout 600 >{shlex.quote(log_path)} 2>&1 </dev/null & )"
+        )
+    packages = root + "/models/mistral5nano-v2"
+    return (
+        f"cd {shlex.quote(root)} && "
+        f"( nohup env TTDD_ENGINE=v2 TTDD_NANO_QUALITY_LOSS_PCT={pct} "
+        f"TTDD_CACHE_QUOTA_BYTES={DEFAULT_CACHE_QUOTA_BYTES} "
+        f"{shlex.quote(binary_rel)} serve --engine mistral-v2 --mistral-serving continuous-sixteen "
+        f"--v2-artifacts {shlex.quote(packages)} --rank {rank} "
+        f"--packages {shlex.quote(root + '/models/mistral5nano-fast')} "
+        f"--port {CLUSTER_PORT} --timeout 600 >{shlex.quote(log_path)} 2>&1 </dev/null & )"
+    )
+
+
 def stream_jsonl_path(out_dir: Path, stream: dict[str, Any]) -> Path | None:
     md_raw = stream.get("markdown_file")
     if not md_raw:
@@ -553,6 +620,54 @@ def read_cluster_swapouts() -> str:
     )
     vals = [run_rank(r, py_cmd) for r in range(4)]
     return ",".join(vals)
+
+
+def read_cluster_swapins() -> str:
+    py_cmd = (
+        "python3 -c \"import re,subprocess; "
+        "s=subprocess.check_output(['vm_stat'],text=True); "
+        "print(re.search(r'Swapins:\\s*(\\d+)',s).group(1))\""
+    )
+    vals = [run_rank(r, py_cmd) for r in range(4)]
+    return ",".join(vals)
+
+
+def read_v2_trace_by_rank(pct: int, profile: str = "v2") -> dict[int, list[str]]:
+    """Read actual rank-local V2 trace lines; absence is not a fabricated pass."""
+    if profile != "v2":
+        return {}
+    traces: dict[int, list[str]] = {}
+    for rank in range(4):
+        path = reality_log_path(profile, pct, rank)
+        output = run_rank(rank, f"grep '^\\[V2-TRACE\\]' {shlex.quote(path)} 2>/dev/null || true", check=False)
+        traces[rank] = [line for line in output.splitlines() if line.startswith("[V2-TRACE]")]
+    return traces
+
+
+def _rank_sha256(rank: int, relative_path: str) -> str:
+    root = f"/Users/{USERS[rank]}/Downloads/TTDD"
+    output = run_rank(rank, f"shasum -a 256 {shlex.quote(root + '/' + relative_path)}")
+    fields = output.split()
+    if not fields or len(fields[0]) != 64:
+        raise RuntimeError(f"rank {rank}: could not read SHA-256 for {relative_path}: {output!r}")
+    return fields[0].lower()
+
+
+def verify_v2_hashes(binary_rel: str, expected_candidate: dict[int, str] | None = None) -> dict[int, str]:
+    """Verify fallback and candidate hashes on every rank without modifying files."""
+    validate_profile_binary("v2", binary_rel)
+    candidate: dict[int, str] = {}
+    for rank in range(4):
+        for fallback in ("bin/ttdd-test", "mistral-run/ttdd-test"):
+            actual = _rank_sha256(rank, fallback)
+            if actual != V2_FALLBACK_SHA256:
+                raise RuntimeError(
+                    f"rank {rank}: fallback {fallback} SHA-256 mismatch: {actual} != {V2_FALLBACK_SHA256}"
+                )
+        candidate[rank] = _rank_sha256(rank, binary_rel)
+        if expected_candidate is not None and candidate[rank] != expected_candidate.get(rank):
+            raise RuntimeError(f"rank {rank}: candidate binary changed during V2 run")
+    return candidate
 
 
 def stop_cluster_ranks() -> None:
@@ -762,8 +877,12 @@ def verify_single_production_manager() -> bool:
     process — the single-manager liveness verification (`NB-44`)."""
     for r in range(4):
         count = count_matching_processes(r, PRODUCTION_SERVE_PATTERN)
-        if count != 1:
-            log(f"WARNING: rank {r} has {count} production serve processes (expected exactly 1)")
+        all_serves = count_matching_processes(r, SERVE_PROCESS_PATTERN)
+        if count != 1 or all_serves != 1:
+            log(
+                f"WARNING: rank {r} has {count} production and {all_serves} total serve processes "
+                "(expected exactly one production and no ttdd-test)"
+            )
             return False
     return True
 
@@ -824,15 +943,17 @@ def restore_default_production_cluster(supervision_state: dict[str, Any] | None)
             f"launchctl bootstrap system {shlex.quote(WATCHDOG_PLIST)} 2>&1 || true; "
             f"launchctl kickstart -k system/{WATCHDOG_LABEL} 2>&1 || true")
         log(f"Watchdog re-bootstrap rc={rc} {out[:160]}")
-        if wait_for_cluster_health(RESTORE_HEALTH_TIMEOUT_SEC):
+        if wait_for_cluster_health(RESTORE_HEALTH_TIMEOUT_SEC) and verify_single_production_manager():
             log("Production restored: com.pummelchen.tinytitan-watchdog is the single live "
-                "manager; cluster healthy on port 8089.")
+                "manager; cluster healthy on port 8089 with no test ranks.")
             return
-        log("WARNING: watchdog restore did not reach health; attempting fallback restore...")
+        log("WARNING: watchdog health/process verification did not prove production restoration")
 
     # 4. Explicit single-manager fallback: direct 0% boot with built-in health check.
     try:
         boot_cluster_tier(0, binary_rel="./mistral-run/ttdd")
+        if not verify_single_production_manager():
+            raise RuntimeError("direct production boot did not prove exactly one production rank and no test ranks")
         log("Default 0% production mistral-run/ttdd is healthy — direct boot is the single "
             "live manager (launchd supervision remains exactly as found pre-run).")
     except Exception as exc:
@@ -840,21 +961,16 @@ def restore_default_production_cluster(supervision_state: dict[str, Any] | None)
         log("WARNING: MANUAL INTERVENTION REQUIRED: production cluster may be DOWN on port 8089.")
 
 
-def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test") -> tuple[str, str, str]:
+def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test",
+                      profile: str = "v1") -> tuple[str, str, str]:
+    validate_profile_binary(profile, binary_rel)
     stop_cluster_ranks()
     sw_before = read_cluster_swapouts()
-    log(f"Booting 4-node cluster: binary={binary_rel} loss={pct}% KV=8-bit port={CLUSTER_PORT}")
+    log(f"Booting 4-node cluster: profile={profile} binary={binary_rel} loss={pct}% port={CLUSTER_PORT}")
     for r in [1, 2, 3, 0]:
         u = USERS[r]
-        log_path = f"/tmp/oc_reality_loss{pct}_r{r}.log"
-        cmd = (
-            f"cd /Users/{u}/Downloads/TTDD && "
-            f"( nohup env TTDD_NANO_QUALITY_LOSS_PCT={pct} TTDD_NANO_KV_BITS=8 "
-            f"TTDD_CACHE_QUOTA_BYTES={DEFAULT_CACHE_QUOTA_BYTES} "
-            f"{binary_rel} serve --engine mistral --mistral-serving continuous-four "
-            f"--rank {r} --packages /Users/{u}/Downloads/TTDD/models/mistral5nano-fast "
-            f"--port {CLUSTER_PORT} --timeout 600 >{log_path} 2>&1 </dev/null & )"
-        )
+        log_path = reality_log_path(profile, pct, r)
+        cmd = serve_command_for_tier(pct, binary_rel, r, u, log_path, profile=profile)
         run_rank(r, cmd)
 
     deadline = time.monotonic() + 150.0
@@ -868,20 +984,20 @@ def boot_cluster_tier(pct: int, binary_rel: str = "./mistral-run/ttdd-test") -> 
         except Exception:
             time.sleep(1.5)
     if not healthy:
-        tail0 = ssh_node1(f"tail -n 35 /tmp/oc_reality_loss{pct}_r0.log 2>/dev/null || true", check=False)
+        tail0 = ssh_node1(f"tail -n 35 {reality_log_path(profile, pct, 0)} 2>/dev/null || true", check=False)
         raise RuntimeError(f"Cluster failed health check at tier {pct}%:\n{tail0}")
 
     sw_boot = read_cluster_swapouts()
     eng_line = ssh_node1(
-        f"grep -E '\\[nano-engine|\\[mistral-serve\\]' /tmp/oc_reality_loss{pct}_r0.log | head -n 4",
+        f"grep -E '\\[nano-engine|\\[mistral-serve\\]|\\[V2-TRACE\\]' {reality_log_path(profile, pct, 0)} | head -n 8",
         check=False,
     )
     log(f"Tier {pct}% healthy (swap_before={sw_before} swap_boot={sw_boot})")
     return sw_before, sw_boot, eng_line
 
 
-def prime_opencode_prefix(pct: int) -> float:
-    probe_dir = NEUTRAL_ROOT / "s1"
+def prime_opencode_prefix(pct: int, profile: str = "v1") -> float:
+    probe_dir = (NEUTRAL_ROOT / "v2" / "s1") if profile == "v2" else (NEUTRAL_ROOT / "s1")
     probe_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     log(f"Priming OpenCode agent system prefix on Tier {pct}%...")
@@ -972,12 +1088,15 @@ def run_single_opencode_stream(
     out_dir: Path,
     stream_timeout_sec: float = DEFAULT_STREAM_TIMEOUT_SEC,
     idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+    profile: str = "v1",
 ) -> dict[str, Any]:
+    if profile not in {"v1", "v2"}:
+        raise ValueError(f"unknown reality profile {profile!r}")
     slug, prompt = STREAMS_SPEC[slot_idx]
     if delay_sec > 0:
         time.sleep(delay_sec)
 
-    work_dir = NEUTRAL_ROOT / f"s{slot_idx + 1}"
+    work_dir = (NEUTRAL_ROOT / "v2" / f"s{slot_idx + 1}") if profile == "v2" else (NEUTRAL_ROOT / f"s{slot_idx + 1}")
     work_dir.mkdir(parents=True, exist_ok=True)
 
     t_start = time.monotonic()
@@ -1184,7 +1303,8 @@ def run_single_opencode_stream(
 
     replies_dir = out_dir / "full_replies"
     replies_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"loss{pct}_streams{n_streams}_s{slot_idx + 1}_{slug}"
+    stem = (f"v2_loss{pct}_streams{n_streams}_s{slot_idx + 1}_{slug}" if profile == "v2"
+            else f"loss{pct}_streams{n_streams}_s{slot_idx + 1}_{slug}")
 
     md_path = replies_dir / f"{stem}.md"
     md_content = [
@@ -1225,6 +1345,7 @@ def run_single_opencode_stream(
             display_md_path = str(md_path)
 
     return {
+        "profile": profile,
         "slot": slot_idx + 1,
         "slug": slug,
         "prompt": prompt,
@@ -1252,8 +1373,9 @@ def run_single_opencode_stream(
 
 
 def write_summary_files(out_dir: Path, all_cells: list[dict[str, Any]], current_status: str) -> None:
+    profile = str(all_cells[0].get("profile", "v1")) if all_cells else "v1"
     status_lines = [
-        "# Detached OpenCode CLI Multi-Stream Reality Check (`Mistral 5 Nano`, `8`-Bit KV)",
+        f"# Detached OpenCode CLI Multi-Stream Reality Check (`Mistral 5 Nano`, profile `{profile}`)",
         "",
         f"- **Last Updated (UTC):** `{utc_now()}`",
         f"- **Orchestrator PID:** `{os.getpid()}`",
@@ -1264,8 +1386,8 @@ def write_summary_files(out_dir: Path, all_cells: list[dict[str, Any]], current_
         "",
         "## Results Overview Table",
         "",
-        "| Loss % | Parallel Streams (`+15s` stagger) | Exit Codes | Total Out Tokens | Wave Wall (s) | Aggregate `tok/s` | Mean Stream `tok/s` | Mean Decode `tok/s` | Chapters (`S1..Sn`) | 4-Node Swapouts Delta |",
-        "|---:|---:|:---:|---:|---:|---:|---:|---:|:---:|:---:|",
+        "| Profile | Loss % | Parallel Streams (`+15s` stagger) | Exit Codes | Total Out Tokens | Wave Wall (s) | Aggregate `tok/s` | Mean Stream `tok/s` | Mean Decode `tok/s` | Chapters (`S1..Sn`) | 4-Node Swapouts Delta |",
+        "|:---|---:|---:|:---:|---:|---:|---:|---:|---:|:---:|:---:|",
     ]
     for c in all_cells:
         rcs = ",".join(str(s["exit_code"]) for s in c["streams"])
@@ -1275,7 +1397,7 @@ def write_summary_files(out_dir: Path, all_cells: list[dict[str, Any]], current_
         dec_vals = [v for v in dec_vals if v > 0]
         mean_dec = sum(dec_vals) / len(dec_vals) if dec_vals else 0.0
         status_lines.append(
-            f"| `{c['loss_pct']}%` | `{c['n_streams']}` | `{rcs}` | `{c['total_output_tokens']}` | "
+            f"| `{c.get('profile', 'v1')}` | `{c['loss_pct']}%` | `{c['n_streams']}` | `{rcs}` | `{c['total_output_tokens']}` | "
             f"`{c['wave_wall_s']:.1f}` | **`{c['aggregate_tok_per_s']:.2f}`** | "
             f"`{c['mean_stream_tok_per_s']:.2f}` | `{mean_dec:.2f}` | `{chaps}` | `{sw_ok}` |"
         )
@@ -1313,10 +1435,13 @@ def run_suite(
     stream_counts: list[int],
     stagger_sec: float,
     test_binary_rel: str = "./mistral-run/ttdd-test",
+    profile: str = "v1",
     stream_timeout_sec: float = DEFAULT_STREAM_TIMEOUT_SEC,
     idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
     wave_join_grace_sec: float = DEFAULT_WAVE_JOIN_GRACE_SEC,
 ) -> None:
+    validate_profile_binary(profile, test_binary_rel)
+    v2_candidate_before = verify_v2_hashes(test_binary_rel) if profile == "v2" else None
     out_dir.mkdir(parents=True, exist_ok=True)
     pid_file = out_dir / "runner.pid"
     try:
@@ -1333,6 +1458,8 @@ def run_suite(
                 raw_cells = []
         except Exception:
             raw_cells = []
+
+    raw_cells = select_profile_cells(raw_cells, profile)
 
     all_cells: list[dict[str, Any]] = []
     stale_cells: list[dict[str, Any]] = []
@@ -1361,7 +1488,7 @@ def run_suite(
             log(f"WARNING: could not archive interrupted cells: {exc}")
         write_summary_files(out_dir, all_cells, "Recovered from previous run; retrying interrupted cells...")
 
-    done_keys = {(int(c["loss_pct"]), int(c["n_streams"])) for c in all_cells}
+    done_keys = {(profile, int(c["loss_pct"]), int(c["n_streams"])) for c in all_cells}
 
     def _handle_sig(signum: int, _frame: Any) -> None:
         global STOP_REQUESTED
@@ -1391,15 +1518,18 @@ def run_suite(
         for pct in tiers:
             if STOP_REQUESTED:
                 break
-            pending_n = [n for n in stream_counts if (pct, n) not in done_keys]
+            pending_n = [n for n in stream_counts if (profile, pct, n) not in done_keys]
             if not pending_n:
                 log(f"Tier {pct}% already completed in results.json; skipping.")
                 continue
 
             write_summary_files(out_dir, all_cells, f"Booting Tier `{pct}%` on 4 nodes...")
             cluster_touched = True
-            sw_boot_before, sw_boot_after, eng_line = boot_cluster_tier(pct, binary_rel=test_binary_rel)
-            prime_s = prime_opencode_prefix(pct)
+            swins_boot_before = read_cluster_swapins()
+            sw_boot_before, sw_boot_after, eng_line = boot_cluster_tier(
+                pct, binary_rel=test_binary_rel, profile=profile)
+            swins_boot_after = read_cluster_swapins()
+            prime_s = prime_opencode_prefix(pct, profile=profile)
 
             for n_streams in pending_n:
                 if STOP_REQUESTED:
@@ -1410,6 +1540,7 @@ def run_suite(
                     f"Running Tier `{pct}%` — `{n_streams}` parallel OpenCode CLI stream(s) (`+{stagger_sec:.0f}s` stagger)...",
                 )
                 sw_cell_before = read_cluster_swapouts()
+                swins_cell_before = read_cluster_swapins()
                 wave_t0 = time.monotonic()
 
                 slot_results: list[dict[str, Any] | None] = [None] * n_streams
@@ -1431,6 +1562,7 @@ def run_suite(
                             out_dir=out_dir,
                             stream_timeout_sec=stream_timeout_sec,
                             idle_timeout_sec=idle_timeout_sec,
+                            profile=profile,
                         )
                     except Exception as exc:
                         _errors.append(f"S{idx + 1}: {exc}")
@@ -1463,6 +1595,12 @@ def run_suite(
 
                 wave_wall_s = time.monotonic() - wave_t0
                 sw_cell_after = read_cluster_swapouts()
+                swins_cell_after = read_cluster_swapins()
+                if profile == "v2" and (
+                    sw_cell_before != sw_cell_after or swins_cell_before != swins_cell_after
+                    or sw_boot_before != sw_boot_after or swins_boot_before != swins_boot_after
+                ):
+                    raise RuntimeError("V2 zero-swap gate failed (swapouts and/or swapins changed)")
 
                 valid_streams = [s for s in slot_results if s is not None]
                 total_out_toks = sum(int(s["output_tokens"]) for s in valid_streams)
@@ -1474,6 +1612,7 @@ def run_suite(
                 )
 
                 cell_record = {
+                    "profile": profile,
                     "loss_pct": pct,
                     "n_streams": n_streams,
                     "stagger_sec": stagger_sec,
@@ -1484,8 +1623,13 @@ def run_suite(
                     "mean_stream_tok_per_s": round(mean_tok_s, 3),
                     "swap_boot_before": sw_boot_before,
                     "swap_boot_after": sw_boot_after,
+                    "swapins_boot_before": swins_boot_before,
+                    "swapins_boot_after": swins_boot_after,
                     "swap_before": sw_cell_before,
                     "swap_after": sw_cell_after,
+                    "swapins_before": swins_cell_before,
+                    "swapins_after": swins_cell_after,
+                    "v2_trace_by_rank": read_v2_trace_by_rank(pct, profile=profile),
                     "engine_banner": eng_line,
                     "errors": slot_errors,
                     "streams": valid_streams,
@@ -1503,18 +1647,22 @@ def run_suite(
         )
         write_summary_files(out_dir, all_cells, final_msg)
     finally:
-        if cluster_touched:
-            restore_default_production_cluster(supervision_state)
-            final_msg = (
-                "STOPPED EARLY — Default `0%` production cluster restored."
-                if STOP_REQUESTED
-                else "ALL 24 OPENCODE RUNS COMPLETE — Default `0%` production cluster restored."
-            )
-        else:
-            log("No cluster work was started (all requested cells already complete or supervision "
-                "pause failed); leaving production cluster untouched.")
-            final_msg = "ALL REQUESTED CELLS ALREADY COMPLETE — Default `0%` production cluster untouched."
-        write_summary_files(out_dir, all_cells, final_msg)
+        try:
+            if profile == "v2" and v2_candidate_before is not None:
+                verify_v2_hashes(test_binary_rel, expected_candidate=v2_candidate_before)
+        finally:
+            if cluster_touched:
+                restore_default_production_cluster(supervision_state)
+                final_msg = (
+                    "STOPPED EARLY — Default `0%` production cluster restored."
+                    if STOP_REQUESTED
+                    else "ALL 24 OPENCODE RUNS COMPLETE — Default `0%` production cluster restored."
+                )
+            else:
+                log("No cluster work was started (all requested cells already complete or supervision "
+                    "pause failed); leaving production cluster untouched.")
+                final_msg = "ALL REQUESTED CELLS ALREADY COMPLETE — Default `0%` production cluster untouched."
+            write_summary_files(out_dir, all_cells, final_msg)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1549,6 +1697,7 @@ def _worker_cmdline(args: argparse.Namespace, out_dir: Path) -> list[str]:
         str(args.stagger_sec),
         "--test-binary",
         args.test_binary,
+    ] + (["--v2"] if getattr(args, "v2", False) else []) + [
         "--stream-timeout-sec",
         str(args.stream_timeout_sec),
         "--stream-idle-timeout-sec",
@@ -1732,6 +1881,7 @@ def spawn_launchd(args: argparse.Namespace) -> int:
         str(args.stagger_sec),
         "--test-binary",
         args.test_binary,
+    ] + (["--v2"] if getattr(args, "v2", False) else []) + [
         "--stream-timeout-sec",
         str(args.stream_timeout_sec),
         "--stream-idle-timeout-sec",
@@ -1799,9 +1949,10 @@ def main() -> int:
     parser.add_argument("--launchd", action="store_true", help="Install/bootstrap a one-shot launchd LaunchAgent and return immediately")
     parser.add_argument("--label", default=DEFAULT_LAUNCHD_LABEL, help="LaunchAgent label for --launchd")
     parser.add_argument("--worker", action="store_true", help="Internal worker flag")
+    parser.add_argument("--v2", action="store_true", help="Use isolated TTDD v2 profile (requires non-ttdd-test binary)")
     parser.add_argument("--launchd-label", default=None, help="Internal: LaunchAgent label of this worker")
     parser.add_argument("--launchd-plist", default=None, help="Internal: LaunchAgent plist path to remove when done")
-    parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="Output directory for logs and full replies")
+    parser.add_argument("--out-dir", default=None, help="Output directory for logs and full replies (default: profile-specific)")
     parser.add_argument("--tiers", default="0,1,2,3,4,5", help="Comma-separated quality-loss tiers")
     parser.add_argument("--streams", default="1,2,3,4", help="Comma-separated stream counts")
     parser.add_argument("--stagger-sec", type=float, default=15.0, help="Stagger delay in seconds between streams")
@@ -1829,6 +1980,13 @@ def main() -> int:
         help="Grace added on top of the stream deadline for the bounded wave join (NB-62)",
     )
     args = parser.parse_args()
+    if args.out_dir is None:
+        args.out_dir = str(DEFAULT_V2_OUT_DIR if args.v2 else DEFAULT_OUT_DIR)
+    try:
+        validate_profile_binary("v2" if args.v2 else "v1", args.test_binary)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 64
 
     if args.stream_timeout_sec <= 0 or args.stream_idle_timeout_sec <= 0:
         print("ERROR: --stream-timeout-sec and --stream-idle-timeout-sec must be > 0",
@@ -1845,6 +2003,12 @@ def main() -> int:
 
     tiers = [int(x.strip()) for x in args.tiers.split(",") if x.strip()]
     stream_counts = [int(x.strip()) for x in args.streams.split(",") if x.strip()]
+    if not tiers or any(tier < 0 or tier > 5 for tier in tiers):
+        print("ERROR: --tiers must contain values in 0..5", file=sys.stderr)
+        return 64
+    if not stream_counts or any(count < 1 or count > len(STREAMS_SPEC) for count in stream_counts):
+        print(f"ERROR: --streams must contain values in 1..{len(STREAMS_SPEC)}", file=sys.stderr)
+        return 64
     try:
         run_suite(
             Path(args.out_dir).resolve(),
@@ -1852,6 +2016,7 @@ def main() -> int:
             stream_counts=stream_counts,
             stagger_sec=args.stagger_sec,
             test_binary_rel=args.test_binary,
+            profile="v2" if args.v2 else "v1",
             stream_timeout_sec=args.stream_timeout_sec,
             idle_timeout_sec=args.stream_idle_timeout_sec,
             wave_join_grace_sec=args.wave_join_grace_sec,

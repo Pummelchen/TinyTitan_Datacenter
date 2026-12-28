@@ -1,0 +1,461 @@
+import Foundation
+import TTDDv2
+import XCTest
+
+final class V2SequentialPrefillTests: XCTestCase {
+    private let topology = V2MacroBlockExecutor.canonical40BlockTopology()
+
+    func testDynamicTwoMoEBlockInterleavingAndDecodeYields() throws {
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 4,
+            totalTokens: 1_024,
+            cachedPrefixTokens: 512
+        )
+
+        XCTAssertEqual(plan.cachedPrefixTokens, 512)
+        XCTAssertEqual(plan.uncachedTokens, 512)
+        XCTAssertEqual(plan.chunks.count, 1)
+        XCTAssertEqual(plan.chunks[0].tokenRange, 512..<1_024)
+        let slices = plan.chunks[0].microSlices
+        XCTAssertEqual(
+            slices.prefix(3).map { $0.blocks.map(\.blockIndex) },
+            [[0, 1, 2, 3], [4, 5], [6, 7, 8]]
+        )
+        XCTAssertEqual(slices[0].cost, 5)
+        XCTAssertEqual(slices[1].cost, 4)
+        XCTAssertEqual(slices[2].cost, 5)
+        XCTAssertTrue(slices.enumerated().allSatisfy { index, slice in
+            slice.cost >= 4 || index == slices.count - 1
+        })
+        XCTAssertTrue(slices.dropLast().allSatisfy { $0.shouldYield(activeSessions: 4) })
+        XCTAssertFalse(slices[slices.count - 1].shouldYield(activeSessions: 4))
+        XCTAssertEqual(slices.filter { $0.shouldYield(activeSessions: 4) }.count, slices.count - 1)
+    }
+
+    func testChunkBoundariesAndNoDecodeMode() throws {
+        let idlePlan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 0,
+            totalTokens: 2_048
+        )
+        XCTAssertEqual(idlePlan.chunks.map(\.tokenRange), [0..<512, 512..<1_024, 1_024..<1_536, 1_536..<2_048])
+        XCTAssertTrue(idlePlan.chunks.allSatisfy { chunk in
+            chunk.microSlices.allSatisfy { !$0.shouldYield(activeSessions: 0) }
+        })
+
+        let activePlan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 1,
+            totalTokens: 2_048
+        )
+        let sliceCount = activePlan.microSliceCount
+        XCTAssertEqual(sliceCount, idlePlan.microSliceCount)
+        XCTAssertEqual(
+            activePlan.chunks.flatMap { $0.microSlices }.filter { $0.shouldYield(activeSessions: 1) }.count,
+            sliceCount - 1,
+            "every non-final slice/chunk boundary yields exactly one decode step"
+        )
+
+        let cached = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 16,
+            totalTokens: 2_048,
+            cachedPrefixTokens: 1_920,
+            chunkSize: 512
+        )
+        XCTAssertEqual(cached.chunks.count, 1)
+        XCTAssertEqual(cached.chunks[0].tokenRange, 1_920..<2_048)
+        XCTAssertEqual(cached.uncachedTokens, 128)
+
+        let fullyCached = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 1,
+            totalTokens: 2_048,
+            cachedPrefixTokens: 2_048
+        )
+        XCTAssertTrue(fullyCached.chunks.isEmpty)
+        XCTAssertEqual(fullyCached.uncachedTokens, 0)
+    }
+
+    func testPlanValidation() {
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.makePlan(
+                blocks: topology, activeDecodeSessions: 17, totalTokens: 512
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .invalidActiveSessions(17)) }
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.makePlan(
+                blocks: topology, activeDecodeSessions: 1, totalTokens: 512, cachedPrefixTokens: 513
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .invalidTokenRange(total: 512, cachedPrefix: 513)) }
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.makePlan(
+                blocks: topology, activeDecodeSessions: 1, totalTokens: 512, chunkSize: 513
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .invalidChunkSize(513)) }
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.makePlan(blocks: [], activeDecodeSessions: 0, totalTokens: 0)
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .emptyBlockTopology) }
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.makePlan(
+                blocks: topology, activeDecodeSessions: 1, totalTokens: 512, cachedPrefixTokens: 1
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .invalidPrefixAlignment(1)) }
+    }
+
+    func testDecodeActivityIsQueriedAtEveryBoundary() throws {
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology, activeDecodeSessions: 0, totalTokens: 1, chunkSize: 1
+        )
+        var active = 0
+        var executed = 0
+        var decodePositions: [Int] = []
+        let stats = try V2SequentialPrefill.execute(
+            plan: plan,
+            hooks: V2SequentialPrefill.Hooks(
+                executeSlice: { _ in
+                    executed += 1
+                    switch executed {
+                    case 1: active = 2
+                    case 2: active = 0
+                    case 3: active = 2
+                    default: active = 0
+                    }
+                },
+                runDecodeStep: { decodePositions.append(executed) },
+                onBoundary: {},
+                isCancelled: { false },
+                activeDecodeSessions: { active }
+            )
+        )
+        XCTAssertEqual(decodePositions, [1, 3])
+        XCTAssertEqual(stats.decodeSteps, 2)
+    }
+
+    func testColdSweepCoalescesOnlyContiguousMissRuns() throws {
+        let batches = try V2SequentialExpertSweep.makeColdSweepPlan(
+            blockIndex: 3,
+            moeOrdinal: 0,
+            requiredExpertIDs: [0, 1, 2, 4, 5, 7],
+            residentExpertIDs: [1],
+            batchExperts: 2,
+            bufferStrideSlices: 2,
+            tier1Slots: Array(0..<10)
+        )
+        XCTAssertEqual(batches.map(\.firstExpert), [0, 2, 4, 7])
+        XCTAssertEqual(batches.map(\.expertCount), [1, 1, 2, 1])
+        XCTAssertEqual(batches.map(\.tier1StartSlot), [0, 1, 2, 4])
+        XCTAssertEqual(batches.map(\.sweepBufferIndex), [0, 1, 0, 1])
+        XCTAssertTrue(batches.allSatisfy { !$0.requiresTier1Sync })
+        XCTAssertTrue(batches.allSatisfy { $0.fitsRing(bufferStrideSlices: 2) })
+        XCTAssertEqual(batches[1].fileOffset, UInt64(2 * Hobbit2D32Layout.sliceBytes))
+        XCTAssertEqual(batches[2].fileOffset, UInt64(4 * Hobbit2D32Layout.sliceBytes))
+        XCTAssertEqual(batches[3].fileOffset, UInt64(7 * Hobbit2D32Layout.sliceBytes))
+
+        XCTAssertThrowsError(
+            try V2SequentialExpertSweep.makeColdSweepPlan(
+                blockIndex: 3, moeOrdinal: 0, requiredExpertIDs: [0, 1, 2],
+                batchExperts: 2, bufferStrideSlices: 2, tier1Slots: [0, 1]
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialExpertSweep.Error, .insufficientTier1Slots(required: 3, available: 2)) }
+        XCTAssertThrowsError(
+            try V2SequentialExpertSweep.makeColdSweepPlan(
+                blockIndex: 3, moeOrdinal: 0, requiredExpertIDs: [0],
+                batchExperts: 1, bufferStrideSlices: 1, tier1Slots: [0, 2]
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialExpertSweep.Error, .nonContiguousTier1Slots) }
+    }
+
+    func testExecutionBoundaryOrderingAndCancellation() throws {
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 2,
+            totalTokens: 2,
+            chunkSize: 1
+        )
+        var events: [String] = []
+        var decodeSteps = 0
+        let stats = try V2SequentialPrefill.execute(
+            plan: plan,
+            hooks: V2SequentialPrefill.Hooks(
+                executeSlice: { slice in
+                    events.append("slice:\(slice.firstBlockIndex)")
+                },
+                runDecodeStep: {
+                    decodeSteps += 1
+                    events.append("decode")
+                },
+                onBoundary: {
+                    events.append("boundary")
+                },
+                isCancelled: { false },
+                activeDecodeSessions: { 2 }
+            )
+        )
+        let expectedDecodeSteps = plan.microSliceCount - 1
+        XCTAssertEqual(decodeSteps, expectedDecodeSteps)
+        XCTAssertEqual(stats.decodeSteps, expectedDecodeSteps)
+        XCTAssertEqual(stats.microSlices, plan.microSliceCount)
+        XCTAssertEqual(stats.boundaries, plan.microSliceCount + expectedDecodeSteps)
+        XCTAssertEqual(stats.uncachedTokens, 2)
+        XCTAssertEqual(events.prefix(4).map { $0.hasPrefix("slice:") || $0 == "decode" }, [false, true, false, true])
+        XCTAssertEqual(events[0], "boundary")
+        XCTAssertEqual(events[2], "boundary")
+        XCTAssertEqual(events[3], "decode")
+
+        var cancelled = false
+        var executedSlices = 0
+        var decodeAfterCancellation = 0
+        XCTAssertThrowsError(
+            try V2SequentialPrefill.execute(
+                plan: plan,
+                hooks: V2SequentialPrefill.Hooks(
+                    executeSlice: { _ in
+                        executedSlices += 1
+                        cancelled = true
+                    },
+                    runDecodeStep: { decodeAfterCancellation += 1 },
+                    onBoundary: {},
+                    isCancelled: { cancelled },
+                    activeDecodeSessions: { 2 }
+                )
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .cancelled) }
+        XCTAssertEqual(executedSlices, 1)
+        XCTAssertEqual(decodeAfterCancellation, 0)
+    }
+
+    func testContiguousSweepLayoutAndExactRingBudget() throws {
+        let batches = try V2SequentialExpertSweep.makeLayerLayoutPreview(
+            blockIndex: 3,
+            moeOrdinal: 0,
+            batchExperts: 120,
+            bufferStrideSlices: 120,
+            tier1Capacity: 370
+        )
+        XCTAssertEqual(batches.map(\.expertCount), [120, 120, 120, 120, 32])
+        XCTAssertEqual(batches.map(\.firstExpert), [0, 120, 240, 360, 480])
+        XCTAssertEqual(batches.map(\.sweepBufferIndex), [0, 1, 0, 1, 0])
+        XCTAssertEqual(batches.map(\.tier1StartSlot), [0, 120, 240, 0, 120])
+        XCTAssertEqual(batches.map(\.tier1Epoch), [0, 0, 0, 1, 1])
+        XCTAssertEqual(batches.map(\.requiresTier1Sync), [false, false, false, true, false])
+        XCTAssertEqual(batches.map(\.requiresSweepBufferSync), [false, false, true, true, true])
+        XCTAssertEqual(
+            batches.reduce(0) { $0 + $1.byteCount },
+            512 * Hobbit2D32Layout.sliceBytes
+        )
+        for index in 1..<batches.count {
+            XCTAssertEqual(
+                batches[index].fileOffset,
+                batches[index - 1].fileOffset + UInt64(batches[index - 1].byteCount),
+                "sweep file offsets must be contiguous"
+            )
+        }
+        XCTAssertEqual(batches[1].sweepBufferOffset, UInt64(120 * Hobbit2D32Layout.sliceBytes))
+        XCTAssertEqual(batches[2].sweepBufferOffset, 0)
+
+        XCTAssertEqual(V2SequentialExpertSweep.defaultBufferStrideSlices, 120)
+        XCTAssertEqual(V2SequentialExpertSweep.defaultBatchExperts, 120)
+        XCTAssertEqual(
+            V2SequentialExpertSweep.defaultBufferBytes - 120 * Hobbit2D32Layout.sliceBytes,
+            262_144
+        )
+        XCTAssertEqual(V2SequentialExpertSweep.ringPaddingBytes(), 524_288)
+        XCTAssertEqual(2 * 120 * Hobbit2D32Layout.sliceBytes, 133_693_440)
+        XCTAssertEqual(128 * Hobbit2D32Layout.sliceBytes, 68 * 1024 * 1024)
+        XCTAssertGreaterThan(128 * Hobbit2D32Layout.sliceBytes, V2SequentialExpertSweep.defaultBufferBytes)
+        XCTAssertThrowsError(
+            try V2SequentialExpertSweep.makeLayerLayoutPreview(
+                blockIndex: 3,
+                moeOrdinal: 0,
+                batchExperts: 128,
+                bufferStrideSlices: 120
+            )
+        ) { XCTAssertEqual($0 as? V2SequentialExpertSweep.Error, .invalidBufferStride(batch: 128, stride: 120)) }
+
+        V2Trace.emit([
+            "tag": "V2-TRACE",
+            "task": "V2-M5.1",
+            "mode": "synthetic-plan",
+            "hardware_gate": "PENDING",
+            "micro_slices": planSliceCount(),
+            "sweep_ring_bytes": V2SequentialExpertSweep.defaultRingBytes,
+            "sweep_ring_padding_bytes": V2SequentialExpertSweep.ringPaddingBytes(),
+            "cold_prefill_tok_s": "PENDING",
+            "decode_p99_itl_ms": "PENDING",
+            "swapouts_delta": "PENDING"
+        ])
+    }
+
+    func testCachedPrefixRestoreRunsBeforeChunksAndKeepsDecodeYield() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        for session in 0..<3 { try pool.openSession(session) }
+        let prefix = Array(0..<64)
+        try pool.appendTokens(sessionID: 0, tokens: prefix)
+        try pool.appendTokens(sessionID: 1, tokens: [9, 9])
+        try pool.appendTokens(sessionID: 2, tokens: [8, 8])
+        let sourcePages = pool.sessionView(0).logicalPageIDs
+        let restore = V2SequentialPrefill.PrefixRestore(
+            sourceSession: 0,
+            targetSession: 1,
+            tokenCount: 64,
+            prefixTokens: prefix
+        )
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 1,
+            totalTokens: 128,
+            cachedPrefixTokens: 64,
+            chunkSize: 64,
+            prefixRestore: restore
+        )
+
+        var sawRestoredPrefix = false
+        var appendedSuffix = false
+        var decodeCount = 0
+        var events: [String] = []
+        let stats = try V2SequentialPrefill.execute(
+            plan: plan,
+            hooks: V2SequentialPrefill.Hooks(
+                executeSlice: { slice in
+                    if !appendedSuffix {
+                        let view = pool.sessionView(1)
+                        sawRestoredPrefix = view.tokenLength == 64 && view.logicalPageIDs == sourcePages
+                        try pool.appendTokens(sessionID: 1, tokens: [64])
+                        appendedSuffix = true
+                    }
+                    events.append("slice:\(slice.firstBlockIndex)")
+                },
+                runDecodeStep: {
+                    decodeCount += 1
+                    events.append("decode")
+                },
+                onBoundary: { events.append("boundary") },
+                isCancelled: { false },
+                activeDecodeSessions: { 1 },
+                statePool: pool
+            )
+        )
+
+        XCTAssertTrue(sawRestoredPrefix)
+        XCTAssertTrue(appendedSuffix)
+        XCTAssertTrue(stats.prefixRestored)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 65)
+        XCTAssertEqual(pool.sessionView(0).tokenLength, 64)
+        XCTAssertEqual(pool.sessionView(2).tokenLength, 2)
+        XCTAssertGreaterThan(decodeCount, 0)
+        XCTAssertEqual(events.first, "boundary")
+        XCTAssertTrue(events.contains { $0.hasPrefix("slice:") })
+        for session in 0..<3 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    func testPrefixRestoreMismatchStopsBeforeChunks() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.openSession(1)
+        let prefix = Array(0..<64)
+        try pool.appendTokens(sessionID: 0, tokens: prefix)
+        try pool.appendTokens(sessionID: 1, tokens: [9, 9])
+        let targetBefore = pool.sessionView(1)
+        let physicalBefore = pool.physicalAllocatedTokens
+        let restore = V2SequentialPrefill.PrefixRestore(
+            sourceSession: 0,
+            targetSession: 1,
+            tokenCount: 64,
+            prefixTokens: prefix,
+            expectedPrefixTokens: Array(repeating: 999, count: 64)
+        )
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 0,
+            totalTokens: 128,
+            cachedPrefixTokens: 64,
+            chunkSize: 64,
+            prefixRestore: restore
+        )
+        var executedSlices = 0
+
+        XCTAssertThrowsError(try V2SequentialPrefill.execute(
+            plan: plan,
+            hooks: V2SequentialPrefill.Hooks(
+                executeSlice: { _ in executedSlices += 1 },
+                runDecodeStep: {},
+                onBoundary: {},
+                isCancelled: { false },
+                activeDecodeSessions: { 0 },
+                statePool: pool
+            )
+        ))
+        XCTAssertEqual(executedSlices, 0)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, targetBefore.tokenLength)
+        XCTAssertEqual(pool.sessionView(1).logicalPageIDs, targetBefore.logicalPageIDs)
+        XCTAssertEqual(pool.physicalAllocatedTokens, physicalBefore)
+        for session in 0..<2 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    func testPrefixRestoreCancellationPreventsChunksAndReleasesCheckpoint() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.openSession(1)
+        let prefix = Array(0..<64)
+        try pool.appendTokens(sessionID: 0, tokens: prefix)
+        try pool.appendTokens(sessionID: 1, tokens: [9, 9])
+        let targetBefore = pool.sessionView(1)
+        let restore = V2SequentialPrefill.PrefixRestore(
+            sourceSession: 0,
+            targetSession: 1,
+            tokenCount: 64,
+            prefixTokens: prefix
+        )
+        let plan = try V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 0,
+            totalTokens: 128,
+            cachedPrefixTokens: 64,
+            chunkSize: 64,
+            prefixRestore: restore
+        )
+        var boundaries = 0
+        var cancelled = false
+        var executedSlices = 0
+
+        XCTAssertThrowsError(try V2SequentialPrefill.execute(
+            plan: plan,
+            hooks: V2SequentialPrefill.Hooks(
+                executeSlice: { _ in executedSlices += 1 },
+                runDecodeStep: {},
+                onBoundary: {
+                    boundaries += 1
+                    if boundaries == 2 { cancelled = true }
+                },
+                isCancelled: { cancelled },
+                activeDecodeSessions: { 0 },
+                statePool: pool
+            )
+        )) { XCTAssertEqual($0 as? V2SequentialPrefill.Error, .cancelled) }
+        XCTAssertEqual(executedSlices, 0)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, targetBefore.tokenLength)
+        XCTAssertEqual(pool.sessionView(1).logicalPageIDs, targetBefore.logicalPageIDs)
+
+        let cleanup = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0, tokenCount: 64, prefixTokens: prefix)
+        try pool.releaseTokenPrefixCheckpoint(cleanup)
+        XCTAssertNil(pool.gdsprefixCheckpointSlot(forPrefixHash: cleanup.prefixHash))
+        for session in 0..<2 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    private func planSliceCount() -> Int {
+        (try? V2SequentialPrefill.makePlan(
+            blocks: topology,
+            activeDecodeSessions: 1,
+            totalTokens: 2_048
+        ).microSliceCount) ?? 0
+    }
+}

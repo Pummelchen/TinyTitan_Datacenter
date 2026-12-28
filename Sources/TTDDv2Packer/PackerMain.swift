@@ -19,6 +19,8 @@ struct PackerMain {
         var modelRoot: String?
         var hotPath: String?
         var outPath: String?
+        var tracePath: String?
+        var samplesPath: String?
         var rankOverride: Int?
 
         var i = 0
@@ -41,6 +43,14 @@ struct PackerMain {
                 guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --out") }
                 outPath = arguments[i + 1]
                 i += 2
+            case "--trace":
+                guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --trace") }
+                tracePath = arguments[i + 1]
+                i += 2
+            case "--samples":
+                guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --samples") }
+                samplesPath = arguments[i + 1]
+                i += 2
             case "--rank":
                 guard i + 1 < arguments.count, let r = Int(arguments[i + 1]), (0..<4).contains(r) else {
                     throw V2PackerError.invalidArguments("--rank must be 0..3")
@@ -62,17 +72,51 @@ struct PackerMain {
 
         switch mode {
         case "profile-hot":
-            guard let modelRoot, let outPath else {
-                throw V2PackerError.invalidArguments("--mode profile-hot requires --model-root and --out")
+            guard let modelRoot, let outPath, let tracePath else {
+                throw V2PackerError.invalidArguments(
+                    "--mode profile-hot requires --model-root, --trace, and --out; the built-in proxy is not a qualified V2-M0.1 trace"
+                )
             }
-            let t0 = Date()
-            let res = try ZipfProfiler.runProfile(
-                modelRoot: URL(fileURLWithPath: modelRoot),
-                calibrationPerDomain: 1_152,
-                holdoutPerDomain: 288,
-                captureShortcutSampleCount: 256
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            let result = try ZipfProfiler.runProfile(
+                traceURL: URL(fileURLWithPath: tracePath),
+                modelRoot: URL(fileURLWithPath: modelRoot)
             )
-            let manifest = res.manifest
+            guard result.gateQualified else {
+                throw V2PackerError.validationFailure("refusing to publish a proxy profile as a V2-M0.1 gate result")
+            }
+            let manifest = result.manifest
+            try manifest.validate()
+            let sumMXFP4 = manifest.layers.reduce(0) { $0 + $1.mxfp4Count }
+            let minCov = manifest.layers.map(\.estimatedCoverage).min() ?? 0.0
+            let maxCov = manifest.layers.map(\.estimatedCoverage).max() ?? 0.0
+            let structuralOK = manifest.layers.count == V2Constants.moeBlockCount
+                && sumMXFP4 == V2Constants.pinnedMXFP4Slots
+            let coverageOK = manifest.meanHoldoutCoverage >= 0.72
+            let elapsed = V2Trace.elapsedMicroseconds(since: t0) / 1_000_000.0
+            V2Trace.emit([
+                "task": "V2-M0.1",
+                "source": "v1_router_trace",
+                "gate_status": structuralOK && coverageOK ? "PASS" : "FAIL",
+                "layers": manifest.layers.count,
+                "hot_per_layer": manifest.hotCountPerLayer,
+                "mxfp4_slots": sumMXFP4,
+                "calibration_tokens": manifest.calibrationTokens,
+                "holdout_tokens": manifest.holdoutTokens,
+                "mean_hot96_coverage": manifest.meanHoldoutCoverage,
+                "min_layer_coverage": minCov,
+                "max_layer_coverage": maxCov,
+                "elapsed_s": elapsed
+            ])
+            guard structuralOK, coverageOK else {
+                throw V2PackerError.validationFailure(
+                    "V2-M0.1 gate failed: layers=\(manifest.layers.count) mxfp4=\(sumMXFP4) mean_hot96_coverage=\(manifest.meanHoldoutCoverage)"
+                )
+            }
+
+            // Publish only after every structural and empirical gate has passed.  Real x_sc sample
+            // capture is a separate v1 trace-hook deliverable; profile-hot never substitutes the
+            // old approximate proxy samples for it.
             let outURL = URL(fileURLWithPath: outPath)
             try FileManager.default.createDirectory(
                 at: outURL.deletingLastPathComponent(),
@@ -80,50 +124,7 @@ struct PackerMain {
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let jsonData = try encoder.encode(manifest)
-            try jsonData.write(to: outURL, options: .atomic)
-
-            // Also persist the 256 real `x_sc` router input vectors alongside `top96_experts_per_layer.json`
-            // (`shortcut_samples_f32.bin`, `28 * 256 * 3072 * 4 = 88.08 MiB`) so `V2-M0.2` can verify
-            // routed-latent cosine >= 0.990 directly on real `V2-M0.1` router inputs!
-            if res.capturedSampleCount > 0 && res.capturedShortcutSamples.count == V2Constants.moeBlockCount {
-                let sampleURL = outURL.deletingLastPathComponent().appendingPathComponent("shortcut_samples_f32.bin")
-                let fd = open(sampleURL.path, O_CREAT | O_TRUNC | O_WRONLY, 0o644)
-                if fd >= 0 {
-                    _ = fcntl(fd, F_NOCACHE, 1)
-                    for blockSamples in res.capturedShortcutSamples {
-                        blockSamples.withUnsafeBytes { raw in
-                            _ = write(fd, raw.baseAddress, raw.count)
-                        }
-                    }
-                    close(fd)
-                }
-            }
-
-            let elapsed = Date().timeIntervalSince(t0)
-            let sumMXFP4 = manifest.layers.reduce(0) { $0 + $1.mxfp4Count }
-            let minCov = manifest.layers.map(\.estimatedCoverage).min() ?? 0.0
-            let maxCov = manifest.layers.map(\.estimatedCoverage).max() ?? 0.0
-            V2Trace.emit([
-                "task": "V2-M0.1",
-                "layers": manifest.layers.count,
-                "hot_per_layer": manifest.hotCountPerLayer,
-                "mxfp4_slots": sumMXFP4,
-                "calibration_tokens": manifest.calibrationTokens,
-                "holdout_tokens": manifest.holdoutTokens,
-                "mean_hot96_coverage": Double(String(format: "%.4f", manifest.meanHoldoutCoverage)) ?? manifest.meanHoldoutCoverage,
-                "min_layer_coverage": Double(String(format: "%.4f", minCov)) ?? minCov,
-                "max_layer_coverage": Double(String(format: "%.4f", maxCov)) ?? maxCov,
-                "elapsed_s": Double(String(format: "%.2f", elapsed)) ?? elapsed
-            ])
-            guard manifest.layers.count == V2Constants.moeBlockCount,
-                  sumMXFP4 == V2Constants.pinnedMXFP4Slots,
-                  manifest.meanHoldoutCoverage >= 0.72
-            else {
-                throw V2PackerError.validationFailure(
-                    "V2-M0.1 gate failed: layers=\(manifest.layers.count) mxfp4=\(sumMXFP4) mean_hot96_coverage=\(manifest.meanHoldoutCoverage)"
-                )
-            }
+            try encoder.encode(manifest).write(to: outURL, options: .atomic)
 
         case "pack":
             guard let modelRoot, let hotPath, let outPath else {
@@ -134,7 +135,8 @@ struct PackerMain {
                 modelRoot: URL(fileURLWithPath: modelRoot),
                 hotManifestURL: URL(fileURLWithPath: hotPath),
                 outputRoot: URL(fileURLWithPath: outPath),
-                rank: rank
+                rank: rank,
+                shortcutSamplesURL: samplesPath.map { URL(fileURLWithPath: $0) }
             )
 
         default:
@@ -143,31 +145,27 @@ struct PackerMain {
     }
 
     private static func detectLocalRank(modelRoot: URL) throws -> Int {
-        var hostBuf = [CChar](repeating: 0, count: 256)
-        if gethostname(&hostBuf, hostBuf.count) == 0 {
-            let len = hostBuf.firstIndex(of: 0) ?? hostBuf.count
-            let bytes = hostBuf.prefix(len).map { UInt8(bitPattern: $0) }
-            let host = String(decoding: bytes, as: UTF8.self).lowercased()
-            for r in 0..<4 {
-                if host.hasPrefix("node\(r + 1)") {
-                    return r
-                }
-            }
-        }
+        _ = modelRoot // Rank is a host identity, never the first manifest found in a shared model root.
+        let host = ProcessInfo.processInfo.hostName.lowercased()
         for r in 0..<4 {
-            let p = modelRoot.appendingPathComponent("node\(r + 1)/manifest.json").path
-            if FileManager.default.fileExists(atPath: p) {
+            let node = "node\(r + 1)"
+            if host == node || host.hasPrefix(node + ".") || host.hasPrefix(node + "-") {
                 return r
             }
         }
-        throw V2PackerError.invalidArguments("could not detect local rank 0..3; pass --rank <0..3>")
+        throw V2PackerError.invalidArguments(
+            "could not detect local rank from host '\(host)'; pass --rank <0..3> explicitly"
+        )
     }
 
     private static func printUsage() {
         print("""
         Usage:
-          ttdd-pack-v2 --mode profile-hot --model-root <mistral5nano-fast> --out <top96_experts_per_layer.json>
-          ttdd-pack-v2 --mode pack --model-root <mistral5nano-fast> --hot <top96_experts_per_layer.json> --out <mistral5nano-v2> [--rank 0..3]
+          ttdd-pack-v2 --mode profile-hot --model-root <mistral5nano-fast> --trace <v1-router-trace.json> --out <top96_experts_per_layer.json>
+          ttdd-pack-v2 --mode pack --model-root <mistral5nano-fast> --hot <top96_experts_per_layer.json> --out <mistral5nano-v2> [--rank 0..3] [--samples <shortcut_samples_f32.bin>]
+
+        profile-hot requires a real v1 router trace (schemaVersion 2).  The legacy built-in
+        approximate model propagation is diagnostic only and cannot satisfy V2-M0.1.
         """)
     }
 }

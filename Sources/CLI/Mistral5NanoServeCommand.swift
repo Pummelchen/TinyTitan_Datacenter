@@ -1731,6 +1731,9 @@ public enum Mistral5NanoServeCommand {
             pathLabel = useLegacySingle
                 ? "single-stream legacy (deprecated)"
                 : "single-stream Qwen-residency unified engine (default; zero-swap)"
+        case .continuousSixteen:
+            throw RunModelCLIError.invalidOptionValue(
+                "--mistral-serving", "V2 engine unavailable; refusing the v1 four-slot scheduler")
         }
         FileHandle.standardError.write(Data(
             "TTDD Mistral 5 Nano serving path: \(pathLabel)\n".utf8))
@@ -3593,6 +3596,7 @@ public enum Mistral5NanoServeCommand {
         let vmAfterDecode = MachVMStatsSnapshot.capture()
         let decodeVMDelta = vmAfterDecode.delta(since: vmBeforeDecode)
         let totalVMDelta = vmAfterDecode.delta(since: vmBeforePrefill)
+        try? backend.v2TraceRecorder?.flush()
         backend.emitProfileIfEnabled(label: "serve")
         if traceTiming && (backend.rank == 0 || traceAllRanks || !totalVMDelta.isZeroSwap) {
             let pfRate = prefillSec > 0 ? Double(prefillComputedTokens) / prefillSec : 0

@@ -4,6 +4,7 @@ import MetalBackendV2
 import Mistral5Nano
 import Package
 import TTDDv2
+import TTDDv2Packer
 import XCTest
 
 final class V2ZipfProfilerTests: XCTestCase {
@@ -17,6 +18,14 @@ final class V2ZipfProfilerTests: XCTestCase {
         XCTAssertEqual(V2Constants.mxfp4SliceBytes % V2Constants.pageSize, 0)
         XCTAssertEqual(V2Constants.hobbitSliceBytes % V2Constants.pageSize, 0)
         XCTAssertEqual(Hobbit2D32Layout.paddingOffset + Hobbit2D32Layout.paddingBytes, Hobbit2D32Layout.sliceBytes)
+        XCTAssertEqual(
+            V2Constants.alignUpU64(1_297_499_142, to: UInt64(V2Constants.tensorAlign)),
+            V2Constants.expectedTrunkAlignedBytes
+        )
+        XCTAssertEqual(
+            V2Constants.alignUpU64(V2Constants.expectedTrunkAlignedBytes, to: UInt64(V2Constants.pageSize)),
+            V2Constants.expectedTrunkFileBytes
+        )
         XCTAssertEqual(
             V2Constants.arenaHeaderBytes
                 + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
@@ -73,6 +82,20 @@ final class V2ZipfProfilerTests: XCTestCase {
             holdoutTokens: 1_152
         )
 
+        let viaPackerFacade = try ZipfProfiler.buildManifestFromHitTables(
+            blockIndices: blockIndices,
+            ffnLayers: ffnLayers,
+            calibrationHits: calHits,
+            holdoutHits: holdHits,
+            calibrationTokens: 4_608,
+            holdoutTokens: 1_152
+        )
+        XCTAssertEqual(viaPackerFacade, manifest)
+        let roundTrip = try JSONDecoder().decode(
+            V2HotExpertManifest.self,
+            from: JSONEncoder().encode(manifest)
+        )
+        XCTAssertEqual(roundTrip, manifest)
         XCTAssertEqual(manifest.schemaVersion, 2)
         XCTAssertEqual(manifest.hotCountPerLayer, 96)
         XCTAssertEqual(manifest.mxfp4SlotCount, 1_472)
@@ -100,6 +123,79 @@ final class V2ZipfProfilerTests: XCTestCase {
                 }
             }
         }
+
+        var invalidLayers = manifest.layers
+        var duplicateIDs = manifest.layers[0].hotExpertIDsByHits
+        duplicateIDs[1] = duplicateIDs[0]
+        invalidLayers[0] = V2HotExpertManifest.LayerHotExperts(
+            blockIndex: manifest.layers[0].blockIndex,
+            ffnLayer: manifest.layers[0].ffnLayer,
+            hotExpertIDsByHits: duplicateIDs,
+            hitCounts: manifest.layers[0].hitCounts,
+            mxfp4Count: manifest.layers[0].mxfp4Count,
+            estimatedCoverage: manifest.layers[0].estimatedCoverage
+        )
+        let invalid = V2HotExpertManifest(
+            calibrationTokens: manifest.calibrationTokens,
+            holdoutTokens: manifest.holdoutTokens,
+            meanHoldoutCoverage: manifest.meanHoldoutCoverage,
+            layers: invalidLayers
+        )
+        XCTAssertThrowsError(try invalid.validate())
+    }
+
+    func testRealRouterTraceEntryPointValidatesGeometry() throws {
+        let root = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads/TTDD/models/mistral5nano-fast")
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("cluster.json").path) else {
+            throw XCTSkip("model package is not installed; real router trace gate is PENDING")
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: root,
+            rank: 0,
+            expectedManifestDigest: nil,
+            verifyFileDigests: false
+        )
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        let blocks = geometry.moeBlockIndices
+        var ffnLayers: [Int] = []
+        for blockIndex in blocks {
+            guard let block = geometry.blocks.first(where: { $0.block == blockIndex }),
+                  let ffnLayer = block.ffnLayer
+            else {
+                XCTFail("missing MoE FFN layer for block \(blockIndex)")
+                return
+            }
+            ffnLayers.append(ffnLayer)
+        }
+        var calibration = [[UInt32]](repeating: [UInt32](repeating: 0, count: 512), count: 28)
+        var holdout = calibration
+        for ordinal in 0..<28 {
+            for expert in 0..<512 {
+                let hits = expert < 96 ? UInt32(1_000 - expert) : 1
+                calibration[ordinal][expert] = hits
+                holdout[ordinal][expert] = hits
+            }
+        }
+        let trace = ZipfProfiler.V2RouterTrace(
+            calibrationTokens: 4_608,
+            holdoutTokens: 1_152,
+            blockIndices: blocks,
+            ffnLayers: ffnLayers,
+            calibrationHits: calibration,
+            holdoutHits: holdout
+        )
+        let traceURL = URL(
+            fileURLWithPath: NSHomeDirectory() + "/Downloads/TTDD/.v2-router-trace-\(UUID().uuidString).json"
+        )
+        try JSONEncoder().encode(trace).write(to: traceURL)
+        defer { try? FileManager.default.removeItem(at: traceURL) }
+
+        let result = try ZipfProfiler.runProfile(traceURL: traceURL, modelRoot: root)
+        XCTAssertTrue(result.gateQualified)
+        XCTAssertEqual(result.manifest.traceQualified, true)
+        XCTAssertEqual(result.manifest.layers.map(\.blockIndex), blocks)
+        XCTAssertEqual(result.manifest.layers.reduce(0) { $0 + $1.mxfp4Count }, 1_472)
+        XCTAssertGreaterThanOrEqual(result.manifest.meanHoldoutCoverage, 0.72)
     }
 
     func testNodeModelGeometryMatchesMoEBlockOrderIfInstalled() throws {

@@ -316,6 +316,8 @@ struct NodeTelemetry: Codable, Sendable {
     var ttddAgeSeconds: Double? = nil
     let cache: TTDDCacheMetricsFile?
     let kvDisk: NanoKVDiskSample?
+    var v2: TTDDV2MetricsFile? = nil
+    var v2AgeSeconds: Double? = nil
 
     init(
         rank: Int,
@@ -325,7 +327,9 @@ struct NodeTelemetry: Codable, Sendable {
         ttdd: TTDDMetricsFile?,
         ttddAgeSeconds: Double? = nil,
         cache: TTDDCacheMetricsFile?,
-        kvDisk: NanoKVDiskSample?
+        kvDisk: NanoKVDiskSample?,
+        v2: TTDDV2MetricsFile? = nil,
+        v2AgeSeconds: Double? = nil
     ) {
         self.rank = rank
         self.hostname = hostname
@@ -335,6 +339,8 @@ struct NodeTelemetry: Codable, Sendable {
         self.ttddAgeSeconds = ttddAgeSeconds
         self.cache = cache
         self.kvDisk = kvDisk
+        self.v2 = v2
+        self.v2AgeSeconds = v2AgeSeconds
     }
 
     /// Build-skew tolerant decode (`NB-142`): telemetry-metadata fields fall back to
@@ -351,6 +357,8 @@ struct NodeTelemetry: Codable, Sendable {
         ttddAgeSeconds = try c.decodeIfPresent(Double.self, forKey: .ttddAgeSeconds)
         cache = try c.decodeIfPresent(TTDDCacheMetricsFile.self, forKey: .cache)
         kvDisk = try c.decodeIfPresent(NanoKVDiskSample.self, forKey: .kvDisk)
+        v2 = try c.decodeIfPresent(TTDDV2MetricsFile.self, forKey: .v2)
+        v2AgeSeconds = try c.decodeIfPresent(Double.self, forKey: .v2AgeSeconds)
     }
 }
 
@@ -360,6 +368,7 @@ final class TelemetryAgent: @unchecked Sendable {
     private let seen = TelemetrySeenCache()
     private let sampler: HardwareSampler?
     private let metricsReader: TTDDMetricsReader
+    private let v2MetricsReader: TTDDV2MetricsReader
     private let cacheReader = TTDDCacheMetricsReader(explicitPath: nil)
     private let hostname: String
     private let stateLock = NSLock()
@@ -372,6 +381,7 @@ final class TelemetryAgent: @unchecked Sendable {
         self.transport = try TelemetryL2(rank: rank)
         self.sampler = HardwareSampler()
         self.metricsReader = TTDDMetricsReader(explicitPath: nil)
+        self.v2MetricsReader = TTDDV2MetricsReader(rank: rank)
         self.hostname = host
         self.latestTelemetry = NodeTelemetry(
             rank: rank,
@@ -454,6 +464,7 @@ final class TelemetryAgent: @unchecked Sendable {
                 let nowEpoch = Date().timeIntervalSince1970
                 let hardware = sampler?.sample() ?? HardwareSample()
                 let metricsSnap = metricsReader.current(nowEpoch: nowEpoch)
+                let v2Snap = v2MetricsReader.latestSnapshot(nowEpoch: nowEpoch)
                 let cacheSnap = cacheReader.current(nowEpoch: nowEpoch)
                 let kvDiskSnap = NanoKVDiskScanner.scan(rank: rank)
                 let next = NodeTelemetry(
@@ -464,7 +475,9 @@ final class TelemetryAgent: @unchecked Sendable {
                     ttdd: metricsSnap?.file,
                     ttddAgeSeconds: metricsSnap?.ageSeconds,
                     cache: cacheSnap,
-                    kvDisk: kvDiskSnap
+                    kvDisk: kvDiskSnap,
+                    v2: v2Snap?.file,
+                    v2AgeSeconds: v2Snap?.ageSeconds
                 )
                 stateLock.lock()
                 latestTelemetry = next

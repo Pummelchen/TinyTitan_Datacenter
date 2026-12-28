@@ -23,8 +23,93 @@ public final class V2MemoryArena: @unchecked Sendable {
 
     // Exact 3 Unwired Symmetric POSIX Buffers (sum = 822,083,584 B = 784.000 MiB)
     public static let posixTier2ExpertBytes: Int = 668_467_200 // 637.500 MiB (1,200 * 557,056 B)
-    public static let posixTier2KVBytes: Int     = 100_139_008 //  95.500 MiB (23,040 q8 or 45,056 q4 8-layer KV rows)
+    public static let posixTier2KVBytes: Int     = 100_139_008 //  95.500 MiB (360 mixed q8/q4 pages or 679 all-q4 pages)
     public static let posixTop16KEmbedBytes: Int =  53_477_376 //  51.000 MiB (embed_top16k_q8.bin on ALL 4 ranks)
+
+    public static let totalWiredBytes: Int = trunkBytes + expertArenaBytes + stateAndKVBytes + scratchRingBytes
+    public static let totalPOSIXBytes: Int = posixTier2ExpertBytes + posixTier2KVBytes + posixTop16KEmbedBytes
+
+    /// Optional `V2-M5.5` (`#24`) `+128.03125 MiB` (`+241` `HOBBIT-2D32` `544 KiB` slots) Tier-2 -> Tier-1 `IOGPU` shift profile.
+    /// Keeps total RAM (`wired + POSIX`) strictly invariant at `5,049,974,784 B` (`4,816.03125 MiB` arena / `<= 5,040 MiB` footprint)
+    /// while staying `63.97 MiB` below the live `iogpu.wired_lwm_mb = 4,224` collector watermark.
+    public enum ArenaProfile: String, Equatable, Sendable {
+        case baseline4032 = "baseline-4032"
+        case shifted4160  = "shifted-4160"
+
+        public var dynamicTier1HobbitSlots: Int {
+            switch self {
+            case .baseline4032: return V2Constants.dynamicTier1HobbitSlots // 370
+            case .shifted4160:  return V2Constants.dynamicTier1HobbitSlots + 241 // 611
+            }
+        }
+
+        public var tier2PosixExpertSlots: Int {
+            switch self {
+            case .baseline4032: return V2Constants.tier2PosixExpertSlots // 1,200
+            case .shifted4160:  return V2Constants.tier2PosixExpertSlots - 241 // 959
+            }
+        }
+
+        public var expertArenaBytes: Int {
+            V2Constants.arenaHeaderBytes
+                + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
+                + (V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots + V2Constants.pinnedMTPHobbitSlots)
+                * V2Constants.hobbitSliceBytes
+        }
+
+        public var posixTier2ExpertBytes: Int {
+            tier2PosixExpertSlots * V2Constants.hobbitSliceBytes
+        }
+
+        public var totalWiredBytes: Int {
+            V2MemoryArena.trunkBytes + expertArenaBytes + V2MemoryArena.stateAndKVBytes + V2MemoryArena.scratchRingBytes
+        }
+
+        public var totalPOSIXBytes: Int {
+            posixTier2ExpertBytes + V2MemoryArena.posixTier2KVBytes + V2MemoryArena.posixTop16KEmbedBytes
+        }
+
+        public var maxAllowedIOGPUMiB: Double {
+            switch self {
+            case .baseline4032: return 4_036.0
+            case .shifted4160:  return 4_164.0
+            }
+        }
+    }
+
+    public struct IOGPUWatermarkStatus: Equatable, Sendable {
+        public let wiredLimitMB: Int
+        public let wiredLWMMB: Int
+        public let recommendedMaxWorkingSetMiB: Double
+        public let qualifiesFor4160Shift: Bool
+    }
+
+    /// Reads `iogpu.wired_limit_mb`, `iogpu.wired_lwm_mb`, and `device.recommendedMaxWorkingSetSize` (`V2-M5.5`).
+    public static func inspectIOGPUWatermarks(device: MTLDevice) -> IOGPUWatermarkStatus {
+        func readSysctlInt(_ name: String) -> Int {
+            var val32: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            if sysctlbyname(name, &val32, &size, nil, 0) == 0, size == MemoryLayout<Int32>.size {
+                return Int(val32)
+            }
+            var val64: Int64 = 0
+            var size64 = MemoryLayout<Int64>.size
+            if sysctlbyname(name, &val64, &size64, nil, 0) == 0 {
+                return Int(val64)
+            }
+            return 0
+        }
+        let limitMB = readSysctlInt("iogpu.wired_limit_mb")
+        let lwmMB = readSysctlInt("iogpu.wired_lwm_mb")
+        let recMiB = Double(device.recommendedMaxWorkingSetSize) / (1024.0 * 1024.0)
+        let ok = (limitMB >= 4_480) && (lwmMB >= 4_224) && (recMiB >= 4_400.0)
+        return IOGPUWatermarkStatus(
+            wiredLimitMB: limitMB,
+            wiredLWMMB: lwmMB,
+            recommendedMaxWorkingSetMiB: recMiB,
+            qualifiesFor4160Shift: ok
+        )
+    }
 
     // `expertArenaBuffer` region offsets
     public static let arenaHeaderOffset: Int      = 0
@@ -37,17 +122,22 @@ public final class V2MemoryArena: @unchecked Sendable {
         case allocationFailed(String)
         case residencySetFailed(String)
         case artifactLoadFailed(String)
+        case telemetryFailed(String)
+        case watermarkPreflightFailed(String)
 
         public var description: String {
             switch self {
             case .allocationFailed(let s): return "V2MemoryArena allocation failed: \(s)"
             case .residencySetFailed(let s): return "V2MemoryArena residencySet failed: \(s)"
             case .artifactLoadFailed(let s): return "V2MemoryArena artifact load failed: \(s)"
+            case .telemetryFailed(let s): return "V2MemoryArena telemetry failed: \(s)"
+            case .watermarkPreflightFailed(let s): return "V2MemoryArena IOGPU watermark preflight failed: \(s)"
             }
         }
     }
 
     public let device: MTLDevice
+    public let profile: ArenaProfile
     public let trunkBuffer: MTLBuffer
     public let expertArenaBuffer: MTLBuffer
     public let stateAndKVBuffer: MTLBuffer
@@ -58,6 +148,12 @@ public final class V2MemoryArena: @unchecked Sendable {
     public let posixTier2KV: UnsafeMutableRawPointer
     public let posixTop16KEmbed: UnsafeMutableRawPointer
 
+    public var dynamicTier1HobbitSlots: Int { profile.dynamicTier1HobbitSlots }
+    public var tier2PosixExpertSlots: Int { profile.tier2PosixExpertSlots }
+    public var pinnedMTPHobbitBufferOffset: Int {
+        Self.dynamicTier1Offset + profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+    }
+
     public private(set) var isSealed: Bool = false
     public private(set) var trunkLoadedBytes: Int = 0
     public private(set) var codebooksOffsetInTrunk: Int = 0
@@ -67,15 +163,34 @@ public final class V2MemoryArena: @unchecked Sendable {
     public init(
         device: MTLDevice,
         commandQueue: MTLCommandQueue? = nil,
-        v2NodeDirectory: URL? = nil
+        v2NodeDirectory: URL? = nil,
+        profile: ArenaProfile = .baseline4032
     ) throws {
+        if profile == .shifted4160 {
+            let wm = Self.inspectIOGPUWatermarks(device: device)
+            guard wm.qualifiesFor4160Shift else {
+                throw ArenaError.watermarkPreflightFailed(
+                    "shifted-4160 requires iogpu.wired_limit_mb>=4480 & wired_lwm_mb>=4224, got limit=\(wm.wiredLimitMB) lwm=\(wm.wiredLWMMB) rec=\(String(format: "%.1f", wm.recommendedMaxWorkingSetMiB)) MiB"
+                )
+            }
+        }
+        // Decode and validate the manifest before committing several GiB of arena memory.
+        let manifest: V2NodeManifest?
+        if let v2NodeDirectory {
+            manifest = try Self.readAndValidateManifest(v2NodeDirectory)
+        } else {
+            manifest = nil
+        }
         self.device = device
+        self.profile = profile
+        let expBytes = profile.expertArenaBytes
+        let t2ExpBytes = profile.posixTier2ExpertBytes
 
         guard let trunk = device.makeBuffer(length: Self.trunkBytes, options: .storageModeShared) else {
             throw ArenaError.allocationFailed("trunkBuffer (\(Self.trunkBytes) B)")
         }
-        guard let experts = device.makeBuffer(length: Self.expertArenaBytes, options: .storageModeShared) else {
-            throw ArenaError.allocationFailed("expertArenaBuffer (\(Self.expertArenaBytes) B)")
+        guard let experts = device.makeBuffer(length: expBytes, options: .storageModeShared) else {
+            throw ArenaError.allocationFailed("expertArenaBuffer (\(expBytes) B)")
         }
         guard let stateKV = device.makeBuffer(length: Self.stateAndKVBytes, options: .storageModeShared) else {
             throw ArenaError.allocationFailed("stateAndKVBuffer (\(Self.stateAndKVBytes) B)")
@@ -92,8 +207,8 @@ public final class V2MemoryArena: @unchecked Sendable {
         var pT2E: UnsafeMutableRawPointer?
         var pT2K: UnsafeMutableRawPointer?
         var pTop16: UnsafeMutableRawPointer?
-        guard posix_memalign(&pT2E, Self.pageSize, Self.posixTier2ExpertBytes) == 0, let pT2E else {
-            throw ArenaError.allocationFailed("posixTier2Experts (\(Self.posixTier2ExpertBytes) B)")
+        guard posix_memalign(&pT2E, Self.pageSize, t2ExpBytes) == 0, let pT2E else {
+            throw ArenaError.allocationFailed("posixTier2Experts (\(t2ExpBytes) B)")
         }
         guard posix_memalign(&pT2K, Self.pageSize, Self.posixTier2KVBytes) == 0, let pT2K else {
             free(pT2E)
@@ -114,24 +229,26 @@ public final class V2MemoryArena: @unchecked Sendable {
 
         // Fault every 16 KiB page deterministically before sealing so runtime inference takes 0 minor VM faults.
         Self.touchPages(trunk.contents(), byteCount: Self.trunkBytes)
-        Self.touchPages(experts.contents(), byteCount: Self.expertArenaBytes)
+        Self.touchPages(experts.contents(), byteCount: expBytes)
         Self.touchPages(stateKV.contents(), byteCount: Self.stateAndKVBytes)
         Self.touchPages(scratch.contents(), byteCount: Self.scratchRingBytes)
-        Self.touchPages(pT2E, byteCount: Self.posixTier2ExpertBytes)
+        Self.touchPages(pT2E, byteCount: t2ExpBytes)
         Self.touchPages(pT2K, byteCount: Self.posixTier2KVBytes)
         Self.touchPages(pTop16, byteCount: Self.posixTop16KEmbedBytes)
 
         // Populate V2ArenaHeader (64 KiB)
-        Self.writeArenaHeader(into: experts.contents())
+        Self.writeArenaHeader(into: experts.contents(), dynamicSlots: profile.dynamicTier1HobbitSlots)
 
         // Load packed V2 artifacts if a node directory was provided
-        if let dir = v2NodeDirectory {
+        if let dir = v2NodeDirectory, let manifest {
             do {
                 let loaded = try Self.populateFromArtifacts(
                     nodeDir: dir,
+                    manifest: manifest,
                     trunkPtr: trunk.contents(),
                     expertsPtr: experts.contents(),
-                    top16KPtr: pTop16
+                    top16KPtr: pTop16,
+                    mtpHobbitOffset: Self.dynamicTier1Offset + profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
                 )
                 self.trunkLoadedBytes = loaded.trunkBytes
                 self.codebooksOffsetInTrunk = loaded.codebooksOffset
@@ -143,7 +260,7 @@ public final class V2MemoryArena: @unchecked Sendable {
 
         // Attach ONLY the 4 MTLBuffers to a single MTLResidencySet and wire them
         let desc = MTLResidencySetDescriptor()
-        desc.label = "ttdd.v2.iogpu4032"
+        desc.label = profile == .baseline4032 ? "ttdd.v2.iogpu4032" : "ttdd.v2.iogpu4160"
         desc.initialCapacity = 4
         let rSet: MTLResidencySet
         do {
@@ -184,10 +301,9 @@ public final class V2MemoryArena: @unchecked Sendable {
         return buf
     }
 
-    /// Total wired `IOGPU` allocation size in MiB (`4,032.03125 MiB`).
+    /// Total wired `IOGPU` allocation size in MiB (`4,032.03125 MiB` baseline, `4,160.0625 MiB` shifted).
     public var wiredIOGPUMiB: Double {
-        Double(Self.trunkBytes + Self.expertArenaBytes + Self.stateAndKVBytes + Self.scratchRingBytes)
-            / (1024.0 * 1024.0)
+        Double(profile.totalWiredBytes) / (1024.0 * 1024.0)
     }
 
     /// Fast local-RAM Top-16K Tekken token embedding dequantize (`0` ring ops, `< 3 us`).
@@ -200,31 +316,45 @@ public final class V2MemoryArena: @unchecked Sendable {
         Q8G32Codec.dequantizeContiguousRow(src: rowPtr, cols: V2Constants.hiddenSize, into: dst)
     }
 
-    /// Returns pointer to Dynamic Tier-1 `HOBBIT-2D32` slot `0..<370` inside `expertArenaBuffer`.
+    /// Returns pointer to Dynamic Tier-1 `HOBBIT-2D32` slot `0..<dynamicTier1HobbitSlots` inside `expertArenaBuffer`.
     @inline(__always)
     public func dynamicTier1SlotPointer(_ dynamicSlot: Int) -> UnsafeMutableRawPointer {
-        precondition(dynamicSlot >= 0 && dynamicSlot < V2Constants.dynamicTier1HobbitSlots)
+        precondition(dynamicSlot >= 0 && dynamicSlot < profile.dynamicTier1HobbitSlots)
         return expertArenaBuffer.contents()
             .advanced(by: Self.dynamicTier1Offset + dynamicSlot * V2Constants.hobbitSliceBytes)
     }
 
-    /// Returns byte offset inside `expertArenaBuffer` for Dynamic Tier-1 slot `0..<370`.
+    /// Returns byte offset inside `expertArenaBuffer` for Dynamic Tier-1 slot (`0..<611` across baseline/shifted profiles).
     @inline(__always)
-    public static func dynamicTier1ArenaOffset(_ dynamicSlot: Int) -> Int {
-        precondition(dynamicSlot >= 0 && dynamicSlot < V2Constants.dynamicTier1HobbitSlots)
+    public static func dynamicTier1ArenaOffset(_ dynamicSlot: Int, maxSlots: Int = V2Constants.dynamicTier1HobbitSlots) -> Int {
+        precondition(dynamicSlot >= 0 && dynamicSlot < maxSlots)
         return dynamicTier1Offset + dynamicSlot * V2Constants.hobbitSliceBytes
     }
 
-    /// Returns pointer to Tier-2 unwired POSIX `HOBBIT-2D32` slot `0..<1200`.
+    /// Returns pointer to Tier-2 unwired POSIX `HOBBIT-2D32` slot `0..<tier2PosixExpertSlots`.
     @inline(__always)
     public func posixTier2ExpertSlotPointer(_ tier2Slot: Int) -> UnsafeMutableRawPointer {
-        precondition(tier2Slot >= 0 && tier2Slot < V2Constants.tier2PosixExpertSlots)
+        precondition(tier2Slot >= 0 && tier2Slot < profile.tier2PosixExpertSlots)
         return posixTier2Experts.advanced(by: tier2Slot * V2Constants.hobbitSliceBytes)
     }
 
     // MARK: - Mach Process Footprint & Host Swap Telemetry
 
+    /// Compatibility wrapper for callers that do not need error propagation.
+    /// Gate code should use `readFootprintAndSwapOrThrow()` so a Mach failure is never
+    /// reported as a zero-footprint/zero-swap sample.
     public static func readFootprintAndSwap() -> (physFootprintMiB: Double, swapouts: UInt64, swapins: UInt64) {
+        do {
+            return try readFootprintAndSwapOrThrow()
+        } catch {
+            preconditionFailure("V2MemoryArena telemetry unavailable: \(error)")
+        }
+    }
+
+    /// Reads process physical footprint and host swap counters without hiding Mach errors.
+    /// `vm_statistics64` swap counters are host-wide; the soak gate therefore measures
+    /// node-wide swap activity, not just the test process.
+    public static func readFootprintAndSwapOrThrow() throws -> (physFootprintMiB: Double, swapouts: UInt64, swapins: UInt64) {
         var vmInfo = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
         let kr = withUnsafeMutablePointer(to: &vmInfo) { ptr in
@@ -232,9 +362,9 @@ public final class V2MemoryArena: @unchecked Sendable {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
             }
         }
-        let footprintMiB = (kr == KERN_SUCCESS)
-            ? Double(vmInfo.phys_footprint) / (1024.0 * 1024.0)
-            : 0.0
+        guard kr == KERN_SUCCESS else {
+            throw ArenaError.telemetryFailed("task_info(TASK_VM_INFO) returned \(kr)")
+        }
 
         var vmStats = vm_statistics64()
         var hostCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
@@ -243,9 +373,14 @@ public final class V2MemoryArena: @unchecked Sendable {
                 host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &hostCount)
             }
         }
-        let swapouts = (hkr == KERN_SUCCESS) ? UInt64(vmStats.swapouts) : 0
-        let swapins = (hkr == KERN_SUCCESS) ? UInt64(vmStats.swapins) : 0
-        return (footprintMiB, swapouts, swapins)
+        guard hkr == KERN_SUCCESS else {
+            throw ArenaError.telemetryFailed("host_statistics64(HOST_VM_INFO64) returned \(hkr)")
+        }
+        return (
+            Double(vmInfo.phys_footprint) / (1024.0 * 1024.0),
+            UInt64(vmStats.swapouts),
+            UInt64(vmStats.swapins)
+        )
     }
 
     // MARK: - Internal Helpers
@@ -259,42 +394,110 @@ public final class V2MemoryArena: @unchecked Sendable {
         }
     }
 
-    private static func writeArenaHeader(into base: UnsafeMutableRawPointer) {
+    private static func writeArenaHeader(into base: UnsafeMutableRawPointer, dynamicSlots: Int = V2Constants.dynamicTier1HobbitSlots) {
         memset(base, 0, V2Constants.arenaHeaderBytes)
         let u32 = base.assumingMemoryBound(to: UInt32.self)
         u32[0] = 0x3256_5241 // "ARV2"
         u32[1] = 1
         u32[2] = UInt32(V2Constants.pinnedMXFP4Slots)
         u32[3] = UInt32(V2Constants.pinnedWarmHobbitSlots)
-        u32[4] = UInt32(V2Constants.dynamicTier1HobbitSlots)
+        u32[4] = UInt32(dynamicSlots)
         u32[5] = UInt32(V2Constants.pinnedMTPHobbitSlots)
         let crc = Hobbit2D32Layout.crc32(base.assumingMemoryBound(to: UInt8.self), count: 24)
         u32[6] = crc
     }
 
-    private static func populateFromArtifacts(
-        nodeDir: URL,
-        trunkPtr: UnsafeMutableRawPointer,
-        expertsPtr: UnsafeMutableRawPointer,
-        top16KPtr: UnsafeMutableRawPointer
-    ) throws -> (trunkBytes: Int, codebooksOffset: Int) {
+    private static func readAndValidateManifest(_ nodeDir: URL) throws -> V2NodeManifest {
         let manifestURL = nodeDir.appendingPathComponent("manifest_v2.json")
         let manifest = try JSONDecoder().decode(
             V2NodeManifest.self,
             from: Data(contentsOf: manifestURL)
         )
+        guard manifest.trunkRawBytes <= UInt64(Self.trunkBytes),
+              manifest.trunkAlignedBytes <= UInt64(Self.trunkBytes) else {
+            throw ArenaError.artifactLoadFailed("trunk manifest exceeds trunkBuffer capacity")
+        }
+        guard manifest.hotExpertSlots.count == V2Constants.pinnedHotTargetSlots else {
+            throw ArenaError.artifactLoadFailed(
+                "expected \(V2Constants.pinnedHotTargetSlots) pinned hot slots, got \(manifest.hotExpertSlots.count)"
+            )
+        }
 
+        var keys: Set<Int> = []
+        var offsets: Set<Int> = []
+        var blockByOrdinal: [Int: Int] = [:]
+        var intervals: [(start: Int, end: Int)] = []
+        intervals.reserveCapacity(manifest.hotExpertSlots.count)
+        for entry in manifest.hotExpertSlots {
+            guard (0..<V2Constants.moeBlockCount).contains(entry.moeOrdinal),
+                  Int(entry.expertID) < V2Constants.routedExpertsPerBlock,
+                  entry.arenaOffset <= UInt64(Int.max) else {
+                throw ArenaError.artifactLoadFailed("invalid pinned hot slot key or arena offset")
+            }
+            let arenaOffset = Int(entry.arenaOffset)
+            if let priorBlock = blockByOrdinal[entry.moeOrdinal] {
+                guard priorBlock == entry.blockIndex else {
+                    throw ArenaError.artifactLoadFailed("inconsistent blockIndex for MoE ordinal \(entry.moeOrdinal)")
+                }
+            } else {
+                blockByOrdinal[entry.moeOrdinal] = entry.blockIndex
+            }
+            let key = entry.moeOrdinal * V2Constants.routedExpertsPerBlock + Int(entry.expertID)
+            guard keys.insert(key).inserted, offsets.insert(arenaOffset).inserted else {
+                throw ArenaError.artifactLoadFailed("duplicate pinned hot key or arena offset")
+            }
+            let expectedBytes = entry.isMXFP4 ? V2Constants.mxfp4SliceBytes : V2Constants.hobbitSliceBytes
+            guard entry.byteCount == expectedBytes else {
+                throw ArenaError.artifactLoadFailed("wrong byteCount for pinned hot slot \(key)")
+            }
+            let end = arenaOffset.addingReportingOverflow(entry.byteCount)
+            guard !end.overflow else {
+                throw ArenaError.artifactLoadFailed("pinned hot slot offset overflow")
+            }
+            if entry.isMXFP4 {
+                guard arenaOffset >= Self.pinnedMXFP4Offset,
+                      end.partialValue <= Self.pinnedWarmHobbitOffset else {
+                    throw ArenaError.artifactLoadFailed("MXFP4 pinned slot outside its arena region")
+                }
+            } else {
+                guard arenaOffset >= Self.pinnedWarmHobbitOffset,
+                      end.partialValue <= Self.dynamicTier1Offset else {
+                    throw ArenaError.artifactLoadFailed("HOBBIT pinned slot outside its arena region")
+                }
+            }
+            intervals.append((arenaOffset, end.partialValue))
+        }
+        intervals.sort { $0.start < $1.start }
+        for pair in zip(intervals, intervals.dropFirst()) where pair.0.end > pair.1.start {
+            throw ArenaError.artifactLoadFailed("overlapping pinned hot arena ranges")
+        }
+        return manifest
+    }
+
+    private static func populateFromArtifacts(
+        nodeDir: URL,
+        manifest: V2NodeManifest,
+        trunkPtr: UnsafeMutableRawPointer,
+        expertsPtr: UnsafeMutableRawPointer,
+        top16KPtr: UnsafeMutableRawPointer,
+        mtpHobbitOffset: Int = V2MemoryArena.pinnedMTPHobbitOffset
+    ) throws -> (trunkBytes: Int, codebooksOffset: Int) {
         // 1. Load `trunk_v2.bin` + `codebooks4d_v2.bin` into `trunkBuffer`
         let trunkURL = nodeDir.appendingPathComponent("trunk_v2.bin")
         let trunkBytesRead = try readEntireFileFNOCACHE(url: trunkURL, into: trunkPtr, maxCapacity: Self.trunkBytes)
         let cbOffset = V2Constants.alignUp(trunkBytesRead, to: Self.pageSize)
+        let expectedCodebookBytes = 29 * V2Constants.codebook4DLayerBytes
+        guard cbOffset <= Self.trunkBytes,
+              Self.trunkBytes - cbOffset >= expectedCodebookBytes else {
+            throw ArenaError.artifactLoadFailed("codebooks4d_v2.bin exceeds trunkBuffer capacity")
+        }
         let cbURL = nodeDir.appendingPathComponent("codebooks4d_v2.bin")
         let cbBytes = try readEntireFileFNOCACHE(
             url: cbURL,
             into: trunkPtr.advanced(by: cbOffset),
             maxCapacity: Self.trunkBytes - cbOffset
         )
-        guard cbBytes == 29 * V2Constants.codebook4DLayerBytes else {
+        guard cbBytes == expectedCodebookBytes else {
             throw ArenaError.artifactLoadFailed("unexpected codebooks4d_v2.bin size \(cbBytes)")
         }
 
@@ -305,7 +508,9 @@ public final class V2MemoryArena: @unchecked Sendable {
             throw ArenaError.artifactLoadFailed("cannot open \(hotURL.path)")
         }
         defer { close(hotFD) }
-        _ = fcntl(hotFD, F_NOCACHE, 1)
+        guard fcntl(hotFD, F_NOCACHE, 1) != -1 else {
+            throw ArenaError.artifactLoadFailed("fcntl(F_NOCACHE) failed for \(hotURL.path) errno=\(errno)")
+        }
 
         for entry in manifest.hotExpertSlots {
             guard Int(entry.arenaOffset) + entry.byteCount <= Self.dynamicTier1Offset else {
@@ -319,11 +524,11 @@ public final class V2MemoryArena: @unchecked Sendable {
             )
         }
 
-        // 3. Load all `512` `mtp_experts_v2.bin` into `pinnedMTPHobbitOffset`
+        // 3. Load all `512` `mtp_experts_v2.bin` into `mtpHobbitOffset`
         let mtpURL = nodeDir.appendingPathComponent("mtp_experts_v2.bin")
         let mtpBytes = try readEntireFileFNOCACHE(
             url: mtpURL,
-            into: expertsPtr.advanced(by: Self.pinnedMTPHobbitOffset),
+            into: expertsPtr.advanced(by: mtpHobbitOffset),
             maxCapacity: V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitSliceBytes
         )
         guard mtpBytes == V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitSliceBytes else {
@@ -356,11 +561,16 @@ public final class V2MemoryArena: @unchecked Sendable {
             throw ArenaError.artifactLoadFailed("cannot open \(url.path)")
         }
         defer { close(fd) }
-        _ = fcntl(fd, F_NOCACHE, 1)
+        guard fcntl(fd, F_NOCACHE, 1) != -1 else {
+            throw ArenaError.artifactLoadFailed("fcntl(F_NOCACHE) failed for \(url.path) errno=\(errno)")
+        }
 
         var st = stat()
         guard fstat(fd, &st) == 0 else {
             throw ArenaError.artifactLoadFailed("fstat failed on \(url.path)")
+        }
+        guard st.st_size >= 0 else {
+            throw ArenaError.artifactLoadFailed("negative file size for \(url.path)")
         }
         let size = Int(st.st_size)
         guard size <= maxCapacity else {
@@ -376,6 +586,9 @@ public final class V2MemoryArena: @unchecked Sendable {
         byteCount: Int,
         offset: UInt64
     ) throws {
+        guard byteCount >= 0, offset <= UInt64(Int64.max) else {
+            throw ArenaError.artifactLoadFailed("invalid pread range (offset=\(offset), byteCount=\(byteCount))")
+        }
         var done = 0
         while done < byteCount {
             let chunk = min(4 * 1024 * 1024, byteCount - done)

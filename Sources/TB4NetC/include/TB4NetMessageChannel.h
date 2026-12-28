@@ -3,12 +3,68 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct wt_tb4_message_channel wt_tb4_message_channel_t;
+
+/* V2 uses a two-link ring handle.  A single point-to-point channel cannot
+ * implement a four-rank ring: each rank sends on its next link and receives
+ * on its previous link.  The wrapper owns both channels after a successful
+ * tb4_v2_ring_wrap call. */
+typedef struct tb4_v2_ring tb4_msg_channel_t;
+
+typedef struct tb4_v2_ring_stats {
+  uint64_t allreduces;
+  uint64_t broadcasts;
+  uint64_t greedy_gathers;
+  uint64_t protocol_errors;
+} tb4_v2_ring_stats_t;
+
+/* C99 fences and the ARM64 yield hint are kept here, not in Swift.  The
+ * tb4_v2_* entry points are external wrappers so Swift can call them without
+ * relying on clang's static-inline importer behavior. */
+static inline void tb4_arm64_yield(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("yield" ::: "memory");
+#endif
+}
+static inline void tb4_fence_acquire(void) { atomic_thread_fence(memory_order_acquire); }
+static inline void tb4_fence_release(void) { atomic_thread_fence(memory_order_release); }
+
+void tb4_v2_arm64_yield(void);
+void tb4_v2_fence_acquire(void);
+void tb4_v2_fence_release(void);
+
+/* Opens a V2 ring from two already-open raw-L2 channels.  `next` connects to
+ * rank+1 and `previous` connects to rank-1 (mod 4).  No TCP/UDP/Unix socket
+ * channel is accepted. */
+int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
+                         wt_tb4_message_channel_t *previous, uint8_t rank,
+                         tb4_msg_channel_t **out_ring);
+void tb4_v2_ring_destroy(tb4_msg_channel_t *ring);
+int32_t tb4_v2_ring_get_stats(tb4_msg_channel_t *ring,
+                              tb4_v2_ring_stats_t *out_stats);
+
+/* All ranks in a four-rank ring call these collectively with the same
+ * step_seq.  Buffers contain native little-endian BF16 elements. */
+int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
+                                      uint16_t *inout_bf16, size_t count,
+                                      uint32_t step_seq);
+int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
+                              size_t count, uint32_t step_seq,
+                              uint8_t owner_rank);
+int32_t tb4_v2_greedy_argmax(tb4_msg_channel_t *ch, float local_max_logit,
+                             uint32_t local_global_argmax, uint32_t step_seq,
+                             float *out_max_logit,
+                             uint32_t *out_global_argmax);
+
+/* Exposed for deterministic CPU tests and for non-ring users of the same
+ * BF16 arithmetic.  dst = RNE_BF16(FP32(dst) + FP32(src)). */
+void tb4_v2_bf16_add_inplace(uint16_t *dst, const uint16_t *src, size_t count);
 
 typedef struct wt_tb4_message_channel_stats {
   uint64_t messages_sent;
@@ -90,6 +146,7 @@ int32_t wt_tb4_message_channel_recv_checked_parts(wt_tb4_message_channel_t *chan
                                                   void *context);
 
 int32_t wt_tb4_message_channel_is_l2_inline_capable(wt_tb4_message_channel_t *channel);
+int32_t wt_tb4_message_channel_is_l2(const wt_tb4_message_channel_t *channel);
 
 int32_t wt_tb4_message_channel_flush_inline(wt_tb4_message_channel_t *channel);
 

@@ -1,6 +1,7 @@
 import Foundation
 import Package
 import TTDDv2
+import TTDDv2Packer
 import XCTest
 
 final class V2PackagerCodecTests: XCTestCase {
@@ -205,5 +206,79 @@ final class V2PackagerCodecTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(wCos, 0.965)
         XCTAssertGreaterThanOrEqual(nRatio, 0.995)
         XCTAssertLessThanOrEqual(nRatio, 1.005)
+    }
+
+    func testQ8G32ColumnSliceAndValidation() throws {
+        let rows = 2
+        let cols = 64
+        var sourceWords = [UInt16](repeating: 0, count: rows * cols)
+        let patterns: [UInt16] = [0x3F80, 0x4000, 0xBF80, 0x0000] // 1, 2, -1, 0
+        for index in sourceWords.indices {
+            sourceWords[index] = patterns[index % patterns.count]
+        }
+        var bytes = [UInt8](repeating: 0, count: rows * cols * 2)
+        for index in sourceWords.indices {
+            bytes[2 * index] = UInt8(truncatingIfNeeded: sourceWords[index])
+            bytes[2 * index + 1] = UInt8(truncatingIfNeeded: sourceWords[index] >> 8)
+        }
+        let result = try bytes.withUnsafeBytes { raw in
+            try Q8G32Quantizer.quantizeTrunkMatrix(
+                bf16Bytes: raw,
+                rows: rows,
+                cols: cols,
+                columnSlice: 32..<64
+            )
+        }
+        XCTAssertEqual(result.qs.count, rows * 32)
+        XCTAssertEqual(result.scalesFP16.count, rows)
+        XCTAssertGreaterThanOrEqual(result.cosine, 0.9997)
+        XCTAssertThrowsError(
+            try bytes.withUnsafeBytes { raw in
+                try Q8G32Quantizer.quantizeTrunkMatrix(
+                    bf16Bytes: raw,
+                    rows: rows,
+                    cols: cols,
+                    columnSlice: 60..<70
+                )
+            }
+        )
+    }
+
+    func testSparseCodebookInitializationIsDeterministicAndUsesZeroWeightBins() {
+        var histogram = [Double](repeating: 0, count: 65_536)
+        histogram[65_535] = 4.0
+        histogram[0] = 1.0
+        let first = Hobbit2D32Codec.trainLayerCodebook4D(histogram: histogram, iterations: 12)
+        let second = Hobbit2D32Codec.trainLayerCodebook4D(histogram: histogram, iterations: 12)
+        XCTAssertEqual(first.codebookFP16.count, 4_096)
+        XCTAssertEqual(first.binToCentroid.count, 65_536)
+        XCTAssertGreaterThan(Set(first.codebookFP16).count, 1)
+        XCTAssertEqual(first.codebookFP16, second.codebookFP16)
+        XCTAssertEqual(first.binToCentroid, second.binToCentroid)
+    }
+
+    func test10BitPackUnpackEveryValueAtEveryPosition() {
+        for position in 0..<8 {
+            for value in 0..<1_024 {
+                var indices = [UInt16](repeating: 0, count: 8)
+                for lane in 0..<8 {
+                    indices[lane] = UInt16((lane * 137 + value) & 1_023)
+                }
+                indices[position] = UInt16(value)
+                var bytes = [UInt8](repeating: 0, count: 10)
+                var decoded = [UInt16](repeating: 0, count: 8)
+                indices.withUnsafeBufferPointer { input in
+                    bytes.withUnsafeMutableBufferPointer { output in
+                        Hobbit2D32Codec.pack8x10Bit(input.baseAddress!, into: output.baseAddress!)
+                    }
+                }
+                bytes.withUnsafeBufferPointer { input in
+                    decoded.withUnsafeMutableBufferPointer { output in
+                        Hobbit2D32Codec.unpack8x10Bit(input.baseAddress!, into: output.baseAddress!)
+                    }
+                }
+                XCTAssertEqual(decoded, indices, "position=\(position), value=\(value)")
+            }
+        }
     }
 }

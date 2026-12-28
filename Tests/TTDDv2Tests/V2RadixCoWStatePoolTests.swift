@@ -1,86 +1,448 @@
 import Foundation
-import TTDDv2
+import MetalBackend
+import Mistral5Nano
+@testable import TTDDv2
 import XCTest
 
 final class V2RadixCoWStatePoolTests: XCTestCase {
-    func test16Session8800TokenPrefixForkLatencyAnd40500TokenZeroSSDReads() throws {
-        let pool = V2RadixCoWStatePool(arena: nil)
-
-        // 1. Verify MTP circular sliding-sink slot bounds (`<= 2,936,012 B`)
+    func testBudgetConstantsAndMTPBounds() throws {
+        XCTAssertEqual(V2MemoryArena.totalWiredBytes, 4_227_891_200)
+        XCTAssertEqual(V2MemoryArena.totalPOSIXBytes, 822_083_584)
+        XCTAssertEqual(V2RadixCoWStatePool.mtpKVPoolBytes, 2_822_976)
         XCTAssertLessThanOrEqual(V2RadixCoWStatePool.mtpKVPoolBytes, 2_936_012)
-        XCTAssertEqual(V2RadixCoWStatePool.mtpCommittedSlot(forPosition: 0), 0)
-        XCTAssertEqual(V2RadixCoWStatePool.mtpCommittedSlot(forPosition: 63), 63)
-        XCTAssertEqual(V2RadixCoWStatePool.mtpCommittedSlot(forPosition: 64), 64)
-        XCTAssertEqual(V2RadixCoWStatePool.mtpCommittedSlot(forPosition: 64 + 192), 64)
-        XCTAssertEqual(V2RadixCoWStatePool.mtpCommittedSlot(forPosition: 1_000_000), 64 + ((1_000_000 - 64) % 192))
+        XCTAssertEqual(V2RadixCoWStatePool.tier2AddressPageCount, 6_112)
+        XCTAssertEqual(V2RadixCoWStatePool.tier2InitialQ8Pages, 359)
+        XCTAssertEqual(V2RadixCoWStatePool.tier2DefaultMaxPages, 360)
+        XCTAssertEqual(V2RadixCoWStatePool.maxRAMKVTokensDefault, 42_752)
+        XCTAssertEqual(V2RadixCoWStatePool.maxRAMKVTokensQ4, 63_168)
+        XCTAssertEqual(V2RadixCoWStatePool.tier2AllQ4MaxPages * V2RadixCoWStatePool.q4KVPageBytes,
+                       100_122_624)
+        // The architecture's 704-page q4 target does not fit the sealed 95.5 MiB region.
+        XCTAssertGreaterThan(704 * V2RadixCoWStatePool.q4KVPageBytes,
+                             V2MemoryArena.posixTier2KVBytes)
 
-        // 2. Populate Session 0 with an 8,800-token shared codebase prefix (`137` full 64-tok pages + `32`-tok partial tail)
+        XCTAssertEqual(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: 0), 0)
+        XCTAssertEqual(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: 63), 63)
+        XCTAssertEqual(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: 64), 64)
+        XCTAssertEqual(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: 256), 64)
+        XCTAssertEqual(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: 1_000_000),
+                       64 + ((1_000_000 - 64) % 192))
+        XCTAssertThrowsError(try V2RadixCoWStatePool.mtpCommittedSlotChecked(forPosition: -1))
+        XCTAssertThrowsError(try V2RadixCoWStatePool.mtpCommittedSlotChecked(
+            forPosition: V2RadixCoWStatePool.maxContextTokens
+        ))
+        V2Trace.emit([
+            "task": "V2-M1.3",
+            "gate": "layout_arithmetic",
+            "max_ram_tokens_default": V2RadixCoWStatePool.maxRAMKVTokensDefault,
+            "max_ram_tokens_q4": V2RadixCoWStatePool.maxRAMKVTokensQ4,
+            "architecture_q4_target_tokens": 64_768,
+            "architecture_q4_target_representable": false
+        ])
+    }
+
+    func testXXH64KnownVectors() {
+        XCTAssertEqual(V2RadixCoWStatePool.hashChunk64(parentHash: 0, tokens: [Int]()), 0xEF46DB3751D8E999)
+        XCTAssertEqual(V2RadixCoWStatePool.hashChunk64(parentHash: 0, tokens: [0]), 0x34C96ACDCADB1BBB)
+        XCTAssertEqual(V2RadixCoWStatePool.hashChunk64(parentHash: 0, tokens: [1]), 0x9F29CB17A2A49995)
+        XCTAssertEqual(V2RadixCoWStatePool.hashChunk64(parentHash: 0, tokens: [1, 2, 3]), 0x8799E152E5C0CDFA)
+        XCTAssertEqual(
+            V2RadixCoWStatePool.hashChunk64(parentHash: 0xCBF29CE484222325, tokens: [1, 2, 3]),
+            0xFB209F7E7724BA70
+        )
+    }
+
+    func testFragmentedRadixChainsMatchAlignedAppendsWithoutWrongSharing() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        let a = (0..<32).map { 1_000 + $0 }
+        let b = (0..<32).map { 2_000 + $0 }
+        let c = (0..<64).map { 3_000 + $0 }
+        let a2 = (0..<32).map { 4_000 + $0 }
+        let b2 = (0..<32).map { 5_000 + $0 }
+        for session in 0..<3 { try pool.openSession(session) }
+
+        // Sessions 0 and 1 complete different partial first pages, then append the
+        // same C chunk. C must have different parent hashes and must not be shared.
+        try pool.appendTokens(sessionID: 0, tokens: a)
+        try pool.appendTokens(sessionID: 0, tokens: b)
+        try pool.appendTokens(sessionID: 0, tokens: c)
+        try pool.appendTokens(sessionID: 1, tokens: a2)
+        try pool.appendTokens(sessionID: 1, tokens: b2)
+        try pool.appendTokens(sessionID: 1, tokens: c)
+        // Session 2 uses one aligned append and must share session 0's two pages.
+        try pool.appendTokens(sessionID: 2, tokens: a + b + c)
+
+        let view0 = pool.sessionView(0)
+        let view1 = pool.sessionView(1)
+        let view2 = pool.sessionView(2)
+        XCTAssertEqual(view0.tokenLength, 128)
+        XCTAssertEqual(view1.tokenLength, 128)
+        XCTAssertEqual(view2.tokenLength, 128)
+        XCTAssertEqual(view0.logicalPageIDs[0], view2.logicalPageIDs[0])
+        XCTAssertEqual(view0.logicalPageIDs[1], view2.logicalPageIDs[1])
+        XCTAssertNotEqual(view0.logicalPageIDs[0], view1.logicalPageIDs[0])
+        XCTAssertNotEqual(view0.logicalPageIDs[1], view1.logicalPageIDs[1])
+        XCTAssertEqual(pool.physicalAllocatedTokens, 4 * 64)
+        try pool.validateInvariants()
+    }
+
+    func test16Session8800TokenPrefixForkCoWMetadata() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
         try pool.openSession(0)
         let sharedPrefix = (0..<8_800).map { ($0 * 37 + 101) & 65_535 }
         try pool.appendTokens(sessionID: 0, tokens: sharedPrefix)
         XCTAssertEqual(pool.sessionView(0).tokenLength, 8_800)
+        try pool.validateInvariants()
 
-        // Fork Session 0 across all 15 sibling sessions (`1..15` = 16 total active sessions) in `<= 1.50 ms`!
-        let tFork0 = DispatchTime.now().uptimeNanoseconds
-        for s in 1..<16 {
-            try pool.forkSession(from: 0, to: s)
+        let start = DispatchTime.now().uptimeNanoseconds
+        for session in 1..<16 {
+            try pool.forkSession(from: 0, to: session)
         }
-        let forkMs = Double(DispatchTime.now().uptimeNanoseconds - tFork0) / 1_000_000.0
-        XCTAssertLessThanOrEqual(forkMs, 1.50)
-
-        // Physical allocated tokens after 16x 8,800-token fork MUST still be 8,800 (`0` duplicated KV bytes!)
+        let forkMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
         XCTAssertEqual(pool.physicalAllocatedTokens, 8_800)
+        try pool.validateInvariants()
 
-        // Append divergent token to Session 1 -> verifies CoW clone of ONLY the 32-token partial tail page!
         try pool.appendTokens(sessionID: 1, tokens: [42_001])
         XCTAssertEqual(pool.sessionView(0).tokenLength, 8_800)
         XCTAssertEqual(pool.sessionView(1).tokenLength, 8_801)
-        XCTAssertEqual(pool.physicalAllocatedTokens, 8_800 + 33)
-
-        // Close sessions 1..15 before running the 4-session 40,500-physical-token allocation test
-        for s in 0..<16 {
-            try pool.closeSession(s)
-        }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 8_833)
+        try pool.validateInvariants()
+        for session in 0..<16 { try pool.closeSession(session) }
         XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+        V2Trace.emit([
+            "task": "V2-M1.3",
+            "gate": "metadata_only_not_physical_timing_gate",
+            "fork_16x_8800_metadata_ms": forkMs
+        ])
+    }
 
-        // 3. 40,500-physical-token 4-session allocation test (`4 x 10,125` unique unshared tokens = `40,500` physical tokens,
-        //    plus extending to `52,000` tokens to exercise `q8 -> q4` Tier-2 dynamic compaction!)
-        for s in 0..<4 {
-            try pool.openSession(s)
-            let uniqueSeq = (0..<10_125).map { s * 20_000 + $0 }
-            try pool.appendTokens(sessionID: s, tokens: uniqueSeq)
+    func testDeferredPageCannotBePromotedAfterSessionClose() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.appendTokens(sessionID: 0, tokens: Array(0..<64))
+        let pid = pool.sessionView(0).logicalPageIDs[0]
+        _ = try pool.ensurePagesInTier1IOGPU(logicalPageIDs: [pid], epoch: 1, activeGPUEpoch: 0)
+        try pool.closeSession(0)
+        XCTAssertThrowsError(try pool.ensurePagesInTier1IOGPU(logicalPageIDs: [pid]))
+        try pool.releaseTier1Leases(epoch: 1)
+        XCTAssertThrowsError(try pool.ensurePagesInTier1IOGPU(logicalPageIDs: [pid]))
+        try pool.validateInvariants()
+    }
+
+    func test40500And52000TokenMetadataAllocation() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        for session in 0..<4 {
+            try pool.openSession(session)
+            let unique = (0..<10_125).map { session * 20_000 + $0 }
+            try pool.appendTokens(sessionID: session, tokens: unique)
         }
         XCTAssertEqual(pool.physicalAllocatedTokens, 40_500)
-        XCTAssertEqual(pool.kvSSDReads, 0)
-        XCTAssertEqual(pool.indexerSSDReads, 0)
+        try pool.validateInvariants()
+        let promoted = try pool.ensurePagesInTier1IOGPU(
+            logicalPageIDs: Array(pool.sessionView(0).logicalPageIDs.prefix(32))
+        )
+        XCTAssertEqual(promoted.count, 32)
+        try pool.validateInvariants()
 
-        // Promote Session 0's active top-2,048 (`32` pages) window back into Tier-1 IOGPU
-        let s0Pages = Array(pool.sessionView(0).logicalPageIDs.prefix(32))
-        let promotedSlots = try pool.ensurePagesInTier1IOGPU(logicalPageIDs: s0Pages)
-        XCTAssertEqual(promotedSlots.count, 32)
-
-        // Also test dynamic Tier-2 `q4Group64` expansion past `43,000` up to `52,000` physical tokens (`0` SSD reads!)
-        for s in 0..<4 {
-            let extra = (0..<2_875).map { 100_000 + s * 10_000 + $0 }
-            try pool.appendTokens(sessionID: s, tokens: extra)
+        for session in 0..<4 {
+            let extra = (0..<2_875).map { 100_000 + session * 10_000 + $0 }
+            try pool.appendTokens(sessionID: session, tokens: extra)
         }
         XCTAssertEqual(pool.physicalAllocatedTokens, 52_000)
         XCTAssertGreaterThan(pool.tier2Q4Compactions, 0)
         XCTAssertEqual(pool.kvSSDReads, 0)
         XCTAssertEqual(pool.indexerSSDReads, 0)
-
-        // Verify speculative Tree-GDP scratch pool (`36` slots)
-        let gdpScratch = try pool.acquireSpeculativeGDPSlots(count: 16)
-        XCTAssertEqual(gdpScratch.count, 16)
-        pool.releaseSpeculativeGDPSlots(gdpScratch)
-
+        try pool.validateInvariants()
         V2Trace.emit([
             "task": "V2-M1.3",
-            "fork_16x_8800_ms": Double(String(format: "%.4f", forkMs)) ?? forkMs,
-            "physical_tokens_tested": 52_000,
-            "kv_ssd_reads": pool.kvSSDReads,
-            "indexer_ssd_reads": pool.indexerSSDReads,
-            "mtp_kv_bytes": V2RadixCoWStatePool.mtpKVPoolBytes
+            "gate": "metadata_only_not_ssd_or_latency_gate",
+            "physical_tokens_tested": pool.physicalAllocatedTokens,
+            "tier2_logical_pages": pool.tier2LogicalPageCount,
+            "tier2_free_address_pages": pool.tier2FreeAddressPages
         ])
+    }
+
+    func testSessionGDPAndCheckpointBounds() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        XCTAssertThrowsError(try pool.appendTokens(sessionID: 0, tokens: [1]))
+        try pool.openSession(0)
+        try pool.appendTokens(sessionID: 0, tokens: [1, 2, 3])
+        let scratch = try pool.acquireSpeculativeGDPSlots(count: 16)
+        XCTAssertEqual(scratch.count, 16)
+        XCTAssertThrowsError(try pool.acquireSpeculativeGDPSlots(count: 21))
+        pool.releaseSpeculativeGDPSlots(scratch)
+        XCTAssertEqual(try pool.acquireSpeculativeGDPSlots(count: 16).count, 16)
+
+        var checkpointSlots: [Int] = []
+        for hash in 1...5 {
+            checkpointSlots.append(try pool.saveGDSPrefixCheckpoint(prefixHash: UInt64(hash), sourceSession: 0))
+        }
+        XCTAssertEqual(Set(checkpointSlots).count, 5)
+        XCTAssertEqual(try pool.saveGDSPrefixCheckpoint(prefixHash: 1, sourceSession: 0), checkpointSlots[0])
+        XCTAssertThrowsError(try pool.saveGDSPrefixCheckpoint(prefixHash: 6, sourceSession: 0))
+        try pool.releaseGDSPrefixCheckpoint(forPrefixHash: 1)
+        let sixthCheckpoint = try pool.saveGDSPrefixCheckpoint(prefixHash: 6, sourceSession: 0)
+        XCTAssertTrue((52..<57).contains(sixthCheckpoint))
+        try pool.closeSession(0)
+        XCTAssertThrowsError(try pool.appendTokens(sessionID: 0, tokens: [4]))
+        XCTAssertThrowsError(try pool.forkSession(from: 0, to: 1))
+        try pool.validateInvariants()
+    }
+
+    func testTokenPrefixAlignedCaptureRestoreAndGDPOwnership() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        let tokens = Array(0..<128)
+        let firstPage = Array(tokens.prefix(64))
+        try pool.openSession(0)
+        try pool.openSession(1)
+        try pool.appendTokens(sessionID: 0, tokens: firstPage)
+
+        let initial = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0,
+            tokenCount: 64,
+            prefixTokens: firstPage
+        )
+        XCTAssertEqual(pool.physicalAllocatedTokens, 64)
+        XCTAssertEqual(initial.logicalPageIDs, pool.sessionView(0).logicalPageIDs)
+        XCTAssertEqual(initial.partialTokenCount, 0)
+        let slot = initial.gdpCheckpointSlot
+        XCTAssertTrue((52..<57).contains(slot))
+        XCTAssertEqual(pool.gdsprefixCheckpointSlot(forPrefixHash: initial.prefixHash), slot)
+        XCTAssertThrowsError(try pool.releaseGDSPrefixCheckpoint(forPrefixHash: initial.prefixHash))
+
+        try pool.appendTokens(sessionID: 0, tokens: Array(tokens.suffix(64)))
+        let aligned = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0,
+            tokenCount: 64,
+            prefixTokens: firstPage
+        )
+        XCTAssertEqual(aligned.gdpCheckpointSlot, slot)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 128)
+
+        try pool.appendTokens(sessionID: 1, tokens: Array(9_000..<9_064))
+        XCTAssertEqual(pool.physicalAllocatedTokens, 192)
+        try pool.restoreTokenPrefixCheckpoint(
+            into: 1,
+            checkpoint: aligned,
+            expectedPrefixTokens: firstPage
+        )
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 64)
+        XCTAssertEqual(pool.sessionView(1).logicalPageIDs, aligned.logicalPageIDs)
+        XCTAssertEqual(pool.sessionView(1).spineGDPSlot, 1)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 128)
+        try pool.validateInvariants()
+
+        try pool.releaseTokenPrefixCheckpoint(aligned)
+        try pool.releaseTokenPrefixCheckpoint(initial)
+        XCTAssertNil(pool.gdsprefixCheckpointSlot(forPrefixHash: aligned.prefixHash))
+        XCTAssertThrowsError(try pool.releaseTokenPrefixCheckpoint(aligned))
+        XCTAssertThrowsError(try pool.restoreTokenPrefixCheckpoint(into: 1, checkpoint: aligned))
+        XCTAssertThrowsError(try pool.releaseGDSPrefixCheckpoint(forPrefixHash: aligned.prefixHash))
+        try pool.closeSession(0)
+        try pool.closeSession(1)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    func testTokenPrefixPartialTailCoWAndSiblingIsolation() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        for session in 0..<3 { try pool.openSession(session) }
+        let prefix = Array(0..<32)
+        try pool.appendTokens(sessionID: 0, tokens: prefix)
+        let checkpoint = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0,
+            tokenCount: 32,
+            prefixTokens: prefix
+        )
+        XCTAssertEqual(checkpoint.partialTokenCount, 32)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 32)
+
+        try pool.restoreTokenPrefixCheckpoint(into: 1, checkpoint: checkpoint)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 32)
+        XCTAssertEqual(pool.sessionView(1).logicalPageIDs, checkpoint.logicalPageIDs)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 32)
+
+        // Divergent writes clone only the affected partial tails. The checkpoint
+        // and the other sibling retain the original 32-token page.
+        try pool.appendTokens(sessionID: 0, tokens: [999])
+        XCTAssertEqual(pool.physicalAllocatedTokens, 65)
+        try pool.appendTokens(sessionID: 1, tokens: [1_000])
+        XCTAssertEqual(pool.physicalAllocatedTokens, 98)
+        try pool.restoreTokenPrefixCheckpoint(into: 2, checkpoint: checkpoint)
+        XCTAssertEqual(pool.sessionView(2).tokenLength, 32)
+        XCTAssertEqual(pool.sessionView(2).logicalPageIDs, checkpoint.logicalPageIDs)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 98)
+        try pool.validateInvariants()
+
+        try pool.releaseTokenPrefixCheckpoint(checkpoint)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 98)
+        for session in 0..<3 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    func testTokenPrefixHistoricalPartialTailClone() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.openSession(1)
+        let prefix = Array(0..<32)
+        try pool.appendTokens(sessionID: 0, tokens: prefix)
+        let current = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0,
+            tokenCount: 32,
+            prefixTokens: prefix
+        )
+        try pool.appendTokens(sessionID: 0, tokens: Array(32..<64))
+        XCTAssertEqual(pool.physicalAllocatedTokens, 96)
+
+        // The source page has grown beyond the requested partial prefix. Capture
+        // must clone/truncate that one tail instead of leaking the suffix.
+        let historical = try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0,
+            tokenCount: 32,
+            prefixTokens: prefix
+        )
+        XCTAssertEqual(historical.partialTokenCount, 32)
+        XCTAssertNotEqual(historical.logicalPageIDs[0], pool.sessionView(0).logicalPageIDs[0])
+        XCTAssertEqual(pool.physicalAllocatedTokens, 128)
+        try pool.restoreTokenPrefixCheckpoint(into: 1, checkpoint: historical)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 32)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 128)
+
+        try pool.appendTokens(sessionID: 1, tokens: [777])
+        XCTAssertEqual(pool.sessionView(0).tokenLength, 64)
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 33)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 161)
+        try pool.validateInvariants()
+
+        try pool.releaseTokenPrefixCheckpoint(current)
+        try pool.releaseTokenPrefixCheckpoint(historical)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 97)
+        try pool.closeSession(0)
+        try pool.closeSession(1)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        try pool.validateInvariants()
+    }
+
+    func testTokenPrefixValidationOwnerAndReleaseLifecycle() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        let otherPool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.openSession(1)
+        try otherPool.openSession(0)
+        try pool.appendTokens(sessionID: 0, tokens: [1, 2, 3])
+
+        XCTAssertThrowsError(try pool.captureTokenPrefixCheckpoint(sessionID: 0, tokenCount: -1))
+        XCTAssertThrowsError(try pool.captureTokenPrefixCheckpoint(sessionID: 0, tokenCount: 4))
+        XCTAssertThrowsError(try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0, tokenCount: 2, prefixTokens: [1, 2, 3]
+        ))
+        XCTAssertThrowsError(try pool.captureTokenPrefixCheckpoint(
+            sessionID: 0, tokenCount: 2, prefixTokens: [1, 999]
+        ))
+
+        let checkpoint = try pool.captureTokenPrefixCheckpoint(sessionID: 0, tokenCount: 3)
+        XCTAssertThrowsError(try pool.restoreTokenPrefixCheckpoint(
+            into: 1, checkpoint: checkpoint, expectedPrefixTokens: [1, 999, 3]
+        ))
+        XCTAssertThrowsError(try pool.restoreTokenPrefixCheckpoint(
+            into: 1, checkpoint: checkpoint, expectedPrefixTokens: [1, 2]
+        ))
+        XCTAssertEqual(pool.sessionView(1).tokenLength, 0)
+        XCTAssertThrowsError(try otherPool.restoreTokenPrefixCheckpoint(into: 0, checkpoint: checkpoint))
+        XCTAssertThrowsError(try otherPool.releaseTokenPrefixCheckpoint(checkpoint))
+
+        try pool.releaseTokenPrefixCheckpoint(checkpoint)
+        XCTAssertThrowsError(try pool.releaseTokenPrefixCheckpoint(checkpoint))
+        XCTAssertThrowsError(try pool.restoreTokenPrefixCheckpoint(into: 1, checkpoint: checkpoint))
+        XCTAssertThrowsError(try pool.releaseGDSPrefixCheckpoint(forPrefixHash: 999))
+        try pool.closeSession(0)
+        try pool.closeSession(1)
+        try otherPool.closeSession(0)
+        try pool.validateInvariants()
+        try otherPool.validateInvariants()
+    }
+
+    /// Byte-for-byte comparison against the production native affine codecs.
+    func testQ8Q4ConversionMatchesNativeCodec() throws {
+        let q8Bytes = V2RadixCoWStatePool.q8KVPageBytes
+        let q4Bytes = V2RadixCoWStatePool.q4KVPageBytes
+        let q8 = UnsafeMutableRawPointer.allocate(byteCount: q8Bytes, alignment: 16)
+        let q4 = UnsafeMutableRawPointer.allocate(byteCount: q4Bytes, alignment: 16)
+        let roundQ8 = UnsafeMutableRawPointer.allocate(byteCount: q8Bytes, alignment: 16)
+        let expectedQ4 = UnsafeMutableRawPointer.allocate(byteCount: q4Bytes, alignment: 16)
+        let expectedQ8 = UnsafeMutableRawPointer.allocate(byteCount: q8Bytes, alignment: 16)
+        defer {
+            q8.deallocate(); q4.deallocate(); roundQ8.deallocate()
+            expectedQ4.deallocate(); expectedQ8.deallocate()
+        }
+        memset(q8, 0, q8Bytes); memset(q4, 0, q4Bytes); memset(roundQ8, 0, q8Bytes)
+        memset(expectedQ4, 0, q4Bytes); memset(expectedQ8, 0, q8Bytes)
+
+        let q8Mode = NanoKVCompressionMode.q8Group64
+        let q4Mode = NanoKVCompressionMode.q4Group64
+        var source = [UInt16](repeating: 0, count: 256)
+        var dequantized = [UInt16](repeating: 0, count: 256)
+        var q4Values = [UInt16](repeating: 0, count: 256)
+        let halfRows = q8Bytes / q8Mode.encodedHalfRowBytes
+        for half in 0..<halfRows {
+            for i in 0..<256 {
+                let value = Float((half * 31 + i * 17) % 511 - 255) * 0.125
+                source[i] = BF16.fromFloat(value)
+            }
+            source.withUnsafeBytes { raw in
+                q8Mode.packHalfRow(
+                    fromBF16: raw.baseAddress!.assumingMemoryBound(to: UInt16.self),
+                    into: q8.advanced(by: half * q8Mode.encodedHalfRowBytes)
+                )
+            }
+            dequantized.withUnsafeMutableBytes { raw in
+                q8Mode.unpackHalfRow(
+                    from: q8.advanced(by: half * q8Mode.encodedHalfRowBytes),
+                    intoBF16: raw.baseAddress!.assumingMemoryBound(to: UInt16.self)
+                )
+            }
+            dequantized.withUnsafeBytes { raw in
+                q4Mode.packHalfRow(
+                    fromBF16: raw.baseAddress!.assumingMemoryBound(to: UInt16.self),
+                    into: expectedQ4.advanced(by: half * q4Mode.encodedHalfRowBytes)
+                )
+            }
+            q4Values.withUnsafeMutableBytes { raw in
+                q4Mode.unpackHalfRow(
+                    from: expectedQ4.advanced(by: half * q4Mode.encodedHalfRowBytes),
+                    intoBF16: raw.baseAddress!.assumingMemoryBound(to: UInt16.self)
+                )
+            }
+            q4Values.withUnsafeBytes { raw in
+                q8Mode.packHalfRow(
+                    fromBF16: raw.baseAddress!.assumingMemoryBound(to: UInt16.self),
+                    into: expectedQ8.advanced(by: half * q8Mode.encodedHalfRowBytes)
+                )
+            }
+        }
+
+        V2RadixCoWStatePool.packQ8PageToQ4(srcQ8: q8, dstQ4: q4)
+        V2RadixCoWStatePool.unpackQ4PageToQ8(srcQ4: q4, dstQ8: roundQ8)
+        if let difference = firstDifference(q4, expectedQ4, count: q4Bytes) {
+            XCTFail("q4 conversion differs from native codec at byte \(difference)")
+            return
+        }
+        if let difference = firstDifference(roundQ8, expectedQ8, count: q8Bytes) {
+            XCTFail("q4->q8 conversion differs from native codec at byte \(difference)")
+            return
+        }
+    }
+
+    private func firstDifference(
+        _ lhs: UnsafeRawPointer,
+        _ rhs: UnsafeRawPointer,
+        count: Int
+    ) -> Int? {
+        let a = lhs.assumingMemoryBound(to: UInt8.self)
+        let b = rhs.assumingMemoryBound(to: UInt8.self)
+        for index in 0..<count where a[index] != b[index] { return index }
+        return nil
     }
 }

@@ -64,7 +64,11 @@ package final class VisionWeightStore: @unchecked Sendable {
         guard fd >= 0 else {
             throw VisionTowerError.io("cannot open \(path.path)")
         }
-        _ = fcntl(fd, F_NOCACHE, 1)
+        guard fcntl(fd, F_NOCACHE, 1) != -1 else {
+            let errorNumber = errno
+            close(fd)
+            throw VisionTowerError.io("F_NOCACHE failed for \(path.path): errno=\(errorNumber)")
+        }
         var ownsDescriptor = false
         defer {
             if !ownsDescriptor {
@@ -195,6 +199,52 @@ package final class VisionWeightStore: @unchecked Sendable {
         (metadata[name] ?? metadata["model.visual." + name])?.shape
     }
 
+    package func rawTensorByteCount(named name: String) -> Int? {
+        guard let info = metadata[name] ?? metadata["model.visual." + name] else { return nil }
+        return info.end - info.start
+    }
+
+    package func rawTensorDType(named name: String) -> String? {
+        (metadata[name] ?? metadata["model.visual." + name])?.dtype
+    }
+
+    /// Reads a bounded raw tensor range directly into caller-owned storage. No
+    /// internal float/stage allocation or permanent Metal buffer is created.
+    /// The caller must serialize access to the same destination range.
+    package func readRawTensor(
+        named name: String,
+        into destination: UnsafeMutableRawPointer,
+        capacity: Int,
+        offset: Int = 0,
+        byteCount: Int? = nil
+    ) throws -> Int {
+        guard let info = metadata[name] ?? metadata["model.visual." + name] else {
+            throw VisionTowerError.missingTensor(name)
+        }
+        let tensorBytes = info.end - info.start
+        let count = byteCount ?? (tensorBytes - offset)
+        guard offset >= 0, count >= 0, offset <= tensorBytes,
+              count <= tensorBytes - offset, capacity >= count
+        else {
+            throw VisionTowerError.io(
+                "raw tensor range out of bounds for \(name): offset=\(offset) count=\(count) tensorBytes=\(tensorBytes) capacity=\(capacity)"
+            )
+        }
+        guard count > 0 else { return 0 }
+        var done = 0
+        while done < count {
+            let chunk = min(4 * 1024 * 1024, count - done)
+            try Self.preadExact(
+                fd: descriptor,
+                into: destination.advanced(by: done),
+                count: chunk,
+                offset: info.start + offset + done
+            )
+            done += chunk
+        }
+        return count
+    }
+
     /// Streams one tensor into a reusable internal `[Float]` scratch buffer without
     /// allocating a fresh ~50 MiB heap array on every GEMM (`NEW-C1-27`).
     package func withFloatPointer<R>(
@@ -208,14 +258,17 @@ package final class VisionWeightStore: @unchecked Sendable {
         let bytes = info.end - info.start
         scratchLock.lock()
         defer { scratchLock.unlock() }
-        if floatScratch.count < max(1, elements) {
-            floatScratch = [Float](repeating: 0, count: max(1, elements))
+        func ensureFloatScratch() {
+            if floatScratch.count < max(1, elements) {
+                floatScratch = [Float](repeating: 0, count: max(1, elements))
+            }
         }
         switch info.dtype {
         case "BF16":
             guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("BF16 size mismatch for \(name)")
             }
+            ensureFloatScratch()
             if elements > 0 {
                 let stageElems = min(elements, 2 * 1024 * 1024)
                 if stageScratch.count < stageElems * 2 {
@@ -262,6 +315,7 @@ package final class VisionWeightStore: @unchecked Sendable {
             guard bytes % 2 == 0, elements == bytes / 2, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F16 size mismatch for \(name)")
             }
+            ensureFloatScratch()
             if elements > 0 {
                 let stageElems = min(elements, 2 * 1024 * 1024)
                 if stageScratch.count < stageElems * 2 {
@@ -294,6 +348,7 @@ package final class VisionWeightStore: @unchecked Sendable {
             guard bytes % 4 == 0, elements == bytes / 4, elements <= Int.max / MemoryLayout<Float>.stride else {
                 throw VisionTowerError.io("F32 size mismatch for \(name)")
             }
+            ensureFloatScratch()
             if bytes > 0 {
                 try floatScratch.withUnsafeMutableBytes { target in
                     guard let base = target.baseAddress else { return }

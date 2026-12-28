@@ -34,124 +34,133 @@ public enum V2PackerError: Error, CustomStringConvertible, Sendable {
 
 /// Deterministic `V2-M0.1` Zipfian Top-96 Hot Expert Profiler.
 ///
-/// Propagates a built-in 4-domain (`Swift/C++`, `Rust/C99`, `Python/Data-Science`, `English/Math`)
-/// Tekken-tokenized calibration + holdout corpus (`>= 4,096` calibration + `>= 1,024` holdout tokens)
-/// sequentially through the 40-block `Mistral5NanoModelGeometry` 3-stream wide residual (`F_NOCACHE`,
-/// bounded `< 200 MiB` RSS), evaluates exact `shortcut_moe_reader` + `shortcut_moe_pre_norm` +
-/// `Mistral5NanoRouterCPU.route` (`sigmoid + router_biases`, top-10) on every MoE block, optionally
-/// captures real `x_sc` router inputs for `V2-M0.2` routed-latent cosine verification, and selects the
-/// top-96 pinned Tier-1 experts per block (`52/53` MXFP4 split, `sum == 1,472`).
+/// The gate-qualified entry point is `runProfile(traceURL:modelRoot:)`, which consumes actual v1
+/// router decisions.  The older `runProfile(modelRoot:...)` below is retained only as an explicit
+/// diagnostic proxy: its approximate transformer propagation is NOT a valid V2-M0.1 measurement
+/// and returns `gateQualified == false`.  Do not publish its manifest as a qualified hot-expert
+/// artifact without replacing it with a real v1 trace.
 public enum ZipfProfiler {
+    /// Router decisions captured by the v1 production engine.  The hit tables are the only input
+    /// needed for deterministic top-96 selection; no approximation of the transformer is allowed
+    /// in this path.
+    public struct V2RouterTrace: Codable, Sendable {
+        public let schemaVersion: Int
+        public let calibrationTokens: Int
+        public let holdoutTokens: Int
+        public let blockIndices: [Int]
+        public let ffnLayers: [Int]
+        public let calibrationHits: [[UInt32]]
+        public let holdoutHits: [[UInt32]]
+
+        public init(
+            schemaVersion: Int = 2,
+            calibrationTokens: Int,
+            holdoutTokens: Int,
+            blockIndices: [Int],
+            ffnLayers: [Int],
+            calibrationHits: [[UInt32]],
+            holdoutHits: [[UInt32]]
+        ) {
+            self.schemaVersion = schemaVersion
+            self.calibrationTokens = calibrationTokens
+            self.holdoutTokens = holdoutTokens
+            self.blockIndices = blockIndices
+            self.ffnLayers = ffnLayers
+            self.calibrationHits = calibrationHits
+            self.holdoutHits = holdoutHits
+        }
+    }
+
     public struct ProfileResult: Sendable {
         public let manifest: V2HotExpertManifest
         /// Optional `[28][sampleCount * 3072]` real `x_sc` router input samples in `moeBlockIndices` order.
         public let capturedShortcutSamples: [[Float]]
         public let capturedSampleCount: Int
+        /// `false` for the legacy built-in proxy diagnostic, `true` only for a real v1 router trace.
+        public let gateQualified: Bool
+    }
+
+    /// Builds a gate-qualified manifest from a real v1 router trace and validates its geometry
+    /// against the installed package.  The trace must contain at least 4,096 calibration and
+    /// 1,024 holdout tokens, as required by V2-M0.1.
+    public static func runProfile(traceURL: URL, modelRoot: URL) throws -> ProfileResult {
+        let trace = try JSONDecoder().decode(V2RouterTrace.self, from: Data(contentsOf: traceURL))
+        guard trace.schemaVersion == 2 else {
+            throw V2PackerError.validationFailure("router trace schemaVersion must be 2")
+        }
+        guard trace.calibrationTokens >= 4_096, trace.holdoutTokens >= 1_024 else {
+            throw V2PackerError.validationFailure(
+                "router trace needs >= 4,096 calibration and >= 1,024 holdout tokens"
+            )
+        }
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: modelRoot,
+            rank: 0,
+            expectedManifestDigest: nil,
+            verifyFileDigests: false
+        )
+        let geometry = try Mistral5NanoModelGeometry(reader: reader)
+        guard trace.blockIndices == geometry.moeBlockIndices else {
+            throw V2PackerError.validationFailure("router trace blockIndices do not match geometry.moeBlockIndices")
+        }
+        var expectedFFNLayers: [Int] = []
+        expectedFFNLayers.reserveCapacity(geometry.moeBlockIndices.count)
+        for blockIndex in geometry.moeBlockIndices {
+            guard let block = geometry.blocks.first(where: { $0.block == blockIndex }),
+                  let layer = block.ffnLayer
+            else {
+                throw V2PackerError.validationFailure("MoE block \(blockIndex) has no ffnLayer")
+            }
+            expectedFFNLayers.append(layer)
+        }
+        guard trace.ffnLayers == expectedFFNLayers else {
+            throw V2PackerError.validationFailure("router trace ffnLayers do not match geometry")
+        }
+        let manifest = try V2HotExpertManifest.buildFromHitTables(
+            blockIndices: trace.blockIndices,
+            ffnLayers: trace.ffnLayers,
+            calibrationHits: trace.calibrationHits,
+            holdoutHits: trace.holdoutHits,
+            calibrationTokens: trace.calibrationTokens,
+            holdoutTokens: trace.holdoutTokens,
+            traceQualified: true
+        )
+        return ProfileResult(
+            manifest: manifest,
+            capturedShortcutSamples: [],
+            capturedSampleCount: 0,
+            gateQualified: true
+        )
     }
 
     // MARK: - Pure Ranking & MXFP4 Split Logic (Unit-Tested Independently of Model Files)
 
     /// Computes the `28` `LayerHotExperts` entries from raw `[28][512]` calibration and holdout hit tables.
+    /// The authoritative implementation lives beside the Codable schema so both entry points have
+    /// identical validation, overflow behavior, and deterministic tie-breaking.
     public static func buildManifestFromHitTables(
         blockIndices: [Int],
         ffnLayers: [Int],
         calibrationHits: [[UInt32]],
         holdoutHits: [[UInt32]],
         calibrationTokens: Int,
-        holdoutTokens: Int
+        holdoutTokens: Int,
+        traceQualified: Bool? = nil
     ) throws -> V2HotExpertManifest {
-        guard blockIndices.count == V2Constants.moeBlockCount,
-              ffnLayers.count == V2Constants.moeBlockCount,
-              calibrationHits.count == V2Constants.moeBlockCount,
-              holdoutHits.count == V2Constants.moeBlockCount
-        else {
-            throw V2PackerError.validationFailure(
-                "expected \(V2Constants.moeBlockCount) MoE layers, got \(blockIndices.count)"
-            )
-        }
-
-        // First rank all 512 experts per layer by calibration hits DESC (tie -> lower expert ID).
-        var rankedPerLayer: [[(id: UInt16, hits: UInt32)]] = []
-        rankedPerLayer.reserveCapacity(V2Constants.moeBlockCount)
-        for ord in 0..<V2Constants.moeBlockCount {
-            let cal = calibrationHits[ord]
-            let hold = holdoutHits[ord]
-            guard cal.count == V2Constants.routedExpertsPerBlock,
-                  hold.count == V2Constants.routedExpertsPerBlock
-            else {
-                throw V2PackerError.validationFailure("hit table \(ord) does not have 512 experts")
-            }
-            var pairs: [(id: UInt16, hits: UInt32)] = []
-            pairs.reserveCapacity(V2Constants.routedExpertsPerBlock)
-            for e in 0..<V2Constants.routedExpertsPerBlock {
-                pairs.append((UInt16(e), cal[e]))
-            }
-            pairs.sort {
-                if $0.hits != $1.hits { return $0.hits > $1.hits }
-                return $0.id < $1.id
-            }
-            rankedPerLayer.append(Array(pairs.prefix(V2Constants.hotExpertsPerLayer)))
-        }
-
-        // MXFP4 split: every block gets 52 MXFP4 slots (52 * 28 = 1,456);
-        // remaining 16 slots go to the 16 blocks whose rank-53 expert (0-based index 52) has the most hits
-        // (tie -> lower blockIndex).
-        let baseMXFP4 = 52
-        let extraBlocksNeeded = V2Constants.pinnedMXFP4Slots - baseMXFP4 * V2Constants.moeBlockCount // 16
-        let extraOrdinals: Set<Int> = Set(
-            (0..<V2Constants.moeBlockCount).sorted { lhs, rhs in
-                let lh = rankedPerLayer[lhs][baseMXFP4].hits
-                let rh = rankedPerLayer[rhs][baseMXFP4].hits
-                if lh != rh { return lh > rh }
-                return blockIndices[lhs] < blockIndices[rhs]
-            }.prefix(extraBlocksNeeded)
-        )
-
-        var layers: [V2HotExpertManifest.LayerHotExperts] = []
-        layers.reserveCapacity(V2Constants.moeBlockCount)
-        var coverageSum = 0.0
-
-        for ord in 0..<V2Constants.moeBlockCount {
-            let top96 = rankedPerLayer[ord]
-            let ids = top96.map(\.id)
-            let counts = top96.map(\.hits)
-            let hotSet = Set(ids.map(Int.init))
-            let hold = holdoutHits[ord]
-            var coveredHoldout: UInt64 = 0
-            var totalHoldout: UInt64 = 0
-            for e in 0..<V2Constants.routedExpertsPerBlock {
-                let h = UInt64(hold[e])
-                totalHoldout &+= h
-                if hotSet.contains(e) {
-                    coveredHoldout &+= h
-                }
-            }
-            let cov = totalHoldout > 0 ? Double(coveredHoldout) / Double(totalHoldout) : 0.0
-            coverageSum += cov
-            let mxfp4Count = baseMXFP4 + (extraOrdinals.contains(ord) ? 1 : 0)
-            layers.append(
-                V2HotExpertManifest.LayerHotExperts(
-                    blockIndex: blockIndices[ord],
-                    ffnLayer: ffnLayers[ord],
-                    hotExpertIDsByHits: ids,
-                    hitCounts: counts,
-                    mxfp4Count: mxfp4Count,
-                    estimatedCoverage: cov
-                )
-            )
-        }
-
-        let meanCov = coverageSum / Double(V2Constants.moeBlockCount)
-        return V2HotExpertManifest(
+        try V2HotExpertManifest.buildFromHitTables(
+            blockIndices: blockIndices,
+            ffnLayers: ffnLayers,
+            calibrationHits: calibrationHits,
+            holdoutHits: holdoutHits,
             calibrationTokens: calibrationTokens,
             holdoutTokens: holdoutTokens,
-            meanHoldoutCoverage: meanCov,
-            layers: layers
+            traceQualified: traceQualified
         )
     }
 
     // MARK: - Live Model Profiling on `node1`
 
+    /// Diagnostic proxy only; not a V2-M0.1 qualification gate.
     public static func runProfile(
         modelRoot: URL,
         calibrationPerDomain: Int = 1_152,
@@ -371,11 +380,11 @@ public enum ZipfProfiler {
                                 routes.append(r)
                                 if sp.isHoldout {
                                     for eid in r.expertIDs {
-                                        holdoutHits[moeOrd][eid] &+= 1
+                                        holdoutHits[moeOrd][eid] += 1
                                     }
                                 } else {
                                     for eid in r.expertIDs {
-                                        calibrationHits[moeOrd][eid] &+= 1
+                                        calibrationHits[moeOrd][eid] += 1
                                     }
                                 }
                             }
@@ -426,7 +435,8 @@ public enum ZipfProfiler {
         return ProfileResult(
             manifest: manifest,
             capturedShortcutSamples: capturedSamples,
-            capturedSampleCount: sampleCount
+            capturedSampleCount: sampleCount,
+            gateQualified: false
         )
     }
 

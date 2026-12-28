@@ -4,6 +4,7 @@ enum MonitorView: String, Sendable {
     case now = "NOW"
     case history = "HISTORY"
     case cache = "CACHE"
+    case v2 = "V2"
 }
 
 enum MonitorTheme: String, Sendable {
@@ -63,6 +64,7 @@ struct MonitorRenderOptions {
     var prefillMaxTokPerSec: Double = 25.0
     var decodeMaxTokPerSec: Double = 25.0
     var cacheMaxima: MonitorCacheMaxima = MonitorCacheMaxima()
+    var v2Maxima: MonitorV2Maxima = .default
 }
 
 struct NodeDisplay {
@@ -74,6 +76,8 @@ struct NodeDisplay {
     let isLocal: Bool
     let cache: TTDDCacheMetricsFile?
     let kvDisk: NanoKVDiskSample?
+    var v2: TTDDV2MetricsFile? = nil
+    var v2AgeSeconds: TimeInterval? = nil
 }
 
 struct NodeHistory {
@@ -201,6 +205,11 @@ enum MonitorRenderer {
                 nodes: nodes, servedModel: servedModel, columns: columns, width: width,
                 rows: rows, options: options, margin: margin)
         }
+        if options.view == .v2 {
+            return renderV2View(
+                nodes: nodes, columns: columns, width: width, rows: rows,
+                options: options, margin: margin)
+        }
         let gap = width >= 90 ? 2 : 1
         let headerHeight = 2
         let footerHeight = 5
@@ -232,6 +241,9 @@ enum MonitorRenderer {
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
         let servedLabel: String? = servedModel.map { model in
             let normalized = model.lowercased()
+            if normalized.contains("mistral-v2") || normalized.contains("nano-v2") {
+                return "Mistral 5 Nano V2"
+            }
             if normalized.contains("mistral") || normalized.contains("nemochonk") {
                 return "Mistral 5 Nano"
             }
@@ -284,6 +296,8 @@ enum MonitorRenderer {
             + MonitorANSI.paint("Reset", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("V2", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Theme", MonitorPalette.text)
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
@@ -419,6 +433,64 @@ enum MonitorRenderer {
         return out
     }
 
+    private static func renderV2View(
+        nodes: [NodeDisplay], columns: Int, width: Int, rows: Int,
+        options: MonitorRenderOptions, margin: Int
+    ) -> [String] {
+        func number(_ value: Double?, digits: Int = 1, suffix: String = "") -> String {
+            guard let value, value.isFinite else { return "n/a" }
+            return String(format: "%.\(digits)f", value) + suffix
+        }
+        func integer(_ value: Int) -> String { String(value) }
+
+        var lines: [String] = [
+            MonitorANSI.paint("TTDD / V2 HYPERPIPE-16", MonitorPalette.title, bold: true)
+                + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted),
+            MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule),
+            "",
+        ]
+        for rank in 0..<4 {
+            guard let node = nodes.indices.contains(rank) ? nodes[rank] : nil else { continue }
+            let snapshot = node.v2.map {
+                TTDDV2MetricsSnapshot(file: $0, ageSeconds: node.v2AgeSeconds ?? 0)
+            }
+            let valid = snapshot?.isValid(maxima: options.v2Maxima) == true
+            let fresh = snapshot?.isFresh == true
+            let status = valid ? "LIVE" : (fresh ? "INVALID" : "n/a")
+            lines.append(
+                MonitorANSI.paint("[HYPERPIPE-16] node\(rank + 1)", MonitorPalette.headerLabel, bold: true)
+                    + " " + MonitorANSI.paint(status, valid ? MonitorPalette.green : MonitorPalette.amber)
+            )
+            if valid, let file = node.v2 {
+                lines.append(fit(
+                    "  \(file.activeSessions)s \(file.waveMode) V=\(file.treeWidthV) "
+                        + "accepted=\(number(file.meanAcceptedTokens, digits: 2)) "
+                        + "T1=\(number(file.tier1HitPercent, suffix: "%")) "
+                        + "T2=\(number(file.tier2HitPercent, suffix: "%"))",
+                    width: width
+                ))
+                lines.append(fit(
+                    "  IDX=\(integer(file.indexerTokens)) KV-RAM=\(integer(file.kvRamTokens)) "
+                        + "NVMe=\(number(file.nvmeGiBPerSecond, digits: 2, suffix: " GiB/s")) "
+                        + "IOGPU=\(number(file.iogpuMiB, digits: 2, suffix: " MiB")) "
+                        + "FP=\(number(file.footprintMiB, digits: 1, suffix: " MiB")) "
+                        + "swap=\(file.swapoutsDelta)/\(file.swapinsDelta)",
+                    width: width
+                ))
+            } else {
+                lines.append(fit("  V2 telemetry unavailable, stale, or invalid; values=n/a", width: width))
+            }
+            lines.append("")
+        }
+        lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule))
+        lines.append("[n] NOW  [h] HISTORY  [c] CACHE  [v] V2  [q] Quit")
+        if !options.color {
+            lines = lines.map { stripANSI($0) }
+        }
+        let leftMargin = String(repeating: " ", count: margin)
+        return lines.prefix(max(1, rows)).map { fit(leftMargin + $0, width: columns) }
+    }
+
     private static func renderCacheView(
         nodes: [NodeDisplay], servedModel: String?, columns: Int, width: Int, rows: Int,
         options: MonitorRenderOptions, margin: Int
@@ -469,6 +541,9 @@ enum MonitorRenderer {
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
         let servedLabel: String? = servedModel.map { model in
             let normalized = model.lowercased()
+            if normalized.contains("mistral-v2") || normalized.contains("nano-v2") {
+                return "Mistral 5 Nano V2"
+            }
             if normalized.contains("mistral") || normalized.contains("nemochonk") {
                 return "Mistral 5 Nano"
             }
@@ -883,6 +958,8 @@ enum MonitorRenderer {
             + MonitorANSI.paint("Reset", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
+            + "    " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("V2", MonitorPalette.text)
             + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Theme", MonitorPalette.text)
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
@@ -1000,7 +1077,7 @@ enum MonitorRenderer {
             content = historyContent(
                 display: display, history: history, inner: inner, contentRows: contentRows,
                 options: options)
-        case .cache:
+        case .cache, .v2:
             content = []
         }
 

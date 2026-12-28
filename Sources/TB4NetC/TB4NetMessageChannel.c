@@ -34,6 +34,10 @@
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#include <math.h>
 
 #define WT_OK 0
 #define WT_ERR_INVALID_ARGUMENT (-1)
@@ -3306,4 +3310,512 @@ void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel) {
   pthread_mutex_destroy(&channel->send_mutex);
   pthread_mutex_destroy(&channel->mutex);
   free(channel);
+}
+
+/* ------------------------------------------------------------------------ */
+/* V2 four-rank raw-L2 ring                                                  */
+/* ------------------------------------------------------------------------ */
+
+#define TB4_V2_FRAME_ELEMS 4352U /* 8,704 B <= the 8,832 B inline L2 limit */
+#define TB4_V2_FRAME_BYTES (TB4_V2_FRAME_ELEMS * 2U)
+#define TB4_V2_RANK_COUNT 4U
+#define TB4_V2_GROUP_FRAMES 4U
+#define TB4_V2_OP_ALLREDUCE 1U
+#define TB4_V2_OP_BROADCAST 2U
+#define TB4_V2_OP_GREEDY_GATHER 3U
+#define TB4_V2_HEADER_MAGIC 0x32565241U /* "V2AR" */
+#define TB4_V2_HEADER_VERSION 1U
+
+struct tb4_v2_ring {
+  wt_tb4_message_channel_t *next;
+  wt_tb4_message_channel_t *previous;
+  uint8_t rank;
+  pthread_mutex_t mutex;
+  uint32_t transfer_ids[2];
+  uint16_t *work;
+  size_t work_elements;
+  tb4_v2_ring_stats_t stats;
+};
+
+typedef struct tb4_v2_header {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t operation;
+  uint32_t step_seq;
+  uint32_t group;
+  uint32_t hop;
+  uint32_t chunk;
+  uint32_t sender_rank;
+  uint32_t payload_bytes;
+} tb4_v2_header_t;
+
+void tb4_v2_arm64_yield(void) { tb4_arm64_yield(); }
+void tb4_v2_fence_acquire(void) { tb4_fence_acquire(); }
+void tb4_v2_fence_release(void) { tb4_fence_release(); }
+
+int32_t wt_tb4_message_channel_is_l2(const wt_tb4_message_channel_t *channel) {
+  if (channel == NULL) return 0;
+  return channel->transport == WT_TRANSPORT_L2 &&
+                 atomic_load_explicit(&channel->closed, memory_order_acquire) == 0
+             ? 1
+             : 0;
+}
+
+static void tb4_v2_store_u32(uint8_t *out, uint32_t value) {
+  out[0] = (uint8_t)(value & 0xFFU);
+  out[1] = (uint8_t)((value >> 8) & 0xFFU);
+  out[2] = (uint8_t)((value >> 16) & 0xFFU);
+  out[3] = (uint8_t)((value >> 24) & 0xFFU);
+}
+
+static uint32_t tb4_v2_load_u32(const uint8_t *in) {
+  return (uint32_t)in[0] | ((uint32_t)in[1] << 8) | ((uint32_t)in[2] << 16) |
+         ((uint32_t)in[3] << 24);
+}
+
+/* The on-wire header is 40 bytes.  Keeping it explicit avoids C struct
+ * padding and endian-dependent wire layouts. */
+#define TB4_V2_WIRE_HEADER_BYTES 40U
+
+static void tb4_v2_encode_wire_header(uint8_t out[TB4_V2_WIRE_HEADER_BYTES],
+                                      uint32_t operation, uint32_t step_seq,
+                                      uint32_t group, uint32_t hop,
+                                      uint32_t chunk, uint8_t sender_rank,
+                                      size_t payload_bytes) {
+  memset(out, 0, TB4_V2_WIRE_HEADER_BYTES);
+  tb4_v2_store_u32(out + 0U, TB4_V2_HEADER_MAGIC);
+  tb4_v2_store_u32(out + 4U, TB4_V2_HEADER_VERSION);
+  tb4_v2_store_u32(out + 8U, operation);
+  tb4_v2_store_u32(out + 12U, step_seq);
+  tb4_v2_store_u32(out + 16U, group);
+  tb4_v2_store_u32(out + 20U, hop);
+  tb4_v2_store_u32(out + 24U, chunk);
+  tb4_v2_store_u32(out + 28U, (uint32_t)sender_rank);
+  tb4_v2_store_u32(out + 32U, (uint32_t)payload_bytes);
+  tb4_v2_store_u32(out + 36U, 0U);
+}
+
+static void tb4_v2_decode_wire_header(const uint8_t in[TB4_V2_WIRE_HEADER_BYTES],
+                                      tb4_v2_header_t *out) {
+  out->magic = tb4_v2_load_u32(in + 0U);
+  out->version = tb4_v2_load_u32(in + 4U);
+  out->operation = tb4_v2_load_u32(in + 8U);
+  out->step_seq = tb4_v2_load_u32(in + 12U);
+  out->group = tb4_v2_load_u32(in + 16U);
+  out->hop = tb4_v2_load_u32(in + 20U);
+  out->chunk = tb4_v2_load_u32(in + 24U);
+  out->sender_rank = tb4_v2_load_u32(in + 28U);
+  out->payload_bytes = tb4_v2_load_u32(in + 32U);
+}
+
+static uint32_t tb4_v2_mod4(int value) {
+  int result = value % 4;
+  if (result < 0) result += 4;
+  return (uint32_t)result;
+}
+
+static size_t tb4_v2_frame_elements(size_t count, size_t frame) {
+  size_t first = frame * (size_t)TB4_V2_FRAME_ELEMS;
+  if (first >= count) return 0U;
+  size_t remaining = count - first;
+  return remaining < (size_t)TB4_V2_FRAME_ELEMS
+             ? remaining
+             : (size_t)TB4_V2_FRAME_ELEMS;
+}
+
+static int32_t tb4_v2_send_message(tb4_msg_channel_t *ring, int link,
+                                   uint32_t operation, uint32_t step_seq,
+                                   uint32_t group, uint32_t hop,
+                                   uint32_t chunk, const uint8_t *payload,
+                                   size_t payload_bytes) {
+  if (payload_bytes > (size_t)TB4_V2_FRAME_BYTES) return WT_ERR_INVALID_ARGUMENT;
+  uint8_t header[TB4_V2_WIRE_HEADER_BYTES];
+  tb4_v2_encode_wire_header(header, operation, step_seq, group, hop, chunk,
+                            ring->rank, payload_bytes);
+  uint32_t transfer_id = ring->transfer_ids[link];
+  ring->transfer_ids[link] =
+      transfer_id == UINT32_MAX ? 1U : transfer_id + 1U;
+  wt_tb4_message_channel_t *channel =
+      link == 0 ? ring->next : ring->previous;
+  return wt_tb4_message_channel_send_parts(channel, transfer_id, header,
+                                            sizeof(header), payload,
+                                            payload_bytes);
+}
+
+static int32_t tb4_v2_recv_message(tb4_msg_channel_t *ring, uint32_t operation,
+                                   uint32_t step_seq, uint32_t group,
+                                   uint32_t hop, uint32_t chunk,
+                                   uint8_t expected_sender, uint8_t *payload,
+                                   size_t payload_capacity,
+                                   size_t expected_payload_bytes) {
+  uint8_t header[TB4_V2_WIRE_HEADER_BYTES];
+  size_t actual_payload_bytes = 0U;
+  int32_t status = wt_tb4_message_channel_recv_parts(
+      ring->previous, header, sizeof(header), payload, payload_capacity,
+      &actual_payload_bytes);
+  if (status != WT_OK) return status;
+  tb4_v2_header_t decoded;
+  tb4_v2_decode_wire_header(header, &decoded);
+  int valid = decoded.magic == TB4_V2_HEADER_MAGIC &&
+              decoded.version == TB4_V2_HEADER_VERSION &&
+              decoded.operation == operation && decoded.step_seq == step_seq &&
+              decoded.group == group && decoded.hop == hop &&
+              decoded.chunk == chunk &&
+              decoded.sender_rank == (uint32_t)expected_sender &&
+              decoded.payload_bytes == (uint32_t)expected_payload_bytes &&
+              actual_payload_bytes == expected_payload_bytes &&
+              actual_payload_bytes <= payload_capacity;
+  if (!valid) return WT_ERR_PROTOCOL;
+  return WT_OK;
+}
+
+static int tb4_v2_link_rank_matches(
+    const wt_tb4_message_channel_t *channel, uint8_t local_rank,
+    uint8_t peer_rank) {
+  const wt_l2_endpoint_t *local = wt_l2_find_mac(channel->local_mac);
+  const wt_l2_endpoint_t *peer = wt_l2_find_mac(channel->peer_mac);
+  if (local != NULL && peer != NULL) {
+    return local->rank == local_rank && peer->rank == peer_rank;
+  }
+  const char *allow = getenv("TTDD_TB4_ALLOW_UNLISTED_MAC");
+  return allow != NULL && strcmp(allow, "1") == 0;
+}
+
+int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
+                         wt_tb4_message_channel_t *previous, uint8_t rank,
+                         tb4_msg_channel_t **out_ring) {
+  if (out_ring == NULL) return WT_ERR_INVALID_ARGUMENT;
+  *out_ring = NULL;
+  if (next == NULL || previous == NULL || next == previous || rank >= 4U ||
+      wt_tb4_message_channel_is_l2(next) != 1 ||
+      wt_tb4_message_channel_is_l2(previous) != 1 ||
+      tb4_v2_link_rank_matches(next, rank, (uint8_t)((rank + 1U) & 3U)) != 1 ||
+      tb4_v2_link_rank_matches(previous, rank, (uint8_t)((rank + 3U) & 3U)) != 1) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  tb4_msg_channel_t *ring = (tb4_msg_channel_t *)calloc(1U, sizeof(*ring));
+  if (ring == NULL) return wt_io_failure(ENOMEM);
+  ring->next = next;
+  ring->previous = previous;
+  ring->rank = rank;
+  ring->transfer_ids[0] = 1U;
+  ring->transfer_ids[1] = 1U;
+  int rc = pthread_mutex_init(&ring->mutex, NULL);
+  if (rc != 0) {
+    free(ring);
+    return wt_io_failure(rc);
+  }
+  *out_ring = ring;
+  return WT_OK;
+}
+
+void tb4_v2_ring_destroy(tb4_msg_channel_t *ring) {
+  if (ring == NULL) return;
+  wt_tb4_message_channel_destroy(ring->next);
+  wt_tb4_message_channel_destroy(ring->previous);
+  pthread_mutex_destroy(&ring->mutex);
+  free(ring->work);
+  free(ring);
+}
+
+int32_t tb4_v2_ring_get_stats(tb4_msg_channel_t *ring,
+                              tb4_v2_ring_stats_t *out_stats) {
+  if (ring == NULL || out_stats == NULL) return WT_ERR_INVALID_ARGUMENT;
+  pthread_mutex_lock(&ring->mutex);
+  *out_stats = ring->stats;
+  pthread_mutex_unlock(&ring->mutex);
+  return WT_OK;
+}
+
+static float tb4_v2_bf16_to_f32(uint16_t value) {
+  uint32_t bits = (uint32_t)value << 16;
+  float result;
+  memcpy(&result, &bits, sizeof(result));
+  return result;
+}
+
+static uint16_t tb4_v2_f32_to_bf16_rne(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  if ((bits & 0x7FFFFFFFU) > 0x7F800000U) {
+    return (uint16_t)((bits >> 16) | 0x0040U);
+  }
+  uint32_t lsb = (bits >> 16) & 1U;
+  return (uint16_t)((bits + 0x7FFFU + lsb) >> 16);
+}
+
+#if defined(__aarch64__)
+static inline float32x4_t tb4_v2_bf16x4_to_f32(uint16x4_t value) {
+  return vreinterpretq_f32_u32(vshll_n_u16(value, 16));
+}
+#endif
+
+void tb4_v2_bf16_add_inplace(uint16_t *dst, const uint16_t *src, size_t count) {
+  if (dst == NULL || src == NULL) return;
+#if defined(__aarch64__)
+  size_t i = 0U;
+  for (; i + 8U <= count; i += 8U) {
+    uint16x8_t a = vld1q_u16(dst + i);
+    uint16x8_t b = vld1q_u16(src + i);
+    uint16_t original_a[8];
+    uint16_t original_b[8];
+    vst1q_u16(original_a, a);
+    vst1q_u16(original_b, b);
+    float32x4_t sum0 = vaddq_f32(tb4_v2_bf16x4_to_f32(vget_low_u16(a)),
+                                 tb4_v2_bf16x4_to_f32(vget_low_u16(b)));
+    float32x4_t sum1 = vaddq_f32(tb4_v2_bf16x4_to_f32(vget_high_u16(a)),
+                                 tb4_v2_bf16x4_to_f32(vget_high_u16(b)));
+    uint32x4_t bits0 = vreinterpretq_u32_f32(sum0);
+    uint32x4_t bits1 = vreinterpretq_u32_f32(sum1);
+    uint32x4_t rounding0 = vaddq_u32(
+        vdupq_n_u32(0x7FFFU),
+        vandq_u32(vshrq_n_u32(bits0, 16), vdupq_n_u32(1U)));
+    uint32x4_t rounding1 = vaddq_u32(
+        vdupq_n_u32(0x7FFFU),
+        vandq_u32(vshrq_n_u32(bits1, 16), vdupq_n_u32(1U)));
+    uint16x4_t out0 = vmovn_u32(vshrq_n_u32(vaddq_u32(bits0, rounding0), 16));
+    uint16x4_t out1 = vmovn_u32(vshrq_n_u32(vaddq_u32(bits1, rounding1), 16));
+    vst1q_u16(dst + i, vcombine_u16(out0, out1));
+    float sums[8];
+    vst1q_f32(sums, sum0);
+    vst1q_f32(sums + 4, sum1);
+    /* Match the Metal shader's canonical NaN payload rule exactly. */
+    for (size_t lane = 0U; lane < 8U; lane++) {
+      if (!isfinite(sums[lane])) {
+        float sum = tb4_v2_bf16_to_f32(original_a[lane]) +
+                    tb4_v2_bf16_to_f32(original_b[lane]);
+        dst[i + lane] = tb4_v2_f32_to_bf16_rne(sum);
+      }
+    }
+  }
+  for (; i < count; i++) {
+    float sum = tb4_v2_bf16_to_f32(dst[i]) + tb4_v2_bf16_to_f32(src[i]);
+    dst[i] = tb4_v2_f32_to_bf16_rne(sum);
+  }
+#else
+  for (size_t i = 0U; i < count; i++) {
+    float sum = tb4_v2_bf16_to_f32(dst[i]) + tb4_v2_bf16_to_f32(src[i]);
+    dst[i] = tb4_v2_f32_to_bf16_rne(sum);
+  }
+#endif
+}
+
+int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
+                                      uint16_t *inout_bf16, size_t count,
+                                      uint32_t step_seq) {
+  if (ch == NULL || inout_bf16 == NULL || count == 0U ||
+      count > SIZE_MAX / sizeof(uint16_t)) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  size_t frame_count = count / (size_t)TB4_V2_FRAME_ELEMS;
+  if (count % (size_t)TB4_V2_FRAME_ELEMS != 0U) frame_count++;
+  if (frame_count == 0U || frame_count > (size_t)UINT32_MAX) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  size_t padded_frames = (frame_count + 3U) & ~(size_t)3U;
+  if (padded_frames < frame_count ||
+      padded_frames > SIZE_MAX / (size_t)TB4_V2_FRAME_ELEMS) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  size_t work_elements = padded_frames * (size_t)TB4_V2_FRAME_ELEMS;
+  if (work_elements > SIZE_MAX / sizeof(uint16_t)) return WT_ERR_INVALID_ARGUMENT;
+  pthread_mutex_lock(&ch->mutex);
+  if (ch->work_elements < work_elements) {
+    uint16_t *replacement = (uint16_t *)calloc(work_elements, sizeof(uint16_t));
+    if (replacement == NULL) {
+      pthread_mutex_unlock(&ch->mutex);
+      return wt_io_failure(ENOMEM);
+    }
+    free(ch->work);
+    ch->work = replacement;
+    ch->work_elements = work_elements;
+  }
+  uint16_t *work = ch->work;
+  if (padded_frames > frame_count) {
+    memset(work + frame_count * (size_t)TB4_V2_FRAME_ELEMS, 0,
+           (padded_frames - frame_count) * (size_t)TB4_V2_FRAME_ELEMS *
+               sizeof(uint16_t));
+  }
+  for (size_t frame = 0U; frame < frame_count; frame++) {
+    size_t elements = tb4_v2_frame_elements(count, frame);
+    memcpy(work + frame * (size_t)TB4_V2_FRAME_ELEMS,
+           inout_bf16 + frame * (size_t)TB4_V2_FRAME_ELEMS,
+           elements * sizeof(uint16_t));
+  }
+
+  int32_t status = WT_OK;
+  uint8_t rank = ch->rank;
+  for (size_t group_start = 0U; group_start < padded_frames;
+       group_start += TB4_V2_GROUP_FRAMES) {
+    uint32_t group = (uint32_t)(group_start / TB4_V2_GROUP_FRAMES);
+    /* Three reduce-scatter hops.  Each logical chunk is at most one inline
+     * raw-L2 frame; groups of four frames preserve the 3+3 ring schedule. */
+    for (uint32_t hop = 0U; hop < 3U; hop++) {
+      uint32_t send_chunk = tb4_v2_mod4((int)rank - (int)hop);
+      uint32_t recv_chunk = tb4_v2_mod4((int)rank - (int)hop - 1);
+      size_t send_frame = group_start + (size_t)send_chunk;
+      size_t recv_frame = group_start + (size_t)recv_chunk;
+      size_t send_elements = tb4_v2_frame_elements(count, send_frame);
+      size_t recv_elements = tb4_v2_frame_elements(count, recv_frame);
+      status = tb4_v2_send_message(
+          ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, group, hop, send_chunk,
+          (const uint8_t *)(work + send_frame * (size_t)TB4_V2_FRAME_ELEMS),
+          send_elements * sizeof(uint16_t));
+      if (status != WT_OK) goto cleanup;
+      uint16_t incoming[TB4_V2_FRAME_ELEMS];
+      status = tb4_v2_recv_message(
+          ch, TB4_V2_OP_ALLREDUCE, step_seq, group, hop, recv_chunk,
+          (uint8_t)((rank + 3U) & 3U), (uint8_t *)incoming,
+          sizeof(incoming), recv_elements * sizeof(uint16_t));
+      if (status != WT_OK) goto cleanup;
+      if (recv_elements > 0U) {
+        tb4_v2_bf16_add_inplace(
+            work + recv_frame * (size_t)TB4_V2_FRAME_ELEMS, incoming,
+            recv_elements);
+      }
+    }
+    /* Three allgather hops copy the fully reduced chunks; no second rounding
+     * or rank-order-dependent addition is performed here. */
+    for (uint32_t hop = 0U; hop < 3U; hop++) {
+      uint32_t send_chunk = tb4_v2_mod4((int)rank + 1 - (int)hop);
+      uint32_t recv_chunk = tb4_v2_mod4((int)rank - (int)hop);
+      size_t send_frame = group_start + (size_t)send_chunk;
+      size_t recv_frame = group_start + (size_t)recv_chunk;
+      size_t send_elements = tb4_v2_frame_elements(count, send_frame);
+      size_t recv_elements = tb4_v2_frame_elements(count, recv_frame);
+      status = tb4_v2_send_message(
+          ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, group, hop + 3U, send_chunk,
+          (const uint8_t *)(work + send_frame * (size_t)TB4_V2_FRAME_ELEMS),
+          send_elements * sizeof(uint16_t));
+      if (status != WT_OK) goto cleanup;
+      uint16_t incoming[TB4_V2_FRAME_ELEMS];
+      status = tb4_v2_recv_message(
+          ch, TB4_V2_OP_ALLREDUCE, step_seq, group, hop + 3U, recv_chunk,
+          (uint8_t)((rank + 3U) & 3U), (uint8_t *)incoming,
+          sizeof(incoming), recv_elements * sizeof(uint16_t));
+      if (status != WT_OK) goto cleanup;
+      if (recv_elements > 0U) {
+        memcpy(work + recv_frame * (size_t)TB4_V2_FRAME_ELEMS, incoming,
+               recv_elements * sizeof(uint16_t));
+      }
+    }
+  }
+  for (size_t frame = 0U; frame < frame_count; frame++) {
+    size_t elements = tb4_v2_frame_elements(count, frame);
+    memcpy(inout_bf16 + frame * (size_t)TB4_V2_FRAME_ELEMS,
+           work + frame * (size_t)TB4_V2_FRAME_ELEMS,
+           elements * sizeof(uint16_t));
+  }
+  ch->stats.allreduces++;
+
+cleanup:
+  if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
+                              size_t count, uint32_t step_seq,
+                              uint8_t owner_rank) {
+  if (ch == NULL || inout_bf16 == NULL || count == 0U ||
+      count > (size_t)TB4_V2_FRAME_ELEMS || owner_rank >= 4U) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int32_t status = WT_OK;
+  uint16_t buffer[TB4_V2_FRAME_ELEMS];
+  memcpy(buffer, inout_bf16, count * sizeof(uint16_t));
+  size_t payload_bytes = count * sizeof(uint16_t);
+  for (uint32_t hop = 0U; hop < 3U; hop++) {
+    uint8_t sender = (uint8_t)((owner_rank + hop) & 3U);
+    uint8_t receiver = (uint8_t)((owner_rank + hop + 1U) & 3U);
+    if (ch->rank == sender) {
+      status = tb4_v2_send_message(ch, 0, TB4_V2_OP_BROADCAST, step_seq,
+                                   owner_rank, hop, 0U,
+                                   (const uint8_t *)buffer, payload_bytes);
+      if (status != WT_OK) goto cleanup;
+    }
+    if (ch->rank == receiver) {
+      uint16_t incoming[TB4_V2_FRAME_ELEMS];
+      status = tb4_v2_recv_message(
+          ch, TB4_V2_OP_BROADCAST, step_seq, owner_rank, hop, 0U, sender,
+          (uint8_t *)incoming, sizeof(incoming), payload_bytes);
+      if (status != WT_OK) goto cleanup;
+      memcpy(buffer, incoming, payload_bytes);
+    }
+  }
+  memcpy(inout_bf16, buffer, payload_bytes);
+  ch->stats.broadcasts++;
+
+cleanup:
+  if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+static void tb4_v2_store_greedy_record(uint8_t out[8], float max_logit,
+                                       uint32_t token_id) {
+  uint32_t bits;
+  memcpy(&bits, &max_logit, sizeof(bits));
+  tb4_v2_store_u32(out, bits);
+  tb4_v2_store_u32(out + 4U, token_id);
+}
+
+static void tb4_v2_load_greedy_record(const uint8_t in[8], float *max_logit,
+                                      uint32_t *token_id) {
+  uint32_t bits = tb4_v2_load_u32(in);
+  memcpy(max_logit, &bits, sizeof(bits));
+  *token_id = tb4_v2_load_u32(in + 4U);
+}
+
+int32_t tb4_v2_greedy_argmax(tb4_msg_channel_t *ch, float local_max_logit,
+                             uint32_t local_global_argmax, uint32_t step_seq,
+                             float *out_max_logit,
+                             uint32_t *out_global_argmax) {
+  if (ch == NULL || out_max_logit == NULL || out_global_argmax == NULL ||
+      !isfinite(local_max_logit)) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int32_t status = WT_OK;
+  uint8_t records[4][8];
+  tb4_v2_store_greedy_record(records[ch->rank], local_max_logit,
+                             local_global_argmax);
+  for (uint32_t hop = 0U; hop < 3U; hop++) {
+    uint32_t send_chunk = tb4_v2_mod4((int)ch->rank - (int)hop);
+    uint32_t recv_chunk = tb4_v2_mod4((int)ch->rank - (int)hop - 1);
+    status = tb4_v2_send_message(ch, 0, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U,
+                                 hop, send_chunk, records[send_chunk], 8U);
+    if (status != WT_OK) goto cleanup;
+    uint8_t incoming[8];
+    status = tb4_v2_recv_message(
+        ch, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, hop, recv_chunk,
+        (uint8_t)((ch->rank + 3U) & 3U), incoming, sizeof(incoming), 8U);
+    if (status != WT_OK) goto cleanup;
+    memcpy(records[recv_chunk], incoming, sizeof(incoming));
+  }
+  float best_logit = 0.0f;
+  uint32_t best_id = UINT32_MAX;
+  for (uint32_t chunk = 0U; chunk < 4U; chunk++) {
+    float logit;
+    uint32_t token_id;
+    tb4_v2_load_greedy_record(records[chunk], &logit, &token_id);
+    if (!isfinite(logit)) {
+      status = WT_ERR_PROTOCOL;
+      goto cleanup;
+    }
+    if (chunk == 0U || logit > best_logit ||
+        (logit == best_logit && token_id < best_id)) {
+      best_logit = logit;
+      best_id = token_id;
+    }
+  }
+  *out_max_logit = best_logit;
+  *out_global_argmax = best_id;
+  ch->stats.greedy_gathers++;
+
+cleanup:
+  if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
 }

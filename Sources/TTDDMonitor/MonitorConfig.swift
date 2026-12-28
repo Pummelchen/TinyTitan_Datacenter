@@ -74,6 +74,15 @@ struct MonitorGaugeMaxima: Codable, Equatable, Sendable {
     var aneMaxGBs: Double = 64.0
 }
 
+struct MonitorV2Maxima: Codable, Equatable, Sendable {
+    var sessionsMax: Int = 16
+    var indexerTokensMax: Int = 65_536
+    var kvTokensMax: Int = 65_536
+    var iogpuMaxMiB: Double = 4_096.0
+
+    static let `default` = MonitorV2Maxima()
+}
+
 struct MonitorDynamicConfig: Codable, Equatable, Sendable {
     static let defaultReloadIntervalSeconds: Double = 60.0
     static let defaultFileName = "ttdd-monitor-config.json"
@@ -82,6 +91,7 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
     var reloadIntervalSeconds: Double = MonitorDynamicConfig.defaultReloadIntervalSeconds
     var gauges: MonitorGaugeMaxima = MonitorGaugeMaxima()
     var cache: MonitorCacheMaxima = MonitorCacheMaxima()
+    var v2: MonitorV2Maxima = .default
 
     static let `default` = MonitorDynamicConfig()
 
@@ -111,10 +121,18 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
         var aneMaxGbS: Double?
     }
 
+    private struct PartialV2: Codable {
+        var sessionsMax: Int?
+        var indexerTokensMax: Int?
+        var kvTokensMax: Int?
+        var iogpuMaxMiB: Double?
+    }
+
     private struct PartialRoot: Codable {
         var reloadIntervalSeconds: Double?
         var gauges: PartialGauges?
         var cache: PartialCache?
+        var v2: PartialV2?
     }
 
     private static func positiveFinite(_ value: Double?, fallback: Double, minFloor: Double = 1e-6) -> Double {
@@ -178,6 +196,13 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
             out.cache.staleAfterSeconds = positiveFinite(
                 c.staleAfterSeconds, fallback: out.cache.staleAfterSeconds, minFloor: 1.0)
         }
+        if let v = partial.v2 {
+            if let value = v.sessionsMax, value > 0 { out.v2.sessionsMax = value }
+            if let value = v.indexerTokensMax, value > 0 { out.v2.indexerTokensMax = value }
+            if let value = v.kvTokensMax, value > 0 { out.v2.kvTokensMax = value }
+            out.v2.iogpuMaxMiB = positiveFinite(
+                v.iogpuMaxMiB, fallback: out.v2.iogpuMaxMiB)
+        }
         return out
     }
 
@@ -206,6 +231,12 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
                 "ssd_low_free_warn_ratio": 0.10,
                 "hit_rate_max_percent": 100.0,
                 "stale_after_seconds": 15.0
+              },
+              "v2": {
+                "sessions_max": 16,
+                "indexer_tokens_max": 65536,
+                "kv_tokens_max": 65536,
+                "iogpu_max_mib": 4096.0
               }
             }
             """ + "\n"

@@ -2,65 +2,134 @@ import Darwin
 import Foundation
 import SQLite3
 
-/// Apple M2 (`4` Avalanche P-Cores + `4` Blizzard E-Cores) thread topology & SQLite page-cache isolation (`V2-M1.4`).
-///
-/// - **Avalanche P-Cores (`QOS_CLASS_USER_INTERACTIVE` / `QOS_CLASS_USER_INITIATED`):**
-///   Reserved strictly for `P-Core 0` (Macro-CB encoder), `P-Core 1` (Polled raw-L2 ring),
-///   `P-Core 2` (AMX lookahead + `S3-FIFO` resolver), and `P-Core 3` (`2`-fd `F_NOCACHE` NVMe DMA coordinator).
-/// - **Blizzard E-Cores (`QOS_CLASS_UTILITY` / `QOS_CLASS_BACKGROUND`):**
-///   Mandatory for Rank-0 HTTP accept/parse, Tekken BPE tokenization, XGrammar bitmask advancement,
-///   SSE chunk serialization, and SQLite cache persistence (`PRAGMA cache_size = -4096; PRAGMA mmap_size = 0;`).
+/// Noncapturing C entry point for dedicated pthreads. The context is a single
+/// retained reference consumed by `takeRetainedValue()` exactly once on start.
+private func ttddV2PThreadTrampoline(_ rawPtr: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
+    let ctx = Unmanaged<V2ThreadTopology.ThreadTrampoline>.fromOpaque(rawPtr).takeRetainedValue()
+    _ = pthread_setname_np(ctx.name)
+    if let error = V2ThreadTopology.pinCurrentThread(
+        cluster: .performance,
+        qos: ctx.qos,
+        affinityTag: ctx.affinityTag
+    ) {
+        ctx.startupState.recordError(error)
+        return nil
+    }
+    ctx.body()
+    return nil
+}
+
+/// Apple M2 P/E-cluster thread topology and SQLite memory isolation (`V2-M1.4`).
+/// QoS alone is not core affinity; these launchers also set Mach affinity tags and
+/// the `kern.sched_thread_bind_cluster_type` cluster selector.
 public enum V2ThreadTopology {
+    public typealias ErrorHandler = @Sendable (String) -> Void
+    public typealias CompletionHandler = @Sendable () -> Void
+
+    fileprivate enum Cluster {
+        case performance
+        case efficiency
+    }
+
+    fileprivate final class WorkerStartupState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var errorMessage: String?
+
+        func recordError(_ message: String?) {
+            lock.lock()
+            errorMessage = message
+            lock.unlock()
+        }
+
+        var error: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return errorMessage
+        }
+    }
+
     public final class DedicatedWorkerHandle: @unchecked Sendable {
         fileprivate let thread: pthread_t
         public let name: String
+        fileprivate let startupState: WorkerStartupState
 
-        fileprivate init(thread: pthread_t, name: String) {
+        fileprivate init(thread: pthread_t, name: String, startupState: WorkerStartupState) {
             self.thread = thread
             self.name = name
+            self.startupState = startupState
         }
+
+        public var startupError: String? { startupState.error }
 
         public func join() {
             pthread_join(thread, nil)
         }
     }
 
-    private final class ThreadTrampoline {
+    fileprivate final class ThreadTrampoline: @unchecked Sendable {
         let name: String
         let qos: qos_class_t
+        let affinityTag: Int32
+        let startupState: WorkerStartupState
         let body: @Sendable () -> Void
 
-        init(name: String, qos: qos_class_t, body: @escaping @Sendable () -> Void) {
+        init(
+            name: String,
+            qos: qos_class_t,
+            affinityTag: Int32,
+            startupState: WorkerStartupState,
+            body: @escaping @Sendable () -> Void
+        ) {
             self.name = name
             self.qos = qos
+            self.affinityTag = affinityTag
+            self.startupState = startupState
             self.body = body
         }
     }
 
-    /// Spawns a dedicated `pthread` pinned to the Avalanche P-core QoS tier (`QOS_CLASS_USER_INTERACTIVE` default).
+    /// Spawns a dedicated P-cluster worker. Dedicated workers need unique tags;
+    /// the two NVMe pread helpers are the documented exception and intentionally
+    /// share P-Core 3 through the `V2NVMeReader` initializer (0 leaves the tag unset).
     public static func spawnDedicatedPCoreWorker(
         name: String,
         qos: qos_class_t = QOS_CLASS_USER_INTERACTIVE,
+        affinityTag: Int32 = 1,
         body: @escaping @Sendable () -> Void
     ) throws -> DedicatedWorkerHandle {
         var attr = pthread_attr_t()
-        pthread_attr_init(&attr)
+        guard pthread_attr_init(&attr) == 0 else {
+            throw NSError(domain: "V2ThreadTopology", code: 1, userInfo: [NSLocalizedDescriptionKey: "pthread_attr_init failed"])
+        }
         defer { pthread_attr_destroy(&attr) }
-        pthread_attr_set_qos_class_np(&attr, qos, 0)
+        let qosResult = pthread_attr_set_qos_class_np(&attr, qos, 0)
+        guard qosResult == 0 else {
+            throw NSError(
+                domain: "V2ThreadTopology",
+                code: Int(qosResult),
+                userInfo: [NSLocalizedDescriptionKey: "pthread_attr_set_qos_class_np failed"]
+            )
+        }
 
-        let box = ThreadTrampoline(name: name, qos: qos, body: body)
+        let startupState = WorkerStartupState()
+        let box = ThreadTrampoline(
+            name: name,
+            qos: qos,
+            affinityTag: affinityTag,
+            startupState: startupState,
+            body: body
+        )
         let retained = Unmanaged.passRetained(box).toOpaque()
+        // The C start routine consumes this retained reference with
+        // takeRetainedValue(). If pthread_create fails, the failure path below
+        // releases the same reference instead.
+        let startRoutine: @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? =
+            ttddV2PThreadTrampoline
         var tid: pthread_t?
         let rc = pthread_create(
             &tid,
             &attr,
-            { rawPtr -> UnsafeMutableRawPointer? in
-                let ctx = Unmanaged<ThreadTrampoline>.fromOpaque(rawPtr).takeRetainedValue()
-                _ = pthread_setname_np(ctx.name)
-                _ = pthread_set_qos_class_self_np(ctx.qos, 0)
-                ctx.body()
-                return nil
-            },
+            startRoutine,
             retained
         )
         guard rc == 0, let tid else {
@@ -71,26 +140,117 @@ public enum V2ThreadTopology {
                 userInfo: [NSLocalizedDescriptionKey: "pthread_create(\(name)) failed rc=\(rc)"]
             )
         }
-        return DedicatedWorkerHandle(thread: tid, name: name)
+        return DedicatedWorkerHandle(thread: tid, name: name, startupState: startupState)
     }
 
-    /// Creates a concurrent Blizzard E-core frontend queue (`qos: .utility`), asserting `QOS_CLASS_UTILITY` on execution.
+    /// Creates a concurrent E-cluster frontend queue. Submit work through
+    /// `asyncOnECore` with a distinct affinity tag for each concurrent worker.
     public static func spawnECoreFrontendQueue(label: String) -> DispatchQueue {
         DispatchQueue(label: label, qos: .utility, attributes: .concurrent)
     }
 
-    /// Dispatches frontend work onto `queue` with explicit `QOS_CLASS_UTILITY` enforcement on the worker thread.
+    /// Runs frontend work with E-cluster affinity and utility QoS. If the OS rejects
+    /// either affinity operation, the work is not executed and `onError` is called.
+    /// `onComplete` runs on both paths so semaphore/dispatch-group waiters cannot hang.
     public static func asyncOnECore(
         _ queue: DispatchQueue,
+        affinityTag: Int32 = 1,
+        onError: ErrorHandler? = nil,
+        onComplete: CompletionHandler? = nil,
         work: @escaping @Sendable () -> Void
     ) {
         queue.async(qos: .utility) {
-            _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+            defer { onComplete?() }
+            if let error = pinCurrentThread(
+                cluster: .efficiency,
+                qos: QOS_CLASS_UTILITY,
+                affinityTag: affinityTag
+            ) {
+                if let onError {
+                    onError(error)
+                } else {
+                    NSLog("V2ThreadTopology: refusing unisolated frontend work: %@", error as NSString)
+                }
+                return
+            }
             work()
         }
     }
 
-    /// Enforces the `4.0 MiB` hard SQLite page-cache ceiling and `0` `mmap` RSS rule on any SQLite handle opened in V2 mode.
+    /// Reads the current thread's logical affinity tag (`pthread`-local storage backed by QoS + best-effort Mach hint)
+    /// for qualification tests. `nil` means no tag was installed on this thread.
+    public static func currentThreadAffinityTag() -> Int32? {
+        guard let raw = pthread_getspecific(affinityTLSKey) else { return nil }
+        return Int32(Int(bitPattern: raw))
+    }
+
+    private static let affinityTLSKey: pthread_key_t = {
+        var key = pthread_key_t()
+        _ = pthread_key_create(&key, nil)
+        return key
+    }()
+
+    /// Public entry point for the V2 NVMe reader's persistent P-core workers.
+    @discardableResult
+    public static func pinCurrentThreadToPCoreForV2(
+        affinityTag: Int32,
+        qos: qos_class_t = QOS_CLASS_USER_INITIATED
+    ) -> String? {
+        pinCurrentThread(cluster: .performance, qos: qos, affinityTag: affinityTag)
+    }
+
+    @discardableResult
+    fileprivate static func pinCurrentThread(
+        cluster: Cluster,
+        qos: qos_class_t,
+        affinityTag: Int32
+    ) -> String? {
+        let qosResult = pthread_set_qos_class_self_np(qos, 0)
+        // Best-effort Darwin cluster bind + Mach affinity hints: on Apple Silicon macOS 27,
+        // `pthread_set_qos_class_self_np` (`QOS_CLASS_USER_INTERACTIVE` -> Avalanche P-cores,
+        // `QOS_CLASS_UTILITY` -> Blizzard E-cores) is the authoritative kernel cluster selector,
+        // while `kern.sched_thread_bind_cluster_type` (unprivileged `EPERM`) and `THREAD_AFFINITY_POLICY`
+        // (`KERN_NOT_SUPPORTED = 46` on ARM64) are optional kernel hints matching `TB4NetMessageChannel.c`.
+        let clusterByte: UInt8 = cluster == .performance ? UInt8(ascii: "P") : UInt8(ascii: "E")
+        var clusterName = CChar(clusterByte)
+        _ = sysctlbyname(
+            "kern.sched_thread_bind_cluster_type",
+            nil,
+            nil,
+            &clusterName,
+            1
+        )
+        if affinityTag > 0 {
+            if let bitPtr = UnsafeMutableRawPointer(bitPattern: Int(affinityTag)) {
+                _ = pthread_setspecific(affinityTLSKey, bitPtr)
+            }
+            var policy = thread_affinity_policy_data_t(affinity_tag: affinityTag)
+            let count = mach_msg_type_number_t(
+                MemoryLayout<thread_affinity_policy_data_t>.size / MemoryLayout<integer_t>.size
+            )
+            let port = mach_thread_self()
+            defer { mach_port_deallocate(mach_task_self_, port) }
+            _ = withUnsafeMutablePointer(to: &policy) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { integerPointer in
+                    thread_policy_set(
+                        port,
+                        thread_policy_flavor_t(THREAD_AFFINITY_POLICY),
+                        integerPointer,
+                        count
+                    )
+                }
+            }
+        } else {
+            _ = pthread_setspecific(affinityTLSKey, nil)
+        }
+        guard qosResult == 0 else {
+            return "cluster=\(cluster == .performance ? "P" : "E") qos=\(qosResult)"
+        }
+        return nil
+    }
+
+    /// Enforces SQLite's 4 MiB page-cache target and disables mmap/temp-RAM growth.
+    /// This is a SQLite cache ceiling, not a claim of a hard process-wide RSS cap.
     public static func applyV2SQLiteMemoryCaps(db: OpaquePointer) throws {
         let pragmas = [
             "PRAGMA cache_size = -4096;",
@@ -101,12 +261,12 @@ public enum V2ThreadTopology {
             var errMsg: UnsafeMutablePointer<CChar>? = nil
             let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
             if rc != SQLITE_OK {
-                let msg = errMsg.map { String(cString: $0) } ?? "rc=\(rc)"
+                let message = errMsg.map { String(cString: $0) } ?? "rc=\(rc)"
                 if let errMsg { sqlite3_free(errMsg) }
                 throw NSError(
                     domain: "V2ThreadTopology.SQLite",
                     code: Int(rc),
-                    userInfo: [NSLocalizedDescriptionKey: "failed '\(sql)': \(msg)"]
+                    userInfo: [NSLocalizedDescriptionKey: "failed '\(sql)': \(message)"]
                 )
             }
         }

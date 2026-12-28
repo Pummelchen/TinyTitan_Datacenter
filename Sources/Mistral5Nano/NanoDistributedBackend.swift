@@ -646,6 +646,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public let state: NanoSessionState
     public let collectives: Mistral5NanoCollectives
     public let mtpDraftEngine: NanoMTPDraftEngine?
+    /// Optional rank-0 V2 router trace & `shortcut_samples_f32.bin` recorder (`nil` unless `TTDD_V2_TRACE_OUT_DIR` is set on rank 0).
+    public let v2TraceRecorder: V2RouterTraceRecorder?
     /// Queue of Eagle `(tokenID, targetHidden[3072])` pairs awaiting consumption by `NanoMTPDraftEngine` on the next speculative cycle.
     internal var mtpPendingEagleTokens: [Int] = []
     internal var mtpPendingEagleHiddens: [Float] = []
@@ -987,6 +989,10 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         self.useShardedDownProj = shardDown
         self.useUnretainedCB = ProcessInfo.processInfo.environment["TTDD_NANO_UNRETAINED_CB"] != "0"
         self.profileEnabled = ProcessInfo.processInfo.environment["TTDD_NANO_PROFILE"] == "1"
+        self.v2TraceRecorder = try V2RouterTraceRecorder.fromEnvironmentIfEnabled(
+            rank: collectives.rank,
+            geometry: geometry
+        )
 
         let defaultPrewarm = (collectives is Mistral5NanoRingCollectives) && (resolvedL1 >= 1_024)
             ? "pos" : "0"
@@ -2088,6 +2094,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         guard !tokens.isEmpty else {
             throw Mistral5NanoMetalError.invalidBuffer("prefill requires at least one token")
         }
+        v2TraceRecorder?.pollControlIfNeeded(force: true)
         mtpDraftEngine?.recordActiveCandidateTokens(tokens)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let mediaTokenCount = tokens.reduce(0) {
@@ -3324,6 +3331,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                     )
                 }
+                if let traceRec = v2TraceRecorder {
+                    traceRec.recordSingleToken(
+                        blockIndex: block.block,
+                        routing: routing,
+                        shortcutFloat32Ptr: UnsafePointer(
+                            state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                        )
+                    )
+                }
                 let batch = try experts.prepareTopK(
                     block: block.block,
                     routing: routing,
@@ -3476,6 +3492,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 biases: moeH.routerBiasesCPU,
                                 topKLimit: self.qualityProfile.decodeActiveExperts,
                                 cumulativeMassCap: self.qualityProfile.routerCumulativeMassCap
+                            )
+                        }
+                        if let traceRec = self.v2TraceRecorder {
+                            traceRec.recordSingleToken(
+                                blockIndex: block.block,
+                                routing: routing,
+                                shortcutFloat32Ptr: UnsafePointer(
+                                    self.state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: hidden)
+                                )
                             )
                         }
                         preparedMoE = try self.experts.prepareTopK(
@@ -5382,6 +5407,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         freqByExpert[eid] += 1
                     }
                 }
+                if let traceRec = v2TraceRecorder {
+                    traceRec.recordBatch(
+                        blockIndex: block.block,
+                        routings: prefillMoERoutings,
+                        shortcutFloat32Ptr: UnsafePointer(
+                            state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+                        ),
+                        tokenCount: N
+                    )
+                }
                 if let lastRouting = prefillMoERoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
@@ -5966,6 +6001,22 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     weightByExpert: weightByExpert,
                     maxUniqueExperts: qualityProfile.prefillMaxUniqueExpertsPerBlock
                 )
+                if let traceRec = v2TraceRecorder {
+                    let tailN = ((M - 1) % B) + 1
+                    traceRec.recordBatch(
+                        blockIndex: block.block,
+                        routings: blockRoutings,
+                        shortcutFloat32Ptr: nil,
+                        tokenCount: M
+                    )
+                    traceRec.recordShortcutSamplesOnly(
+                        blockIndex: block.block,
+                        shortcutFloat32Ptr: UnsafePointer(
+                            state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: tailN * hidden)
+                        ),
+                        tokenCount: tailN
+                    )
+                }
                 if let lastRouting = blockRoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
@@ -10403,6 +10454,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     acceptedExpertIDs.append(contentsOf: blockRoutings[j].expertIDs)
                 }
                 experts.promoteAcceptedDraftExperts(block: bNum, expertIDs: acceptedExpertIDs)
+            }
+        }
+        if let recorder = v2TraceRecorder {
+            for bNum in orderedMoEBlockIndices {
+                if let blockRoutings = state.verifyBlockRoutings[bNum], !blockRoutings.isEmpty {
+                    let countToRecord = min(keepCount, blockRoutings.count)
+                    recorder.recordBatch(
+                        blockIndex: bNum,
+                        routings: Array(blockRoutings.prefix(countToRecord)),
+                        shortcutFloat32Ptr: nil,
+                        tokenCount: countToRecord
+                    )
+                }
             }
         }
 

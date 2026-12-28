@@ -193,10 +193,12 @@ final class TTDDMetricsReader: @unchecked Sendable {
             let token = args[index].lowercased()
             if token == "--engine", index + 1 < args.count {
                 let engine = args[index + 1].lowercased()
+                if engine == "mistral-v2" || engine == "v2" { return "mistral-5-nano-v2" }
                 if engine.contains("mistral") { return "mistral-5-nano" }
                 if engine.contains("qwen") { return "qwen3.8-flash-next" }
             } else if token.hasPrefix("--engine=") {
                 let engine = String(token.dropFirst("--engine=".count))
+                if engine == "mistral-v2" || engine == "v2" { return "mistral-5-nano-v2" }
                 if engine.contains("mistral") { return "mistral-5-nano" }
                 if engine.contains("qwen") { return "qwen3.8-flash-next" }
             } else if token == "--model" || token == "--package", index + 1 < args.count {

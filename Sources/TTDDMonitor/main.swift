@@ -8,6 +8,7 @@ struct MonitorOptions {
     var metricsFile: String?
     var usageFile: String?
     var cacheMetricsFile: String?
+    var v2MetricsFile: String?
     var configFile: String?
     var once = false
     var noColor = false
@@ -78,10 +79,11 @@ func usage() -> String {
       --metrics-file PATH      local TTDD live metrics JSON (default: latest ttdd-rank*.metrics.json)
       --usage-file PATH         local monthly usage summary JSON (default: latest ttdd-usage-monthly.json)
       --cache-metrics-file PATH local cache hit-rate metrics JSON (default: run/ttdd-cache.metrics.json)
+      --v2-metrics-file PATH   local V2 sidecar JSON (default: run/ttdd-rank0.v2.metrics.json)
       --config-file PATH       dynamic gauge/cache maxima JSON, SHA-256 checked every 60 s (default: run/ttdd-monitor-config.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
-      --view now|history|cache start in live NOW, 5-minute HISTORY, or CACHE view (default now)
+      --view now|history|cache|v2 start in live NOW, 5-minute HISTORY, CACHE, or V2 view (default now)
       --history-metric M       HISTORY metric: ram, soc, gpu, ane, pcpu, ecpu, tb4, ssd (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
       --soc-max-gb-s N         SoC unified memory bandwidth ceiling for the % gauge (default 100)
@@ -95,6 +97,7 @@ func usage() -> String {
       n                        live NOW view (framed 5%-step current gauges)
       h                        HISTORY view (large 5-minute vertical chart)
       c                        CACHE view (9 cache layers + KV stats, disk KV, free disk per node)
+      v                        V2 HYPERPIPE-16 telemetry view
       1-8                      HISTORY metric: 1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net, 8 SSD
       r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
@@ -171,6 +174,12 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
             }
             options.cacheMetricsFile = arguments[index]
             index += 1
+        case "--v2-metrics-file":
+            guard index < arguments.count else {
+                throw MonitorArgumentError.message("missing value for --v2-metrics-file")
+            }
+            options.v2MetricsFile = arguments[index]
+            index += 1
         case "--config-file":
             guard index < arguments.count else {
                 throw MonitorArgumentError.message("missing value for --config-file")
@@ -210,7 +219,7 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --view")
             }
             guard let view = MonitorView(rawValue: arguments[index].uppercased()) else {
-                throw MonitorArgumentError.message("view must be now, history, or cache")
+                throw MonitorArgumentError.message("view must be now, history, cache, or v2")
             }
             options.view = view
             index += 1
@@ -305,6 +314,7 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         var resetPending = false
         var cache: TTDDCacheMetricsFile?
         var kvDisk: NanoKVDiskSample?
+        var v2: TTDDV2MetricsSnapshot?
         var latencyMilliseconds: Double?
         var dynamicConfig: MonitorDynamicConfig = .default
     }
@@ -312,6 +322,7 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
     private let localReader: TTDDMetricsReader
     private let usageReader: TTDDUsageReader
     private let cacheReader: TTDDCacheMetricsReader
+    private let v2Reader: TTDDV2MetricsReader
     private let configLoader: MonitorConfigLoader
     private let localLatency: SSHLatencySampler
     private let lock = NSLock()
@@ -323,12 +334,14 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         localReader: TTDDMetricsReader,
         usageReader: TTDDUsageReader,
         cacheReader: TTDDCacheMetricsReader,
+        v2Reader: TTDDV2MetricsReader,
         configLoader: MonitorConfigLoader,
         localLatency: SSHLatencySampler
     ) {
         self.localReader = localReader
         self.usageReader = usageReader
         self.cacheReader = cacheReader
+        self.v2Reader = v2Reader
         self.configLoader = configLoader
         self.localLatency = localLatency
     }
@@ -384,6 +397,7 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
         let usage = usageReader.current()
         let pending = usageReader.isResetPending(serveIsLive: serveLive, now: nowDate)
         let cache = cacheReader.current(nowEpoch: nowEpoch)
+        let v2 = v2Reader.latestSnapshot(nowEpoch: nowEpoch)
         // Skip redundant KV directory stat scan when `cache.kv` already reports live `diskBytes`,
         // and otherwise respect `NanoKVDiskScanner`'s 5 s rate limit (`NB-138`).
         let kvDisk: NanoKVDiskSample? = (cache?.kv?.diskBytes != nil)
@@ -399,6 +413,7 @@ private final class LocalMonitorTelemetryWorker: @unchecked Sendable {
             resetPending: pending,
             cache: cache,
             kvDisk: kvDisk,
+            v2: v2,
             latencyMilliseconds: rtt,
             dynamicConfig: dynamicConfig
         )
@@ -435,6 +450,7 @@ func runMonitor(_ options: MonitorOptions) throws {
     let localReader = TTDDMetricsReader(explicitPath: options.metricsFile)
     let usageReader = TTDDUsageReader(explicitPath: options.usageFile)
     let cacheReader = TTDDCacheMetricsReader(explicitPath: options.cacheMetricsFile)
+    let v2Reader = TTDDV2MetricsReader(explicitPath: options.v2MetricsFile, rank: 0)
     let configLoader = MonitorConfigLoader(
         explicitPath: options.configFile,
         bootstrapIfMissing: true
@@ -445,6 +461,7 @@ func runMonitor(_ options: MonitorOptions) throws {
         localReader: localReader,
         usageReader: usageReader,
         cacheReader: cacheReader,
+        v2Reader: v2Reader,
         configLoader: configLoader,
         localLatency: localLatency
     )
@@ -516,7 +533,9 @@ func runMonitor(_ options: MonitorOptions) throws {
                     latencyMilliseconds: localSnap.latencyMilliseconds,
                     isLocal: true,
                     cache: localSnap.cache,
-                    kvDisk: localSnap.kvDisk
+                    kvDisk: localSnap.kvDisk,
+                    v2: localSnap.v2?.file,
+                    v2AgeSeconds: localSnap.v2?.ageSeconds
                 )
             ]
             for rank in 1...3 {
@@ -545,7 +564,10 @@ func runMonitor(_ options: MonitorOptions) throws {
                             latencyMilliseconds: collector.latencyMilliseconds(rank: rank),
                             isLocal: false,
                             cache: latest.telemetry.cache,
-                            kvDisk: latest.telemetry.kvDisk
+                            kvDisk: latest.telemetry.kvDisk,
+                            v2: latest.telemetry.v2,
+                            v2AgeSeconds: latest.telemetry.v2AgeSeconds
+                                ?? (max(0, nowEpoch - latest.telemetry.capturedAt) + latest.age)
                         ))
                 } else {
                     displays.append(
@@ -586,7 +608,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     theme: theme,
                     prefillMaxTokPerSec: dynConfig.gauges.prefillTokPerSecMax,
                     decodeMaxTokPerSec: dynConfig.gauges.decodeTokPerSecMax,
-                    cacheMaxima: dynConfig.cache
+                    cacheMaxima: dynConfig.cache,
+                    v2Maxima: dynConfig.v2
                 )
             )
             if options.once {
@@ -610,6 +633,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     view = .history
                 case 99, 67:
                     view = .cache
+                case 118, 86:
+                    view = .v2
                 case 49...56:
                     let index = Int(key - 49)
                     let metrics = HistoryMetric.allCases

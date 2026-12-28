@@ -5,7 +5,8 @@ import TTDDv2
 import XCTest
 
 final class V2MemoryArenaTests: XCTestCase {
-    func testExactBudgetConstants() {
+    func testExactBudgetConstantsAndLayout() {
+        XCTAssertEqual(V2MemoryArena.pageSize, 16_384)
         XCTAssertEqual(V2MemoryArena.trunkBytes, 1_335_885_824)
         XCTAssertEqual(V2MemoryArena.expertArenaBytes, 2_398_748_672)
         XCTAssertEqual(V2MemoryArena.stateAndKVBytes, 385_875_968)
@@ -13,86 +14,131 @@ final class V2MemoryArenaTests: XCTestCase {
         XCTAssertEqual(V2MemoryArena.posixTier2ExpertBytes, 668_467_200)
         XCTAssertEqual(V2MemoryArena.posixTier2KVBytes, 100_139_008)
         XCTAssertEqual(V2MemoryArena.posixTop16KEmbedBytes, 53_477_376)
-
-        let totalIOGPUMiB = Double(
-            V2MemoryArena.trunkBytes
-                + V2MemoryArena.expertArenaBytes
-                + V2MemoryArena.stateAndKVBytes
-                + V2MemoryArena.scratchRingBytes
-        ) / (1024.0 * 1024.0)
+        XCTAssertEqual(V2MemoryArena.totalWiredBytes, 4_227_891_200)
+        XCTAssertEqual(V2MemoryArena.totalPOSIXBytes, 822_083_584)
+        XCTAssertEqual(V2MemoryArena.scratchRingBytes / V2MemoryArena.pageSize, 6_554)
+        XCTAssertEqual(
+            V2MemoryArena.expertArenaBytes,
+            V2Constants.arenaHeaderBytes
+                + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
+                + (V2Constants.pinnedWarmHobbitSlots + V2Constants.dynamicTier1HobbitSlots
+                    + V2Constants.pinnedMTPHobbitSlots) * V2Constants.hobbitSliceBytes
+        )
+        for offset in [
+            V2MemoryArena.pinnedMXFP4Offset,
+            V2MemoryArena.pinnedWarmHobbitOffset,
+            V2MemoryArena.dynamicTier1Offset,
+            V2MemoryArena.pinnedMTPHobbitOffset
+        ] {
+            XCTAssertEqual(offset % V2MemoryArena.pageSize, 0)
+        }
+        let totalIOGPUMiB = Double(V2MemoryArena.totalWiredBytes) / (1024.0 * 1024.0)
         XCTAssertGreaterThanOrEqual(totalIOGPUMiB, 4020.0)
         XCTAssertLessThanOrEqual(totalIOGPUMiB, 4036.0)
+        XCTAssertEqual(Double(V2MemoryArena.totalPOSIXBytes) / (1024.0 * 1024.0), 784.0)
+
+        // Verify V2-M5.5 (+128.03125 MiB / +241 HOBBIT slots) shifted4160 profile preserves exact total RAM invariant
+        let baseProfile = V2MemoryArena.ArenaProfile.baseline4032
+        let shiftProfile = V2MemoryArena.ArenaProfile.shifted4160
+        XCTAssertEqual(baseProfile.dynamicTier1HobbitSlots, 370)
+        XCTAssertEqual(baseProfile.tier2PosixExpertSlots, 1_200)
+        XCTAssertEqual(shiftProfile.dynamicTier1HobbitSlots, 611)
+        XCTAssertEqual(shiftProfile.tier2PosixExpertSlots, 959)
+        XCTAssertEqual(
+            baseProfile.totalWiredBytes + baseProfile.totalPOSIXBytes,
+            shiftProfile.totalWiredBytes + shiftProfile.totalPOSIXBytes
+        )
+        let shiftedIOGPUMiB = Double(shiftProfile.totalWiredBytes) / (1024.0 * 1024.0)
+        XCTAssertEqual(shiftedIOGPUMiB, 4_160.0625, accuracy: 0.0001)
+        XCTAssertLessThanOrEqual(shiftedIOGPUMiB, shiftProfile.maxAllowedIOGPUMiB)
+        if let dev = MTLCreateSystemDefaultDevice() {
+            let wm = V2MemoryArena.inspectIOGPUWatermarks(device: dev)
+            XCTAssertGreaterThan(wm.recommendedMaxWorkingSetMiB, 0)
+        }
     }
 
-    /// Full `4,032.0 MiB` `IOGPU` + `784.0 MiB` POSIX hardware allocation gate (`V2-M1.1`).
-    /// Guarded by `TTDD_V2_RUN_ARENA_GATE=1` so running unit tests alongside live production `ttdd` v1
-    /// never double-wires `8 GiB` `IOGPU`; `tools/run_v2_4node_test.sh --pause-prod` sets `TTDD_V2_RUN_ARENA_GATE=1`.
+    /// Full `4,032.0 MiB` IOGPU + `784 MiB` POSIX hardware gate (`V2-M1.1`).
+    /// It is opt-in because live production `ttdd` must be stopped before allocating
+    /// this arena; the unit-test default never attempts that allocation.
     func testSealed4032MiBIOGPUAnd784MiBPOSIXHardwareGate() throws {
         guard ProcessInfo.processInfo.environment["TTDD_V2_RUN_ARENA_GATE"] == "1" else {
-            throw XCTSkip("set TTDD_V2_RUN_ARENA_GATE=1 (with v1 paused on 8 GB nodes) to run the 4,032 MiB wired IOGPU arena gate")
+            throw XCTSkip("set TTDD_V2_RUN_ARENA_GATE=1 only with v1 paused on the 8 GB nodes")
         }
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue()
-        else {
+        let resolved = try V2TestSupport.nodeDirectory()
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             XCTFail("Metal device unavailable")
             return
         }
-
-        let v2Root = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads/TTDD/models/mistral5nano-v2")
-        var nodeDir: URL? = nil
-        var nodeLabel = "unknown"
-        for r in 0..<4 {
-            let cand = v2Root.appendingPathComponent("node\(r + 1)", isDirectory: true)
-            if FileManager.default.fileExists(atPath: cand.appendingPathComponent("manifest_v2.json").path) {
-                nodeDir = cand
-                nodeLabel = "node\(r + 1)"
-                break
-            }
-        }
-
-        let before = V2MemoryArena.readFootprintAndSwap()
-        let arena = try V2MemoryArena(device: device, commandQueue: queue, v2NodeDirectory: nodeDir)
+        let requestedProfile: V2MemoryArena.ArenaProfile =
+            ProcessInfo.processInfo.environment["TTDD_V2_ARENA_PROFILE"] == "shifted-4160"
+            ? .shifted4160 : .baseline4032
+        let watermarks = V2MemoryArena.inspectIOGPUWatermarks(device: device)
+        let before = try V2MemoryArena.readFootprintAndSwapOrThrow()
+        let arena = try V2MemoryArena(
+            device: device,
+            commandQueue: queue,
+            v2NodeDirectory: resolved.url,
+            profile: requestedProfile
+        )
         XCTAssertTrue(arena.isSealed)
+        XCTAssertEqual(arena.trunkBuffer.length, V2MemoryArena.trunkBytes)
+        XCTAssertEqual(arena.expertArenaBuffer.length, requestedProfile.expertArenaBytes)
+        XCTAssertEqual(arena.stateAndKVBuffer.length, V2MemoryArena.stateAndKVBytes)
+        XCTAssertEqual(arena.scratchRingBuffer.length, V2MemoryArena.scratchRingBytes)
+        for pointer in [arena.posixTier2Experts, arena.posixTier2KV, arena.posixTop16KEmbed] {
+            XCTAssertEqual(UInt(bitPattern: pointer) % UInt(V2MemoryArena.pageSize), 0)
+        }
 
-        // Benchmark Top-16K local RAM embedding dequantize (`<= 3 us` gate)
-        var embDst = [Float](repeating: 0, count: V2Constants.hiddenSize)
-        let embIters = 1_000
-        let tEmb0 = DispatchTime.now().uptimeNanoseconds
-        embDst.withUnsafeMutableBufferPointer { dstBuf in
-            for i in 0..<embIters {
-                arena.dequantizeTop16KEmbedding(tokenID: (i * 17) & 16_383, into: dstBuf.baseAddress!)
+        var embedding = [Float](repeating: 0, count: V2Constants.hiddenSize)
+        let embeddingIterations = 1_000
+        let embeddingStart = DispatchTime.now().uptimeNanoseconds
+        embedding.withUnsafeMutableBufferPointer { buffer in
+            for index in 0..<embeddingIterations {
+                arena.dequantizeTop16KEmbedding(tokenID: (index * 17) & 16_383, into: buffer.baseAddress!)
             }
         }
-        let embUs = Double(DispatchTime.now().uptimeNanoseconds - tEmb0) / 1_000.0 / Double(embIters)
+        let embeddingUS = Double(DispatchTime.now().uptimeNanoseconds - embeddingStart) / 1_000.0
+            / Double(embeddingIterations)
 
-        // Benchmark Tier-2 POSIX `544 KiB` `memcpy` into Dynamic Tier-1 `expertArenaBuffer` (`<= 10 us` gate)
-        let copyIters = 256
-        let tCopy0 = DispatchTime.now().uptimeNanoseconds
-        for i in 0..<copyIters {
-            let src = arena.posixTier2ExpertSlotPointer(i % V2Constants.tier2PosixExpertSlots)
-            let dst = arena.dynamicTier1SlotPointer(i % V2Constants.dynamicTier1HobbitSlots)
-            memcpy(dst, src, V2Constants.hobbitSliceBytes)
+        let copyIterations = 256
+        let copyStart = DispatchTime.now().uptimeNanoseconds
+        for index in 0..<copyIterations {
+            memcpy(
+                arena.dynamicTier1SlotPointer(index % V2Constants.dynamicTier1HobbitSlots),
+                arena.posixTier2ExpertSlotPointer(index % V2Constants.tier2PosixExpertSlots),
+                V2Constants.hobbitSliceBytes
+            )
         }
-        let copyUs = Double(DispatchTime.now().uptimeNanoseconds - tCopy0) / 1_000.0 / Double(copyIters)
+        let copyUS = Double(DispatchTime.now().uptimeNanoseconds - copyStart) / 1_000.0
+            / Double(copyIterations)
 
-        let after = V2MemoryArena.readFootprintAndSwap()
-        let swapoutsDelta = after.swapouts >= before.swapouts ? (after.swapouts - before.swapouts) : 0
-
+        let after = try V2MemoryArena.readFootprintAndSwapOrThrow()
+        guard after.swapouts >= before.swapouts, after.swapins >= before.swapins else {
+            XCTFail("host swap counters moved backwards during the arena gate")
+            return
+        }
+        let swapoutsDelta = after.swapouts - before.swapouts
+        let swapinsDelta = after.swapins - before.swapins
         V2Trace.emit([
-            "task": "V2-M1.1",
-            "node": nodeLabel,
-            "iogpu_mib": Double(String(format: "%.3f", arena.wiredIOGPUMiB)) ?? arena.wiredIOGPUMiB,
-            "footprint_mib": Double(String(format: "%.2f", after.physFootprintMiB)) ?? after.physFootprintMiB,
+            "task": requestedProfile == .shifted4160 ? "V2-M5.5" : "V2-M1.1",
+            "profile": requestedProfile.rawValue,
+            "node": resolved.label,
+            "rank": resolved.manifest.rank,
+            "iogpu_mib": arena.wiredIOGPUMiB,
+            "iogpu_wired_limit_mb": watermarks.wiredLimitMB,
+            "iogpu_wired_lwm_mb": watermarks.wiredLWMMB,
+            "footprint_mib": after.physFootprintMiB,
             "swapouts_delta": swapoutsDelta,
-            "top16k_dequant_us": Double(String(format: "%.3f", embUs)) ?? embUs,
-            "t2_to_t1_memcpy_us": Double(String(format: "%.3f", copyUs)) ?? copyUs
+            "swapins_delta": swapinsDelta,
+            "top16k_dequant_us": embeddingUS,
+            "t2_to_t1_memcpy_us": copyUS
         ])
-
         XCTAssertGreaterThanOrEqual(arena.wiredIOGPUMiB, 4020.0)
-        XCTAssertLessThanOrEqual(arena.wiredIOGPUMiB, 4036.0)
+        XCTAssertLessThanOrEqual(arena.wiredIOGPUMiB, requestedProfile.maxAllowedIOGPUMiB)
         XCTAssertLessThanOrEqual(after.physFootprintMiB, 5040.0)
         XCTAssertEqual(swapoutsDelta, 0)
-        XCTAssertLessThanOrEqual(embUs, 3.0)
-        XCTAssertLessThanOrEqual(copyUs, 10.0)
+        XCTAssertEqual(swapinsDelta, 0)
+        XCTAssertLessThanOrEqual(embeddingUS, 3.0)
+        XCTAssertLessThanOrEqual(copyUS, 10.0)
     }
 }

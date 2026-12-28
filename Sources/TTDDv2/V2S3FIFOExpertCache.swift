@@ -27,10 +27,19 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         case nvmeInserted
     }
 
+    /// Side-effect-free residence query used by `V2LookaheadStreamer` filtering.
+    /// Never promotes Tier-2 or increments hit/miss telemetry.
+    public enum ExpertResidence: Equatable, Sendable {
+        case tier1
+        case tier2Posix
+        case cold
+    }
+
     public enum CacheError: Error, CustomStringConvertible, Sendable {
         case invalidBlockOrExpert(block: Int, expert: Int)
         case allDynamicTier1SlotsPinned(epoch: UInt64, activeGPUEpoch: UInt64)
         case allTier2SlotsPinned(epoch: UInt64)
+        case cacheInvariant(String)
 
         public var description: String {
             switch self {
@@ -40,6 +49,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 return "all 370 Dynamic Tier-1 slots are pinned at epoch \(ep) (activeGPUEpoch=\(gpu))"
             case .allTier2SlotsPinned(let ep):
                 return "all Tier-2 S3-FIFO slots are pinned at epoch \(ep)"
+            case .cacheInvariant(let message):
+                return "S3-FIFO cache invariant failed: \(message)"
             }
         }
     }
@@ -73,15 +84,16 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private var smallQueue: [Int] = []
     private var mainQueue: [Int] = []
 
-    // Ghost ring (14,336 metadata-only keys)
-    private var ghostRing: [Int32]
-    private var ghostHead: Int = 0
-    private var ghostCount: Int = 0
+    // One independent 512-entry ghost FIFO per MoE layer (28 * 512 metadata keys).
+    // Arrays contain only live entries, oldest first; the bitmap is a fast membership index.
+    private var ghostRings: [[Int32]]
     private var inGhostBitmap: [UInt64] // 14,336 / 64 = 224 words
 
     // Optional backing memory pointers (nil allowed for fast metadata-only simulation tests)
     private let dynamicTier1Base: UnsafeMutableRawPointer?
     private let posixTier2Base: UnsafeMutableRawPointer?
+    // Keep the sealed arena alive for at least as long as any raw slot pointer.
+    private let retainedArena: V2MemoryArena?
 
     private var lock = os_unfair_lock_s()
 
@@ -90,6 +102,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public private(set) var tier1DynamicHits: UInt64 = 0
     public private(set) var tier2PosixHits: UInt64 = 0
     public private(set) var nvmeMisses: UInt64 = 0
+    public private(set) var lookupCount: UInt64 = 0
 
     public init(
         moeBlockIndices: [Int],
@@ -97,19 +110,31 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         arena: V2MemoryArena? = nil
     ) {
         var ordMap = [Int](repeating: -1, count: 64)
-        for (ord, b) in moeBlockIndices.enumerated() where b >= 0 && b < ordMap.count {
+        var seenBlocks: Set<Int> = []
+        for (ord, b) in moeBlockIndices.enumerated() {
+            precondition(b >= 0 && b < ordMap.count && seenBlocks.insert(b).inserted,
+                         "moeBlockIndices must contain unique valid block IDs")
             ordMap[b] = ord
         }
         self.moeOrdinalByBlock = ordMap
 
         var pOff = [Int](repeating: -1, count: V2Constants.totalTargetExperts)
         var pFmt = [ExpertFormat](repeating: .hobbit2D32, count: V2Constants.totalTargetExperts)
+        var seenPinnedKeys: Set<Int> = []
         for entry in hotExpertSlots {
-            let key = entry.moeOrdinal * 512 + Int(entry.expertID)
-            if key >= 0 && key < V2Constants.totalTargetExperts {
-                pOff[key] = Int(entry.arenaOffset)
-                pFmt[key] = entry.isMXFP4 ? .mxfp4 : .hobbit2D32
-            }
+            precondition((0..<moeBlockIndices.count).contains(entry.moeOrdinal),
+                         "pinned hot slot has invalid MoE ordinal")
+            precondition(entry.blockIndex == moeBlockIndices[entry.moeOrdinal],
+                         "pinned hot slot blockIndex does not match moeBlockIndices")
+            precondition(Int(entry.expertID) < V2Constants.routedExpertsPerBlock,
+                         "pinned hot slot has invalid expertID")
+            let key = entry.moeOrdinal * V2Constants.routedExpertsPerBlock + Int(entry.expertID)
+            precondition(seenPinnedKeys.insert(key).inserted, "duplicate pinned hot slot key")
+            precondition(entry.arenaOffset <= UInt64(Int.max),
+                         "pinned hot slot arenaOffset does not fit Int")
+            let arenaOffset = Int(entry.arenaOffset)
+            pOff[key] = arenaOffset
+            pFmt[key] = entry.isMXFP4 ? .mxfp4 : .hobbit2D32
         }
         self.pinnedArenaOffset = pOff
         self.pinnedFormat = pFmt
@@ -128,13 +153,15 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.smallQueue.reserveCapacity(Self.smallCapacity + 16)
         self.mainQueue.reserveCapacity(Self.mainCapacity + 16)
 
-        self.ghostRing = [Int32](repeating: -1, count: Self.ghostCapacity)
+        self.ghostRings = Array(repeating: [Int32](), count: V2Constants.moeBlockCount)
         self.inGhostBitmap = [UInt64](repeating: 0, count: V2Constants.totalTargetExperts / 64)
 
         if let arena {
+            self.retainedArena = arena
             self.dynamicTier1Base = arena.expertArenaBuffer.contents().advanced(by: V2MemoryArena.dynamicTier1Offset)
             self.posixTier2Base = arena.posixTier2Experts
         } else {
+            self.retainedArena = nil
             self.dynamicTier1Base = nil
             self.posixTier2Base = nil
         }
@@ -144,6 +171,21 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public func moeOrdinal(forBlock blockIdx: Int) -> Int {
         guard blockIdx >= 0 && blockIdx < moeOrdinalByBlock.count else { return -1 }
         return moeOrdinalByBlock[blockIdx]
+    }
+
+    /// Returns residence without copying, promoting, or changing counters.
+    public func residence(forBlock blockIdx: Int, expertID: Int) throws -> ExpertResidence {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < 512 else {
+            throw CacheError.invalidBlockOrExpert(block: blockIdx, expert: expertID)
+        }
+        let key = ord * 512 + expertID
+        if pinnedArenaOffset[key] >= 0 { return .tier1 }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if keyToT1Slot[key] >= 0 { return .tier1 }
+        if keyToT2Slot[key] >= 0 { return .tier2Posix }
+        return .cold
     }
 
     /// Looks up `(blockIdx, expertID)` at step `epoch` without blocking on NVMe:
@@ -166,6 +208,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         let pOff = pinnedArenaOffset[key]
         if pOff >= 0 {
             os_unfair_lock_lock(&lock)
+            lookupCount &+= 1
             tier1PinnedHits &+= 1
             os_unfair_lock_unlock(&lock)
             return ResolvedSlot(
@@ -178,17 +221,26 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        lookupCount &+= 1
 
         // Case 1b: Dynamic Tier-1 Hit
         let existingT1 = Int(keyToT1Slot[key])
         if existingT1 >= 0 {
+            guard t1Key[existingT1] == Int32(key) else {
+                throw CacheError.cacheInvariant("keyToT1Slot/key mismatch for key \(key)")
+            }
+            clearGhostBitLocked(key)
             t1Freq[existingT1] = min(3, t1Freq[existingT1] &+ 1)
             if epoch > t1PinnedEpoch[existingT1] {
                 t1PinnedEpoch[existingT1] = epoch
             }
             let existingT2 = Int(keyToT2Slot[key])
             if existingT2 >= 0 {
+                guard t2Key[existingT2] == Int32(key) else {
+                    throw CacheError.cacheInvariant("keyToT2Slot/key mismatch for key \(key)")
+                }
                 t2Freq[existingT2] = min(3, t2Freq[existingT2] &+ 1)
+                clearGhostBitLocked(key)
             }
             tier1DynamicHits &+= 1
             return ResolvedSlot(
@@ -202,10 +254,14 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         // Case 2: Tier-2 POSIX Hit -> promote into Dynamic Tier-1 (`~8 us` memcpy)
         let existingT2 = Int(keyToT2Slot[key])
         if existingT2 >= 0 {
+            guard t2Key[existingT2] == Int32(key) else {
+                throw CacheError.cacheInvariant("keyToT2Slot/key mismatch for key \(key)")
+            }
             t2Freq[existingT2] = min(3, t2Freq[existingT2] &+ 1)
             if epoch > t2PinnedEpoch[existingT2] {
                 t2PinnedEpoch[existingT2] = epoch
             }
+            clearGhostBitLocked(key)
             let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
             if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
                 memcpy(
@@ -242,10 +298,10 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         activeGPUEpoch: UInt64
     ) throws -> ResolvedSlot {
         let ord = moeOrdinal(forBlock: blockIdx)
-        guard ord >= 0, expertID >= 0, expertID < 512 else {
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
             throw CacheError.invalidBlockOrExpert(block: blockIdx, expert: expertID)
         }
-        let key = ord * 512 + expertID
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
         if pinnedArenaOffset[key] >= 0 {
             return ResolvedSlot(
                 tier1ArenaOffset: pinnedArenaOffset[key],
@@ -254,13 +310,20 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 source: .tier1Pinned
             )
         }
+        if posixTier2Base != nil { guard sliceData != nil else {
+            throw CacheError.cacheInvariant("cold insertion with a real arena requires sliceData")
+        } }
 
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
-        // Deduplicate if another prefetch wave inserted it concurrently
+        // Deduplicate against both tiers. A late prefetch must never create a second T2 queue entry.
         let curT1 = Int(keyToT1Slot[key])
         if curT1 >= 0 {
+            guard t1Key[curT1] == Int32(key) else {
+                throw CacheError.cacheInvariant("duplicate cold insert found a T1 key mismatch")
+            }
+            t1Freq[curT1] = min(3, t1Freq[curT1] &+ 1)
             if epoch > t1PinnedEpoch[curT1] { t1PinnedEpoch[curT1] = epoch }
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.dynamicTier1ArenaOffset(curT1),
@@ -269,11 +332,43 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 source: .tier1Dynamic
             )
         }
+        let curT2 = Int(keyToT2Slot[key])
+        if curT2 >= 0 {
+            guard t2Key[curT2] == Int32(key) else {
+                throw CacheError.cacheInvariant("duplicate cold insert found a T2 key mismatch")
+            }
+            if epoch > t2PinnedEpoch[curT2] { t2PinnedEpoch[curT2] = epoch }
+            clearGhostBitLocked(key)
+            let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+            if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
+                memcpy(
+                    t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes),
+                    t2Base.advanced(by: curT2 * V2Constants.hobbitSliceBytes),
+                    V2Constants.hobbitSliceBytes
+                )
+            }
+            t1Key[dynSlot] = Int32(key)
+            t1Freq[dynSlot] = 1
+            t1PinnedEpoch[dynSlot] = epoch
+            keyToT1Slot[key] = Int16(dynSlot)
+            return ResolvedSlot(
+                tier1ArenaOffset: V2MemoryArena.dynamicTier1ArenaOffset(dynSlot),
+                format: .hobbit2D32,
+                tier1DynamicIndex: dynSlot,
+                source: .tier2PosixPromoted
+            )
+        }
 
-        // 1. Insert into Tier-2 S3-FIFO (Main if present in Ghost, else Small)
+        // 1. Insert into Tier-2 S3-FIFO (Main if present in Ghost, else Small).
+        // Acquisition uses the prefetch epoch for T2 pin protection, independently of the GPU epoch.
         let wasGhost = hasGhostBitLocked(key)
-        if wasGhost { clearGhostBitLocked(key) }
-        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: wasGhost, activeEpoch: activeGPUEpoch)
+        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: wasGhost, currentEpoch: epoch)
+        let destinationCount = wasGhost ? mainQueue.count : smallQueue.count
+        let destinationCapacity = wasGhost ? Self.mainCapacity : Self.smallCapacity
+        guard destinationCount < destinationCapacity, t2Key[t2Slot] < 0 else {
+            if t2Key[t2Slot] < 0 { freeT2Slots.append(t2Slot) }
+            throw CacheError.cacheInvariant("Tier-2 destination capacity exceeded for key \(key)")
+        }
         t2Key[t2Slot] = Int32(key)
         t2Freq[t2Slot] = 0
         t2PinnedEpoch[t2Slot] = epoch
@@ -282,12 +377,14 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             memcpy(t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
         }
         if wasGhost {
+            clearGhostBitLocked(key)
             mainQueue.append(t2Slot)
         } else {
             smallQueue.append(t2Slot)
         }
 
-        // 2. Stage into Dynamic Tier-1 IOGPU slot
+        // 2. Stage into Dynamic Tier-1 IOGPU. If this fails, the new expert remains
+        // consistently resident and queued in T2; a later lookup can promote it.
         let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
         if let t1Base = dynamicTier1Base {
             if let src = sliceData {
@@ -318,7 +415,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
         let hits = tier1PinnedHits &+ tier1DynamicHits &+ tier2PosixHits
         let total = hits &+ nvmeMisses
-        return total > 0 ? Double(hits) / Double(total) : 1.0
+        return total > 0 ? Double(hits) / Double(total) : 0.0
     }
 
     public func resetTelemetry() {
@@ -327,150 +424,292 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         tier1DynamicHits = 0
         tier2PosixHits = 0
         nvmeMisses = 0
+        lookupCount = 0
         os_unfair_lock_unlock(&lock)
+    }
+
+    /// Checks the cache's physical slot, key-map, queue-capacity, and Ghost invariants.
+    /// Intended for deterministic tests and soak checkpoints, not the hot lookup path.
+    public func validateInvariants() throws {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard smallQueue.count <= Self.smallCapacity, mainQueue.count <= Self.mainCapacity else {
+            throw CacheError.cacheInvariant("Small/Main queue capacity exceeded")
+        }
+        var allSlots: Set<Int> = []
+        allSlots.reserveCapacity(Self.tier2Capacity)
+        for slot in smallQueue + mainQueue {
+            guard slot >= 0 && slot < Self.tier2Capacity, t2Key[slot] >= 0 else {
+                throw CacheError.cacheInvariant("invalid queued T2 slot \(slot)")
+            }
+            guard allSlots.insert(slot).inserted else {
+                throw CacheError.cacheInvariant("duplicate T2 queue slot \(slot)")
+            }
+            let key = Int(t2Key[slot])
+            guard keyToT2Slot[key] == Int16(slot) else {
+                throw CacheError.cacheInvariant("queued T2 key map mismatch at slot \(slot)")
+            }
+        }
+        for slot in freeT2Slots {
+            guard slot >= 0 && slot < Self.tier2Capacity, t2Key[slot] < 0 else {
+                throw CacheError.cacheInvariant("invalid free T2 slot \(slot)")
+            }
+            guard allSlots.insert(slot).inserted else {
+                throw CacheError.cacheInvariant("duplicate/free T2 slot \(slot)")
+            }
+        }
+        guard allSlots.count == Self.tier2Capacity else {
+            throw CacheError.cacheInvariant("T2 physical slot accounting mismatch")
+        }
+        for key in 0..<V2Constants.totalTargetExperts {
+            let t1 = Int(keyToT1Slot[key])
+            if t1 >= 0, t1Key[t1] != Int32(key) {
+                throw CacheError.cacheInvariant("T1 key map mismatch for key \(key)")
+            }
+            let t2 = Int(keyToT2Slot[key])
+            if t2 >= 0, !allSlots.contains(t2) || t2Key[t2] != Int32(key) {
+                throw CacheError.cacheInvariant("T2 key map mismatch for key \(key)")
+            }
+        }
+        var ghostKeys: Set<Int> = []
+        for ord in 0..<V2Constants.moeBlockCount {
+            guard ghostRings[ord].count <= 512 else {
+                throw CacheError.cacheInvariant("per-layer Ghost ring overflow")
+            }
+            for rawKey in ghostRings[ord] {
+                let key = Int(rawKey)
+                guard key / V2Constants.routedExpertsPerBlock == ord,
+                      ghostKeys.insert(key).inserted,
+                      hasGhostBitLocked(key) else {
+                    throw CacheError.cacheInvariant("Ghost ring/bitmap mismatch")
+                }
+                guard keyToT1Slot[key] < 0 && keyToT2Slot[key] < 0 else {
+                    throw CacheError.cacheInvariant("Ghost key is still payload-resident")
+                }
+            }
+        }
+        for key in 0..<V2Constants.totalTargetExperts where hasGhostBitLocked(key) {
+            guard ghostKeys.contains(key) else {
+                throw CacheError.cacheInvariant("Ghost bitmap entry missing from ring")
+            }
+        }
     }
 
     // MARK: - Internal Locked Eviction Helpers
 
     private func allocateDynamicTier1SlotLocked(epoch: UInt64, activeGPUEpoch: UInt64) throws -> Int {
-        // 2-bit Clock sweep across the 370 Dynamic Tier-1 slots, strictly skipping any slot with `pinnedEpoch >= activeGPUEpoch` or `>= epoch`!
-        let minProtected = min(epoch, activeGPUEpoch)
-        var scanned = 0
+        // Protect both the active GPU epoch and the current/prefetch epoch. Zero is
+        // an idle/unknown sentinel, not an epoch that protects every occupied slot.
+        let minProtected = epoch == 0
+            ? activeGPUEpoch
+            : (activeGPUEpoch == 0 ? epoch : min(epoch, activeGPUEpoch))
         let maxScans = Self.dynamicTier1Capacity * 5
-        while scanned < maxScans {
+        for _ in 0..<maxScans {
             let slot = t1ClockHand
             t1ClockHand = (t1ClockHand + 1) % Self.dynamicTier1Capacity
-            scanned += 1
 
             let oldKey = Int(t1Key[slot])
-            if oldKey < 0 {
-                return slot
+            if oldKey < 0 { return slot }
+            guard keyToT1Slot[oldKey] == Int16(slot) else {
+                throw CacheError.cacheInvariant("T1 slot/key map mismatch at slot \(slot)")
             }
-            if t1PinnedEpoch[slot] >= minProtected {
-                continue
-            }
+            if minProtected > 0 && t1PinnedEpoch[slot] >= minProtected { continue }
             if t1Freq[slot] > 0 {
                 t1Freq[slot] &-= 1
                 continue
             }
 
-            // Evict from Dynamic Tier-1; ensure victim resides in Tier-2 POSIX if not already present!
-            if keyToT2Slot[oldKey] < 0 {
-                if let t2Victim = try? acquireTier2SlotLocked(insertIntoMain: false, activeEpoch: minProtected) {
-                    t2Key[t2Victim] = Int32(oldKey)
-                    t2Freq[t2Victim] = 0
-                    t2PinnedEpoch[t2Victim] = t1PinnedEpoch[slot]
-                    keyToT2Slot[oldKey] = Int16(t2Victim)
-                    if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
-                        memcpy(
-                            t2Base.advanced(by: t2Victim * V2Constants.hobbitSliceBytes),
-                            t1Base.advanced(by: slot * V2Constants.hobbitSliceBytes),
-                            V2Constants.hobbitSliceBytes
-                        )
-                    }
-                    smallQueue.append(t2Victim)
+            // Preserve the victim in T2 before removing any T1 metadata. If acquisition
+            // fails, the victim remains untouched in T1 and the error is propagated.
+            let existingT2 = Int(keyToT2Slot[oldKey])
+            if existingT2 < 0 {
+                let t2Victim = try acquireTier2SlotLocked(insertIntoMain: false, currentEpoch: epoch)
+                guard smallQueue.count < Self.smallCapacity, t2Key[t2Victim] < 0 else {
+                    if t2Key[t2Victim] < 0 { freeT2Slots.append(t2Victim) }
+                    throw CacheError.cacheInvariant("Small queue overflow while demoting T1 key \(oldKey)")
+                }
+                if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
+                    memcpy(
+                        t2Base.advanced(by: t2Victim * V2Constants.hobbitSliceBytes),
+                        t1Base.advanced(by: slot * V2Constants.hobbitSliceBytes),
+                        V2Constants.hobbitSliceBytes
+                    )
+                }
+                t2Key[t2Victim] = Int32(oldKey)
+                t2Freq[t2Victim] = 0
+                t2PinnedEpoch[t2Victim] = t1PinnedEpoch[slot]
+                keyToT2Slot[oldKey] = Int16(t2Victim)
+                smallQueue.append(t2Victim)
+            } else {
+                guard t2Key[existingT2] == Int32(oldKey) else {
+                    throw CacheError.cacheInvariant("T1 victim/T2 key mismatch for key \(oldKey)")
                 }
             }
+
             keyToT1Slot[oldKey] = -1
             t1Key[slot] = -1
+            t1Freq[slot] = 0
+            t1PinnedEpoch[slot] = 0
             return slot
         }
         throw CacheError.allDynamicTier1SlotsPinned(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
     }
 
-    private func acquireTier2SlotLocked(insertIntoMain: Bool, activeEpoch: UInt64) throws -> Int {
-        if let freeSlot = freeT2Slots.popLast() {
-            return freeSlot
-        }
-
-        // S3-FIFO Eviction:
-        // While `smallQueue.count > smallCapacity` (or `!insertIntoMain && !smallQueue.isEmpty && mainQueue.count < mainCapacity`),
-        // evict from `Small` (moving `freq > 0` items to `Main`, and recording `freq == 0` items in `Ghost`).
-        var guardTrips = 0
-        let maxTrips = (Self.tier2Capacity + 16) * 6
-        while guardTrips < maxTrips {
-            guardTrips += 1
-            let shouldEvictSmall = !smallQueue.isEmpty && (smallQueue.count >= Self.smallCapacity || mainQueue.isEmpty)
-            if shouldEvictSmall {
-                let cand = smallQueue.removeFirst()
-                if t2Freq[cand] > 0 {
-                    t2Freq[cand] = 0
-                    mainQueue.append(cand)
-                    // If Main overflowed, immediately evict one from Main
-                    if mainQueue.count > Self.mainCapacity {
-                        if let mSlot = evictOneFromMainLocked(activeEpoch: activeEpoch) {
-                            return mSlot
-                        }
-                    }
-                    continue
-                }
-                if t2PinnedEpoch[cand] >= activeEpoch {
-                    smallQueue.append(cand)
-                    continue
-                }
-                let oldKey = Int(t2Key[cand])
-                if oldKey >= 0 {
-                    keyToT2Slot[oldKey] = -1
-                    insertGhostLocked(oldKey)
-                }
-                t2Key[cand] = -1
-                return cand
-            } else if let mSlot = evictOneFromMainLocked(activeEpoch: activeEpoch) {
-                return mSlot
+    /// Acquires an empty T2 physical slot while reserving room in the requested
+    /// logical queue. Small and Main never exceed 240 and 960 entries respectively.
+    private func acquireTier2SlotLocked(insertIntoMain: Bool, currentEpoch: UInt64) throws -> Int {
+        let maxTrips = Self.tier2Capacity * 4
+        for _ in 0..<maxTrips {
+            let destinationFull = insertIntoMain
+                ? mainQueue.count >= Self.mainCapacity
+                : smallQueue.count >= Self.smallCapacity
+            if !destinationFull, let freeSlot = freeT2Slots.popLast() {
+                return freeSlot
             }
+
+            if insertIntoMain {
+                // Ghost hits go to Main. Evict Main only; moving a Small entry here
+                // could accidentally fill the last Main slot needed by this insertion.
+                if let slot = try evictOneFromMainLocked(currentEpoch: currentEpoch) {
+                    return slot
+                }
+            } else {
+                // Small eviction may promote a frequent entry to Main. If Main is full,
+                // that helper first evicts a Main entry and returns its physical slot.
+                if let slot = try evictOneFromSmallLocked(currentEpoch: currentEpoch) {
+                    return slot
+                }
+            }
+
+            if !destinationFull {
+                throw CacheError.cacheInvariant(
+                    "T2 physical slots exhausted while destination queue has capacity"
+                )
+            }
+            // A frequency rotation or Small->Main promotion may have made progress;
+            // retry a bounded number of times before failing closed.
         }
-        throw CacheError.allTier2SlotsPinned(epoch: activeEpoch)
+        throw CacheError.allTier2SlotsPinned(epoch: currentEpoch)
     }
 
-    private func evictOneFromMainLocked(activeEpoch: UInt64) -> Int? {
-        var tries = 0
-        let limit = mainQueue.count * 4 + 1
-        while !mainQueue.isEmpty && tries < limit {
-            tries += 1
+    private func evictOneFromMainLocked(currentEpoch: UInt64) throws -> Int? {
+        let limit = mainQueue.count * 5 + 1
+        for _ in 0..<limit {
+            guard !mainQueue.isEmpty else { return nil }
             let cand = mainQueue.removeFirst()
+            guard cand >= 0 && cand < Self.tier2Capacity, t2Key[cand] >= 0 else {
+                throw CacheError.cacheInvariant("stale slot in Main queue: \(cand)")
+            }
+            if currentEpoch > 0 && t2PinnedEpoch[cand] >= currentEpoch {
+                mainQueue.append(cand)
+                continue
+            }
             if t2Freq[cand] > 0 {
                 t2Freq[cand] &-= 1
                 mainQueue.append(cand)
                 continue
             }
-            if t2PinnedEpoch[cand] >= activeEpoch {
-                mainQueue.append(cand)
-                continue
-            }
-            let oldKey = Int(t2Key[cand])
-            if oldKey >= 0 {
-                keyToT2Slot[oldKey] = -1
-            }
-            t2Key[cand] = -1
+            try removeTier2KeyLocked(cand, recordGhost: false)
             return cand
         }
         return nil
     }
 
+    private func evictOneFromSmallLocked(currentEpoch: UInt64) throws -> Int? {
+        let limit = smallQueue.count * 5 + 1
+        for _ in 0..<limit {
+            guard !smallQueue.isEmpty else { return nil }
+            let cand = smallQueue.removeFirst()
+            guard cand >= 0 && cand < Self.tier2Capacity, t2Key[cand] >= 0 else {
+                throw CacheError.cacheInvariant("stale slot in Small queue: \(cand)")
+            }
+            if currentEpoch > 0 && t2PinnedEpoch[cand] >= currentEpoch {
+                smallQueue.append(cand)
+                continue
+            }
+            if t2Freq[cand] > 0 {
+                t2Freq[cand] = 0
+                if mainQueue.count < Self.mainCapacity {
+                    mainQueue.append(cand)
+                    continue
+                }
+                // Make room in Main before moving this entry. The returned Main
+                // slot is empty and can be reused by the caller's Small insertion.
+                if let mainSlot = try evictOneFromMainLocked(currentEpoch: currentEpoch) {
+                    mainQueue.append(cand)
+                    return mainSlot
+                }
+                smallQueue.append(cand)
+                continue
+            }
+            try removeTier2KeyLocked(cand, recordGhost: true)
+            return cand
+        }
+        return nil
+    }
+
+    private func removeTier2KeyLocked(_ slot: Int, recordGhost: Bool) throws {
+        guard slot >= 0 && slot < Self.tier2Capacity, t2Key[slot] >= 0 else {
+            throw CacheError.cacheInvariant("attempt to remove an empty T2 slot \(slot)")
+        }
+        let oldKey = Int(t2Key[slot])
+        guard keyToT2Slot[oldKey] == Int16(slot) else {
+            throw CacheError.cacheInvariant("T2 key map mismatch while evicting slot \(slot)")
+        }
+        let residentT1 = Int(keyToT1Slot[oldKey])
+        if residentT1 >= 0, t1Key[residentT1] != Int32(oldKey) {
+            throw CacheError.cacheInvariant("T1 key map mismatch while evicting T2 key \(oldKey)")
+        }
+        keyToT2Slot[oldKey] = -1
+        t2Key[slot] = -1
+        t2Freq[slot] = 0
+        t2PinnedEpoch[slot] = 0
+        if residentT1 >= 0 {
+            // A key still resident in T1 is not a non-resident Ghost entry.
+            clearGhostBitLocked(oldKey)
+        } else if recordGhost {
+            insertGhostLocked(oldKey)
+        } else {
+            clearGhostBitLocked(oldKey)
+        }
+    }
+
     @inline(__always)
     private func hasGhostBitLocked(_ key: Int) -> Bool {
+        guard key >= 0 && key < V2Constants.totalTargetExperts else { return false }
         let w = key >> 6
         let b = UInt64(1) << UInt64(key & 63)
         return (inGhostBitmap[w] & b) != 0
     }
 
     @inline(__always)
-    private func clearGhostBitLocked(_ key: Int) {
+    private func clearGhostBitmapLocked(_ key: Int) {
+        guard key >= 0 && key < V2Constants.totalTargetExperts else { return }
         let w = key >> 6
         let b = UInt64(1) << UInt64(key & 63)
         inGhostBitmap[w] &= ~b
     }
 
-    private func insertGhostLocked(_ key: Int) {
-        if hasGhostBitLocked(key) { return }
-        if ghostCount == Self.ghostCapacity {
-            let evicted = Int(ghostRing[ghostHead])
-            if evicted >= 0 { clearGhostBitLocked(evicted) }
-        } else {
-            ghostCount += 1
+    private func clearGhostBitLocked(_ key: Int) {
+        guard key >= 0 && key < V2Constants.totalTargetExperts else { return }
+        let ord = key / V2Constants.routedExpertsPerBlock
+        if let index = ghostRings[ord].firstIndex(of: Int32(key)) {
+            ghostRings[ord].remove(at: index)
         }
-        ghostRing[ghostHead] = Int32(key)
-        ghostHead = (ghostHead + 1) % Self.ghostCapacity
+        clearGhostBitmapLocked(key)
+    }
+
+    private func insertGhostLocked(_ key: Int) {
+        guard key >= 0 && key < V2Constants.totalTargetExperts else { return }
+        if hasGhostBitLocked(key) { return }
+        let ord = key / V2Constants.routedExpertsPerBlock
+        var ring = ghostRings[ord]
+        while ring.count >= 512 {
+            let evicted = Int(ring.removeFirst())
+            clearGhostBitmapLocked(evicted)
+        }
+        ring.append(Int32(key))
+        ghostRings[ord] = ring
         let w = key >> 6
         inGhostBitmap[w] |= (UInt64(1) << UInt64(key & 63))
     }

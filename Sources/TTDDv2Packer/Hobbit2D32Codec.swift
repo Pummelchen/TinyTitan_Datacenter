@@ -17,6 +17,14 @@ public enum Hobbit2D32Packer {
         histogramStride: Int = 1,
         iterations: Int = 12
     ) throws -> (codebookFP16: [UInt16], slices: [[UInt8]]) {
+        guard (1...V2Constants.routedExpertsPerBlock).contains(expertCount),
+              histogramStride > 0,
+              iterations >= 12
+        else {
+            throw V2PackerError.validationFailure(
+                "expertCount must be 1...512, histogramStride > 0, and iterations >= 12"
+            )
+        }
         var hist = [Double](repeating: 0, count: 65_536)
         var recBuf = [UInt8](repeating: 0, count: V2Constants.mxfp4SliceBytes)
 

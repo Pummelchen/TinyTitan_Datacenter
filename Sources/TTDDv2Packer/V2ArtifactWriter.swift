@@ -51,7 +51,7 @@ public enum V2ArtifactWriter {
                 remaining -= w
             }
             hasher.update(bufferPointer: UnsafeRawBufferPointer(start: ptr, count: count))
-            bytesWritten &+= UInt64(count)
+            bytesWritten += UInt64(count)
         }
 
         func padZeros(toAlignment align: UInt64) throws {
@@ -74,9 +74,13 @@ public enum V2ArtifactWriter {
         modelRoot: URL,
         hotManifestURL: URL,
         outputRoot: URL,
-        rank: Int
+        rank: Int,
+        shortcutSamplesURL: URL? = nil
     ) throws {
-        let t0 = Date()
+        guard (0..<4).contains(rank) else {
+            throw V2PackerError.invalidArguments("rank must be 0..3")
+        }
+        let t0 = V2Trace.continuousTimeMicroseconds()
         let reader = try Mistral5NanoPackageReader(
             rootDirectory: modelRoot,
             rank: rank,
@@ -88,12 +92,65 @@ public enum V2ArtifactWriter {
             V2HotExpertManifest.self,
             from: Data(contentsOf: hotManifestURL)
         )
-        guard hotManifest.layers.count == V2Constants.moeBlockCount,
-              hotManifest.layers.map(\.blockIndex) == geometry.moeBlockIndices,
+        try hotManifest.validate()
+        guard hotManifest.traceQualified == true,
+              hotManifest.calibrationTokens >= 4_096,
+              hotManifest.holdoutTokens >= 1_024,
+              hotManifest.meanHoldoutCoverage >= 0.72
+        else {
+            throw V2PackerError.validationFailure("hot manifest lacks qualified v1-trace provenance or fails the V2-M0.1 token/coverage gate")
+        }
+        guard hotManifest.layers.map(\.blockIndex) == geometry.moeBlockIndices,
               hotManifest.layers.reduce(0, { $0 + $1.mxfp4Count }) == V2Constants.pinnedMXFP4Slots
         else {
             throw V2PackerError.validationFailure("top96_experts_per_layer.json does not match MoE geometry")
         }
+        for layer in hotManifest.layers {
+            guard let block = geometry.blocks.first(where: { $0.block == layer.blockIndex }),
+                  let ffnLayer = block.ffnLayer,
+                  ffnLayer == layer.ffnLayer
+            else {
+                throw V2PackerError.validationFailure(
+                    "hot manifest ffnLayer mismatch for block \(layer.blockIndex)"
+                )
+            }
+        }
+
+        let H = V2Constants.hiddenSize
+        // Validate mandatory rank-0 real samples before creating/truncating any output artifact.
+        // Missing or malformed samples therefore fail immediately rather than leaving a large
+        // partial pack that could be mistaken for a completed artifact.
+        let sampleURL = shortcutSamplesURL
+            ?? hotManifestURL.deletingLastPathComponent().appendingPathComponent("shortcut_samples_f32.bin")
+        var sampleTokens = 0
+        var realSamplesFD: Int32 = -1
+        if rank == 0 {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: sampleURL.path),
+                  let fSize = attrs[.size] as? NSNumber,
+                  let byteCount = Int(exactly: fSize.int64Value),
+                  byteCount > 0,
+                  byteCount % (V2Constants.moeBlockCount * H * 4) == 0
+            else {
+                throw V2PackerError.validationFailure(
+                    "rank-0 V2-M0.2 requires a complete shortcut_samples_f32.bin at \(sampleURL.path) (use --samples if needed)"
+                )
+            }
+            sampleTokens = byteCount / (V2Constants.moeBlockCount * H * 4)
+            guard sampleTokens > 0 else {
+                throw V2PackerError.validationFailure("shortcut_samples_f32.bin contains zero samples")
+            }
+            realSamplesFD = open(sampleURL.path, O_RDONLY)
+            guard realSamplesFD >= 0 else {
+                throw V2PackerError.ioFailure("cannot open \(sampleURL.path) (errno=\(errno))")
+            }
+            guard fcntl(realSamplesFD, F_NOCACHE, 1) != -1 else {
+                let savedErrno = errno
+                close(realSamplesFD)
+                realSamplesFD = -1
+                throw V2PackerError.ioFailure("fcntl(F_NOCACHE) failed on \(sampleURL.path): \(savedErrno)")
+            }
+        }
+        defer { if realSamplesFD >= 0 { close(realSamplesFD) } }
 
         let nodeName = "node\(rank + 1)"
         let srcNodeDir = modelRoot.appendingPathComponent(nodeName, isDirectory: true)
@@ -132,7 +189,9 @@ public enum V2ArtifactWriter {
         for shard in textShards {
             try trunkWriter.padZeros(toAlignment: UInt64(V2Constants.tensorAlign))
             let tensorStart = trunkWriter.bytesWritten
-            let rawLen = Int(shard.length)
+            guard shard.file == "trunk.bin", let rawLen = Int(exactly: shard.length) else {
+                throw V2PackerError.validationFailure("unsupported trunk shard location for \(shard.name)")
+            }
             var rawBytes = [UInt8](repeating: 0, count: rawLen)
             let nr = rawBytes.withUnsafeMutableBytes { buf in
                 pread(srcTrunkFD, buf.baseAddress, rawLen, off_t(shard.offset))
@@ -178,7 +237,7 @@ public enum V2ArtifactWriter {
                     try trunkWriter.append(sRaw.baseAddress!, count: sRaw.count)
                 }
                 let written = qRes.qs.count + qRes.scalesFP16.count * 2
-                trunkRawBytes &+= UInt64(written)
+                trunkRawBytes += UInt64(written)
                 q8Count += 1
                 trunkRecords.append(
                     V2NodeManifest.TensorRecord(
@@ -191,10 +250,16 @@ public enum V2ArtifactWriter {
                     )
                 )
             } else {
-                try rawBytes.withUnsafeBytes { rBuf in
-                    try trunkWriter.append(rBuf.baseAddress!, count: rawLen)
+                let outputBytes = try Self.verbatimOutputBytes(
+                    rawBytes,
+                    shard: shard,
+                    columnSlice: colSlice,
+                    effectiveShape: effectiveShape
+                )
+                try outputBytes.withUnsafeBytes { rBuf in
+                    try trunkWriter.append(rBuf.baseAddress!, count: outputBytes.count)
                 }
-                trunkRawBytes &+= UInt64(rawLen)
+                trunkRawBytes += UInt64(outputBytes.count)
                 verbatimCount += 1
                 let fmt: V2NodeManifest.TensorStorageFormat =
                     shard.outputDtype.uppercased() == "F32" ? .f32 : .bf16
@@ -204,20 +269,27 @@ public enum V2ArtifactWriter {
                         format: fmt,
                         shape: effectiveShape,
                         offset: tensorStart,
-                        byteCount: rawLen,
+                        byteCount: outputBytes.count,
                         q8ScalesOffset: nil
                     )
                 )
             }
         }
+        // The locked byte count includes the final 256-byte tensor-alignment pad (250 bytes on
+        // node1), before the separate 16 KiB file-page pad.
+        try trunkWriter.padZeros(toAlignment: UInt64(V2Constants.tensorAlign))
         let trunkAlignedBeforePagePad = trunkWriter.bytesWritten
         try trunkWriter.padZeros(toAlignment: UInt64(V2Constants.pageSize))
         let trunkFileEntry = trunkWriter.finish(fileName: "trunk_v2.bin")
 
         let trunkMiB = Double(trunkAlignedBeforePagePad) / (1024.0 * 1024.0)
-        guard abs(trunkMiB - 1237.39) <= 0.5 else {
+        guard abs(trunkMiB - 1237.39) <= 0.5,
+              trunkRawBytes == V2Constants.expectedTrunkRawBytes,
+              trunkAlignedBeforePagePad == V2Constants.expectedTrunkAlignedBytes,
+              trunkFileEntry.byteCount == V2Constants.expectedTrunkFileBytes
+        else {
             throw V2PackerError.validationFailure(
-                "trunk_v2.bin size \(String(format: "%.3f", trunkMiB)) MiB outside 1,237.39 +/- 0.5 MiB"
+                "trunk_v2.bin layout size mismatch: aligned=\(trunkAlignedBeforePagePad), file=\(trunkFileEntry.byteCount)"
             )
         }
         guard q8Count == 340, verbatimCount == 740 else {
@@ -240,7 +312,6 @@ public enum V2ArtifactWriter {
         let top16KWriter: StreamingFileHasher? = (rank == 0) ? try StreamingFileHasher(url: top16KNodeURL) : nil
 
         let batchRows = 256
-        let H = V2Constants.hiddenSize
         var embRawBuf = [UInt16](repeating: 0, count: batchRows * H)
         var embFloatRow = [Float](repeating: 0, count: H)
         var packedRow = [UInt8](repeating: 0, count: V2Constants.q8EmbedRowBytes)
@@ -274,26 +345,55 @@ public enum V2ArtifactWriter {
             }
         }
         let embedFileEntry = embedWriter.finish(fileName: "embed_v2.bin")
-        var top16KFileEntry: V2NodeManifest.FileEntry? = nil
+        guard embedFileEntry.byteCount == 213_909_504 else {
+            throw V2PackerError.validationFailure("embed_v2.bin has invalid size \(embedFileEntry.byteCount)")
+        }
+        let top16KFileEntry: V2NodeManifest.FileEntry
         if let top16KWriter {
             let entry = top16KWriter.finish(fileName: "embed_top16k_q8.bin")
-            top16KFileEntry = entry
-            // Also copy to `<outputRoot>/embed_top16k_q8.bin` for easy `scp` distribution to `node2`..`node4`!
+            guard entry.byteCount == 53_477_376 else {
+                throw V2PackerError.validationFailure("embed_top16k_q8.bin has invalid size \(entry.byteCount)")
+            }
+            // Never overwrite a different pre-existing symmetric artifact.  A repeated pack with
+            // identical bytes is safe; a hash mismatch is a hard stop.
             if FileManager.default.fileExists(atPath: top16KRootURL.path) {
-                try FileManager.default.removeItem(at: top16KRootURL)
+                let existingSHA = try Self.sha256File(top16KRootURL)
+                guard existingSHA == entry.sha256 else {
+                    throw V2PackerError.validationFailure("refusing to replace a different embed_top16k_q8.bin")
+                }
+            } else {
+                try FileManager.default.copyItem(at: top16KNodeURL, to: top16KRootURL)
             }
-            try FileManager.default.copyItem(at: top16KNodeURL, to: top16KRootURL)
-        } else if FileManager.default.fileExists(atPath: top16KRootURL.path) {
-            if FileManager.default.fileExists(atPath: top16KNodeURL.path) {
-                try FileManager.default.removeItem(at: top16KNodeURL)
+            top16KFileEntry = entry
+        } else {
+            let rootExists = FileManager.default.fileExists(atPath: top16KRootURL.path)
+            let localExists = FileManager.default.fileExists(atPath: top16KNodeURL.path)
+            guard rootExists || localExists else {
+                throw V2PackerError.validationFailure(
+                    "embed_top16k_q8.bin is required on every rank; copy the rank-0 artifact first"
+                )
             }
-            try FileManager.default.copyItem(at: top16KRootURL, to: top16KNodeURL)
-            let data = try Data(contentsOf: top16KNodeURL)
-            let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let sourceURL = rootExists ? top16KRootURL : top16KNodeURL
+            let sourceData = try Data(contentsOf: sourceURL)
+            guard sourceData.count == 53_477_376 else {
+                throw V2PackerError.validationFailure("embed_top16k_q8.bin has invalid size \(sourceData.count)")
+            }
+            let sourceSHA = SHA256.hash(data: sourceData).map { String(format: "%02x", $0) }.joined()
+            if localExists {
+                let localSHA = try Self.sha256File(top16KNodeURL)
+                guard localSHA == sourceSHA else {
+                    throw V2PackerError.validationFailure("local and symmetric embed_top16k_q8.bin hashes differ")
+                }
+            } else {
+                try FileManager.default.copyItem(at: sourceURL, to: top16KNodeURL)
+            }
+            if !rootExists {
+                try FileManager.default.copyItem(at: sourceURL, to: top16KRootURL)
+            }
             top16KFileEntry = V2NodeManifest.FileEntry(
                 name: "embed_top16k_q8.bin",
-                byteCount: UInt64(data.count),
-                sha256: sha
+                byteCount: UInt64(sourceData.count),
+                sha256: sourceSHA
             )
         }
 
@@ -305,21 +405,6 @@ public enum V2ArtifactWriter {
         let hotWriter = try StreamingFileHasher(url: outNodeDir.appendingPathComponent("experts_hot_v2.bin"))
         let mtpWriter = try StreamingFileHasher(url: outNodeDir.appendingPathComponent("mtp_experts_v2.bin"))
         let codebookWriter = try StreamingFileHasher(url: outNodeDir.appendingPathComponent("codebooks4d_v2.bin"))
-
-        // Load real `x_sc` samples on Rank 0 if `shortcut_samples_f32.bin` exists alongside `hotManifestURL`
-        let sampleURL = hotManifestURL.deletingLastPathComponent().appendingPathComponent("shortcut_samples_f32.bin")
-        let sampleTokens = 256
-        let expectedSampleFileBytes = V2Constants.moeBlockCount * sampleTokens * H * 4
-        var realSamplesFD: Int32 = -1
-        if rank == 0,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: sampleURL.path),
-           let fSize = attrs[.size] as? NSNumber,
-           fSize.intValue == expectedSampleFileBytes
-        {
-            realSamplesFD = open(sampleURL.path, O_RDONLY)
-            if realSamplesFD >= 0 { _ = fcntl(realSamplesFD, F_NOCACHE, 1) }
-        }
-        defer { if realSamplesFD >= 0 { close(realSamplesFD) } }
 
         var hotSlotEntries: [V2NodeManifest.HotExpertSlotEntry] = []
         hotSlotEntries.reserveCapacity(V2Constants.pinnedHotTargetSlots)
@@ -335,6 +420,8 @@ public enum V2ArtifactWriter {
         var maxNormRatio = 0.0
         var minRoutedLatentCos = 1.0
         var meanRoutedLatentCosSum = 0.0
+        var minHot96RoutedLatentCos = 1.0
+        var meanHot96RoutedLatentCosSum = 0.0
         var routedLatentBlocksChecked = 0
 
         var rawMXFP4Buf = [UInt8](repeating: 0, count: V2Constants.mxfp4SliceBytes)
@@ -393,8 +480,8 @@ public enum V2ArtifactWriter {
                             byteCount: V2Constants.mxfp4SliceBytes
                         )
                     )
-                    hotFileCursor &+= UInt64(V2Constants.mxfp4SliceBytes)
-                    nextMXFP4ArenaOff &+= UInt64(V2Constants.mxfp4SliceBytes)
+                    hotFileCursor += UInt64(V2Constants.mxfp4SliceBytes)
+                    nextMXFP4ArenaOff += UInt64(V2Constants.mxfp4SliceBytes)
                 } else {
                     try slices[eid].withUnsafeBytes { sRaw in
                         try hotWriter.append(sRaw.baseAddress!, count: Hobbit2D32Layout.sliceBytes)
@@ -410,8 +497,8 @@ public enum V2ArtifactWriter {
                             byteCount: Hobbit2D32Layout.sliceBytes
                         )
                     )
-                    hotFileCursor &+= UInt64(Hobbit2D32Layout.sliceBytes)
-                    nextWarmHobbitArenaOff &+= UInt64(Hobbit2D32Layout.sliceBytes)
+                    hotFileCursor += UInt64(Hobbit2D32Layout.sliceBytes)
+                    nextWarmHobbitArenaOff += UInt64(Hobbit2D32Layout.sliceBytes)
                 }
             }
 
@@ -457,29 +544,47 @@ public enum V2ArtifactWriter {
                     }
                 }
 
-                // Rank-0 Quality Gate 2: Real-activation routed-latent cosine (rank-0 partial, hot-96 exact / MXFP4-vs-HOBBIT) >= 0.990!
+                // Rank-0 Quality Gate 2: evaluate both the actual mixed MXFP4/HOBBIT artifact and
+                // the spec's hot-96-exact reference.  They are not interchangeable: only the
+                // first `mxfp4Count` hot experts are raw MXFP4 in `experts_hot_v2.bin`.
                 if realSamplesFD >= 0 {
-                    let blockCos = try Self.verifyBlockRoutedLatentCosine(
+                    let cosines = try Self.verifyBlockRoutedLatentCosine(
                         reader: reader,
                         srcExpertsFD: srcExpertsFD,
                         expertBlockOffset: eb.offset,
                         ffnLayer: layerHot.ffnLayer,
                         hotMXFP4Set: Set(layerHot.hotExpertIDsByHits.prefix(layerHot.mxfp4Count).map(Int.init)),
+                        hot96Set: Set(layerHot.hotExpertIDsByHits.map(Int.init)),
                         codebookFP16: codebookFP16,
                         hobbitSlices: slices,
                         samplesFD: realSamplesFD,
                         moeOrdinal: ord,
                         sampleTokens: sampleTokens
                     )
+                    let blockCos = cosines.actual
+                    let hot96Cos = cosines.hot96Exact
                     if blockCos < minRoutedLatentCos { minRoutedLatentCos = blockCos }
                     meanRoutedLatentCosSum += blockCos
+                    if hot96Cos < minHot96RoutedLatentCos { minHot96RoutedLatentCos = hot96Cos }
+                    meanHot96RoutedLatentCosSum += hot96Cos
                     routedLatentBlocksChecked += 1
-                    guard blockCos >= 0.990 else {
+                    guard blockCos >= 0.990, hot96Cos >= 0.990 else {
                         throw V2PackerError.validationFailure(
-                            "V2-M0.2 real-activation routed-latent cosine \(blockCos) < 0.990 on MoE block \(blockIdx) (ord \(ord)) — STOP AND REPORT per V2-M0.2 spec!"
+                            "V2-M0.2 real-activation routed-latent cosine failure on MoE block \(blockIdx) (ord \(ord)): actual=\(blockCos), hot96Exact=\(hot96Cos), required=0.990"
                         )
                     }
                 }
+            }
+        }
+
+        if rank == 0 {
+            guard realSamplesFD >= 0,
+                  sampleTokens > 0,
+                  routedLatentBlocksChecked == V2Constants.moeBlockCount
+            else {
+                throw V2PackerError.validationFailure(
+                    "rank-0 routed-latent gate is incomplete: blocks=\(routedLatentBlocksChecked)/28 samples=\(sampleTokens)"
+                )
             }
         }
 
@@ -527,12 +632,10 @@ public enum V2ArtifactWriter {
             mtpFileEntry,
             tailFileEntry
         ]
-        if let top16KFileEntry {
-            guard top16KFileEntry.byteCount == 53_477_376 else {
-                throw V2PackerError.validationFailure("embed_top16k_q8.bin size \(top16KFileEntry.byteCount) != 53,477,376")
-            }
-            files.append(top16KFileEntry)
+        guard top16KFileEntry.byteCount == 53_477_376 else {
+            throw V2PackerError.validationFailure("embed_top16k_q8.bin size \(top16KFileEntry.byteCount) != 53,477,376")
         }
+        files.append(top16KFileEntry)
 
         let nodeManifest = V2NodeManifest(
             rank: rank,
@@ -551,16 +654,22 @@ public enum V2ArtifactWriter {
             options: .atomic
         )
 
-        let elapsed = Date().timeIntervalSince(t0)
+        let elapsed = V2Trace.elapsedMicroseconds(since: t0) / 1_000_000.0
+        let packTimeOK = elapsed <= 180.0
+        let qualityOK = rank != 0 || (weightCosChecked == 65 && routedLatentBlocksChecked == V2Constants.moeBlockCount)
         var trace: [String: Any] = [
             "task": "V2-M0.2",
             "rank": rank,
             "node": nodeName,
-            "trunk_mib": Double(String(format: "%.3f", trunkMiB)) ?? trunkMiB,
+            "trunk_mib": trunkMiB,
             "q8_tensors": q8Count,
             "verbatim_tensors": verbatimCount,
-            "min_q8_cosine": Double(String(format: "%.6f", minQ8Cosine)) ?? minQ8Cosine,
-            "elapsed_s": Double(String(format: "%.2f", elapsed)) ?? elapsed
+            "min_q8_cosine": minQ8Cosine,
+            "elapsed_s": elapsed,
+            "pack_time_gate": packTimeOK ? "PASS" : "FAIL",
+            "rank0_codec_quality": rank == 0 ? (qualityOK ? "PASS" : "FAIL") : "PENDING_rank0",
+            "metal_decoder_parity": "PENDING_V2-M2.2",
+            "four_node_artifact_symmetry": "PENDING"
         ]
         if weightCosChecked > 0 {
             let meanWC = weightCosSum / Double(weightCosChecked)
@@ -575,8 +684,68 @@ public enum V2ArtifactWriter {
             trace["routed_latent_blocks"] = routedLatentBlocksChecked
             trace["mean_routed_latent_cos"] = Double(String(format: "%.5f", meanRL)) ?? meanRL
             trace["min_routed_latent_cos"] = Double(String(format: "%.5f", minRoutedLatentCos)) ?? minRoutedLatentCos
+            let meanHot96 = meanHot96RoutedLatentCosSum / Double(routedLatentBlocksChecked)
+            trace["mean_hot96_exact_routed_latent_cos"] = meanHot96
+            trace["min_hot96_exact_routed_latent_cos"] = minHot96RoutedLatentCos
         }
         V2Trace.emit(trace)
+        guard qualityOK else {
+            throw V2PackerError.validationFailure("rank-0 V2-M0.2 quality gates were not fully measured")
+        }
+        guard packTimeOK else {
+            throw V2PackerError.validationFailure("V2-M0.2 pack time \(elapsed)s exceeds 180 s/node")
+        }
+    }
+
+    private static func sha256File(_ url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns the exact bytes to store for a verbatim tensor.  Special column shards are
+    /// sliced row-by-row even when a future tensor is not Q8_G32; writing the original shard
+    /// would silently produce a replicated tensor with the wrong shape.
+    private static func verbatimOutputBytes(
+        _ rawBytes: [UInt8],
+        shard: Mistral5NanoTensorShard,
+        columnSlice: Range<Int>?,
+        effectiveShape: [Int]
+    ) throws -> [UInt8] {
+        guard let columnSlice else { return rawBytes }
+        guard shard.shape.count == 2, effectiveShape == [shard.shape[0], columnSlice.count] else {
+            throw V2PackerError.validationFailure("invalid verbatim column shard for \(shard.name)")
+        }
+        let elementBytes: Int
+        switch shard.outputDtype.uppercased() {
+        case "BF16", "FP16", "F16": elementBytes = 2
+        case "F32": elementBytes = 4
+        default:
+            throw V2PackerError.validationFailure("unsupported verbatim dtype \(shard.outputDtype)")
+        }
+        let rows = shard.shape[0]
+        let sourceCols = shard.shape[1]
+        guard columnSlice.lowerBound >= 0,
+              columnSlice.upperBound <= sourceCols,
+              rawBytes.count == rows * sourceCols * elementBytes
+        else {
+            throw V2PackerError.validationFailure("invalid source layout for \(shard.name)")
+        }
+        var output = [UInt8](repeating: 0, count: rows * columnSlice.count * elementBytes)
+        for row in 0..<rows {
+            let sourceStart = (row * sourceCols + columnSlice.lowerBound) * elementBytes
+            let destinationStart = row * columnSlice.count * elementBytes
+            let count = columnSlice.count * elementBytes
+            _ = output.withUnsafeMutableBytes { dst in
+                rawBytes.withUnsafeBytes { src in
+                    memcpy(
+                        dst.baseAddress!.advanced(by: destinationStart),
+                        src.baseAddress!.advanced(by: sourceStart),
+                        count
+                    )
+                }
+            }
+        }
+        return output
     }
 
     // MARK: - Quality Verification Helpers
@@ -613,12 +782,13 @@ public enum V2ArtifactWriter {
         expertBlockOffset: UInt64,
         ffnLayer: Int,
         hotMXFP4Set: Set<Int>,
+        hot96Set: Set<Int>,
         codebookFP16: [UInt16],
         hobbitSlices: [[UInt8]],
         samplesFD: Int32,
         moeOrdinal: Int,
         sampleTokens: Int
-    ) throws -> Double {
+    ) throws -> (actual: Double, hot96Exact: Double) {
         let H = V2Constants.hiddenSize
         let L = V2Constants.expertLatentSize
         let inter = V2Constants.expertLocalIntermediate
@@ -674,6 +844,7 @@ public enum V2ArtifactWriter {
 
         var trueLatent = [Float](repeating: 0, count: sampleTokens * L)
         var v2Latent = [Float](repeating: 0, count: sampleTokens * L)
+        var hot96Latent = [Float](repeating: 0, count: sampleTokens * L)
         var recBuf = [UInt8](repeating: 0, count: V2Constants.mxfp4SliceBytes)
 
         for eid in 0..<512 where !byExpert[eid].isEmpty {
@@ -705,6 +876,9 @@ public enum V2ArtifactWriter {
                 }
                 yV2 = Self.runExpertCPU(w1: decW.w1, w2: decW.w2, Z: zSub, tokens: m, latent: L, inter: inter)
             }
+            // The hot-96-exact reference keeps every pinned hot expert exact, including the
+            // warm HOBBIT subset; the actual artifact keeps only the MXFP4 subset exact.
+            let yHot96 = hot96Set.contains(eid) ? yExact : yV2
 
             for (idx, item) in routed.enumerated() {
                 let dstOff = item.t * L
@@ -713,27 +887,36 @@ public enum V2ArtifactWriter {
                 for d in 0..<L {
                     trueLatent[dstOff + d] += w * yExact[srcOff + d]
                     v2Latent[dstOff + d] += w * yV2[srcOff + d]
+                    hot96Latent[dstOff + d] += w * yHot96[srcOff + d]
                 }
             }
         }
 
-        var cosSum = 0.0
-        for t in 0..<sampleTokens {
-            var dot = 0.0
-            var na = 0.0
-            var nb = 0.0
-            let base = t * L
-            for d in 0..<L {
-                let a = Double(trueLatent[base + d])
-                let b = Double(v2Latent[base + d])
-                dot += a * b
-                na += a * a
-                nb += b * b
+        func meanCosine(_ reference: [Float], _ candidate: [Float]) -> Double {
+            var cosSum = 0.0
+            for t in 0..<sampleTokens {
+                var dot = 0.0
+                var referenceNorm = 0.0
+                var candidateNorm = 0.0
+                let base = t * L
+                for d in 0..<L {
+                    let a = Double(reference[base + d])
+                    let b = Double(candidate[base + d])
+                    dot += a * b
+                    referenceNorm += a * a
+                    candidateNorm += b * b
+                }
+                let cosine = (referenceNorm > 0 && candidateNorm > 0)
+                    ? dot / (referenceNorm.squareRoot() * candidateNorm.squareRoot())
+                    : 1.0
+                cosSum += cosine
             }
-            let c = (na > 0 && nb > 0) ? dot / (na.squareRoot() * nb.squareRoot()) : 1.0
-            cosSum += c
+            return cosSum / Double(sampleTokens)
         }
-        return cosSum / Double(sampleTokens)
+        return (
+            actual: meanCosine(trueLatent, v2Latent),
+            hot96Exact: meanCosine(trueLatent, hot96Latent)
+        )
     }
 
     private static func runExpertCPU(

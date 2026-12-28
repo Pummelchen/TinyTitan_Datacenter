@@ -3,8 +3,10 @@ import Foundation
 
 /// High-throughput 2-FD `F_NOCACHE` + `F_RDAHEAD=0` LBA-sorted NVMe slice reader (`V2-M0.3`).
 ///
-/// Uses `2` persistent `pthread` worker threads (`USER_INITIATED`, zero `libdispatch` thread-pool jitter)
-/// sharing an LBA-sorted request batch even/odd across `fd0` and `fd1`.
+/// Two persistent `pthread` workers share an LBA-sorted request batch, with even/odd sorted
+/// requests assigned to `fd0` and `fd1`.  The reader also returns per-`pread` continuous-time
+/// latencies so the benchmark can measure the specified p50 slice latency rather than deriving a
+/// fictitious value from whole-window wall time.
 public final class V2NVMeReader: @unchecked Sendable {
     public struct ReadRequest: @unchecked Sendable {
         public let fileOffset: UInt64
@@ -22,38 +24,64 @@ public final class V2NVMeReader: @unchecked Sendable {
         }
     }
 
+    public struct ReadTiming: Sendable {
+        /// Position in the LBA-sorted batch, not the caller's original array position.
+        public let requestIndex: Int
+        public let fileOffset: UInt64
+        public let latencyMicroseconds: Double
+        public let bytesRead: Int
+    }
+
     public enum ReaderError: Error, CustomStringConvertible, Sendable {
         case openFailed(String, Int32)
         case fcntlFailed(String, Int32)
         case allocFailed(Int)
+        case invalidWindow(Int)
+        case invalidBatch(String)
+        case invalidOffset(UInt64)
+        case invalidByteCount(Int)
         case shortRead(offset: UInt64, expected: Int, actual: Int, errno: Int32)
         case threadSpawnFailed(Int32)
+        case affinityFailed(String)
 
         public var description: String {
             switch self {
             case .openFailed(let p, let e): return "open(\(p)) failed errno=\(e)"
             case .fcntlFailed(let op, let e): return "fcntl(\(op)) failed errno=\(e)"
             case .allocFailed(let sz): return "posix_memalign(\(sz)) failed"
+            case .invalidWindow(let n): return "bounceWindowSlices must be at least 2, got \(n)"
+            case .invalidBatch(let message): return "invalid NVMe batch: \(message)"
+            case .invalidOffset(let offset): return "file offset \(offset) exceeds off_t range"
+            case .invalidByteCount(let count): return "pread byte count must be positive, got \(count)"
             case .shortRead(let off, let exp, let act, let e):
                 return "pread(off=\(off), exp=\(exp)) returned \(act) errno=\(e)"
             case .threadSpawnFailed(let e): return "pthread_create failed errno=\(e)"
+            case .affinityFailed(let message): return "P-core affinity failed: \(message)"
             }
         }
+    }
+
+    private struct IndexedReadRequest: @unchecked Sendable {
+        let requestIndex: Int
+        let request: ReadRequest
     }
 
     private final class WorkerContext: @unchecked Sendable {
         let workerIndex: Int
         let fd: Int32
+        let affinityTag: Int32
         var mutex = pthread_mutex_t()
         var cond = pthread_cond_t()
         var hasWork = false
         var shouldStop = false
-        var batch: [ReadRequest] = []
+        var batch: [IndexedReadRequest] = []
+        var timings: [ReadTiming] = []
         var workerError: ReaderError? = nil
 
-        init(workerIndex: Int, fd: Int32) {
+        init(workerIndex: Int, fd: Int32, affinityTag: Int32) {
             self.workerIndex = workerIndex
             self.fd = fd
+            self.affinityTag = affinityTag
             pthread_mutex_init(&mutex, nil)
             pthread_cond_init(&cond, nil)
         }
@@ -71,15 +99,22 @@ public final class V2NVMeReader: @unchecked Sendable {
 
     private let fd0: Int32
     private let fd1: Int32
+    private let dmaAffinityTag: Int32
     private let worker0: WorkerContext
     private let worker1: WorkerContext
     private var thread0: pthread_t?
     private var thread1: pthread_t?
     private let submitLock = NSLock()
 
-    public init(fileURL: URL, bounceWindowSlices: Int = 32) throws {
+    public init(fileURL: URL, bounceWindowSlices: Int = 32, dmaAffinityTag: Int32 = 3) throws {
+        guard bounceWindowSlices >= 2,
+              bounceWindowSlices <= Int.max / Hobbit2D32Layout.sliceBytes
+        else {
+            throw ReaderError.invalidWindow(bounceWindowSlices)
+        }
         self.fileURL = fileURL
-        self.bounceWindowSlices = max(2, bounceWindowSlices)
+        self.bounceWindowSlices = bounceWindowSlices
+        self.dmaAffinityTag = dmaAffinityTag
 
         let d0 = open(fileURL.path, O_RDONLY)
         guard d0 >= 0 else { throw ReaderError.openFailed(fileURL.path, errno) }
@@ -111,7 +146,7 @@ public final class V2NVMeReader: @unchecked Sendable {
             throw ReaderError.fcntlFailed("F_RDAHEAD fd1", e)
         }
 
-        let bounceBytes = self.bounceWindowSlices * Hobbit2D32Layout.sliceBytes
+        let bounceBytes = bounceWindowSlices * Hobbit2D32Layout.sliceBytes
         var p0: UnsafeMutableRawPointer?
         var p1: UnsafeMutableRawPointer?
         if posix_memalign(&p0, V2Constants.pageSize, bounceBytes) != 0 || p0 == nil {
@@ -130,8 +165,8 @@ public final class V2NVMeReader: @unchecked Sendable {
         self.fd1 = d1
         self.bounceBuffer0 = p0!
         self.bounceBuffer1 = p1!
-        self.worker0 = WorkerContext(workerIndex: 0, fd: d0)
-        self.worker1 = WorkerContext(workerIndex: 1, fd: d1)
+        self.worker0 = WorkerContext(workerIndex: 0, fd: d0, affinityTag: dmaAffinityTag)
+        self.worker1 = WorkerContext(workerIndex: 1, fd: d1, affinityTag: dmaAffinityTag)
 
         self.thread0 = try Self.spawnWorker(context: worker0)
         do {
@@ -153,33 +188,56 @@ public final class V2NVMeReader: @unchecked Sendable {
         close(fd1)
     }
 
-    /// Sorts `requests` by ascending physical LBA offset (`fileOffset`), splits even/odd across the 2 persistent
-    /// `F_NOCACHE` `pread` workers, and waits for completion.
-    public func readBatchLBASorted(_ requests: [ReadRequest]) throws {
-        guard !requests.isEmpty else { return }
+    /// Sorts requests by ascending physical file offset, splits even/odd sorted positions across
+    /// the two persistent workers, and waits for both.  Returned timings are in sorted-batch order.
+    @discardableResult
+    public func readBatchLBASorted(_ requests: [ReadRequest]) throws -> [ReadTiming] {
+        guard !requests.isEmpty else { return [] }
+        guard requests.count <= bounceWindowSlices else {
+            throw ReaderError.invalidBatch(
+                "batch \(requests.count) exceeds bounce window \(bounceWindowSlices)"
+            )
+        }
+        for request in requests {
+            guard request.byteCount > 0 else {
+                throw ReaderError.invalidByteCount(request.byteCount)
+            }
+            let maxOffset = UInt64(Int64.max)
+            guard request.fileOffset <= maxOffset else {
+                throw ReaderError.invalidOffset(request.fileOffset)
+            }
+            guard UInt64(request.byteCount - 1) <= maxOffset - request.fileOffset else {
+                throw ReaderError.invalidOffset(request.fileOffset)
+            }
+        }
+
         submitLock.lock()
         defer { submitLock.unlock() }
 
-        let sorted = requests.sorted { $0.fileOffset < $1.fileOffset }
-        var even: [ReadRequest] = []
-        var odd: [ReadRequest] = []
+        let ordered = requests.enumerated().sorted { lhs, rhs in
+            if lhs.element.fileOffset != rhs.element.fileOffset {
+                return lhs.element.fileOffset < rhs.element.fileOffset
+            }
+            return lhs.offset < rhs.offset
+        }
+        let sorted = ordered.enumerated().map { position, item in
+            IndexedReadRequest(requestIndex: position, request: item.element)
+        }
+        var even: [IndexedReadRequest] = []
+        var odd: [IndexedReadRequest] = []
         even.reserveCapacity((sorted.count + 1) / 2)
         odd.reserveCapacity(sorted.count / 2)
-        for (i, req) in sorted.enumerated() {
-            if (i & 1) == 0 {
-                even.append(req)
-            } else {
-                odd.append(req)
-            }
+        for (index, request) in sorted.enumerated() {
+            if (index & 1) == 0 { even.append(request) } else { odd.append(request) }
         }
 
         Self.dispatch(to: worker0, batch: even)
         Self.dispatch(to: worker1, batch: odd)
-
-        let err0 = Self.waitIdle(context: worker0)
-        let err1 = Self.waitIdle(context: worker1)
-        if let err0 { throw err0 }
-        if let err1 { throw err1 }
+        let result0 = Self.waitIdle(context: worker0)
+        let result1 = Self.waitIdle(context: worker1)
+        if let error = result0.error { throw error }
+        if let error = result1.error { throw error }
+        return (result0.timings + result1.timings).sorted { $0.requestIndex < $1.requestIndex }
     }
 
     private static func spawnWorker(context: WorkerContext) throws -> pthread_t {
@@ -196,6 +254,10 @@ public final class V2NVMeReader: @unchecked Sendable {
             { rawPtr -> UnsafeMutableRawPointer? in
                 let ctx = Unmanaged<WorkerContext>.fromOpaque(rawPtr).takeRetainedValue()
                 pthread_setname_np("ttdd.v2.nvme.\(ctx.workerIndex)")
+                let affinityError = V2ThreadTopology.pinCurrentThreadToPCoreForV2(
+                    affinityTag: ctx.affinityTag,
+                    qos: QOS_CLASS_USER_INITIATED
+                )
                 while true {
                     pthread_mutex_lock(&ctx.mutex)
                     while !ctx.hasWork && !ctx.shouldStop {
@@ -209,8 +271,13 @@ public final class V2NVMeReader: @unchecked Sendable {
                     ctx.batch.removeAll(keepingCapacity: true)
                     pthread_mutex_unlock(&ctx.mutex)
 
-                    var firstErr: ReaderError? = nil
-                    for req in jobs {
+                    var firstErr: ReaderError? = affinityError.map(ReaderError.affinityFailed)
+                    var timings: [ReadTiming] = []
+                    if firstErr == nil {
+                        timings.reserveCapacity(jobs.count)
+                        for job in jobs {
+                        let req = job.request
+                        let start = V2Trace.continuousTimeMicroseconds()
                         var done = 0
                         while done < req.byteCount {
                             let r = pread(
@@ -230,11 +297,22 @@ public final class V2NVMeReader: @unchecked Sendable {
                             }
                             done += r
                         }
-                        if firstErr != nil { break }
+                        let end = V2Trace.continuousTimeMicroseconds()
+                        timings.append(
+                            ReadTiming(
+                                requestIndex: job.requestIndex,
+                                fileOffset: req.fileOffset,
+                                latencyMicroseconds: max(0.0, end - start),
+                                bytesRead: done
+                            )
+                        )
+                            if firstErr != nil { break }
+                        }
                     }
 
                     pthread_mutex_lock(&ctx.mutex)
                     ctx.workerError = firstErr
+                    ctx.timings = timings
                     ctx.hasWork = false
                     pthread_cond_broadcast(&ctx.cond)
                     pthread_mutex_unlock(&ctx.mutex)
@@ -250,24 +328,25 @@ public final class V2NVMeReader: @unchecked Sendable {
         return tid
     }
 
-    private static func dispatch(to ctx: WorkerContext, batch: [ReadRequest]) {
-        guard !batch.isEmpty else { return }
+    private static func dispatch(to ctx: WorkerContext, batch: [IndexedReadRequest]) {
         pthread_mutex_lock(&ctx.mutex)
         ctx.batch = batch
+        ctx.timings = []
         ctx.workerError = nil
-        ctx.hasWork = true
-        pthread_cond_signal(&ctx.cond)
+        ctx.hasWork = !batch.isEmpty
+        if ctx.hasWork { pthread_cond_signal(&ctx.cond) }
         pthread_mutex_unlock(&ctx.mutex)
     }
 
-    private static func waitIdle(context ctx: WorkerContext) -> ReaderError? {
+    private static func waitIdle(context ctx: WorkerContext) -> (error: ReaderError?, timings: [ReadTiming]) {
         pthread_mutex_lock(&ctx.mutex)
         while ctx.hasWork {
             pthread_cond_wait(&ctx.cond, &ctx.mutex)
         }
-        let err = ctx.workerError
+        let error = ctx.workerError
+        let timings = ctx.timings
         pthread_mutex_unlock(&ctx.mutex)
-        return err
+        return (error, timings)
     }
 
     private static func stopWorker(context ctx: WorkerContext, thread: pthread_t?) {

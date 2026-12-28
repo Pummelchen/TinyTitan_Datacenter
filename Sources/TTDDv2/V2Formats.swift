@@ -32,6 +32,9 @@ public enum V2Constants {
     public static let q8EmbedRowBytes: Int = 3_072 + (3_072 / 32) * 2 // 3,264 B
     public static let codebook4DCentroids: Int = 1_024
     public static let codebook4DLayerBytes: Int = 1_024 * 4 * 2 // 8,192 B (1,024 x half4)
+    public static let expectedTrunkRawBytes: UInt64 = 1_297_422_526
+    public static let expectedTrunkAlignedBytes: UInt64 = 1_297_499_392 // includes final 256 B pad
+    public static let expectedTrunkFileBytes: UInt64 = 1_297_514_496 // includes final 16 KiB page pad
 
     @inline(__always)
     public static func alignUp(_ value: Int, to alignment: Int) -> Int {
@@ -123,6 +126,9 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
     public let calibrationTokens: Int
     public let holdoutTokens: Int
     public let meanHoldoutCoverage: Double
+    /// Optional provenance flag: true only when built from a real v1 router trace.  Missing or
+    /// false values fail closed in the packager; proxy/diagnostic manifests cannot be promoted.
+    public let traceQualified: Bool?
     public let layers: [LayerHotExperts] // count == 28, in geometry.moeBlockIndices order
 
     public struct LayerHotExperts: Codable, Equatable, Sendable {
@@ -157,7 +163,8 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
         calibrationTokens: Int,
         holdoutTokens: Int,
         meanHoldoutCoverage: Double,
-        layers: [LayerHotExperts]
+        layers: [LayerHotExperts],
+        traceQualified: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.hotCountPerLayer = hotCountPerLayer
@@ -166,16 +173,34 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
         self.holdoutTokens = holdoutTokens
         self.meanHoldoutCoverage = meanHoldoutCoverage
         self.layers = layers
+        self.traceQualified = traceQualified
     }
 
     public enum ManifestError: Error, CustomStringConvertible, Sendable {
         case invalidLayerCount(Int)
         case invalidExpertTableSize(Int)
+        case invalidSchema(String)
+        case invalidLayer(String)
+        case invalidHotTable(String)
+        case invalidMXFP4Split(String)
+        case invalidCoverage(String)
 
         public var description: String {
             switch self {
-            case .invalidLayerCount(let n): return "expected \(V2Constants.moeBlockCount) MoE layers, got \(n)"
-            case .invalidExpertTableSize(let n): return "expected \(V2Constants.routedExpertsPerBlock) experts, got \(n)"
+            case .invalidLayerCount(let n):
+                return "expected \(V2Constants.moeBlockCount) MoE layers, got \(n)"
+            case .invalidExpertTableSize(let n):
+                return "expected \(V2Constants.routedExpertsPerBlock) experts, got \(n)"
+            case .invalidSchema(let message):
+                return "invalid hot-expert schema: \(message)"
+            case .invalidLayer(let message):
+                return "invalid hot-expert layer: \(message)"
+            case .invalidHotTable(let message):
+                return "invalid hot-expert table: \(message)"
+            case .invalidMXFP4Split(let message):
+                return "invalid MXFP4 slot split: \(message)"
+            case .invalidCoverage(let message):
+                return "invalid routing coverage: \(message)"
             }
         }
     }
@@ -188,7 +213,8 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
         calibrationHits: [[UInt32]],
         holdoutHits: [[UInt32]],
         calibrationTokens: Int,
-        holdoutTokens: Int
+        holdoutTokens: Int,
+        traceQualified: Bool? = nil
     ) throws -> V2HotExpertManifest {
         guard blockIndices.count == V2Constants.moeBlockCount,
               ffnLayers.count == V2Constants.moeBlockCount,
@@ -196,6 +222,12 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
               holdoutHits.count == V2Constants.moeBlockCount
         else {
             throw ManifestError.invalidLayerCount(blockIndices.count)
+        }
+        guard Set(blockIndices).count == blockIndices.count else {
+            throw ManifestError.invalidLayer("blockIndex values must be unique")
+        }
+        guard calibrationTokens >= 0, holdoutTokens >= 0 else {
+            throw ManifestError.invalidSchema("token counts must be non-negative")
         }
 
         var rankedPerLayer: [[(id: UInt16, hits: UInt32)]] = []
@@ -245,8 +277,8 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
             var total: UInt64 = 0
             for e in 0..<V2Constants.routedExpertsPerBlock {
                 let h = UInt64(hold[e])
-                total &+= h
-                if hotSet.contains(e) { covered &+= h }
+                total += h
+                if hotSet.contains(e) { covered += h }
             }
             let cov = total > 0 ? Double(covered) / Double(total) : 0.0
             covSum += cov
@@ -262,12 +294,119 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
             )
         }
 
-        return V2HotExpertManifest(
+        let manifest = V2HotExpertManifest(
             calibrationTokens: calibrationTokens,
             holdoutTokens: holdoutTokens,
             meanHoldoutCoverage: covSum / Double(V2Constants.moeBlockCount),
-            layers: layers
+            layers: layers,
+            traceQualified: traceQualified
         )
+        try manifest.validate()
+        return manifest
+    }
+
+    /// Validates the complete on-disk contract before a manifest is consumed by the packager.
+    /// This is deliberately strict: a malformed hot set must never silently produce a different
+    /// set of pinned experts on another rank.
+    public func validate() throws {
+        guard schemaVersion == 2 else {
+            throw ManifestError.invalidSchema("schemaVersion must be 2, got \(schemaVersion)")
+        }
+        guard hotCountPerLayer == V2Constants.hotExpertsPerLayer else {
+            throw ManifestError.invalidSchema("hotCountPerLayer must be 96")
+        }
+        guard mxfp4SlotCount == V2Constants.pinnedMXFP4Slots else {
+            throw ManifestError.invalidSchema("mxfp4SlotCount must be 1,472")
+        }
+        guard layers.count == V2Constants.moeBlockCount else {
+            throw ManifestError.invalidLayerCount(layers.count)
+        }
+        guard calibrationTokens >= 0, holdoutTokens >= 0 else {
+            throw ManifestError.invalidSchema("token counts must be non-negative")
+        }
+        guard meanHoldoutCoverage.isFinite,
+              (0.0...1.0).contains(meanHoldoutCoverage)
+        else {
+            throw ManifestError.invalidCoverage("meanHoldoutCoverage must be finite and in [0,1]")
+        }
+
+        var seenBlocks = Set<Int>()
+        var coverageSum = 0.0
+        var mxfp4Total = 0
+        for layer in layers {
+            guard !seenBlocks.contains(layer.blockIndex) else {
+                throw ManifestError.invalidLayer("duplicate blockIndex \(layer.blockIndex)")
+            }
+            seenBlocks.insert(layer.blockIndex)
+            guard layer.ffnLayer >= 0 else {
+                throw ManifestError.invalidLayer("block \(layer.blockIndex) has negative ffnLayer")
+            }
+            guard layer.hotExpertIDsByHits.count == V2Constants.hotExpertsPerLayer,
+                  layer.hitCounts.count == V2Constants.hotExpertsPerLayer
+            else {
+                throw ManifestError.invalidHotTable(
+                    "block \(layer.blockIndex) must contain 96 IDs and 96 parallel hit counts"
+                )
+            }
+            guard Set(layer.hotExpertIDsByHits).count == V2Constants.hotExpertsPerLayer,
+                  layer.hotExpertIDsByHits.allSatisfy({ $0 < V2Constants.routedExpertsPerBlock })
+            else {
+                throw ManifestError.invalidHotTable(
+                    "block \(layer.blockIndex) IDs must be unique and in 0..<512"
+                )
+            }
+            for index in 1..<layer.hotExpertIDsByHits.count {
+                let previousHits = layer.hitCounts[index - 1]
+                let currentHits = layer.hitCounts[index]
+                guard previousHits > currentHits
+                        || (previousHits == currentHits
+                            && layer.hotExpertIDsByHits[index - 1] < layer.hotExpertIDsByHits[index])
+                else {
+                    throw ManifestError.invalidHotTable(
+                        "block \(layer.blockIndex) is not sorted by hits DESC / ID ASC at \(index)"
+                    )
+                }
+            }
+            guard layer.mxfp4Count == 52 || layer.mxfp4Count == 53 else {
+                throw ManifestError.invalidMXFP4Split(
+                    "block \(layer.blockIndex) must have 52 or 53 MXFP4 slots"
+                )
+            }
+            mxfp4Total += layer.mxfp4Count
+            guard layer.estimatedCoverage.isFinite,
+                  (0.0...1.0).contains(layer.estimatedCoverage)
+            else {
+                throw ManifestError.invalidCoverage(
+                    "block \(layer.blockIndex) coverage must be finite and in [0,1]"
+                )
+            }
+            coverageSum += layer.estimatedCoverage
+        }
+        guard mxfp4Total == V2Constants.pinnedMXFP4Slots else {
+            throw ManifestError.invalidMXFP4Split("expected 1,472 total slots, got \(mxfp4Total)")
+        }
+        let extraMXFP4Ordinals = Set(
+            layers.indices.sorted { lhs, rhs in
+                let leftHits = layers[lhs].hitCounts[52]
+                let rightHits = layers[rhs].hitCounts[52]
+                if leftHits != rightHits { return leftHits > rightHits }
+                return layers[lhs].blockIndex < layers[rhs].blockIndex
+            }.prefix(16)
+        )
+        for (ordinal, layer) in layers.enumerated() {
+            let expectedCount = 52 + (extraMXFP4Ordinals.contains(ordinal) ? 1 : 0)
+            guard layer.mxfp4Count == expectedCount else {
+                throw ManifestError.invalidMXFP4Split(
+                    "block \(layer.blockIndex) has \(layer.mxfp4Count), expected \(expectedCount) from rank-53 hits"
+                )
+            }
+        }
+        let expectedMean = coverageSum / Double(V2Constants.moeBlockCount)
+        guard abs(expectedMean - meanHoldoutCoverage) <= 1e-9 else {
+            throw ManifestError.invalidCoverage(
+                "meanHoldoutCoverage \(meanHoldoutCoverage) != layer mean \(expectedMean)"
+            )
+        }
     }
 }
 

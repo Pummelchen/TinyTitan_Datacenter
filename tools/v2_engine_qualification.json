@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "qualificationReady": false,
+  "reason": "Distributed V2 backend is not installed; host-side orchestration correctness tests only"
+}

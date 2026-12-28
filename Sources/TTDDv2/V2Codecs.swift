@@ -269,21 +269,20 @@ public enum Hobbit2D32Codec {
     /// `uint b = 10u*g; uint w = b >> 4; uint sh = b & 15u; uint v = (uint(u16[w]) | (uint(u16[min(w+1u,4u)]) << 16)) >> sh; idx = v & 1023u;`
     @inline(__always)
     public static func unpack8x10Bit(_ src: UnsafePointer<UInt8>, into outIndices: UnsafeMutablePointer<UInt16>) {
-        var u16 = (UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0))
-        withUnsafeMutableBytes(of: &u16) { raw in
-            for i in 0..<10 { raw[i] = src[i] }
+        // Use an explicit five-element array rather than relying on tuple storage layout.  The
+        // five-ushort window is the exact Metal extraction formula in V2-M2.2.
+        var words = [UInt16](repeating: 0, count: 5)
+        for i in 0..<5 {
+            words[i] = UInt16(src[2 * i]) | (UInt16(src[2 * i + 1]) << 8)
         }
-        withUnsafePointer(to: &u16) { tupPtr in
-            let wPtr = UnsafeRawPointer(tupPtr).assumingMemoryBound(to: UInt16.self)
-            for g in 0..<8 {
-                let b = 10 * g
-                let w = b >> 4
-                let sh = b & 15
-                let lo = UInt32(UInt16(littleEndian: wPtr[w]))
-                let hi = UInt32(UInt16(littleEndian: wPtr[min(w + 1, 4)]))
-                let v = (lo | (hi << 16)) >> sh
-                outIndices[g] = UInt16(v & 1023)
-            }
+        for g in 0..<8 {
+            let b = 10 * g
+            let w = b >> 4
+            let sh = b & 15
+            let lo = UInt32(words[w])
+            let hi = UInt32(words[min(w + 1, 4)])
+            let v = (lo | (hi << 16)) >> sh
+            outIndices[g] = UInt16(v & 1023)
         }
     }
 
@@ -323,22 +322,24 @@ public enum Hobbit2D32Codec {
         let K = V2Constants.codebook4DCentroids // 1,024
         let pts = Self.points4D
 
-        let activeOrder = (0..<65_536)
-            .filter { histogram[$0] > 0 }
-            .sorted { lhs, rhs in
-                if histogram[lhs] != histogram[rhs] { return histogram[lhs] > histogram[rhs] }
-                return lhs < rhs
-            }
+        // The initializer uses all 65,536 bins, including zero-weight bins.  Filtering to active
+        // bins here and repeating the last active bin changes the codebook when a layer has fewer
+        // than 1,024 active tuples; that is not the locked Lloyd-Max initialization.
+        let initialOrder = (0..<65_536).sorted { lhs, rhs in
+            if histogram[lhs] != histogram[rhs] { return histogram[lhs] > histogram[rhs] }
+            return lhs < rhs
+        }
+        let activeOrder = initialOrder.filter { histogram[$0] > 0 }
 
         var centroids = [Float](repeating: 0, count: K * 4)
         for k in 0..<K {
-            let srcBin = activeOrder.isEmpty ? 0 : activeOrder[min(k, activeOrder.count - 1)]
+            let srcBin = initialOrder[k]
             for d in 0..<4 {
                 centroids[k * 4 + d] = pts[srcBin * 4 + d]
             }
         }
 
-        if activeOrder.count > K {
+        if !activeOrder.isEmpty {
             var assign = [UInt16](repeating: 0, count: activeOrder.count)
             let workers = 8
             for _ in 0..<max(12, iterations) {
@@ -528,20 +529,25 @@ public enum Hobbit2D32Codec {
                     }
                 }
 
-                // Fixed-stride per-row outliers (`1` for w1, `2` for w2): `{UInt16 col, Float16 delta}` (`4 B` each)
-                var chosenCols: (Int, Int) = (-1, -1)
-                for oi in 0..<outliersPerRow {
+                // Fixed-stride per-row outliers (`1` for w1, `2` for w2): `{UInt16 col, Float16 delta}` (`4 B` each).
+                // Select all positions against the same pre-outlier reconstruction, then apply the
+                // corrections.  Applying the first correction before selecting the second changed
+                // the measured Variant-D algorithm and could select a different second outlier.
+                var chosenCols: [Int] = []
+                chosenCols.reserveCapacity(outliersPerRow)
+                for _ in 0..<outliersPerRow {
                     var bestCol = 0
                     var bestErr: Float = -1
-                    for c in 0..<cols {
-                        if oi == 1 && c == chosenCols.0 { continue }
+                    for c in 0..<cols where !chosenCols.contains(c) {
                         let err = abs(rowTrue[c] - rowHat[c])
                         if err > bestErr {
                             bestErr = err
                             bestCol = c
                         }
                     }
-                    if oi == 0 { chosenCols.0 = bestCol } else { chosenCols.1 = bestCol }
+                    chosenCols.append(bestCol)
+                }
+                for (oi, bestCol) in chosenCols.enumerated() {
                     let delta16 = roundFP16(rowTrue[bestCol] - rowHat[bestCol])
                     rowHat[bestCol] += Float(delta16)
                     let entryU16Off = (r * outliersPerRow + oi) * 2
@@ -623,6 +629,13 @@ public enum Hobbit2D32Codec {
         var cF32 = [Float](repeating: 0, count: V2Constants.codebook4DCentroids * 4)
         for i in 0..<cF32.count {
             cF32[i] = Float(Float16(bitPattern: UInt16(littleEndian: cPtr[i])))
+            guard cF32[i].isFinite else {
+                throw NSError(
+                    domain: "Hobbit2D32Codec",
+                    code: 10,
+                    userInfo: [NSLocalizedDescriptionKey: "non-finite codebook centroid at \(i)"]
+                )
+            }
         }
 
         func decodeMatrix(
@@ -633,7 +646,7 @@ public enum Hobbit2D32Codec {
             scalesOffset: Int,
             outliersOffset: Int,
             gainsOffset: Int
-        ) -> [Float] {
+        ) throws -> [Float] {
             let blocksPerRow = cols / 32
             var out = [Float](repeating: 0, count: rows * cols)
             var unpacked = [UInt16](repeating: 0, count: 8)
@@ -647,6 +660,13 @@ public enum Hobbit2D32Codec {
                 for b in 0..<blocksPerRow {
                     let blkIdx = r * blocksPerRow + b
                     let s = e8m0Scale(scalesBase[blkIdx])
+                    guard s.isFinite else {
+                        throw NSError(
+                            domain: "Hobbit2D32Codec",
+                            code: 5,
+                            userInfo: [NSLocalizedDescriptionKey: "non-finite E8M0 scale in row \(r) block \(b)"]
+                        )
+                    }
                     unpacked.withUnsafeMutableBufferPointer { uBuf in
                         unpack8x10Bit(indicesBase.advanced(by: blkIdx * 10), into: uBuf.baseAddress!)
                     }
@@ -659,15 +679,43 @@ public enum Hobbit2D32Codec {
                         out[dstCol + 3] = cF32[k * 4 + 3] * s
                     }
                 }
+                var seenOutlierCols = Set<Int>()
                 for oi in 0..<outliersPerRow {
                     let entryU16Off = (r * outliersPerRow + oi) * 2
                     let col = Int(UInt16(littleEndian: outliersBase[entryU16Off + 0]))
                     let delta = Float(Float16(bitPattern: UInt16(littleEndian: outliersBase[entryU16Off + 1])))
-                    if col >= 0 && col < cols {
-                        out[rowStart + col] += delta
+                    guard col >= 0 && col < cols else {
+                        throw NSError(
+                            domain: "Hobbit2D32Codec",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: "outlier column \(col) outside 0..<\(cols)"]
+                        )
                     }
+                    guard !seenOutlierCols.contains(col) else {
+                        throw NSError(
+                            domain: "Hobbit2D32Codec",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "duplicate outlier column \(col) in row \(r)"]
+                        )
+                    }
+                    guard delta.isFinite else {
+                        throw NSError(
+                            domain: "Hobbit2D32Codec",
+                            code: 8,
+                            userInfo: [NSLocalizedDescriptionKey: "non-finite outlier delta in row \(r)"]
+                        )
+                    }
+                    seenOutlierCols.insert(col)
+                    out[rowStart + col] += delta
                 }
                 let gain = Float(Float16(bitPattern: UInt16(littleEndian: gainsBase[r])))
+                guard gain.isFinite else {
+                    throw NSError(
+                        domain: "Hobbit2D32Codec",
+                        code: 9,
+                        userInfo: [NSLocalizedDescriptionKey: "non-finite row gain in row \(r)"]
+                    )
+                }
                 for c in 0..<cols {
                     out[rowStart + c] *= gain
                 }
@@ -675,7 +723,7 @@ public enum Hobbit2D32Codec {
             return out
         }
 
-        let w1 = decodeMatrix(
+        let w1 = try decodeMatrix(
             rows: Hobbit2D32Layout.w1Rows,
             cols: Hobbit2D32Layout.w1Cols,
             outliersPerRow: Hobbit2D32Layout.w1OutliersPerRow,
@@ -684,7 +732,7 @@ public enum Hobbit2D32Codec {
             outliersOffset: Hobbit2D32Layout.w1OutliersOffset,
             gainsOffset: Hobbit2D32Layout.w1GainsOffset
         )
-        let w2 = decodeMatrix(
+        let w2 = try decodeMatrix(
             rows: Hobbit2D32Layout.w2Rows,
             cols: Hobbit2D32Layout.w2Cols,
             outliersPerRow: Hobbit2D32Layout.w2OutliersPerRow,

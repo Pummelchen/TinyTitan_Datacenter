@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -99,6 +101,66 @@ class TestConfigTests(unittest.TestCase):
             cfg = json.loads(target.read_text(encoding="utf-8"))
             assert cfg["mcp"] == {}
             assert cfg["provider"] == {"ttdd-mistral": {"name": "TTDD"}}
+
+
+class V2ProfileSafetyTests(unittest.TestCase):
+    def test_v2_command_is_explicit_and_never_uses_fallback(self):
+        with self.assertRaises(ValueError):
+            runner.validate_profile_binary("v2", "./mistral-run/ttdd-test")
+        command = runner.serve_command_for_tier(
+            0, "./mistral-run/ttdd", 0, "node1", "/tmp/v2.log", profile="v2"
+        )
+        self.assertIn("--engine mistral-v2", command)
+        self.assertIn("--mistral-serving continuous-sixteen", command)
+        self.assertIn("--v2-artifacts", command)
+        self.assertNotIn("continuous-four", command)
+        self.assertNotIn("ttdd-test", command)
+        v1 = runner.serve_command_for_tier(
+            0, "./mistral-run/ttdd-test", 0, "node1", "/tmp/v1.log", profile="v1"
+        )
+        self.assertIn("--engine mistral", v1)
+        self.assertIn("continuous-four", v1)
+        self.assertEqual(runner.reality_log_path("v1", 0, 0), "/tmp/oc_reality_loss0_r0.log")
+        self.assertEqual(runner.reality_log_path("v2", 0, 0), "/tmp/oc_reality_v2_loss0_r0.log")
+
+    def test_profile_resume_selection_and_eight_prompt_swarm(self):
+        v1 = {"loss_pct": 0, "n_streams": 1}
+        v2 = {"profile": "v2", "loss_pct": 0, "n_streams": 1}
+        self.assertEqual(runner.select_profile_cells([v1], "v1"), [v1])
+        self.assertEqual(runner.select_profile_cells([v2], "v2"), [v2])
+        with self.assertRaises(RuntimeError):
+            runner.select_profile_cells([v1], "v2")
+        self.assertEqual(len(runner.STREAMS_SPEC), 8)
+        self.assertEqual(
+            [item[0] for item in runner.STREAMS_SPEC[:4]],
+            ["swift_vs_cpp", "rust_vs_c99", "python_vs_csharp", "go_vs_java"],
+        )
+
+    def test_worker_cmdline_propagates_v2(self):
+        args = argparse.Namespace(
+            tiers="0", streams="1,2", stagger_sec=15.0,
+            test_binary="./mistral-run/ttdd", v2=True,
+            stream_timeout_sec=10.0, stream_idle_timeout_sec=5.0,
+            wave_join_grace_sec=2.0,
+        )
+        command = runner._worker_cmdline(args, Path("/tmp/v2-out"))
+        self.assertIn("--v2", command)
+        self.assertIn("./mistral-run/ttdd", command)
+        self.assertNotIn("./mistral-run/ttdd-test", command)
+
+    def test_v2_hash_guard_checks_all_ranks_and_detects_mismatch(self):
+        def fake_hash(rank, path):
+            if "ttdd-test" in path:
+                return runner.V2_FALLBACK_SHA256
+            return "c" * 64
+
+        with mock.patch.object(runner, "_rank_sha256", side_effect=fake_hash) as hash_mock:
+            result = runner.verify_v2_hashes("./mistral-run/ttdd")
+            self.assertEqual(result, {rank: "c" * 64 for rank in range(4)})
+            self.assertEqual(hash_mock.call_count, 12)
+        with mock.patch.object(runner, "_rank_sha256", return_value="0" * 64):
+            with self.assertRaises(RuntimeError):
+                runner.verify_v2_hashes("./mistral-run/ttdd")
 
 
 if __name__ == "__main__":

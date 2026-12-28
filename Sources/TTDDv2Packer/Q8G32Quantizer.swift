@@ -9,6 +9,17 @@ public enum Q8G32Quantizer {
         cols: Int,
         columnSlice: Range<Int>? = nil
     ) throws -> (qs: [Int8], scalesFP16: [UInt16], cosine: Double) {
+        guard rows > 0, cols > 0 else {
+            throw V2PackerError.validationFailure("Q8_G32 matrix dimensions must be positive")
+        }
+        if let columnSlice {
+            guard columnSlice.lowerBound >= 0,
+                  columnSlice.upperBound <= cols,
+                  !columnSlice.isEmpty
+            else {
+                throw V2PackerError.validationFailure("Q8_G32 column slice is outside the source matrix")
+            }
+        }
         let outCols = columnSlice?.count ?? cols
         guard outCols > 0, outCols % Q8G32Codec.groupSize == 0 else {
             throw V2PackerError.validationFailure("Q8_G32 output columns \(outCols) must be a multiple of 32")

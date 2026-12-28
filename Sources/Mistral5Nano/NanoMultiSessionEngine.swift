@@ -368,6 +368,7 @@ extension NanoDistributedBackend {
         slot.tokenMaskSource = nil
         slot.lastTokenLogprob = nil
         slot.lastTopLogprobs.removeAll(keepingCapacity: true)
+        try? v2TraceRecorder?.flush()
         if !preserveShortHistoryForRewind || slot.processedTokens > 16_384 {
             try slot.resetAndTrimStates()
             if slotID == 0 {
@@ -938,6 +939,9 @@ extension NanoDistributedBackend {
         mediaStartIndex: Int = 0,
         hasMedia: Bool? = nil
     ) throws {
+        if isFirstChunk {
+            v2TraceRecorder?.pollControlIfNeeded(force: true)
+        }
         let mediaActive = hasMedia ?? (mediaRows != nil)
         let N = tokens.count
         if N > state.maxChunkTokens {
@@ -1154,6 +1158,16 @@ extension NanoDistributedBackend {
                         uniqueSet.insert(eid)
                         freqByExpert[eid] += 1
                     }
+                }
+                if let traceRec = v2TraceRecorder {
+                    traceRec.recordBatch(
+                        blockIndex: block.block,
+                        routings: routings,
+                        shortcutFloat32Ptr: UnsafePointer(
+                            state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
+                        ),
+                        tokenCount: N
+                    )
                 }
                 if promoteToDecodeLRU, let lastRouting = routings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
@@ -1736,6 +1750,22 @@ extension NanoDistributedBackend {
                     weightByExpert: weightByExpert,
                     maxUniqueExperts: qualityProfile.prefillMaxUniqueExpertsPerBlock
                 )
+                if let traceRec = v2TraceRecorder {
+                    let tailN = ((M - 1) % B) + 1
+                    traceRec.recordBatch(
+                        blockIndex: block.block,
+                        routings: blockRoutings,
+                        shortcutFloat32Ptr: nil,
+                        tokenCount: M
+                    )
+                    traceRec.recordShortcutSamplesOnly(
+                        blockIndex: block.block,
+                        shortcutFloat32Ptr: UnsafePointer(
+                            state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: tailN * hidden)
+                        ),
+                        tokenCount: tailN
+                    )
+                }
                 if promoteToDecodeLRU, let lastRouting = blockRoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
@@ -2542,6 +2572,16 @@ extension NanoDistributedBackend {
                             routings.append(r)
                             for eid in r.expertIDs { uniqueSet.insert(eid) }
                         }
+                        if let traceRec = v2TraceRecorder {
+                            traceRec.recordBatch(
+                                blockIndex: block.block,
+                                routings: routings,
+                                shortcutFloat32Ptr: UnsafePointer(
+                                    state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: D * hidden)
+                                ),
+                                tokenCount: D
+                            )
+                        }
                         let prepared = try experts.beginDecodeUnionLoad(
                             block: block.block,
                             uniqueSortedExperts: uniqueSet.sorted()
@@ -2660,6 +2700,16 @@ extension NanoDistributedBackend {
                         )
                         routings.append(r)
                         for eid in r.expertIDs { uniqueSet.insert(eid) }
+                    }
+                    if let traceRec = v2TraceRecorder {
+                        traceRec.recordBatch(
+                            blockIndex: block.block,
+                            routings: routings,
+                            shortcutFloat32Ptr: UnsafePointer(
+                                state.shortcutNormedBuf.contents().bindMemory(to: Float.self, capacity: D * hidden)
+                            ),
+                            tokenCount: D
+                        )
                     }
                     let prepared = try experts.beginDecodeUnionLoad(
                         block: block.block,

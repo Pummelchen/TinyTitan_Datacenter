@@ -60,7 +60,10 @@ public final class V2ShaderLibrary: @unchecked Sendable {
         uint token [[threadgroup_position_in_grid]],
         uint lane  [[thread_index_in_threadgroup]]
     ) {
-        if (token >= tokens) return;
+        // The norm reduction is a 32-lane SIMD reduction.  If a caller
+        // supplies a wider threadgroup, only its first SIMD group participates;
+        // extra groups must not compute independent partial norms.
+        if (token >= tokens || lane >= 32u) return;
         float factors[3];
         for (uint s = 0u; s < 3u; ++s) {
             const float logit = v2_bf16_to_f32(readLogit[s]);
