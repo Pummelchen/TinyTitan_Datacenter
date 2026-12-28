@@ -36,7 +36,9 @@ let package = Package(
         .library(name: "Packer", targets: ["Packer"]),
         .library(name: "Runtime", targets: ["Runtime"]),
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
+        .library(name: "TTDDv2", targets: ["TTDDv2"]),
         .executable(name: "ttdd", targets: ["CLI"]),
+        .executable(name: "ttdd-pack-v2", targets: ["TTDDv2Packer"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
         .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
         .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"]),
@@ -112,10 +114,32 @@ let package = Package(
             name: "CLI",
             dependencies: [
                 "Core", "Package", "Transport", "TB4Net", "MetalBackend", "Packer", "Runtime",
-                "Mistral5Nano",
+                "Mistral5Nano", "TTDDv2",
                 .product(name: "XGrammar", package: "swift-xgrammar"),
             ],
             swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "MetalBackendV2",
+            dependencies: ["Core", "Package", "MetalBackend"],
+            path: "Sources/MetalBackendV2",
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "TTDDv2",
+            dependencies: [
+                "Core", "Package", "Mistral5Nano", "MetalBackend", "MetalBackendV2",
+                "Transport", "TB4Net", "TB4NetC", "TTDDMemoryBandwidth"
+            ],
+            path: "Sources/TTDDv2",
+            swiftSettings: swiftSettings
+        ),
+        .executableTarget(
+            name: "TTDDv2Packer",
+            dependencies: ["Core", "Package", "Mistral5Nano", "TTDDv2"],
+            path: "Sources/TTDDv2Packer",
+            swiftSettings: swiftSettings,
+            linkerSettings: [.linkedFramework("Accelerate")]
         ),
         .executableTarget(
             name: "SwiftSaturationProbe",
@@ -196,6 +220,12 @@ let package = Package(
                 .product(name: "XGrammar", package: "swift-xgrammar"),
             ],
             resources: [.copy("Fixtures")],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TTDDv2Tests",
+            dependencies: ["TTDDv2", "MetalBackendV2", "Mistral5Nano", "Package", "Core"],
+            path: "Tests/TTDDv2Tests",
             swiftSettings: swiftSettings
         )
     ]

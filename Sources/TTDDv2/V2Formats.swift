@@ -1,0 +1,379 @@
+import Foundation
+
+// MARK: - V2 Page & File Format Constants (Rev 9 Locked Spec)
+
+public enum V2Constants {
+    public static let pageSize: Int = 16_384
+    public static let tensorAlign: Int = 256
+    public static let hiddenSize: Int = 3_072
+    public static let expertLatentSize: Int = 768
+    public static let expertLocalIntermediate: Int = 1_024
+    public static let routedExpertsPerBlock: Int = 512
+    public static let topKExperts: Int = 10
+    public static let routedScalingFactor: Float = 3.16
+    public static let moeBlockCount: Int = 28
+    public static let totalTargetExperts: Int = 28 * 512 // 14,336
+    public static let hotExpertsPerLayer: Int = 96
+    public static let pinnedHotTargetSlots: Int = 28 * 96 // 2,688
+    public static let pinnedMXFP4Slots: Int = 1_472
+    public static let pinnedWarmHobbitSlots: Int = 1_216
+    public static let dynamicTier1HobbitSlots: Int = 370
+    public static let pinnedMTPHobbitSlots: Int = 512
+    public static let totalArenaSlots: Int = 3_570 // 3,058 target + 512 MTP
+    public static let tier2PosixExpertSlots: Int = 1_200
+
+    public static let mxfp4SliceBytes: Int = 835_584   // 816.000 KiB = 51 * 16,384 B
+    public static let hobbitSliceBytes: Int = 557_056  // 544.000 KiB = 34 * 16,384 B
+    public static let arenaHeaderBytes: Int = 65_536   //  64.000 KiB =  4 * 16,384 B
+
+    public static let q8GroupSize: Int = 32
+    public static let top16KEmbedRows: Int = 16_384
+    public static let vocabShardRows: Int = 65_536
+    public static let q8EmbedRowBytes: Int = 3_072 + (3_072 / 32) * 2 // 3,264 B
+    public static let codebook4DCentroids: Int = 1_024
+    public static let codebook4DLayerBytes: Int = 1_024 * 4 * 2 // 8,192 B (1,024 x half4)
+
+    @inline(__always)
+    public static func alignUp(_ value: Int, to alignment: Int) -> Int {
+        precondition(alignment > 0 && (alignment & (alignment - 1)) == 0, "alignment must be power of two")
+        return (value + alignment - 1) & ~(alignment - 1)
+    }
+
+    @inline(__always)
+    public static func alignUpU64(_ value: UInt64, to alignment: UInt64) -> UInt64 {
+        precondition(alignment > 0 && (alignment & (alignment - 1)) == 0, "alignment must be power of two")
+        return (value + alignment - 1) & ~(alignment - 1)
+    }
+}
+
+// MARK: - Locked HOBBIT-2D32 (Variant D: Per-Layer 4D-1024 + Fixed-Stride Outliers) Byte Layout
+
+public enum Hobbit2D32Layout {
+    public static let sliceBytes: Int = 557_056 // 34 * 16,384 B
+    public static let magic: UInt32 = 0x4432_4248 // "HB2D" little-endian
+    public static let version: UInt32 = 1
+
+    public static let w1Rows: Int = 1_024
+    public static let w1Cols: Int = 768
+    public static let w1BlocksPerRow: Int = 24 // 768 / 32
+    public static let w1BlockCount: Int = 24_576
+
+    public static let w2Rows: Int = 768
+    public static let w2Cols: Int = 1_024
+    public static let w2BlocksPerRow: Int = 32 // 1024 / 32
+    public static let w2BlockCount: Int = 24_576
+
+    public static let blockPackedBytes: Int = 10 // 8 groups * 10-bit 4D centroid index = 80 bits
+
+    public static let w1IndicesOffset: Int = 0
+    public static let w1IndicesBytes: Int  = 245_760
+
+    public static let w2IndicesOffset: Int = 245_760
+    public static let w2IndicesBytes: Int  = 245_760
+
+    public static let w1ScalesOffset: Int  = 491_520
+    public static let w1ScalesBytes: Int   = 24_576
+
+    public static let w2ScalesOffset: Int  = 516_096
+    public static let w2ScalesBytes: Int   = 24_576
+
+    public static let w1OutliersOffset: Int = 540_672
+    public static let w1OutliersPerRow: Int = 1
+    public static let w1OutliersBytes: Int  = 4_096 // 1,024 * {UInt16 col, Float16 delta}
+
+    public static let w2OutliersOffset: Int = 544_768
+    public static let w2OutliersPerRow: Int = 2
+    public static let w2OutliersBytes: Int  = 6_144 // 768 * 2 * {UInt16 col, Float16 delta}
+
+    public static let w1GainsOffset: Int = 550_912
+    public static let w1GainsBytes: Int  = 2_048 // 1,024 * Float16
+
+    public static let w2GainsOffset: Int = 552_960
+    public static let w2GainsBytes: Int  = 1_536 // 768 * Float16
+
+    public static let reservedCodebookOffset: Int = 554_496
+    public static let reservedCodebookBytes: Int  = 128
+
+    public static let headerOffset: Int = 554_624
+    public static let headerBytes: Int  = 12 // magic (4B) + version (4B) + crc32 (4B)
+
+    public static let paddingOffset: Int = 554_636
+    public static let paddingBytes: Int  = 2_420
+
+    /// Standard IEEE 802.3 CRC-32 over `bytes[0..<count]`.
+    public static func crc32(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for i in 0..<count {
+            crc ^= UInt32(ptr[i])
+            for _ in 0..<8 {
+                let mask = UInt32(bitPattern: -Int32(crc & 1))
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
+            }
+        }
+        return ~crc
+    }
+}
+
+// MARK: - V2-M0.1 Hot Expert Manifest Schema
+
+public struct V2HotExpertManifest: Codable, Equatable, Sendable {
+    public let schemaVersion: Int       // = 2
+    public let hotCountPerLayer: Int    // = 96
+    public let mxfp4SlotCount: Int      // = 1_472
+    public let calibrationTokens: Int
+    public let holdoutTokens: Int
+    public let meanHoldoutCoverage: Double
+    public let layers: [LayerHotExperts] // count == 28, in geometry.moeBlockIndices order
+
+    public struct LayerHotExperts: Codable, Equatable, Sendable {
+        public let blockIndex: Int              // geometry.moeBlockIndices[ord] (e.g. 3, 4, 5, 7, ...)
+        public let ffnLayer: Int                // geometry.blocks[blockIndex].ffnLayer!
+        public let hotExpertIDsByHits: [UInt16] // count == 96, unique in 0..<512, sorted by hits DESC (tie: lower ID)
+        public let hitCounts: [UInt32]          // count == 96, parallel to hotExpertIDsByHits
+        public let mxfp4Count: Int              // 52 or 53, sum across 28 layers == 1,472
+        public let estimatedCoverage: Double    // fraction of holdout top-10 routing hits covered by the 96
+
+        public init(
+            blockIndex: Int,
+            ffnLayer: Int,
+            hotExpertIDsByHits: [UInt16],
+            hitCounts: [UInt32],
+            mxfp4Count: Int,
+            estimatedCoverage: Double
+        ) {
+            self.blockIndex = blockIndex
+            self.ffnLayer = ffnLayer
+            self.hotExpertIDsByHits = hotExpertIDsByHits
+            self.hitCounts = hitCounts
+            self.mxfp4Count = mxfp4Count
+            self.estimatedCoverage = estimatedCoverage
+        }
+    }
+
+    public init(
+        schemaVersion: Int = 2,
+        hotCountPerLayer: Int = V2Constants.hotExpertsPerLayer,
+        mxfp4SlotCount: Int = V2Constants.pinnedMXFP4Slots,
+        calibrationTokens: Int,
+        holdoutTokens: Int,
+        meanHoldoutCoverage: Double,
+        layers: [LayerHotExperts]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.hotCountPerLayer = hotCountPerLayer
+        self.mxfp4SlotCount = mxfp4SlotCount
+        self.calibrationTokens = calibrationTokens
+        self.holdoutTokens = holdoutTokens
+        self.meanHoldoutCoverage = meanHoldoutCoverage
+        self.layers = layers
+    }
+
+    public enum ManifestError: Error, CustomStringConvertible, Sendable {
+        case invalidLayerCount(Int)
+        case invalidExpertTableSize(Int)
+
+        public var description: String {
+            switch self {
+            case .invalidLayerCount(let n): return "expected \(V2Constants.moeBlockCount) MoE layers, got \(n)"
+            case .invalidExpertTableSize(let n): return "expected \(V2Constants.routedExpertsPerBlock) experts, got \(n)"
+            }
+        }
+    }
+
+    /// Deterministically ranks top-96 experts per MoE layer (`hits DESC`, tie -> lower expert ID)
+    /// and assigns `52` or `53` `MXFP4` slots (`sum == 1,472`, tie -> lower `blockIndex`).
+    public static func buildFromHitTables(
+        blockIndices: [Int],
+        ffnLayers: [Int],
+        calibrationHits: [[UInt32]],
+        holdoutHits: [[UInt32]],
+        calibrationTokens: Int,
+        holdoutTokens: Int
+    ) throws -> V2HotExpertManifest {
+        guard blockIndices.count == V2Constants.moeBlockCount,
+              ffnLayers.count == V2Constants.moeBlockCount,
+              calibrationHits.count == V2Constants.moeBlockCount,
+              holdoutHits.count == V2Constants.moeBlockCount
+        else {
+            throw ManifestError.invalidLayerCount(blockIndices.count)
+        }
+
+        var rankedPerLayer: [[(id: UInt16, hits: UInt32)]] = []
+        rankedPerLayer.reserveCapacity(V2Constants.moeBlockCount)
+        for ord in 0..<V2Constants.moeBlockCount {
+            let cal = calibrationHits[ord]
+            let hold = holdoutHits[ord]
+            guard cal.count == V2Constants.routedExpertsPerBlock else {
+                throw ManifestError.invalidExpertTableSize(cal.count)
+            }
+            guard hold.count == V2Constants.routedExpertsPerBlock else {
+                throw ManifestError.invalidExpertTableSize(hold.count)
+            }
+            var pairs: [(id: UInt16, hits: UInt32)] = []
+            pairs.reserveCapacity(V2Constants.routedExpertsPerBlock)
+            for e in 0..<V2Constants.routedExpertsPerBlock {
+                pairs.append((UInt16(e), cal[e]))
+            }
+            pairs.sort {
+                if $0.hits != $1.hits { return $0.hits > $1.hits }
+                return $0.id < $1.id
+            }
+            rankedPerLayer.append(Array(pairs.prefix(V2Constants.hotExpertsPerLayer)))
+        }
+
+        let baseMXFP4 = 52
+        let extraNeeded = V2Constants.pinnedMXFP4Slots - baseMXFP4 * V2Constants.moeBlockCount // 16
+        let extraOrdinals: Set<Int> = Set(
+            (0..<V2Constants.moeBlockCount).sorted { lhs, rhs in
+                let lh = rankedPerLayer[lhs][baseMXFP4].hits
+                let rh = rankedPerLayer[rhs][baseMXFP4].hits
+                if lh != rh { return lh > rh }
+                return blockIndices[lhs] < blockIndices[rhs]
+            }.prefix(extraNeeded)
+        )
+
+        var layers: [LayerHotExperts] = []
+        layers.reserveCapacity(V2Constants.moeBlockCount)
+        var covSum = 0.0
+        for ord in 0..<V2Constants.moeBlockCount {
+            let top96 = rankedPerLayer[ord]
+            let ids = top96.map(\.id)
+            let counts = top96.map(\.hits)
+            let hotSet = Set(ids.map(Int.init))
+            let hold = holdoutHits[ord]
+            var covered: UInt64 = 0
+            var total: UInt64 = 0
+            for e in 0..<V2Constants.routedExpertsPerBlock {
+                let h = UInt64(hold[e])
+                total &+= h
+                if hotSet.contains(e) { covered &+= h }
+            }
+            let cov = total > 0 ? Double(covered) / Double(total) : 0.0
+            covSum += cov
+            layers.append(
+                LayerHotExperts(
+                    blockIndex: blockIndices[ord],
+                    ffnLayer: ffnLayers[ord],
+                    hotExpertIDsByHits: ids,
+                    hitCounts: counts,
+                    mxfp4Count: baseMXFP4 + (extraOrdinals.contains(ord) ? 1 : 0),
+                    estimatedCoverage: cov
+                )
+            )
+        }
+
+        return V2HotExpertManifest(
+            calibrationTokens: calibrationTokens,
+            holdoutTokens: holdoutTokens,
+            meanHoldoutCoverage: covSum / Double(V2Constants.moeBlockCount),
+            layers: layers
+        )
+    }
+}
+
+// MARK: - V2-M0.2 Packed Node Manifest Schema (`manifest_v2.json`)
+
+public struct V2NodeManifest: Codable, Equatable, Sendable {
+    public enum TensorStorageFormat: String, Codable, Sendable {
+        case q8G32 = "Q8_G32"
+        case bf16 = "BF16"
+        case f32 = "F32"
+    }
+
+    public struct TensorRecord: Codable, Equatable, Sendable {
+        public let name: String
+        public let format: TensorStorageFormat
+        public let shape: [Int]
+        public let offset: UInt64
+        public let byteCount: Int
+        public let q8ScalesOffset: UInt64?
+
+        public init(
+            name: String,
+            format: TensorStorageFormat,
+            shape: [Int],
+            offset: UInt64,
+            byteCount: Int,
+            q8ScalesOffset: UInt64? = nil
+        ) {
+            self.name = name
+            self.format = format
+            self.shape = shape
+            self.offset = offset
+            self.byteCount = byteCount
+            self.q8ScalesOffset = q8ScalesOffset
+        }
+    }
+
+    public struct FileEntry: Codable, Equatable, Sendable {
+        public let name: String
+        public let byteCount: UInt64
+        public let sha256: String
+
+        public init(name: String, byteCount: UInt64, sha256: String) {
+            self.name = name
+            self.byteCount = byteCount
+            self.sha256 = sha256
+        }
+    }
+
+    public struct HotExpertSlotEntry: Codable, Equatable, Sendable {
+        public let moeOrdinal: Int
+        public let blockIndex: Int
+        public let expertID: UInt16
+        public let isMXFP4: Bool
+        public let fileOffset: UInt64
+        public let arenaOffset: UInt64
+        public let byteCount: Int
+
+        public init(
+            moeOrdinal: Int,
+            blockIndex: Int,
+            expertID: UInt16,
+            isMXFP4: Bool,
+            fileOffset: UInt64,
+            arenaOffset: UInt64,
+            byteCount: Int
+        ) {
+            self.moeOrdinal = moeOrdinal
+            self.blockIndex = blockIndex
+            self.expertID = expertID
+            self.isMXFP4 = isMXFP4
+            self.fileOffset = fileOffset
+            self.arenaOffset = arenaOffset
+            self.byteCount = byteCount
+        }
+    }
+
+    public let schemaVersion: Int // = 1
+    public let rank: Int
+    public let nodeName: String
+    public let sourceManifestDigest: String
+    public let trunkRawBytes: UInt64
+    public let trunkAlignedBytes: UInt64
+    public let files: [FileEntry]
+    public let trunkTensors: [TensorRecord]
+    public let hotExpertSlots: [HotExpertSlotEntry]
+
+    public init(
+        schemaVersion: Int = 1,
+        rank: Int,
+        nodeName: String,
+        sourceManifestDigest: String,
+        trunkRawBytes: UInt64,
+        trunkAlignedBytes: UInt64,
+        files: [FileEntry],
+        trunkTensors: [TensorRecord],
+        hotExpertSlots: [HotExpertSlotEntry]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.rank = rank
+        self.nodeName = nodeName
+        self.sourceManifestDigest = sourceManifestDigest
+        self.trunkRawBytes = trunkRawBytes
+        self.trunkAlignedBytes = trunkAlignedBytes
+        self.files = files
+        self.trunkTensors = trunkTensors
+        self.hotExpertSlots = hotExpertSlots
+    }
+}
