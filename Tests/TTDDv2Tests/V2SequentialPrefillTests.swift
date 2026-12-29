@@ -531,7 +531,7 @@ final class V2SequentialPrefillTests: XCTestCase {
                 let out = try runner.stepDecodeK0(activeSessions: [(2, decTok)])
                 decTok = out[0]
                 let nowUs = V2Trace.continuousTimeMicroseconds()
-                itlSamplesMs.append(Double(nowUs &- lastDecodeTickUs) / 1_000.0)
+                itlSamplesMs.append((nowUs - lastDecodeTickUs) / 1_000.0)
                 lastDecodeTickUs = nowUs
             }
         )

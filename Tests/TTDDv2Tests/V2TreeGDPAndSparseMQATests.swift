@@ -457,35 +457,31 @@ final class V2TreeGDPAndSparseMQATests: XCTestCase {
                     guard let cb = queue.makeCommandBuffer(),
                           let enc = cb.makeComputeCommandEncoder()
                     else { return 0 }
-                    func dispatchConv(
-                        _ rawB: MTLBuffer, _ cwB: MTLBuffer, _ outB: MTLBuffer,
-                        C: Int, histOff: Int, ord: Int
-                    ) {
-                        var cp = TreeGDPAndSparseMQAShaders.GDPConvParams(
-                            sessionsS: sessionsS,
-                            treeWidthV: treeV,
-                            channelsC: C,
-                            histChannelOffset: histOff,
-                            gdpBlockOrdinal: ord,
-                            commitSpineHistory: true
-                        )
-                        enc.setComputePipelineState(pso.gdpTreeConv1DPSO)
-                        enc.setBuffer(rawB, offset: 0, index: 0)
-                        enc.setBuffer(cwB, offset: 0, index: 1)
-                        enc.setBuffer(gdpBenchPool, offset: 0, index: 2)
-                        enc.setBuffer(bSpecs, offset: 0, index: 3)
-                        enc.setBuffer(outB, offset: 0, index: 4)
-                        enc.setBytes(&cp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPConvParams>.stride, index: 5)
-                        enc.dispatchThreadgroups(
-                            MTLSize(width: (C + 255) / 256, height: treeV, depth: sessionsS),
-                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-                        )
-                    }
+                    var fcp = TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams(
+                        sessionsS: sessionsS,
+                        treeWidthV: treeV,
+                        gdpBlockOrdinal: 0
+                    )
                     var totalM = UInt32(M)
                     for ord in 0..<32 {
-                        dispatchConv(bQRaw, qCWBuf, bQConv, C: 768, histOff: 0, ord: ord)
-                        dispatchConv(bKRaw, kCWBuf, bKConv, C: 2_304, histOff: 768, ord: ord)
-                        dispatchConv(bVRaw, vCWBuf, bVConv, C: 1_152, histOff: 3_072, ord: ord)
+                        fcp.gdpBlockOrdinal = UInt32(ord)
+                        enc.setComputePipelineState(pso.gdpTreeConv1DFusedQKVPSO)
+                        enc.setBuffer(bQRaw, offset: 0, index: 0)
+                        enc.setBuffer(bKRaw, offset: 0, index: 1)
+                        enc.setBuffer(bVRaw, offset: 0, index: 2)
+                        enc.setBuffer(qCWBuf, offset: 0, index: 3)
+                        enc.setBuffer(kCWBuf, offset: 0, index: 4)
+                        enc.setBuffer(vCWBuf, offset: 0, index: 5)
+                        enc.setBuffer(gdpBenchPool, offset: 0, index: 6)
+                        enc.setBuffer(bSpecs, offset: 0, index: 7)
+                        enc.setBuffer(bQConv, offset: 0, index: 8)
+                        enc.setBuffer(bKConv, offset: 0, index: 9)
+                        enc.setBuffer(bVConv, offset: 0, index: 10)
+                        enc.setBytes(&fcp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams>.stride, index: 11)
+                        enc.dispatchThreadgroups(
+                            MTLSize(width: 4_224 / 256, height: treeV, depth: sessionsS),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
 
                         enc.setComputePipelineState(pso.gdpPrepQKVAndGatesPSO)
                         enc.setBuffer(bQConv, offset: 0, index: 0)

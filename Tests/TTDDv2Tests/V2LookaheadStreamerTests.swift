@@ -308,6 +308,8 @@ final class V2LookaheadStreamerTests: XCTestCase {
         }
         let flag = StopFlag()
         let gpuDone = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) let unsafeSrcBuf = srcBuf
+        nonisolated(unsafe) let unsafeDstBuf = dstBuf
         DispatchQueue.global(qos: .userInitiated).async {
             var countVec4 = UInt32(copyBytes / 16)
             let tg = MTLSize(width: 256, height: 1, depth: 1)
@@ -315,8 +317,8 @@ final class V2LookaheadStreamerTests: XCTestCase {
             while !flag.isDone {
                 guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { break }
                 enc.setComputePipelineState(copyPSO)
-                enc.setBuffer(srcBuf, offset: 0, index: 0)
-                enc.setBuffer(dstBuf, offset: 0, index: 1)
+                enc.setBuffer(unsafeSrcBuf, offset: 0, index: 0)
+                enc.setBuffer(unsafeDstBuf, offset: 0, index: 1)
                 enc.setBytes(&countVec4, length: 4, index: 2)
                 for _ in 0..<8 { enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg) }
                 enc.endEncoding()

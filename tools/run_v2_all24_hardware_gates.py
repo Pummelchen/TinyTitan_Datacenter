@@ -369,7 +369,8 @@ def build_24_stage_schedule(
             True,
             NODES,
             (
-                f"cd {src_dir} && tools/build_ttdd_monitor.sh && swift test -c release --filter TTDDMonitorTests && "
+                f"cd {src_dir} && tools/build_ttdd_monitor.sh && "
+                f"swift test -c release --skip-build --filter TTDDMonitorTests && "
                 f"TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- "
                 f"\"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2URLServiceConcurrencyTests\""
             ),
@@ -1470,6 +1471,16 @@ def execute_hardware_schedule(
                 ".git",
                 "--exclude",
                 ".build",
+                "--exclude",
+                "benchmark-results",
+                "--exclude",
+                "benchmark",
+                "--exclude",
+                "wiki",
+                "--exclude",
+                "legacy",
+                "--exclude",
+                "media_test",
                 f"{repo_root}/",
                 f"node1:~/Downloads/TTDD/{src_rel}/",
             ]
@@ -1478,8 +1489,12 @@ def execute_hardware_schedule(
             "node1",
             (
                 f"cd ~/Downloads/TTDD/{src_rel} && "
-                "swift build -c release --build-tests && "
-                "swiftc -O -parse-as-library -swift-version 6 tools/compile_v2_ane_prefill_chunks.swift "
+                "swift build -c release --build-tests "
+                "-Xswiftc -O -Xswiftc -enable-testing -Xswiftc -target-cpu -Xswiftc apple-m2 "
+                "-Xcc -O2 -Xcc -mcpu=apple-m2 -Xcxx -O2 -Xcxx -mcpu=apple-m2 && "
+                "mkdir -p .build/release && "
+                "swiftc -O -target-cpu apple-m2 -parse-as-library -swift-version 6 "
+                "tools/compile_v2_ane_prefill_chunks.swift "
                 "-framework CoreML -o .build/release/compile_v2_ane_prefill_chunks"
             ),
             timeout_sec=1800,

@@ -37,7 +37,7 @@ public struct Mistral5NanoChatMessage: Sendable {
 /// Backed by a flat contiguous UTF-8 byte slab (`vocabBytes` + `vocabOffsets`) and an open-addressed
 /// FNV-1a rank table (`hashSlots`, `~6 MiB` total heap vs `~155 MiB` for `[Data: Int]`), keeping
 /// Rank-0 `DefaultMallocZone` lean on 8 GB Apple Silicon nodes.
-public final class Mistral5NanoTokenizer {
+public final class Mistral5NanoTokenizer: @unchecked Sendable {
     private struct File: Decodable {
         struct Config: Decodable {
             let pattern: String

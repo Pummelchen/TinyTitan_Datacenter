@@ -65,6 +65,18 @@ public enum TreeGDPAndSparseMQAShaders {
         }
     }
 
+    public struct GDPFusedQKVConvParams: Sendable {
+        public var sessionsS: UInt32
+        public var treeWidthV: UInt32
+        public var gdpBlockOrdinal: UInt32
+
+        public init(sessionsS: Int, treeWidthV: Int, gdpBlockOrdinal: Int) {
+            self.sessionsS = UInt32(sessionsS)
+            self.treeWidthV = UInt32(treeWidthV)
+            self.gdpBlockOrdinal = UInt32(gdpBlockOrdinal)
+        }
+    }
+
     public struct GDPTreeRolloutParams: Sendable {
         public var sessionsS: UInt32
         public var treeWidthV: UInt32
@@ -123,6 +135,12 @@ public enum TreeGDPAndSparseMQAShaders {
         uint histChannelOffset;
         uint gdpBlockOrdinal;
         uint commitSpineHistory;
+    };
+
+    struct V2GDPFusedQKVConvParams {
+        uint sessionsS;
+        uint treeWidthV;
+        uint gdpBlockOrdinal;
     };
 
     struct V2GDPTreeRolloutParams {
@@ -693,6 +711,100 @@ public enum TreeGDPAndSparseMQAShaders {
         }
     }
 
+    kernel void gdp_tree_conv1d_qkv_fused_v2(
+        device const ushort*                 qRawBF16   [[buffer(0)]],
+        device const ushort*                 kRawBF16   [[buffer(1)]],
+        device const ushort*                 vRawBF16   [[buffer(2)]],
+        device const ushort*                 qConvW     [[buffer(3)]],
+        device const ushort*                 kConvW     [[buffer(4)]],
+        device const ushort*                 vConvW     [[buffer(5)]],
+        device ushort*                       gdpPoolBF16[[buffer(6)]],
+        device const V2TreeNodeSpec*         treeSpecs  [[buffer(7)]],
+        device ushort*                       qOutBF16   [[buffer(8)]],
+        device ushort*                       kOutBF16   [[buffer(9)]],
+        device ushort*                       vOutBF16   [[buffer(10)]],
+        constant V2GDPFusedQKVConvParams&    p          [[buffer(11)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        const uint gChan = gid.x << 2u; // 0, 4, ..., 4220 (`768 + 2304 + 1152 = 4224` channels!)
+        const uint v     = gid.y;
+        const uint s     = gid.z;
+        if (gChan >= 4224u || v >= p.treeWidthV || s >= p.sessionsS) return;
+
+        device const ushort* rawBase = nullptr;
+        device const ushort* cwBase  = nullptr;
+        device ushort*       outBase = nullptr;
+        uint localC = 0u;
+        uint chanC  = 0u;
+        if (gChan < 768u) {
+            rawBase = qRawBF16; cwBase = qConvW; outBase = qOutBF16;
+            localC = gChan; chanC = 768u;
+        } else if (gChan < 3072u) {
+            rawBase = kRawBF16; cwBase = kConvW; outBase = kOutBF16;
+            localC = gChan - 768u; chanC = 2304u;
+        } else {
+            rawBase = vRawBF16; cwBase = vConvW; outBase = vOutBF16;
+            localC = gChan - 3072u; chanC = 1152u;
+        }
+
+        const V2TreeNodeSpec spec = treeSpecs[s * p.treeWidthV + v];
+        const uint spineSlot = uint(treeSpecs[s * p.treeWidthV + 0u].dstGDPSlot);
+        device const ushort* blockHist = gdpPoolBF16
+            + ulong(spineSlot) * V2_GDP_SLOT_USHORTS
+            + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
+            + V2_GDP_HIST_OFFSET;
+
+        const short ancs[3] = {spec.anc3, spec.anc2, spec.anc1};
+        float4 taps[4];
+        for (uint m = 0u; m < 3u; ++m) {
+            const short a = ancs[m];
+            if (a >= 0) {
+                const ulong idx = (ulong(s) * ulong(p.treeWidthV) + ulong(a)) * ulong(chanC) + ulong(localC);
+                taps[m] = v2_bf16x4_to_f32(*(device const ulong*)(rawBase + idx));
+            } else {
+                const int hIdx = clamp(3 + int(a), 0, 2);
+                taps[m] = v2_bf16x4_to_f32(*(device const ulong*)(
+                    blockHist + ulong(hIdx) * V2_GDP_HIST_CHANNELS + ulong(gChan)));
+            }
+        }
+        const ulong curIdx = (ulong(s) * ulong(p.treeWidthV) + ulong(v)) * ulong(chanC) + ulong(localC);
+        taps[3] = v2_bf16x4_to_f32(*(device const ulong*)(rawBase + curIdx));
+
+        const ulong4 wp = *(device const ulong4*)(cwBase + ulong(localC) * 4ul);
+        const float4 w0 = float4(
+            v2_gdp_bf16_weight(wp[0], 0u), v2_gdp_bf16_weight(wp[1], 0u),
+            v2_gdp_bf16_weight(wp[2], 0u), v2_gdp_bf16_weight(wp[3], 0u));
+        const float4 w1 = float4(
+            v2_gdp_bf16_weight(wp[0], 16u), v2_gdp_bf16_weight(wp[1], 16u),
+            v2_gdp_bf16_weight(wp[2], 16u), v2_gdp_bf16_weight(wp[3], 16u));
+        const float4 w2 = float4(
+            v2_gdp_bf16_weight(wp[0], 32u), v2_gdp_bf16_weight(wp[1], 32u),
+            v2_gdp_bf16_weight(wp[2], 32u), v2_gdp_bf16_weight(wp[3], 32u));
+        const float4 w3 = float4(
+            v2_gdp_bf16_weight(wp[0], 48u), v2_gdp_bf16_weight(wp[1], 48u),
+            v2_gdp_bf16_weight(wp[2], 48u), v2_gdp_bf16_weight(wp[3], 48u));
+        float4 acc = fma(taps[0], w0, float4(0.0f));
+        acc = fma(taps[1], w1, acc);
+        acc = fma(taps[2], w2, acc);
+        acc = fma(taps[3], w3, acc);
+        float4 silu;
+        silu.x = acc.x / (1.0f + exp(-acc.x));
+        silu.y = acc.y / (1.0f + exp(-acc.y));
+        silu.z = acc.z / (1.0f + exp(-acc.z));
+        silu.w = acc.w / (1.0f + exp(-acc.w));
+        *(device ulong*)(outBase + curIdx) = v2_gdp_pack_bf16x4(silu);
+
+        if (v != 0u) {
+            device ushort* dstHist = gdpPoolBF16
+                + ulong(uint(spec.dstGDPSlot)) * V2_GDP_SLOT_USHORTS
+                + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
+                + V2_GDP_HIST_OFFSET;
+            *(device ulong*)(dstHist + 0ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[1]);
+            *(device ulong*)(dstHist + 1ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[2]);
+            *(device ulong*)(dstHist + 2ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[3]);
+        }
+    }
+
     kernel void v2_sparse_mqa_nope_unioned_q8(
         device const float*           partMaxSum  [[buffer(0)]], // [S, V, 4, 16, 2]
         device const float*           partAccV    [[buffer(1)]], // [S, V, 4, 16, 256] (`float`)
@@ -733,6 +845,7 @@ public enum TreeGDPAndSparseMQAShaders {
 /// Precompiled compute pipeline state bundle for `V2-M2.3` `Tree-GDP` and NoPE Sparse MQA kernels.
 public final class TreeGDPAndSparseMQAPipelines: @unchecked Sendable {
     public let gdpTreeConv1DPSO: MTLComputePipelineState
+    public let gdpTreeConv1DFusedQKVPSO: MTLComputePipelineState
     public let gdpPrepQKVAndGatesPSO: MTLComputePipelineState
     public let gdpTreeInSRAMPSO: MTLComputePipelineState
     public let sparseMQANoPESplitKPartPSO: MTLComputePipelineState
@@ -754,6 +867,7 @@ public final class TreeGDPAndSparseMQAPipelines: @unchecked Sendable {
         }
 
         self.gdpTreeConv1DPSO = try makePSO("gdp_tree_conv1d_prep_v2")
+        self.gdpTreeConv1DFusedQKVPSO = try makePSO("gdp_tree_conv1d_qkv_fused_v2")
         self.gdpPrepQKVAndGatesPSO = try makePSO("gdp_prep_qkv_gates_v2")
         self.gdpTreeInSRAMPSO = try makePSO("gdp_tree_in_sram_bf16_v2")
         self.sparseMQANoPESplitKPartPSO = try makePSO("v2_sparse_mqa_nope_splitk_part")

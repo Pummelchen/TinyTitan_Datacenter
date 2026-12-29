@@ -254,6 +254,14 @@ final class V2URLServiceConcurrencyTests: XCTestCase {
                 let emittedCount = Mutex<Int>(0)
                 let maskSource: (any DistributedTokenMaskSource)? = useMask ? V2AllowLow64KMaskSource() : nil
 
+                final class SafeDeltaBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private let fn: (OpenAIGeneratedDelta) throws -> Void
+                    init(_ fn: @escaping (OpenAIGeneratedDelta) throws -> Void) { self.fn = fn }
+                    func send(_ t: String) throws { lock.lock(); defer { lock.unlock() }; try fn(OpenAIGeneratedDelta(text: t)) }
+                }
+                let safeEmit = SafeDeltaBox(emit)
+
                 let out = try servingAdapter.submit(
                     job: V2OpenAIServingAdapter.GenerationJob(
                         promptTokens: promptIDs,
@@ -272,7 +280,7 @@ final class V2URLServiceConcurrencyTests: XCTestCase {
                             if useMask {
                                 XCTAssertTrue((1..<16_384).contains(tok), "masked token \(tok) violated constraint mask")
                             }
-                            try emit(OpenAIGeneratedDelta(text: "t"))
+                            try safeEmit.send("t")
                         },
                         shouldCancel: {
                             shouldDisconnect && cancelledFlagByStream.withLock { $0.contains(prompt) }

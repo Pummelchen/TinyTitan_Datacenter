@@ -66,11 +66,11 @@ if [[ -n "$MODE" ]]; then
     NODE1_ONLY=1
   fi
   if [[ "$MODE" == "unit" ]]; then
-    REMOTE_CMD="swift test -c release --filter 'V2MemoryArenaTests|V2S3FIFOExpertCacheTests|V2RadixCoWStatePoolTests|V2ZeroSwapTortureTests'"
+    REMOTE_CMD="swift test --build-system native -c release --filter 'V2MemoryArenaTests|V2S3FIFOExpertCacheTests|V2RadixCoWStatePoolTests|V2ZeroSwapTortureTests'"
   elif [[ "$MODE" == "arena" ]]; then
-    REMOTE_CMD="TTDD_V2_RUN_ARENA_GATE=1 TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test -c release --filter V2MemoryArenaTests"
+    REMOTE_CMD="TTDD_V2_RUN_ARENA_GATE=1 TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test --build-system native -c release --filter V2MemoryArenaTests"
   elif [[ "$MODE" == "soak" ]]; then
-    REMOTE_CMD="TTDD_V2_RUN_SOAK=1 TTDD_V2_SOAK_SECONDS=${SOAK_SECONDS} TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test -c release --filter V2ZeroSwapTortureTests"
+    REMOTE_CMD="TTDD_V2_RUN_SOAK=1 TTDD_V2_SOAK_SECONDS=${SOAK_SECONDS} TTDD_V2_ARENA_PROFILE=${ARENA_PROFILE} swift test --build-system native -c release --filter V2ZeroSwapTortureTests"
   fi
 else
   if [[ "$EXPLICIT_COMMAND" == "0" && -z "$FILTER" && $# -eq 1 && "$1" != --* ]]; then
@@ -83,7 +83,7 @@ else
         echo "error: invalid XCTest filter: $FILTER" >&2
         exit 64
       fi
-      REMOTE_CMD="swift test -c release --filter '$FILTER'"
+      REMOTE_CMD="swift test --build-system native -c release --filter '$FILTER'"
     else
       echo "error: missing remote command after -- or XCTest filter" >&2
       exit 64
@@ -203,19 +203,39 @@ if [[ "$PAUSE_PROD" == "1" ]]; then
 fi
 
 if [[ "$NODE1_ONLY" == "0" ]]; then
+  tb4_tmp="$(mktemp -d /tmp/ttdd-v2-tb4.XXXXXX)"
+  declare -a tb4_pids=()
   for rank in 0 1 2 3; do
     node="${NODES[$rank]}"
-    if ! peers="$(ssh -T -o BatchMode=yes -o ConnectTimeout=15 "$node" \
-      "cd ~/Downloads/TTDD && ./mistral-run/ttdd tb4-detect --rank ${rank}")"; then
-      echo "error: TB4 discovery failed on $node" >&2
-      exit 1
+    (
+      ssh -T -o BatchMode=yes -o ConnectTimeout=15 "$node" \
+        "cd ~/Downloads/TTDD && ./mistral-run/ttdd tb4-detect --rank ${rank}" \
+        >"${tb4_tmp}/rank${rank}.out" 2>&1
+    ) &
+    tb4_pids[$rank]=$!
+  done
+  tb4_rc=0
+  for rank in 0 1 2 3; do
+    if ! wait "${tb4_pids[$rank]}"; then
+      echo "error: TB4 discovery failed on ${NODES[$rank]}: $(cat "${tb4_tmp}/rank${rank}.out" 2>/dev/null || true)" >&2
+      tb4_rc=1
     fi
-    peer_count="$(awk '/->/ { print $NF }' <<<"$peers" | sort -u | wc -l)"
+  done
+  if [[ "$tb4_rc" != "0" ]]; then
+    rm -rf "$tb4_tmp"
+    exit 1
+  fi
+  for rank in 0 1 2 3; do
+    node="${NODES[$rank]}"
+    peers="$(cat "${tb4_tmp}/rank${rank}.out")"
+    peer_count="$(awk '/^en[0-9]+[[:space:]]+(->[[:space:]]*)?(rank)?[0-3]$/ { print $NF }' <<<"$peers" | sort -u | wc -l | tr -d ' ')"
     if [[ "$peer_count" -lt 2 ]]; then
       echo "error: $node does not report both raw-L2 ring peers: $peers" >&2
+      rm -rf "$tb4_tmp"
       exit 1
     fi
   done
+  rm -rf "$tb4_tmp"
 fi
 
 run_on_rank() {

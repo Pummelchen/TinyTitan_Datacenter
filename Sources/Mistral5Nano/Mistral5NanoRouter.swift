@@ -6,6 +6,11 @@ import Package
 public struct Mistral5NanoRouterResult: Equatable, Sendable {
     public let expertIDs: [Int]
     public let weights: [Float]
+
+    public init(expertIDs: [Int], weights: [Float]) {
+        self.expertIDs = expertIDs
+        self.weights = weights
+    }
 }
 
 public enum Mistral5NanoRouterCPU {

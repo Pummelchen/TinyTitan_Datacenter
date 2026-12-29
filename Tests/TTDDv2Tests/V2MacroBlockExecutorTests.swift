@@ -369,13 +369,43 @@ final class V2MacroBlockExecutorTests: XCTestCase {
 
         // Populate valid HOBBIT headers + MXFP4 slices so BimodalLatentMoE runs realistic bimodal tiles
         let hbBaseOff = numMX * V2Constants.mxfp4SliceBytes
-        var sampleWeights = [Float](repeating: 0.01, count: 1_024 * 768)
-        for i in 0..<sampleWeights.count { sampleWeights[i] = sinf(Float(i) * 0.011) * 0.04 }
-        let sampleCodebook = (0..<(1_024 * 4)).map { Float16(sinf(Float($0) * 0.03) * 0.25).bitPattern }
-        let sampleHobbit = sampleWeights.withUnsafeBufferPointer { w1 in
-            sampleWeights.withUnsafeBufferPointer { w2 in
-                sampleCodebook.withUnsafeBufferPointer { cb in
-                    Hobbit2D32Codec.encodeExpert(w1: w1, w2: w2, codebookFP16: cb)
+        var sampleMXFP4 = [UInt8](repeating: 0, count: V2Constants.mxfp4SliceBytes)
+        for row in 0..<1_024 {
+            for b in 0..<24 {
+                let off = row * 408 + b * 17
+                for j in 0..<16 { sampleMXFP4[off + j] = UInt8(((row + b + j) & 7) | (((row ^ j) & 1) << 3)) }
+                sampleMXFP4[off + 16] = 123
+            }
+        }
+        for row in 0..<768 {
+            for b in 0..<32 {
+                let off = 417_792 + row * 544 + b * 17
+                for j in 0..<16 { sampleMXFP4[off + j] = UInt8(((row + b + j) & 7) | (((b ^ j) & 1) << 3)) }
+                sampleMXFP4[off + 16] = 123
+            }
+        }
+        for i in 0..<numMX {
+            sampleMXFP4.withUnsafeBytes { raw in
+                _ = memcpy(expertSlab.contents().advanced(by: i * V2Constants.mxfp4SliceBytes), raw.baseAddress!, raw.count)
+            }
+        }
+        var sampleHobbit = [UInt8](repeating: 0, count: Hobbit2D32Layout.sliceBytes)
+        do {
+            var hist = [Double](repeating: 0, count: 65_536)
+            sampleMXFP4.withUnsafeBufferPointer { Hobbit2D32Codec.accumulateLayerHistogram(mxfp4Record: $0, into: &hist) }
+            let (cb, binMap) = Hobbit2D32Codec.trainLayerCodebook4D(histogram: hist, iterations: 12)
+            for l in 0..<29 {
+                cb.withUnsafeBytes { raw in
+                    _ = memcpy(cbBuf.contents().advanced(by: l * V2Constants.codebook4DLayerBytes), raw.baseAddress!, raw.count)
+                }
+            }
+            sampleMXFP4.withUnsafeBufferPointer { rBuf in
+                cb.withUnsafeBufferPointer { cBuf in
+                    binMap.withUnsafeBufferPointer { mBuf in
+                        sampleHobbit.withUnsafeMutableBufferPointer { sBuf in
+                            Hobbit2D32Codec.encodeExpertSlice(mxfp4Record: rBuf, codebookFP16: cBuf, binToCentroid: mBuf, into: sBuf)
+                        }
+                    }
                 }
             }
         }
@@ -485,11 +515,11 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                             xBuf: scratchRing, xOffset: ws.xAttnOffset, yBuf: scratchRing, yOffset: ws.lmHeadLogitsOffset,
                             rows: 4_992, cols: cols, batchM: m
                         )
-                        var gp = TreeGDPAndSparseMQAShaders.GDPTreeParams(
+                        var gp = TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams(
                             sessionsS: sessionsS, treeWidthV: treeV, gdpBlockOrdinal: blk.gdpOrdinal,
                             secondCheckpointNode: (treeV == 6) ? 1 : -1
                         )
-                        encoder.setComputePipelineState(executor.attentionPipelines.gdpTreeInSRAMPSO)
+                        encoder.setComputePipelineState(executor.attnPipelines.gdpTreeInSRAMPSO)
                         encoder.setBuffer(gdpPool, offset: 0, index: 0)
                         encoder.setBuffer(auxCtrlBuf, offset: specsOff, index: 1)
                         encoder.setBuffer(scratchRing, offset: ws.gdpProjScratchOffset, index: 2)
@@ -500,8 +530,8 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                         encoder.setBuffer(scratchRing, offset: ws.xFFNOffset, index: 7)
                         encoder.setBuffer(trunkSlab, offset: 0, index: 8)
                         encoder.setBuffer(scratchRing, offset: ws.ringBufferOffset, index: 9)
-                        encoder.setBytes(&gp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeParams>.stride, index: 10)
-                        encoder.dispatchThreadgroups(MTLSize(width: 6, height: sessionsS, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                        encoder.setBytes(&gp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 10)
+                        encoder.dispatchThreadgroups(MTLSize(width: 6, height: sessionsS, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                     } else {
                         let o1 = nextSlabOffsets(rows: 3_200)
                         executor.linearPipelines.encodeLinear(
@@ -512,7 +542,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                         var sp = TreeGDPAndSparseMQAShaders.SparseMQAParams(
                             sessionsS: sessionsS, treeWidthV: treeV, prefixSelectedCount: 2_048, splitKChunks: 16
                         )
-                        encoder.setComputePipelineState(executor.attentionPipelines.sparseMQANoPESplitKPartPSO)
+                        encoder.setComputePipelineState(executor.attnPipelines.sparseMQANoPESplitKPartPSO)
                         encoder.setBuffer(scratchRing, offset: ws.gdpProjScratchOffset, index: 0)
                         encoder.setBuffer(kvPool, offset: 0, index: 1)
                         encoder.setBuffer(auxCtrlBuf, offset: selRowsOff, index: 2)
@@ -525,7 +555,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                         encoder.setBytes(&sp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.SparseMQAParams>.stride, index: 9)
                         encoder.dispatchThreadgroups(MTLSize(width: 16, height: (treeV + 2) / 3, depth: sessionsS), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-                        encoder.setComputePipelineState(executor.attentionPipelines.sparseMQANoPEUnionedQ8PSO)
+                        encoder.setComputePipelineState(executor.attnPipelines.sparseMQANoPEUnionedQ8PSO)
                         encoder.setBuffer(auxCtrlBuf, offset: partMSOff, index: 0)
                         encoder.setBuffer(sparsePartAcc, offset: 0, index: 1)
                         encoder.setBuffer(scratchRing, offset: ws.ringBufferOffset, index: 2)
@@ -573,27 +603,22 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                     encoder.setBytes(&mU32, length: 4, index: 8)
                     encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
-                    var dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: m, layerCodebookIndex: blk.moeOrdinal)
-                    encoder.setComputePipelineState(executor.moePipelines.w1SqReLUPSO)
-                    encoder.setBuffer(expertSlab, offset: 0, index: 0)
-                    encoder.setBuffer(cbBuf, offset: 0, index: 1)
-                    encoder.setBuffer(scratchRing, offset: ws.zLatentOffset, index: 2)
-                    encoder.setBuffer(scratchRing, offset: ws.activeBucketsOffset, index: 3)
-                    encoder.setBuffer(scratchRing, offset: ws.compactedPairsOffset, index: 4)
-                    encoder.setBuffer(scratchRing, offset: ws.moeIntermOffset, index: 5)
-                    encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                    encoder.dispatchThreadgroups(indirectBuffer: scratchRing, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-
-                    encoder.setComputePipelineState(executor.moePipelines.w2PerPairPSO)
-                    encoder.setBuffer(expertSlab, offset: 0, index: 0)
-                    encoder.setBuffer(cbBuf, offset: 0, index: 1)
-                    encoder.setBuffer(scratchRing, offset: ws.moeIntermOffset, index: 2)
-                    encoder.setBuffer(scratchRing, offset: ws.activeBucketsOffset, index: 3)
-                    encoder.setBuffer(scratchRing, offset: ws.compactedPairsOffset, index: 4)
-                    encoder.setBuffer(scratchRing, offset: ws.effectiveWeightsOffset, index: 5)
-                    encoder.setBuffer(scratchRing, offset: ws.moePairLatentOffset, index: 6)
-                    encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                    encoder.dispatchThreadgroups(indirectBuffer: scratchRing, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: m, layerCodebookIndex: blk.moeOrdinal)
+                    executor.moePipelines.encodeSplitRoutedW1W2Indirect(
+                        encoder: encoder,
+                        expertArenaBuf: expertSlab,
+                        codebooksBuf: cbBuf, codebooksOffset: 0,
+                        zLatentBuf: scratchRing, zLatentOffset: ws.zLatentOffset,
+                        activeBucketsBuf: scratchRing, activeBucketsOffset: ws.activeBucketsOffset,
+                        compactedPairsBuf: scratchRing, compactedPairsOffset: ws.compactedPairsOffset,
+                        effectiveWeightsBuf: scratchRing, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                        intermBuf: scratchRing, intermOffset: ws.moeIntermOffset,
+                        pairLatentOutBuf: scratchRing, pairLatentOutOffset: ws.moePairLatentOffset,
+                        indirectArgsBuf: scratchRing,
+                        w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                        w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                        params: dp
+                    )
 
                     let routedOff = ws.ringBufferOffset + 3_072 * m * 2
                     encoder.setComputePipelineState(executor.moePipelines.combineTop10PSO)
@@ -687,7 +712,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                     return wallMs
                 }
                 for cb in plan.macroCommandBuffers {
-                    XCTAssertEqual(cb.status, .completed)
+                    XCTAssertEqual(cb.status, MTLCommandBufferStatus.completed)
                 }
                 if run >= 1 {
                     bestMs = min(bestMs, wallMs)

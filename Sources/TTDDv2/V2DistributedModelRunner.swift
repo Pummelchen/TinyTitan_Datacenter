@@ -19,6 +19,8 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
     let quantizeQ8KVRowBatchPSO: MTLComputePipelineState
     let commitSpineGDPHistoryPSO: MTLComputePipelineState
     let finalNormReadoutPSO: MTLComputePipelineState
+    let gpuArgmaxRowsPSO: MTLComputePipelineState
+    let gpuShortlistTop8PSO: MTLComputePipelineState
 
     private static let mslSource: String = """
     // 1. Initialize 3-stream NemoChonk wide residual state (`streams[m, s, col] = emb[m, col]` for s in 0..2)
@@ -186,6 +188,188 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
             dstF32[gid] = v2_bf16_to_f32(srcBF16[gid]);
         }
     }
+
+    // 7. GPU-side parallel greedy argmax over `[rowCount, 65536]` BF16 logits (`1` TG of `256` threads/row = `< 15 us`,
+    //    eliminating `rowCount * 65,536` = `1.31M` uncached CPU BF16 scalar reads at `M = 20`!).
+    struct V2AuxArgmaxParams {
+        uint vocabShardRows;
+        uint rowCount;
+        uint localStart;
+    };
+
+    kernel void v2_aux_gpu_argmax_rows_bf16(
+        device const ushort*          logitsBF16 [[buffer(0)]],
+        device uint*                  outPairs   [[buffer(1)]], // [rowCount * 2]: (maxValBits, globalTokID)
+        constant V2AuxArgmaxParams&   p          [[buffer(2)]],
+        uint3 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]
+    ) {
+        const uint r = tgid.x;
+        if (r >= p.rowCount) return;
+
+        threadgroup float tg_val[256];
+        threadgroup uint  tg_idx[256];
+
+        device const ushort* rowPtr = logitsBF16 + ulong(r) * ulong(p.vocabShardRows);
+        float bestVal = -INFINITY;
+        uint  bestIdx = 0u;
+        bool  found   = false;
+        for (uint i = tid; i < p.vocabShardRows; i += 256u) {
+            const float v = v2_bf16_to_f32(rowPtr[i]);
+            if (!isnan(v) && v != -INFINITY) {
+                if (!found || v > bestVal || (v == bestVal && i < bestIdx)) {
+                    bestVal = v;
+                    bestIdx = i;
+                    found   = true;
+                }
+            }
+        }
+        tg_val[tid] = bestVal;
+        tg_idx[tid] = found ? (p.localStart + bestIdx) : p.localStart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const float rv = tg_val[tid + s];
+                const uint  ri = tg_idx[tid + s];
+                const float lv = tg_val[tid];
+                const uint  li = tg_idx[tid];
+                if (rv > lv || (rv == lv && ri < li)) {
+                    tg_val[tid] = rv;
+                    tg_idx[tid] = ri;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            outPairs[r * 2u + 0u] = as_type<uint>(tg_val[0]);
+            outPairs[r * 2u + 1u] = tg_idx[0];
+        }
+    }
+
+    // 8. GPU-side shortlist + active-vocab Top-8 + LSE reduction for Block-40 Eagle MTP (`1` TG of `128` threads/frontier row,
+    //    eliminating `2 x 98,304` uncached CPU BF16 scalar scans + `exp()` calls per draft hop!).
+    struct V2AuxShortlistTop8Params {
+        uint shortlistRows;
+        uint activeCount;
+        uint frontierCount;
+        uint localStart;
+    };
+
+    kernel void v2_aux_gpu_shortlist_top8_bf16(
+        device const ushort*                 slLogitsBF16 [[buffer(0)]], // [F, shortlistRows]
+        device const float*                  actLogitsF32 [[buffer(1)]], // [F, activeCount]
+        device const uint*                   actRowIDs    [[buffer(2)]], // [activeCount]
+        device ushort*                       outPackU16   [[buffer(3)]], // [F * 36] (`72 B`/row!)
+        constant V2AuxShortlistTop8Params&   p            [[buffer(4)]],
+        uint3 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]
+    ) {
+        const uint f = tgid.x;
+        if (f >= p.frontierCount) return;
+
+        threadgroup float tg_v[128];
+        threadgroup uint  tg_i[128];
+
+        device const ushort* slRow = slLogitsBF16 + ulong(f) * ulong(p.shortlistRows);
+        device const float*  acRow = actLogitsF32 + ulong(f) * ulong(p.activeCount);
+        const uint total = p.shortlistRows + p.activeCount;
+
+        uint  chosenGid[8];
+        float chosenVal[8];
+
+        for (uint k = 0u; k < 8u; ++k) {
+            float bVal = -INFINITY;
+            uint  bGid = 0xFFFFFFFFu;
+            for (uint idx = tid; idx < total; idx += 128u) {
+                float v;
+                uint  gid;
+                if (idx < p.shortlistRows) {
+                    v   = v2_bf16_to_f32(slRow[idx]);
+                    gid = p.localStart + idx;
+                } else {
+                    const uint aIdx = idx - p.shortlistRows;
+                    v   = acRow[aIdx];
+                    gid = p.localStart + actRowIDs[aIdx];
+                }
+                if (!isfinite(v)) continue;
+                bool dup = false;
+                for (uint prev = 0u; prev < k; ++prev) {
+                    if (gid == chosenGid[prev]) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (v > bVal || (v == bVal && gid < bGid)) {
+                    bVal = v;
+                    bGid = gid;
+                }
+            }
+            tg_v[tid] = bVal;
+            tg_i[tid] = (bGid == 0xFFFFFFFFu) ? 0u : bGid;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    const float rv = tg_v[tid + s];
+                    const uint  ri = tg_i[tid + s];
+                    const float lv = tg_v[tid];
+                    const uint  li = tg_i[tid];
+                    if (rv > lv || (rv == lv && ri < li)) {
+                        tg_v[tid] = rv;
+                        tg_i[tid] = ri;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            chosenVal[k] = tg_v[0];
+            chosenGid[k] = tg_i[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float rowMax = chosenVal[0];
+        float localSum = 0.0f;
+        if (isfinite(rowMax)) {
+            for (uint idx = tid; idx < total; idx += 128u) {
+                const float v = (idx < p.shortlistRows)
+                    ? v2_bf16_to_f32(slRow[idx])
+                    : acRow[idx - p.shortlistRows];
+                if (isfinite(v)) {
+                    localSum += precise::exp(v - rowMax);
+                }
+            }
+        }
+        tg_v[tid] = localSum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) tg_v[tid] += tg_v[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            device uint* dst32 = (device uint*)(outPackU16 + ulong(f) * 36ul);
+            for (uint k = 0u; k < 8u; ++k) {
+                dst32[k * 2u + 0u] = as_type<uint>(chosenVal[k]);
+                dst32[k * 2u + 1u] = chosenGid[k];
+            }
+            const float totSum = tg_v[0];
+            const float lseF = (isfinite(rowMax) && totSum > 0.0f) ? (rowMax + precise::log(totSum)) : -INFINITY;
+            // Store exact IEEE-754 Float64 bitPattern of `Double(lseF)` (`1` exponent conversion in integer ops, since MSL lacks `double`)
+            ulong f64Bits;
+            if (!isfinite(lseF)) {
+                f64Bits = 0xFFF0000000000000ul; // -Double.infinity
+            } else if (lseF == 0.0f) {
+                f64Bits = 0ul;
+            } else {
+                const uint b32 = as_type<uint>(lseF);
+                const ulong sign = ulong(b32 >> 31u) << 63ul;
+                const int exp32 = int((b32 >> 23u) & 0xFFu) - 127;
+                const ulong mant = ulong(b32 & 0x7FFFFFu) << 29ul;
+                f64Bits = sign | (ulong(exp32 + 1023) << 52ul) | mant;
+            }
+            dst32[16u] = uint(f64Bits & 0xFFFFFFFFul);
+            dst32[17u] = uint(f64Bits >> 32ul);
+        }
+    }
     """
 
     init(device: MTLDevice) throws {
@@ -206,6 +390,8 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         self.quantizeQ8KVRowBatchPSO = try makePSO("v2_aux_quantize_q8_kv_rows")
         self.commitSpineGDPHistoryPSO = try makePSO("v2_aux_commit_spine_gdp_history")
         self.finalNormReadoutPSO = try makePSO("v2_aux_bf16_to_f32_row")
+        self.gpuArgmaxRowsPSO = try makePSO("v2_aux_gpu_argmax_rows_bf16")
+        self.gpuShortlistTop8PSO = try makePSO("v2_aux_gpu_shortlist_top8_bf16")
     }
 }
 
@@ -1190,11 +1376,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             return 0
         }
 
-        // Sample greedy next token from the terminal prompt row `B - 1` (`lmHeadLogitsOffset` row `0` when terminal-only, or row `B - 1`)
-        let logitsRowBase = scratchPtr
-            .advanced(by: wave0Scratch.lmHeadLogitsOffset + (B - 1) * V2Constants.vocabShardRows * 2)
-            .assumingMemoryBound(to: UInt16.self)
-        let sampledToken = try globalGreedyArgmaxForSingleRow(logitsBF16: logitsRowBase)
+        // Sample greedy next token from the pre-reduced GPU `(maxValBits, globalTokID)` pair for terminal prompt row `B - 1` (`0` CPU `65,536`-logit scan!)
+        let gpuPairPtr = scratchPtr
+            .advanced(by: ctx.gpuArgmaxPairsOffset + (B - 1) * 8)
+            .assumingMemoryBound(to: UInt32.self)
+        let sampledToken = try resolveDistributedGreedyPair(
+            localMaxLogit: Float(bitPattern: gpuPairPtr[0]),
+            localGlobalArgmax: gpuPairPtr[1]
+        )
 
         // Save Eagle `(sampledToken, h_final[B - 1])` so Decode Step 1 can launch `Tree-MTP v3` immediately!
         let hFinalPtr = scratchPtr
@@ -1277,9 +1466,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         var sampledTokens: [Int] = []
         sampledTokens.reserveCapacity(S)
-        try collectGreedyOutputs(waveScratch: wave0Scratch, rowCount: waveASlice.count, into: &sampledTokens)
-        if !waveBSlice.isEmpty {
-            try collectGreedyOutputs(waveScratch: wave1Scratch, rowCount: waveBSlice.count, into: &sampledTokens)
+        try collectGreedyOutputs(context: waveAPrep, rowCount: waveASlice.count, into: &sampledTokens)
+        if let waveBPrep, !waveBSlice.isEmpty {
+            try collectGreedyOutputs(context: waveBPrep, rowCount: waveBSlice.count, into: &sampledTokens)
         }
 
         if recordEaglePair {
@@ -1947,6 +2136,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let visSlotsOff   = visCntsOff + 256        // [32, 264] UInt32 = 33,792 B
         let actRowIDsOff  = visSlotsOff + 32 * maxVis * 4 // [4096] UInt32 = 16,384 B
         let actLogitsOff  = actRowIDsOff + 16_384   // [32, 4096] F32 = 524,288 B
+        let top8PackOff   = actLogitsOff + 524_288  // [32 * 36] UInt16 = 2,304 B (GPU shortlist Top-8 + LSE output!)
 
         // 1. Stage token embeddings (`0` ring ops for Top-16K!), input hiddens, and MTP KV slot tables
         let embPtr = scratchPtr.advanced(by: embOff).assumingMemoryBound(to: UInt16.self)
@@ -2133,34 +2323,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
             )
 
-            var dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: M, layerCodebookIndex: 28)
-            enc.setComputePipelineState(exec.moePipelines.w1SqReLUPSO)
-            enc.setBuffer(expertsBuf, offset: 0, index: 0)
-            enc.setBuffer(trunkBuf, offset: codebooksOffset, index: 1)
-            enc.setBuffer(scratchBuf, offset: ws.zLatentOffset, index: 2)
-            enc.setBuffer(scratchBuf, offset: ws.activeBucketsOffset, index: 3)
-            enc.setBuffer(scratchBuf, offset: ws.compactedPairsOffset, index: 4)
-            enc.setBuffer(scratchBuf, offset: ws.moeIntermOffset, index: 5)
-            enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-            enc.dispatchThreadgroups(
-                indirectBuffer: scratchBuf,
-                indirectBufferOffset: ws.numActiveOffset + 2 * 4,
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-            )
-
-            enc.setComputePipelineState(exec.moePipelines.w2PerPairPSO)
-            enc.setBuffer(expertsBuf, offset: 0, index: 0)
-            enc.setBuffer(trunkBuf, offset: codebooksOffset, index: 1)
-            enc.setBuffer(scratchBuf, offset: ws.moeIntermOffset, index: 2)
-            enc.setBuffer(scratchBuf, offset: ws.activeBucketsOffset, index: 3)
-            enc.setBuffer(scratchBuf, offset: ws.compactedPairsOffset, index: 4)
-            enc.setBuffer(scratchBuf, offset: ws.effectiveWeightsOffset, index: 5)
-            enc.setBuffer(scratchBuf, offset: ws.moePairLatentOffset, index: 6)
-            enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-            enc.dispatchThreadgroups(
-                indirectBuffer: scratchBuf,
-                indirectBufferOffset: ws.numActiveOffset + 5 * 4,
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: M, layerCodebookIndex: 28)
+            exec.moePipelines.encodeSplitRoutedW1W2Indirect(
+                encoder: enc,
+                expertArenaBuf: expertsBuf,
+                codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
+                zLatentBuf: scratchBuf, zLatentOffset: ws.zLatentOffset,
+                activeBucketsBuf: scratchBuf, activeBucketsOffset: ws.activeBucketsOffset,
+                compactedPairsBuf: scratchBuf, compactedPairsOffset: ws.compactedPairsOffset,
+                effectiveWeightsBuf: scratchBuf, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                intermBuf: scratchBuf, intermOffset: ws.moeIntermOffset,
+                pairLatentOutBuf: scratchBuf, pairLatentOutOffset: ws.moePairLatentOffset,
+                indirectArgsBuf: scratchBuf,
+                w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                params: dp
             )
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
@@ -2174,35 +2351,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
             )
 
-            // Attention norm -> wq/wk/wv/indexerWK -> k_norm -> pack `676 B` rows into `mtpKVPool` -> Sliding-Sink Sparse MQA -> `wo`!
+            // Attention norm -> fused 4-way wq/wk/wv/indexerWK -> k_norm -> pack `676 B` rows into `mtpKVPool` -> Sliding-Sink Sparse MQA -> `wo`!
             encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.attentionNorm.offset, yOff: ws.xAttnOffset, batch: M)
-            exec.linearPipelines.encodeLinear(
-                encoder: enc, weightsBuf: trunkBuf,
-                qsOffset: mtpHandles.attention.wq.qsOffset, scalesOffset: mtpHandles.attention.wq.scalesOffset,
-                xBuf: scratchBuf, xOffset: ws.xAttnOffset,
-                yBuf: scratchBuf, yOffset: spQOff,
-                rows: 1_024, cols: 3_072, batchM: M
-            )
-            exec.linearPipelines.encodeLinear(
-                encoder: enc, weightsBuf: trunkBuf,
-                qsOffset: mtpHandles.attention.wk.qsOffset, scalesOffset: mtpHandles.attention.wk.scalesOffset,
-                xBuf: scratchBuf, xOffset: ws.xAttnOffset,
-                yBuf: scratchBuf, yOffset: spKOff,
-                rows: 256, cols: 3_072, batchM: M
-            )
-            exec.linearPipelines.encodeLinear(
-                encoder: enc, weightsBuf: trunkBuf,
-                qsOffset: mtpHandles.attention.wv.qsOffset, scalesOffset: mtpHandles.attention.wv.scalesOffset,
-                xBuf: scratchBuf, xOffset: ws.xAttnOffset,
-                yBuf: scratchBuf, yOffset: spVOff,
-                rows: 256, cols: 3_072, batchM: M
-            )
-            exec.linearPipelines.encodeLinear(
-                encoder: enc, weightsBuf: trunkBuf,
-                qsOffset: mtpHandles.attention.indexerWK.qsOffset, scalesOffset: mtpHandles.attention.indexerWK.scalesOffset,
-                xBuf: scratchBuf, xOffset: ws.xAttnOffset,
-                yBuf: scratchBuf, yOffset: spKIdxRawOff,
-                rows: 128, cols: 3_072, batchM: M
+            exec.linearPipelines.encodeFusedMultiLinear(
+                encoder: enc,
+                weightsBuf: trunkBuf,
+                xBuf: scratchBuf,
+                xOffset: ws.xAttnOffset,
+                yBuf: scratchBuf,
+                cols: 3_072,
+                batchM: M,
+                slices: [
+                    .init(qsOffset: mtpHandles.attention.wq.qsOffset, scalesOffset: mtpHandles.attention.wq.scalesOffset, yOffset: spQOff, rows: 1_024),
+                    .init(qsOffset: mtpHandles.attention.wk.qsOffset, scalesOffset: mtpHandles.attention.wk.scalesOffset, yOffset: spKOff, rows: 256),
+                    .init(qsOffset: mtpHandles.attention.wv.qsOffset, scalesOffset: mtpHandles.attention.wv.scalesOffset, yOffset: spVOff, rows: 256),
+                    .init(qsOffset: mtpHandles.attention.indexerWK.qsOffset, scalesOffset: mtpHandles.attention.indexerWK.scalesOffset, yOffset: spKIdxRawOff, rows: 128),
+                ]
             )
 
             struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
@@ -2333,6 +2497,30 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
                     )
                 }
+
+                // GPU-side parallel Top-8 + LSE reduction across all `F` frontier rows (`< 15 us`, `0` CPU `98K`-logit scan!)
+                struct Top8P {
+                    var shortlistRows: UInt32
+                    var activeCount: UInt32
+                    var frontierCount: UInt32
+                    var localStart: UInt32
+                }
+                var t8p = Top8P(
+                    shortlistRows: UInt32(shortlistRows),
+                    activeCount: UInt32(activeLocalCount),
+                    frontierCount: UInt32(F),
+                    localStart: UInt32(localStart)
+                )
+                enc.setComputePipelineState(auxPipelines.gpuShortlistTop8PSO)
+                enc.setBuffer(scratchBuf, offset: ws.lmHeadLogitsOffset, index: 0)
+                enc.setBuffer(scratchBuf, offset: actLogitsOff, index: 1)
+                enc.setBuffer(scratchBuf, offset: actRowIDsOff, index: 2)
+                enc.setBuffer(scratchBuf, offset: top8PackOff, index: 3)
+                enc.setBytes(&t8p, length: MemoryLayout<Top8P>.stride, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: F, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
             }
         }
 
@@ -2372,19 +2560,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let actLogitsBase = scratchPtr.advanced(by: actLogitsOff).assumingMemoryBound(to: Float.self)
 
         // Each frontier row packs `8 * (Float32 logit, UInt32 tokenID) + Float64 logSumExp` = `72 B` (`36` `UInt16`s).
+        // Fast path (`grammarMask == nil`): already reduced in `< 15 us` on the GPU at `top8PackOff`!
         let u16PerRow = 36
-        var localPack = [UInt16](repeating: 0, count: F * u16PerRow)
+        let gpuPackBase = scratchPtr.advanced(by: top8PackOff).assumingMemoryBound(to: UInt16.self)
+        var localPack = Array(UnsafeBufferPointer(start: gpuPackBase, count: F * u16PerRow))
 
         for fIdx in 0..<F {
             let r = rows[frontierIndices[fIdx]]
-            let grammarMask = sessions[r.sIdx].sampling.grammarMask
+            guard let grammarMask = sessions[r.sIdx].sampling.grammarMask else { continue }
             var top8Val = [Float](repeating: -.infinity, count: 8)
             var top8Tok = [UInt32](repeating: 0, count: 8)
             var maxVal = -Double.infinity
 
             @inline(__always)
             func consider(_ val: Float, _ gid: Int) {
-                if let mask = grammarMask, gid < mask.count, !mask[gid] { return }
+                if gid < grammarMask.count, !grammarMask[gid] { return }
                 guard val.isFinite else { return }
                 if Double(val) > maxVal { maxVal = Double(val) }
                 if val > top8Val[7] || (val == top8Val[7] && UInt32(gid) < top8Tok[7]) {
@@ -2411,12 +2601,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
 
-            // Compute exact local logSumExp over all evaluated local candidates
             var sumExp = 0.0
             if maxVal.isFinite {
                 for i in 0..<shortlistRows {
                     let gid = localStart + i
-                    if let mask = grammarMask, gid < mask.count, !mask[gid] { continue }
+                    if gid < grammarMask.count, !grammarMask[gid] { continue }
                     let v = Double(Float(bitPattern: UInt32(slRow[i]) << 16))
                     if v.isFinite { sumExp += exp(v - maxVal) }
                 }
@@ -2424,7 +2613,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let actRow = actLogitsBase.advanced(by: fIdx * activeLocalCount)
                     for i in 0..<activeLocalCount {
                         let gid = localStart + Int(sortedActiveLocalRows[i])
-                        if let mask = grammarMask, gid < mask.count, !mask[gid] { continue }
+                        if gid < grammarMask.count, !grammarMask[gid] { continue }
                         let v = Double(actRow[i])
                         if v.isFinite { sumExp += exp(v - maxVal) }
                     }
@@ -2607,6 +2796,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let allSparseKOffset: Int        // [8, 32, 256] BF16 = 131,072 B (persists all 8 sparse layers for Tree-MTP commit!)
         let allSparseVOffset: Int        // [8, 32, 256] BF16 = 131,072 B
         let allSparseIdxKNormOffset: Int // [8, 32, 128] BF16 = 65,536 B
+        let gpuArgmaxPairsOffset: Int    // [32 * 2] UInt32 = 256 B (`(maxValBits, globalTokID)` per row!)
 
         // Inside `sparseScratchOffset` (1,048,576 B):
         let sparseQOffset: Int           // [32, 1024] BF16 = 65,536 B
@@ -2669,6 +2859,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let allKOff     = gAlloc(8 * 32 * 256 * 2, align: 1_024)
         let allVOff     = gAlloc(8 * 32 * 256 * 2, align: 1_024)
         let allIdxOff   = gAlloc(8 * 32 * 128 * 2, align: 1_024)
+        let argmaxOff   = gAlloc(32 * 2 * 4)
         precondition(
             gCur <= waveScratch.gdpProjScratchOffset + 2 * 1_024 * 1_024,
             "gdpProjScratch sub-allocation overflow (\(gCur - waveScratch.gdpProjScratchOffset) B)"
@@ -2735,6 +2926,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             allSparseKOffset: allKOff,
             allSparseVOffset: allVOff,
             allSparseIdxKNormOffset: allIdxOff,
+            gpuArgmaxPairsOffset: argmaxOff,
             sparseQOffset: spQOff,
             sparseAttnOutOffset: spOutOff,
             selectedCountsOffset: selCntOff,
@@ -3589,25 +3781,35 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
             let result: V2TreeVerifyResult
             if samp.isGreedy {
-                // Fast `V`-node distributed greedy argmax with optional XGrammar bitmask (`V` tiny 8 B ring ops!)
+                // Fast `V`-node distributed greedy argmax: uses pre-reduced GPU `(maxValBits, globalTokID)` pairs
+                // (`0` CPU `65,536`-logit scan!) when `grammarMask == nil`, falling back to CPU bitmask scan only when masked!
+                let gpuPairsBase = scratchPtr.advanced(by: ctx.gpuArgmaxPairsOffset).assumingMemoryBound(to: UInt32.self)
                 var nodeWinners = [Int](repeating: 0, count: V)
                 for v in 0..<V {
-                    let rowPtr = logitsBF16.advanced(by: (sIdx * V + v) * V2Constants.vocabShardRows)
-                    var bestVal = -Float.infinity
-                    var bestLocal = 0
-                    var foundAny = false
-                    for i in 0..<V2Constants.vocabShardRows {
-                        let gid = localStart + i
-                        if let mask = samp.grammarMask, gid < mask.count, !mask[gid] { continue }
-                        let val = Float(bitPattern: UInt32(rowPtr[i]) << 16)
-                        guard !val.isNaN, val != -Float.infinity else { continue }
-                        if !foundAny || val > bestVal {
-                            bestVal = val
-                            bestLocal = i
-                            foundAny = true
+                    let rowIdx = sIdx * V + v
+                    var bestVal: Float
+                    var localGlobal: UInt32
+                    if let mask = samp.grammarMask {
+                        let rowPtr = logitsBF16.advanced(by: rowIdx * V2Constants.vocabShardRows)
+                        bestVal = -Float.infinity
+                        var bestLocal = 0
+                        var foundAny = false
+                        for i in 0..<V2Constants.vocabShardRows {
+                            let gid = localStart + i
+                            if gid < mask.count, !mask[gid] { continue }
+                            let val = Float(bitPattern: UInt32(rowPtr[i]) << 16)
+                            guard !val.isNaN, val != -Float.infinity else { continue }
+                            if !foundAny || val > bestVal {
+                                bestVal = val
+                                bestLocal = i
+                                foundAny = true
+                            }
                         }
+                        localGlobal = UInt32(localStart + bestLocal)
+                    } else {
+                        bestVal = Float(bitPattern: gpuPairsBase[rowIdx * 2 + 0])
+                        localGlobal = gpuPairsBase[rowIdx * 2 + 1]
                     }
-                    let localGlobal = UInt32(localStart + bestLocal)
                     if liveRing {
                         collectiveSeq &+= 1
                         let win = try ringEngine.greedyArgmax(
@@ -3980,33 +4182,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 switch bh.attention {
                 case .gdp(let gdpH):
                     let gOrd = blk.gdpOrdinal
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: gdpH.wq.qsOffset, scalesOffset: gdpH.wq.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.qRawOffset,
-                        rows: 768, cols: 3_072, batchM: batchM
-                    )
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.kRawOffset,
-                        rows: 2_304, cols: 3_072, batchM: batchM
-                    )
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.vRawOffset,
-                        rows: 1_152, cols: 3_072, batchM: batchM
-                    )
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.woGateOffset,
-                        rows: 384, cols: 3_072, batchM: batchM
+                    // Fused 4-way `Q8_G32` GDP input projection (`wq [768] + wk [2304] + wv [1152] + woGate [384] = 4,608` rows in 1 dispatch!)
+                    exec.linearPipelines.encodeFusedMultiLinear(
+                        encoder: encoder,
+                        weightsBuf: trunkBuf,
+                        xBuf: scratchBuf,
+                        xOffset: waveScratch.xAttnOffset,
+                        yBuf: scratchBuf,
+                        cols: 3_072,
+                        batchM: batchM,
+                        slices: [
+                            .init(qsOffset: gdpH.wq.qsOffset, scalesOffset: gdpH.wq.scalesOffset, yOffset: ctx.qRawOffset, rows: 768),
+                            .init(qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset, yOffset: ctx.kRawOffset, rows: 2_304),
+                            .init(qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset, yOffset: ctx.vRawOffset, rows: 1_152),
+                            .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
+                        ]
                     )
                     encodeBF16Linear(
                         encoder, weightOffset: gdpH.wDecay.offset, rows: 6, cols: 3_072,
@@ -4017,27 +4207,27 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         xOffset: waveScratch.xAttnOffset, yOffset: ctx.betaLogOffset, batchM: batchM
                     )
 
-                    // 4-tap ancestor-indexed causal `conv1d` across `(sessionsS, treeWidthV)`!
-                    func dispatchConv(rawOff: Int, cwOff: Int, outOff: Int, C: Int, histOff: Int) {
-                        var cp = TreeGDPAndSparseMQAShaders.GDPConvParams(
-                            sessionsS: sessS, treeWidthV: treeV, channelsC: C,
-                            histChannelOffset: histOff, gdpBlockOrdinal: gOrd
-                        )
-                        encoder.setComputePipelineState(exec.attnPipelines.gdpTreeConv1DPSO)
-                        encoder.setBuffer(scratchBuf, offset: rawOff, index: 0)
-                        encoder.setBuffer(trunkBuf, offset: cwOff, index: 1)
-                        encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 2)
-                        encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 3)
-                        encoder.setBuffer(scratchBuf, offset: outOff, index: 4)
-                        encoder.setBytes(&cp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPConvParams>.stride, index: 5)
-                        encoder.dispatchThreadgroups(
-                            MTLSize(width: (C + 255) / 256, height: treeV, depth: sessS),
-                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-                        )
-                    }
-                    dispatchConv(rawOff: ctx.qRawOffset, cwOff: gdpH.qConv.offset, outOff: ctx.qConvOffset, C: 768, histOff: 0)
-                    dispatchConv(rawOff: ctx.kRawOffset, cwOff: gdpH.kConv.offset, outOff: ctx.kConvOffset, C: 2_304, histOff: 768)
-                    dispatchConv(rawOff: ctx.vRawOffset, cwOff: gdpH.vConv.offset, outOff: ctx.vConvOffset, C: 1_152, histOff: 3_072)
+                    // Single-dispatch fused `Q [768] + K [2304] + V [1152] = 4,224`-channel 4-tap ancestor-indexed causal `conv1d`!
+                    var fcp = TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams(
+                        sessionsS: sessS, treeWidthV: treeV, gdpBlockOrdinal: gOrd
+                    )
+                    encoder.setComputePipelineState(exec.attnPipelines.gdpTreeConv1DFusedQKVPSO)
+                    encoder.setBuffer(scratchBuf, offset: ctx.qRawOffset, index: 0)
+                    encoder.setBuffer(scratchBuf, offset: ctx.kRawOffset, index: 1)
+                    encoder.setBuffer(scratchBuf, offset: ctx.vRawOffset, index: 2)
+                    encoder.setBuffer(trunkBuf, offset: gdpH.qConv.offset, index: 3)
+                    encoder.setBuffer(trunkBuf, offset: gdpH.kConv.offset, index: 4)
+                    encoder.setBuffer(trunkBuf, offset: gdpH.vConv.offset, index: 5)
+                    encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 6)
+                    encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 7)
+                    encoder.setBuffer(scratchBuf, offset: ctx.qConvOffset, index: 8)
+                    encoder.setBuffer(scratchBuf, offset: ctx.kConvOffset, index: 9)
+                    encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 10)
+                    encoder.setBytes(&fcp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams>.stride, index: 11)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: (4_224 + 255) / 256, height: treeV, depth: sessS),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
 
                     // Now that all `v in 0..<treeV` have finished reading `spineSlot`'s old 3-tap `conv1d` history in block `gOrd`,
                     // advance `spineSlot` (`v = 0` root, which is ALWAYS committed!) in-place for every session where `spineSlots >= 0`!
@@ -4113,34 +4303,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let layerVOff = ctx.allSparseVOffset + spOrd * 32 * 256 * 2
                     let layerIdxNormOff = ctx.allSparseIdxKNormOffset + spOrd * 32 * 128 * 2
 
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: spH.wq.qsOffset, scalesOffset: spH.wq.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.sparseQOffset,
-                        rows: 1_024, cols: 3_072, batchM: batchM
-                    )
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: spH.wk.qsOffset, scalesOffset: spH.wk.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: layerKOff,
-                        rows: 256, cols: 3_072, batchM: batchM
-                    )
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: spH.wv.qsOffset, scalesOffset: spH.wv.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: layerVOff,
-                        rows: 256, cols: 3_072, batchM: batchM
-                    )
-                    // DSA Indexer `wk [128, 3072]` + `k_norm (eps = 1e-6)` -> `layerIdxNormOff`
-                    exec.linearPipelines.encodeLinear(
-                        encoder: encoder, weightsBuf: trunkBuf,
-                        qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset,
-                        xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf, yOffset: ctx.idxKRawOffset,
-                        rows: 128, cols: 3_072, batchM: batchM
+                    // Fused 4-way `Q8_G32` Sparse MQA input projection (`wq [1024] + wk [256] + wv [256] + indexerWK [128] = 1,664` rows in 1 dispatch!)
+                    exec.linearPipelines.encodeFusedMultiLinear(
+                        encoder: encoder,
+                        weightsBuf: trunkBuf,
+                        xBuf: scratchBuf,
+                        xOffset: waveScratch.xAttnOffset,
+                        yBuf: scratchBuf,
+                        cols: 3_072,
+                        batchM: batchM,
+                        slices: [
+                            .init(qsOffset: spH.wq.qsOffset, scalesOffset: spH.wq.scalesOffset, yOffset: ctx.sparseQOffset, rows: 1_024),
+                            .init(qsOffset: spH.wk.qsOffset, scalesOffset: spH.wk.scalesOffset, yOffset: layerKOff, rows: 256),
+                            .init(qsOffset: spH.wv.qsOffset, scalesOffset: spH.wv.scalesOffset, yOffset: layerVOff, rows: 256),
+                            .init(qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset, yOffset: ctx.idxKRawOffset, rows: 128),
+                        ]
                     )
                     struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
                     var lnp = LNP(cols: 128, batchM: UInt32(batchM), eps: 1e-6)
@@ -4306,37 +4483,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
                 )
 
-                var dp = BimodalLatentMoEShaders.MoEDispatchParams(
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(
                     batchM: batchM,
                     layerCodebookIndex: blk.moeOrdinal
                 )
-                encoder.setComputePipelineState(exec.moePipelines.w1SqReLUPSO)
-                encoder.setBuffer(expertsBuf, offset: 0, index: 0)
-                encoder.setBuffer(trunkBuf, offset: codebooksOffset, index: 1)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.zLatentOffset, index: 2)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.activeBucketsOffset, index: 3)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.compactedPairsOffset, index: 4)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.moeIntermOffset, index: 5)
-                encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                encoder.dispatchThreadgroups(
-                    indirectBuffer: scratchBuf,
-                    indirectBufferOffset: waveScratch.numActiveOffset + 2 * 4,
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-                )
-
-                encoder.setComputePipelineState(exec.moePipelines.w2PerPairPSO)
-                encoder.setBuffer(expertsBuf, offset: 0, index: 0)
-                encoder.setBuffer(trunkBuf, offset: codebooksOffset, index: 1)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.moeIntermOffset, index: 2)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.activeBucketsOffset, index: 3)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.compactedPairsOffset, index: 4)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.effectiveWeightsOffset, index: 5)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.moePairLatentOffset, index: 6)
-                encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                encoder.dispatchThreadgroups(
-                    indirectBuffer: scratchBuf,
-                    indirectBufferOffset: waveScratch.numActiveOffset + 5 * 4,
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                exec.moePipelines.encodeSplitRoutedW1W2Indirect(
+                    encoder: encoder,
+                    expertArenaBuf: expertsBuf,
+                    codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
+                    zLatentBuf: scratchBuf, zLatentOffset: waveScratch.zLatentOffset,
+                    activeBucketsBuf: scratchBuf, activeBucketsOffset: waveScratch.activeBucketsOffset,
+                    compactedPairsBuf: scratchBuf, compactedPairsOffset: waveScratch.compactedPairsOffset,
+                    effectiveWeightsBuf: scratchBuf, effectiveWeightsOffset: waveScratch.effectiveWeightsOffset,
+                    intermBuf: scratchBuf, intermOffset: waveScratch.moeIntermOffset,
+                    pairLatentOutBuf: scratchBuf, pairLatentOutOffset: waveScratch.moePairLatentOffset,
+                    indirectArgsBuf: scratchBuf,
+                    w1IndirectOffset: waveScratch.numActiveOffset + 2 * 4,
+                    w2IndirectOffset: waveScratch.numActiveOffset + 5 * 4,
+                    params: dp
                 )
 
                 let routedLatentOff = waveScratch.ringBufferOffset + 3_072 * batchM * 2
@@ -4403,6 +4567,20 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         yBuf: scratchBuf, yOffset: waveScratch.lmHeadLogitsOffset,
                         rows: V2Constants.vocabShardRows, cols: 3_072, batchM: batchM
                     )
+                    struct ArgP { var vocabShardRows: UInt32; var rowCount: UInt32; var localStart: UInt32 }
+                    var ap = ArgP(
+                        vocabShardRows: UInt32(V2Constants.vocabShardRows),
+                        rowCount: UInt32(batchM),
+                        localStart: UInt32(localRank * V2Constants.vocabShardRows)
+                    )
+                    encoder.setComputePipelineState(aux.gpuArgmaxRowsPSO)
+                    encoder.setBuffer(scratchBuf, offset: waveScratch.lmHeadLogitsOffset, index: 0)
+                    encoder.setBuffer(scratchBuf, offset: ctx.gpuArgmaxPairsOffset, index: 1)
+                    encoder.setBytes(&ap, length: MemoryLayout<ArgP>.stride, index: 2)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: batchM, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                    )
                 } else {
                     // During batched prefill, score `lm_head` ONLY for the terminal row `batchM - 1` (`32x` less `lm_head` DRAM traffic!)
                     let termXOff = waveScratch.xAttnOffset + (batchM - 1) * V2Constants.hiddenSize * 2
@@ -4414,46 +4592,52 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         yBuf: scratchBuf, yOffset: termYOff,
                         rows: V2Constants.vocabShardRows, cols: 3_072, batchM: 1
                     )
+                    struct ArgP { var vocabShardRows: UInt32; var rowCount: UInt32; var localStart: UInt32 }
+                    var ap = ArgP(
+                        vocabShardRows: UInt32(V2Constants.vocabShardRows),
+                        rowCount: 1,
+                        localStart: UInt32(localRank * V2Constants.vocabShardRows)
+                    )
+                    encoder.setComputePipelineState(aux.gpuArgmaxRowsPSO)
+                    encoder.setBuffer(scratchBuf, offset: termYOff, index: 0)
+                    encoder.setBuffer(scratchBuf, offset: ctx.gpuArgmaxPairsOffset + (batchM - 1) * 8, index: 1)
+                    encoder.setBytes(&ap, length: MemoryLayout<ArgP>.stride, index: 2)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: 1, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                    )
                 }
             }
         )
     }
 
-    private func globalGreedyArgmaxForSingleRow(logitsBF16: UnsafePointer<UInt16>) throws -> Int {
-        var bestVal = -Float.infinity
-        var bestIdx = 0
-        for i in 0..<V2Constants.vocabShardRows {
-            let f = Float(bitPattern: UInt32(logitsBF16[i]) << 16)
-            if i == 0 || f > bestVal {
-                bestVal = f
-                bestIdx = i
-            }
-        }
-        let localGlobal = UInt32(rank * V2Constants.vocabShardRows + bestIdx)
+    private func resolveDistributedGreedyPair(localMaxLogit: Float, localGlobalArgmax: UInt32) throws -> Int {
         if (try? ringEngine.readStatistics()) != nil {
             collectiveSeq &+= 1
             let res = try ringEngine.greedyArgmax(
-                localMaxLogit: bestVal,
-                localGlobalArgmax: localGlobal,
+                localMaxLogit: localMaxLogit,
+                localGlobalArgmax: localGlobalArgmax,
                 seq: collectiveSeq
             )
             return Int(res.globalArgmax)
         }
-        return Int(localGlobal)
+        return Int(localGlobalArgmax)
     }
 
     private func collectGreedyOutputs(
-        waveScratch: V2MacroBlockExecutor.WaveScratchOffsets,
+        context ctx: PreparedWaveContext,
         rowCount: Int,
         into outTokens: inout [Int]
     ) throws {
-        let logitsBF16 = artifacts.arena.scratchRingBuffer.contents()
-            .advanced(by: waveScratch.lmHeadLogitsOffset)
-            .assumingMemoryBound(to: UInt16.self)
+        let gpuPairs = artifacts.arena.scratchRingBuffer.contents()
+            .advanced(by: ctx.gpuArgmaxPairsOffset)
+            .assumingMemoryBound(to: UInt32.self)
 
         for row in 0..<rowCount {
-            let rowPtr = logitsBF16.advanced(by: row * V2Constants.vocabShardRows)
-            let tok = try globalGreedyArgmaxForSingleRow(logitsBF16: rowPtr)
+            let tok = try resolveDistributedGreedyPair(
+                localMaxLogit: Float(bitPattern: gpuPairs[row * 2 + 0]),
+                localGlobalArgmax: gpuPairs[row * 2 + 1]
+            )
             outTokens.append(tok)
         }
     }

@@ -311,32 +311,19 @@ final class V2BimodalLatentMoETests: XCTestCase {
                     enc.setBytes(&mU32, length: 4, index: 8)
                     enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
-                    var dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: layer)
-                    enc.setComputePipelineState(moePSO.w1SqReLUPSO)
-                    enc.setBuffer(arenaBuf, offset: 0, index: 0)
-                    enc.setBuffer(cbBuf, offset: 0, index: 1)
-                    enc.setBuffer(zBuf, offset: 0, index: 2)
-                    enc.setBuffer(bucketsBuf, offset: 0, index: 3)
-                    enc.setBuffer(pairsBuf, offset: 0, index: 4)
-                    enc.setBuffer(intermBuf, offset: 0, index: 5)
-                    enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                    enc.dispatchThreadgroups(
-                        MTLSize(width: 16, height: numActive, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-                    )
-
-                    enc.setComputePipelineState(moePSO.w2PerPairPSO)
-                    enc.setBuffer(arenaBuf, offset: 0, index: 0)
-                    enc.setBuffer(cbBuf, offset: 0, index: 1)
-                    enc.setBuffer(intermBuf, offset: 0, index: 2)
-                    enc.setBuffer(bucketsBuf, offset: 0, index: 3)
-                    enc.setBuffer(pairsBuf, offset: 0, index: 4)
-                    enc.setBuffer(effWtBuf, offset: 0, index: 5)
-                    enc.setBuffer(pairOutBuf, offset: 0, index: 6)
-                    enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                    enc.dispatchThreadgroups(
-                        MTLSize(width: 12, height: numActive, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: layer)
+                    moePSO.encodeSplitRoutedW1W2Direct(
+                        encoder: enc,
+                        expertArenaBuf: arenaBuf,
+                        codebooksBuf: cbBuf, codebooksOffset: 0,
+                        zLatentBuf: zBuf, zLatentOffset: 0,
+                        activeBucketsBuf: bucketsBuf, activeBucketsOffset: 0,
+                        compactedPairsBuf: pairsBuf, compactedPairsOffset: 0,
+                        effectiveWeightsBuf: effWtBuf, effectiveWeightsOffset: 0,
+                        intermBuf: intermBuf, intermOffset: 0,
+                        pairLatentOutBuf: pairOutBuf, pairLatentOutOffset: 0,
+                        numActive: numActive,
+                        params: dp
                     )
 
                     enc.setComputePipelineState(moePSO.combineTop10PSO)
@@ -474,27 +461,22 @@ final class V2BimodalLatentMoETests: XCTestCase {
                         enc.setBytes(&mU32, length: 4, index: 8)
                         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
-                        var dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: layer)
-                        enc.setComputePipelineState(moePSO.w1SqReLUPSO)
-                        enc.setBuffer(realArena.expertArenaBuffer, offset: 0, index: 0)
-                        enc.setBuffer(realArena.trunkBuffer, offset: codebooksOff, index: 1)
-                        enc.setBuffer(zBuf, offset: 0, index: 2)
-                        enc.setBuffer(bucketsBuf, offset: 0, index: 3)
-                        enc.setBuffer(pairsBuf, offset: 0, index: 4)
-                        enc.setBuffer(intermBuf, offset: 0, index: 5)
-                        enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                        enc.dispatchThreadgroups(indirectBuffer: numActBuf, indirectBufferOffset: 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-
-                        enc.setComputePipelineState(moePSO.w2PerPairPSO)
-                        enc.setBuffer(realArena.expertArenaBuffer, offset: 0, index: 0)
-                        enc.setBuffer(realArena.trunkBuffer, offset: codebooksOff, index: 1)
-                        enc.setBuffer(intermBuf, offset: 0, index: 2)
-                        enc.setBuffer(bucketsBuf, offset: 0, index: 3)
-                        enc.setBuffer(pairsBuf, offset: 0, index: 4)
-                        enc.setBuffer(effWtBuf, offset: 0, index: 5)
-                        enc.setBuffer(pairOutBuf, offset: 0, index: 6)
-                        enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                        enc.dispatchThreadgroups(indirectBuffer: numActBuf, indirectBufferOffset: 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: layer)
+                        moePSO.encodeSplitRoutedW1W2Indirect(
+                            encoder: enc,
+                            expertArenaBuf: realArena.expertArenaBuffer,
+                            codebooksBuf: realArena.trunkBuffer, codebooksOffset: codebooksOff,
+                            zLatentBuf: zBuf, zLatentOffset: 0,
+                            activeBucketsBuf: bucketsBuf, activeBucketsOffset: 0,
+                            compactedPairsBuf: pairsBuf, compactedPairsOffset: 0,
+                            effectiveWeightsBuf: effWtBuf, effectiveWeightsOffset: 0,
+                            intermBuf: intermBuf, intermOffset: 0,
+                            pairLatentOutBuf: pairOutBuf, pairLatentOutOffset: 0,
+                            indirectArgsBuf: numActBuf,
+                            w1IndirectOffset: 2 * 4,
+                            w2IndirectOffset: 5 * 4,
+                            params: dp
+                        )
 
                         enc.setComputePipelineState(moePSO.combineTop10PSO)
                         enc.setBuffer(pairOutBuf, offset: 0, index: 0)
@@ -686,7 +668,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
         memset(codebookBuf.contents(), 0, codebookBuf.length)
 
         var params = BimodalLatentMoEShaders.MoEDispatchParams(batchM: 4, layerCodebookIndex: 0)
-        encoder.setComputePipelineState(pipelines.w2PerPairPSO)
+        encoder.setComputePipelineState(pipelines.w2MXFP4OnlyPSO)
         encoder.setBuffer(arenaBuf, offset: 0, index: 0)
         encoder.setBuffer(codebookBuf, offset: 0, index: 1)
         encoder.setBuffer(intermediateBuf, offset: 0, index: 2)

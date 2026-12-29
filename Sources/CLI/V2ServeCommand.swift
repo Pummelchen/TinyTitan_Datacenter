@@ -300,6 +300,22 @@ public enum V2ServeCommand {
                     )
                 }
 
+                final class LockedDeltaEmitter: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private let emitFn: (OpenAIGeneratedDelta) throws -> Void
+
+                    init(_ emitFn: @escaping (OpenAIGeneratedDelta) throws -> Void) {
+                        self.emitFn = emitFn
+                    }
+
+                    func send(_ text: String) throws {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        try emitFn(OpenAIGeneratedDelta(text: text))
+                    }
+                }
+
+                let safeEmitter = LockedDeltaEmitter(emit)
                 let streamState = Mutex<(ids: [Int], emittedText: String)>(([], ""))
                 let job = V2OpenAIServingAdapter.GenerationJob(
                     promptTokens: promptIDs,
@@ -312,7 +328,7 @@ public enum V2ServeCommand {
                     tokenMaskSource: tokenMaskSource,
                     onKeepalive: {
                         // Emit empty delta so OpenAIURLService flushes an SSE heartbeat/keepalive check on the socket
-                        try emit(OpenAIGeneratedDelta(text: ""))
+                        try safeEmitter.send("")
                     },
                     onToken: { tok in
                         let deltaText: String = try streamState.withLock { state in
@@ -330,7 +346,7 @@ public enum V2ServeCommand {
                             return ""
                         }
                         if !deltaText.isEmpty {
-                            try emit(OpenAIGeneratedDelta(text: deltaText))
+                            try safeEmitter.send(deltaText)
                         }
                     },
                     shouldCancel: {
@@ -357,7 +373,7 @@ public enum V2ServeCommand {
                 if finalText.hasPrefix(alreadyEmitted) {
                     let tailDelta = String(finalText.dropFirst(alreadyEmitted.count))
                     if !tailDelta.isEmpty {
-                        try emit(OpenAIGeneratedDelta(text: tailDelta))
+                        try safeEmitter.send(tailDelta)
                     }
                 }
 
@@ -386,7 +402,7 @@ public enum V2ServeCommand {
             liveMetrics: liveMetrics
         )
 
-        let server = OpenAIURLService.makeServer(
+        let server = try OpenAIURLService.makeServer(
             host: options.host,
             port: options.port,
             adapter: urlAdapter,

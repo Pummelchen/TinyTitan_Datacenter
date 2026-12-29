@@ -275,6 +275,8 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             return
         }
         ringEvent.signaledValue = 0
+        nonisolated(unsafe) let unsafePingSrc = pingSrc
+        nonisolated(unsafe) let unsafePingDst = pingDst
 
         let ringWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
             name: "ttdd.v2.soak.ring",
@@ -290,7 +292,7 @@ final class V2ZeroSwapTortureTests: XCTestCase {
                     control.fail("failed to create soak event command buffer")
                     break
                 }
-                blit.copy(from: pingSrc, sourceOffset: 0, to: pingDst, destinationOffset: 0, size: 256)
+                blit.copy(from: unsafePingSrc, sourceOffset: 0, to: unsafePingDst, destinationOffset: 0, size: 256)
                 blit.endEncoding()
                 cb.encodeSignalEvent(ringEvent, value: seq)
 

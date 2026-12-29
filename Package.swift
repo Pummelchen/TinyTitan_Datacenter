@@ -3,10 +3,12 @@ import PackageDescription
 
 let swiftSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v6),
-    .unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors"])
+    .unsafeFlags(["-strict-concurrency=complete", "-warnings-as-errors", "-target-cpu", "apple-m2"])
 ]
 
 let strictC99Flags: [String] = [
+    "-O2",
+    "-mcpu=apple-m2",
     "-std=c99",
     "-pedantic-errors",
     "-Werror",
@@ -57,7 +59,7 @@ let package = Package(
     targets: [
         .target(
             name: "TB4NetC",
-            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            cSettings: [.unsafeFlags(strictC99Flags)],
             linkerSettings: [
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("CoreFoundation"),
@@ -75,7 +77,7 @@ let package = Package(
             name: "TTDDMemoryBandwidth",
             path: "Sources/TTDDMemoryBandwidth",
             publicHeadersPath: "include",
-            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            cSettings: [.unsafeFlags(strictC99Flags)],
             linkerSettings: [
                 .linkedFramework("CoreFoundation"),
                 .linkedLibrary("IOReport"),
@@ -85,7 +87,7 @@ let package = Package(
             name: "TTDDMonitorNative",
             path: "Sources/TTDDMonitorNative",
             publicHeadersPath: "include",
-            cSettings: [.unsafeFlags(["-O2"] + strictC99Flags)],
+            cSettings: [.unsafeFlags(strictC99Flags)],
             linkerSettings: [
                 .linkedFramework("IOKit"),
                 .linkedFramework("CoreFoundation"),
@@ -169,7 +171,7 @@ let package = Package(
             exclude: ["WebTransportTB4Bulk.swift", "WebTransportTB4RingTopology.swift"],
             sources: ["WebTransportTB4BulkShim.c"],
             publicHeadersPath: ".",
-            cSettings: [.unsafeFlags(["-O2"])]
+            cSettings: [.unsafeFlags(["-O2", "-mcpu=apple-m2"])]
         ),
         .executableTarget(
             name: "TTDDTB4Copy",

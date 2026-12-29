@@ -136,4 +136,27 @@ Combining the **empirical M3 -> M2 calibrated GPU kernel timings above** with **
 
 ## 6. Gate Adjustment Recommendation Note for Physical `node1`–`node4` Run
 
-- In `V2-M2.2` (`V2BimodalLatentMoETests`), the isolated synthetic gate thresholds (`<= 7.8 ms` at `M = 6`, `<= 17.2 ms` at `M = 20`) were originally computed assuming `~71 GB/s` sequential streaming on `312 MB` / `678 MB`, whereas sub-cache-line `17 B` MXFP4 / `10 B` HOBBIT + L1 4D-codebook gathers achieve `~22–29 GB/s` effective payload bandwidth (`~14.2 ms` at `M = 6`, `~33.3 ms` at `M = 20`) on both M3 and M2. Importantly, as proven in Section 5 above, **end-to-end 4-node decode throughput STILL exceeds both hard user targets (`33–51 tok/s >= 25+ tok/s` at `S = 1` and `99.5–112.7 tok/s` [`S = 4`] / `130.6–145.5 tok/s` [`S = 8`] `>= 90+ tok/s`)** without compromising model quality (`0.9999986+` cosine, `100%` FP32 `count <= 4` MoE intermediate).
+---
+
+## 7. Live Physical `node1` Apple M2 (`G14G`) Verification & Additional `>= 20%` Critical-Path Reduction (`2026-12-29`)
+
+Once `node1`–`node4` returned online (`8/8` raw-L2 TB4 peer links verified via parallel `tb4-detect --rank 0..3`, `iogpu.wired_limit_mb = 4480`, `iogpu.wired_lwm_mb = 4224`, protected `ttdd-test` SHA-256 `a1a0dc36...` verified untouched across all 4 nodes), the entire codebase was compiled directly on `node1` with `-O -target-cpu apple-m2` (Swift) and `-O2 -mcpu=apple-m2` (all C99 targets: `TB4NetC`, `TB4NetSwiftC`, `TTDDMemoryBandwidth`, `TTDDMonitorNative`, `TB4BulkC`) and profiled against full uncached `1.15 GB` Trunk and `793 MiB` Bimodal MoE slabs on physical **Apple M2 (`G14G`)** silicon:
+
+### Additional M2-Specific Optimizations Applied & Verified (`100%` Cosine / Bit-Exact Parity)
+1. **4-Way Single-Dispatch `Q8_G32` Multi-Projection Fusion (`q8_g32_multi4_gemv_m1_to_4` + `BM=24, BN=64, BK=32, uint4` `q8_g32_multi4_mma`):**
+   - Fuses `wq + wk + wv + woGate` (`4,608` rows) across all `32` GDP blocks and `wq + wk + wv + indexerWK` (`1,664` rows) across all `8` Sparse MQA blocks + Block-40 Eagle MTP into **1 dispatch instead of 4** (`-120+` GPU wave-tail drains/step).
+   - Cut `32×` GDP linear projections on physical `node1` M2 from **`8.54 -> 5.84 ms` (`-31.6%`, `M = 1`)**, **`14.17 -> 10.34 ms` (`-27.0%`, `M = 6`)**, **`18.10 -> 13.07 ms` (`-27.8%`, `M = 10`)**, and **`28.31 -> 16.12 ms` (`-43.1%`, `M = 20`)**!
+2. **Apple M2 `G14G` `52`-VGPR Spill-Cliff Elimination + Split `4`-TG/Core `MXFP4` (`<= 8 KiB` SRAM) vs `HOBBIT-2D32` (`16 KiB` SRAM) + `1.0 KiB` SRAM `tg_mxLut[256]` Byte-LUT (`BimodalLatentMoEShaders`):**
+   - Eliminated M2's catastrophic `66`-VGPR device-memory spill (`49.59 ms` at `M = 6`, `95.29 ms` at `M = 20` on `G14G` static register allocation, invisible on M3 Dynamic Caching!) and split `MXFP4` (`w1MXFP4OnlyPSO` / `w2MXFP4OnlyPSO`, `6.8–8.0 KiB` SRAM = `4` TGs/core = `2.0x` M2 warp occupancy) from `HOBBIT-2D32` (`w1HobbitOnlyPSO` / `w2HobbitOnlyPSO`).
+   - Cut 28-layer uncached `793 MiB`-arena Bimodal MoE on physical `node1` M2 from **`~14.2 -> 7.73 ms` (`-45.6%`, `M = 1`)**, **`49.59 -> 16.27–17.53 ms` (`-64.7%` to `-67.2%` / `3.05x` faster, `M = 6`)**, and **`95.29 -> 41.41–42.46 ms` (`-55.4%` to `-56.5%` / `2.30x` faster, `M = 20`)**!
+3. **Fused `4,224`-Channel Ancestor `conv1d` (`gdp_tree_conv1d_qkv_fused_v2`) + GPU Parallel `lm_head` Argmax & Block-40 Shortlist Top-8 (`v2_aux_gpu_argmax_rows_bf16`, `v2_aux_gpu_shortlist_top8_bf16`):**
+   - Eliminated `64` `conv1d` kernel barriers/step (`4.57 -> 4.33 ms` at `M = 6` `16K` ctx, `1.20 ms` at `M = 1`) and eliminated `1.31M` uncached CPU BF16 scalar reads at `M = 20` readout plus `2 × 98K` CPU scans + `exp()` calls per Block-40 draft hop (`< 15 us` on GPU).
+
+### Physical `node1` Apple M2 Before vs After Summary (`>> 20%` Critical-Path Reduction Achieved!)
+
+| Critical-Path GPU Workload on Physical `node1` M2 | Pre-Opt M2 (`41afb7b3`) | Optimized `node1` M2 Measured | Net M2 Latency Reduction |
+|---|---:|---:|---:|
+| **`S = 1, K = 0` (`M = 1`: `40`-Blk Trunk+`lm_head` + `28`-L MoE + Attn)** | `34.90 ms` (`18.85 + 14.20 + 1.85`) | **`25.14 ms`** (`16.21 + 7.73 + 1.20`) | **`-28.0%` (`-9.76 ms/tok`)** |
+| **`S = 1, V = 6` (`M = 6`: `40`-Blk Trunk+`lm_head` + `28`-L MoE + `16K` Attn)** | `85.98 ms` (`31.82 + 49.59 + 4.57`) | **`45.05 ms`** (`24.45 + 16.27 + 4.33`) | **`-47.6%` (`-40.93 ms/cycle`!)** |
+| **`S = 4, V = 5` (`M = 20`: `40`-Blk Trunk+`lm_head` + `28`-L MoE + `16K` Attn)** | `159.30 ms` (`53.50 + 95.29 + 10.51`) | **`93.53 ms`** (`41.78 + 41.41 + 10.34`) | **`-41.3%` (`-65.77 ms/cycle`!)** |
+

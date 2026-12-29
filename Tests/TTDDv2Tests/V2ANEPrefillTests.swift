@@ -273,27 +273,20 @@ final class V2ANEPrefillTests: XCTestCase {
                     enc.setBytes(&mU32, length: 4, index: 8)
                     enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
 
-                    var dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: 32, layerCodebookIndex: layer)
-                    enc.setComputePipelineState(moePSO.w1SqReLUPSO)
-                    enc.setBuffer(arena.expertArenaBuffer, offset: 0, index: 0)
-                    enc.setBuffer(arena.trunkBuffer, offset: codebooksOff, index: 1)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.zLatentOffset, index: 2)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.activeBucketsOffset, index: 3)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.compactedPairsOffset, index: 4)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.moeIntermOffset, index: 5)
-                    enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                    enc.dispatchThreadgroups(MTLSize(width: 16, height: 48, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-
-                    enc.setComputePipelineState(moePSO.w2PerPairPSO)
-                    enc.setBuffer(arena.expertArenaBuffer, offset: 0, index: 0)
-                    enc.setBuffer(arena.trunkBuffer, offset: codebooksOff, index: 1)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.moeIntermOffset, index: 2)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.activeBucketsOffset, index: 3)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.compactedPairsOffset, index: 4)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.effectiveWeightsOffset, index: 5)
-                    enc.setBuffer(arena.scratchRingBuffer, offset: ws.moePairLatentOffset, index: 6)
-                    enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                    enc.dispatchThreadgroups(MTLSize(width: 12, height: 48, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: 32, layerCodebookIndex: layer)
+                    moePSO.encodeSplitRoutedW1W2Direct(
+                        encoder: enc,
+                        expertArenaBuf: arena.expertArenaBuffer,
+                        codebooksBuf: arena.trunkBuffer, codebooksOffset: codebooksOff,
+                        zLatentBuf: arena.scratchRingBuffer, zLatentOffset: ws.zLatentOffset,
+                        activeBucketsBuf: arena.scratchRingBuffer, activeBucketsOffset: ws.activeBucketsOffset,
+                        compactedPairsBuf: arena.scratchRingBuffer, compactedPairsOffset: ws.compactedPairsOffset,
+                        effectiveWeightsBuf: arena.scratchRingBuffer, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                        intermBuf: arena.scratchRingBuffer, intermOffset: ws.moeIntermOffset,
+                        pairLatentOutBuf: arena.scratchRingBuffer, pairLatentOutOffset: ws.moePairLatentOffset,
+                        numActive: 48,
+                        params: dp
+                    )
                 }
                 if sub == 15, let outRec = resolved.manifest.trunkTensors.first(where: { $0.name == "output.weight" }) {
                     linPSO.encodeLinear(
