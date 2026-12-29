@@ -611,6 +611,93 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return alignedCount
     }
 
+    /// Returns the length (`> 0` and `< promptTokens.count`) of the longest pinned `64`-token-aligned
+    /// Radix-CoW prefix checkpoint matching `promptTokens` (`0` if none matches).
+    public func matchingPinnedPrefixLength(for promptTokens: [Int]) -> Int {
+        stepLock.lock()
+        defer { stepLock.unlock() }
+        var best = 0
+        for entry in pinnedPrefixCheckpoints {
+            if entry.tokens.count < promptTokens.count,
+               entry.tokens.count > best,
+               promptTokens.starts(with: entry.tokens)
+            {
+                best = entry.tokens.count
+            }
+        }
+        return best
+    }
+
+    /// Restores the exact pinned `64`-token-aligned Radix-CoW prefix checkpoint of length `prefixTokens.count`
+    /// into an open `sessionID` (`< 0.5 ms`, `0` KV bytes copied!). Returns `true` on exact match & restore.
+    @discardableResult
+    public func restorePinnedPrefix(sessionID: Int, prefixTokens: [Int]) throws -> Bool {
+        stepLock.lock()
+        defer { stepLock.unlock() }
+        guard let entry = pinnedPrefixCheckpoints.first(where: { $0.tokens == prefixTokens }) else {
+            return false
+        }
+        try statePool.restoreTokenPrefixCheckpoint(
+            into: sessionID,
+            checkpoint: entry.checkpoint,
+            expectedPrefixTokens: prefixTokens
+        )
+        sessionMTPStates[sessionID].mtpCommittedPosition = 0
+        sessionMTPStates[sessionID].pendingEagleTokens.removeAll(keepingCapacity: true)
+        sessionMTPStates[sessionID].pendingEagleHiddensBF16.removeAll(keepingCapacity: true)
+        sessionMTPStates[sessionID].recordActiveTokens(prefixTokens)
+        return true
+    }
+
+    /// Appends one incremental `1...64`-token prefill chunk to an open `sessionID` without resetting or re-checking
+    /// prefix checkpoints, and optionally captures an aligned `>= 128`-token Radix-CoW checkpoint if `sessionID`'s
+    /// total accumulated prompt length after this chunk is an exact `64`-token multiple (`V2-M5.1` / `V2-M5.3`).
+    public func prefillIncrementalChunk(
+        sessionID: Int,
+        chunkTokens: [Int],
+        fullAlignedPrefixIfCapturing: [Int]? = nil,
+        visionEmbeddingsBF16: [Int: [UInt16]] = [:],
+        emitTerminalLogitsAndEagle: Bool = true
+    ) throws -> Int {
+        guard (0..<V2RadixCoWStatePool.maxSessions).contains(sessionID) else {
+            throw RunnerError.invalidSession(sessionID)
+        }
+        guard !chunkTokens.isEmpty else {
+            throw RunnerError.invalidTokenBatch("empty incremental prefill chunk for session \(sessionID)")
+        }
+
+        var cursor = 0
+        var lastTok = 0
+        while cursor < chunkTokens.count {
+            let subEnd = min(chunkTokens.count, cursor + 32)
+            let subTokens = Array(chunkTokens[cursor..<subEnd])
+            var subVision: [Int: [UInt16]] = [:]
+            if !visionEmbeddingsBF16.isEmpty {
+                for (localIdx, chunkIdx) in (cursor..<subEnd).enumerated() {
+                    if let vec = visionEmbeddingsBF16[chunkIdx] {
+                        subVision[localIdx] = vec
+                    }
+                }
+            }
+            let isLastSub = (subEnd == chunkTokens.count)
+            lastTok = try executeBatchedPrefillSubChunk(
+                sessionID: sessionID,
+                tokens: subTokens,
+                visionOverridesBF16: subVision,
+                emitTerminalLogitsAndEagle: isLastSub && emitTerminalLogitsAndEagle
+            )
+            cursor = subEnd
+        }
+
+        if let alignedPrefix = fullAlignedPrefixIfCapturing, visionEmbeddingsBF16.isEmpty {
+            try maybeCaptureAlignedPrefixCheckpoint(
+                sessionID: sessionID,
+                alignedPrefixTokens: alignedPrefix
+            )
+        }
+        return lastTok
+    }
+
     // MARK: - Batched LBA-Swept 2-Block-Interleaved Sequential Prefill (`V2-M5.1` & `V2-M5.2`)
 
     /// Prefills `promptTokens` (plus optional multimodal `visionEmbeddings` rows `[rowIndex: [UInt16]]` of length `3,072`)
@@ -681,6 +768,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         var lastGreedyToken = 0
         // 2. Execute each `<= 512`-token chunk in batched `B <= 32`-token causal sub-batches inside `wave0Scratch`
         //    (`32x` higher trunk arithmetic intensity than 1-token loops -> `> 130..170 tok/s` cold prefill with `0` extra buffers!)
+        let alignedTarget = (promptTokens.count / V2SequentialPrefill.radixPageTokens) * V2SequentialPrefill.radixPageTokens
         for chunk in plan.chunks {
             var cursor = chunk.tokenRange.lowerBound
             while cursor < chunk.tokenRange.upperBound {
@@ -689,9 +777,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
                 try onBoundary()
                 let activeDec = activeDecodeSessions()
-                // Use 32-token batched GEMM when idle (maximum prefill tok/s) or 16-token sub-batches when interleaving with decode
+                // Use 32-token batched GEMM when idle (maximum prefill tok/s) or 16-token sub-batches when interleaving with decode.
+                // Because `restoredPrefixCount` is always a multiple of `64` and `maxSubBatch` (`16` or `32`) divides `64`,
+                // `subEnd` hits `alignedTarget` (`>= 128`) on the dot when `alignedTarget < promptTokens.count`!
                 let maxSubBatch = activeDec > 0 ? 16 : 32
-                let subEnd = min(chunk.tokenRange.upperBound, cursor + maxSubBatch)
+                var subEnd = min(chunk.tokenRange.upperBound, cursor + maxSubBatch)
+                if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty
+                    && alignedTarget >= 128 && cursor < alignedTarget && subEnd > alignedTarget
+                {
+                    subEnd = alignedTarget
+                }
                 let subTokens = Array(promptTokens[cursor..<subEnd])
                 var subVision: [Int: [UInt16]] = [:]
                 if !visionEmbeddingsBF16.isEmpty {
@@ -710,9 +805,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
                 cursor = subEnd
 
-                // Optionally pin an aligned 64-token-multiple prefix checkpoint (up to 4 cached prefixes in slots 52..<57)
-                if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty && cursor == promptTokens.count {
-                    try maybeCaptureAlignedPrefixCheckpoint(sessionID: sessionID, promptTokens: promptTokens)
+                // Pin an aligned 64-token-multiple prefix checkpoint right when `sessionTokenCount == alignedTarget` (`< promptTokens.count`
+                // so subsequent identical-prefix requests restore `alignedTarget` tokens in `< 0.5 ms` and prefill only the suffix!)
+                if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty
+                    && alignedTarget >= 128 && cursor == alignedTarget
+                {
+                    try maybeCaptureAlignedPrefixCheckpoint(
+                        sessionID: sessionID,
+                        alignedPrefixTokens: Array(promptTokens.prefix(alignedTarget))
+                    )
                 }
 
                 if activeDecodeSessions() > 0 && cursor < promptTokens.count {
@@ -723,12 +824,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return lastGreedyToken
     }
 
-    private func maybeCaptureAlignedPrefixCheckpoint(sessionID: Int, promptTokens: [Int]) throws {
-        let aligned = (promptTokens.count / V2SequentialPrefill.radixPageTokens) * V2SequentialPrefill.radixPageTokens
-        guard aligned >= 128, aligned == promptTokens.count else { return }
+    private func maybeCaptureAlignedPrefixCheckpoint(sessionID: Int, alignedPrefixTokens: [Int]) throws {
+        guard alignedPrefixTokens.count >= 128,
+              alignedPrefixTokens.count % V2SequentialPrefill.radixPageTokens == 0
+        else { return }
         stepLock.lock()
         defer { stepLock.unlock() }
-        if pinnedPrefixCheckpoints.contains(where: { $0.tokens == promptTokens }) {
+        if pinnedPrefixCheckpoints.contains(where: { $0.tokens == alignedPrefixTokens }) {
             return
         }
         while pinnedPrefixCheckpoints.count >= maxPinnedPrefixCheckpoints {
@@ -737,10 +839,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         if let ckpt = try? statePool.captureTokenPrefixCheckpoint(
             sessionID: sessionID,
-            tokenCount: aligned,
-            prefixTokens: promptTokens
+            tokenCount: alignedPrefixTokens.count,
+            prefixTokens: alignedPrefixTokens
         ) {
-            pinnedPrefixCheckpoints.append((tokens: promptTokens, checkpoint: ckpt))
+            pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt))
         }
     }
 

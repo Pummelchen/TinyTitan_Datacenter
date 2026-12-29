@@ -90,13 +90,14 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
     // Wire opcodes broadcast from Rank 0 to Ranks 1..3 over `V2PolledRingEngine.broadcastBF16`
     private enum WireOpcode: UInt16 {
-        case openSession        = 1
-        case prefillBatchChunk  = 2 // batched `B <= 32` prompt tokens (+ optional vision row count)
-        case decodeStepK0       = 3 // `K = 0` single-token batch
-        case closeSession       = 4
-        case decodeStepTreeMTP  = 5 // `Tree-MTP v3` multi-token speculative batch (`S in 1..16`, `V in 2..6`)
-        case pinSystemPrefix    = 6 // lockstep startup system-prompt Radix-CoW checkpoint capture
-        case shutdown           = 99
+        case openSession         = 1
+        case prefillBatchChunk   = 2 // incremental batched `B <= 64` prompt tokens (+ optional vision row count)
+        case decodeStepK0        = 3 // `K = 0` single-token batch
+        case closeSession        = 4
+        case decodeStepTreeMTP   = 5 // `Tree-MTP v3` multi-token speculative batch (`S in 1..16`, `V in 2..6`)
+        case pinSystemPrefix     = 6 // lockstep startup system-prompt Radix-CoW checkpoint capture
+        case restorePinnedPrefix = 7 // `< 0.5 ms` lockstep Radix-CoW prefix checkpoint restore (`0` KV bytes copied!)
+        case shutdown            = 99
     }
 
     private final class PendingSubmission: @unchecked Sendable {
@@ -272,11 +273,20 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                 let seed = seedLo | (seedHi << 32)
                 try runner.openSession(sessionID, seed: seed)
 
+            case .restorePinnedPrefix:
+                let sessionID = Int(frame[1])
+                let count = Int(UInt32(frame[2]) | (UInt32(frame[3]) << 16))
+                var packed = [UInt16](repeating: 0, count: count * 2)
+                try broadcastU16Buffer(&packed)
+                let prefixTokens = decodePackedTokens(from: packed, startU16: 0, tokenCount: count)
+                _ = try runner.restorePinnedPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
+
             case .prefillBatchChunk:
                 let sessionID = Int(frame[1])
                 let count = Int(frame[2])
                 let visionRowCount = Int(frame[3])
                 let captureCkpt = frame[4] != 0
+                let isTerminalChunk = frame[5] != 0
                 let tokens = decodePackedTokens(from: frame, startU16: 6, tokenCount: count)
                 var visionMap: [Int: [UInt16]] = [:]
                 if visionRowCount > 0 {
@@ -289,11 +299,21 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                         visionMap[localIdx] = vec
                     }
                 }
-                _ = try runner.prefillSession(
+                var fullAlignedPrefix: [Int]? = nil
+                if captureCkpt {
+                    var lenHdr = [UInt16](repeating: 0, count: 2)
+                    try broadcastU16Buffer(&lenHdr)
+                    let alignedCount = Int(UInt32(lenHdr[0]) | (UInt32(lenHdr[1]) << 16))
+                    var packedPrefix = [UInt16](repeating: 0, count: alignedCount * 2)
+                    try broadcastU16Buffer(&packedPrefix)
+                    fullAlignedPrefix = decodePackedTokens(from: packedPrefix, startU16: 0, tokenCount: alignedCount)
+                }
+                _ = try runner.prefillIncrementalChunk(
                     sessionID: sessionID,
-                    promptTokens: tokens,
+                    chunkTokens: tokens,
+                    fullAlignedPrefixIfCapturing: fullAlignedPrefix,
                     visionEmbeddingsBF16: visionMap,
-                    captureAlignedPrefixCheckpoint: captureCkpt
+                    emitTerminalLogitsAndEagle: isTerminalChunk
                 )
 
             case .decodeStepK0:
@@ -445,33 +465,62 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     }
                 }
 
-                // When `prefillCursor == 0` and no decode sessions are active and prompt <= 512 tokens (no vision),
-                // we can send up to `64` tokens at a time in one `prefillSession` call (`2 x 32`-token batched GEMMs
-                // + automatic Radix-CoW prefix restore on the very first call!).
-                let maxChunk = decodeReadyIDs.isEmpty
-                    ? (pfSlot.prefillCursor == 0 && job.visionEmbeddingsBF16.isEmpty ? min(job.promptTokens.count, 64) : 32)
-                    : 16
-                let rem = job.promptTokens.count - pfSlot.prefillCursor
-                let take = min(maxChunk, rem)
-                let rangeStart = pfSlot.prefillCursor
-                let rangeEnd = rangeStart + take
-                let slice = Array(job.promptTokens[rangeStart..<rangeEnd])
-
-                var localVision: [Int: [UInt16]] = [:]
-                if !job.visionEmbeddingsBF16.isEmpty {
-                    for (localIdx, globalIdx) in (rangeStart..<rangeEnd).enumerated() {
-                        if let vec = job.visionEmbeddingsBF16[globalIdx] {
-                            localVision[localIdx] = vec
+                do {
+                    // On the very first chunk of a request (`prefillCursor == 0`, no vision), check if `runner` has a pinned
+                    // 64-token-aligned Radix-CoW prefix checkpoint matching `job.promptTokens` and fast-forward `prefillCursor`
+                    // across all 4 ranks in `< 0.5 ms` (`0` KV bytes copied!) so a `2,048 + 128` prompt prefills only `128` tokens!
+                    if pfSlot.prefillCursor == 0 && job.visionEmbeddingsBF16.isEmpty {
+                        let matchLen = runner.matchingPinnedPrefixLength(for: job.promptTokens)
+                        if matchLen > 0 {
+                            let prefixSlice = Array(job.promptTokens.prefix(matchLen))
+                            let restored = try restorePinnedPrefixLockstep(
+                                sessionID: pfSid,
+                                prefixTokens: prefixSlice,
+                                frame: &frame
+                            )
+                            if restored {
+                                pfSlot.prefillCursor = matchLen
+                            }
                         }
                     }
-                }
 
-                do {
+                    // Advance up to `64` tokens when no decode sessions are waiting (`2 x 32`-token batched GEMMs)
+                    // or `16` tokens interleaved between decode steps (`active decode p99 ITL <= 180 ms`),
+                    // stopping cleanly at `alignedTarget` (`>= 128`) so multi-chunk prompts also pin a reusable prefix!
+                    let alignedTarget = (job.promptTokens.count / V2SequentialPrefill.radixPageTokens)
+                        * V2SequentialPrefill.radixPageTokens
+                    let maxChunk = decodeReadyIDs.isEmpty ? 64 : 16
+                    let rangeStart = pfSlot.prefillCursor
+                    let rem = job.promptTokens.count - rangeStart
+                    var take = min(maxChunk, rem)
+                    if job.visionEmbeddingsBF16.isEmpty && alignedTarget >= 128
+                        && rangeStart < alignedTarget && (rangeStart + take) > alignedTarget
+                    {
+                        take = alignedTarget - rangeStart
+                    }
+                    let rangeEnd = rangeStart + take
+                    let slice = Array(job.promptTokens[rangeStart..<rangeEnd])
+
+                    var localVision: [Int: [UInt16]] = [:]
+                    if !job.visionEmbeddingsBF16.isEmpty {
+                        for (localIdx, globalIdx) in (rangeStart..<rangeEnd).enumerated() {
+                            if let vec = job.visionEmbeddingsBF16[globalIdx] {
+                                localVision[localIdx] = vec
+                            }
+                        }
+                    }
+
+                    let captureAlignedPrefix: [Int]? = (
+                        job.visionEmbeddingsBF16.isEmpty && alignedTarget >= 128 && rangeEnd == alignedTarget
+                    ) ? Array(job.promptTokens.prefix(alignedTarget)) : nil
+                    let isTerminalChunk = (rangeEnd >= job.promptTokens.count)
+
                     let lastTok = try runLockstepPrefillChunk(
                         sessionID: pfSid,
                         tokens: slice,
                         visionMap: localVision,
-                        captureCheckpoint: (rangeStart == 0 && rangeEnd == job.promptTokens.count),
+                        fullAlignedPrefixIfCapturing: captureAlignedPrefix,
+                        isTerminalChunk: isTerminalChunk,
                         frame: &frame
                     )
                     pfSlot.prefillCursor = rangeEnd
@@ -638,11 +687,37 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         }
     }
 
+    private func restorePinnedPrefixLockstep(
+        sessionID: Int,
+        prefixTokens: [Int],
+        frame: inout [UInt16]
+    ) throws -> Bool {
+        if useRingControlBroadcast {
+            memset(&frame, 0, frame.count * 2)
+            frame[0] = WireOpcode.restorePinnedPrefix.rawValue
+            frame[1] = UInt16(sessionID)
+            let countU32 = UInt32(prefixTokens.count)
+            frame[2] = UInt16(truncatingIfNeeded: countU32)
+            frame[3] = UInt16(truncatingIfNeeded: countU32 >> 16)
+            try broadcastControlFrame(&frame)
+
+            var packed = [UInt16](repeating: 0, count: prefixTokens.count * 2)
+            for (i, tok) in prefixTokens.enumerated() {
+                let v = UInt32(tok)
+                packed[i * 2] = UInt16(truncatingIfNeeded: v)
+                packed[i * 2 + 1] = UInt16(truncatingIfNeeded: v >> 16)
+            }
+            try broadcastU16Buffer(&packed)
+        }
+        return try runner.restorePinnedPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
+    }
+
     private func runLockstepPrefillChunk(
         sessionID: Int,
         tokens: [Int],
         visionMap: [Int: [UInt16]],
-        captureCheckpoint: Bool,
+        fullAlignedPrefixIfCapturing: [Int]?,
+        isTerminalChunk: Bool,
         frame: inout [UInt16]
     ) throws -> Int {
         // Each 384-byte control frame holds up to `90` `UInt32` token IDs (`6 + 90*2 = 186 <= 192`).
@@ -653,7 +728,8 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             frame[1] = UInt16(sessionID)
             frame[2] = UInt16(tokens.count)
             frame[3] = UInt16(visionMap.count)
-            frame[4] = captureCheckpoint ? 1 : 0
+            frame[4] = (fullAlignedPrefixIfCapturing != nil) ? 1 : 0
+            frame[5] = isTerminalChunk ? 1 : 0
             for (i, tok) in tokens.enumerated() {
                 let u32 = UInt32(tok)
                 frame[6 + i * 2] = UInt16(truncatingIfNeeded: u32)
@@ -673,12 +749,29 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     try broadcastU16Buffer(&vec)
                 }
             }
+
+            if let alignedPrefix = fullAlignedPrefixIfCapturing {
+                let cntU32 = UInt32(alignedPrefix.count)
+                var lenHdr: [UInt16] = [
+                    UInt16(truncatingIfNeeded: cntU32),
+                    UInt16(truncatingIfNeeded: cntU32 >> 16)
+                ]
+                try broadcastU16Buffer(&lenHdr)
+                var packed = [UInt16](repeating: 0, count: alignedPrefix.count * 2)
+                for (i, tok) in alignedPrefix.enumerated() {
+                    let v = UInt32(tok)
+                    packed[i * 2] = UInt16(truncatingIfNeeded: v)
+                    packed[i * 2 + 1] = UInt16(truncatingIfNeeded: v >> 16)
+                }
+                try broadcastU16Buffer(&packed)
+            }
         }
-        return try runner.prefillSession(
+        return try runner.prefillIncrementalChunk(
             sessionID: sessionID,
-            promptTokens: tokens,
+            chunkTokens: tokens,
+            fullAlignedPrefixIfCapturing: fullAlignedPrefixIfCapturing,
             visionEmbeddingsBF16: visionMap,
-            captureAlignedPrefixCheckpoint: captureCheckpoint
+            emitTerminalLogitsAndEagle: isTerminalChunk
         )
     }
 
