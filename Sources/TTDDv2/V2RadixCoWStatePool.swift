@@ -127,11 +127,85 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         var indexerBaseSlot: Int // 64-token aligned block in `0..<1024` (`65,536 / 64`)
     }
 
+    public struct LogicalPageBinding: Equatable, Sendable {
+        public let logicalPageID: Int
+        public let tokenFill: Int
+        public let indexerBaseSlot: Int // 64-token aligned block in `0..<1024` (`65,536 / 64`)
+        public let location: PhysicalKVLocation
+
+        public init(
+            logicalPageID: Int,
+            tokenFill: Int,
+            indexerBaseSlot: Int,
+            location: PhysicalKVLocation
+        ) {
+            self.logicalPageID = logicalPageID
+            self.tokenFill = tokenFill
+            self.indexerBaseSlot = indexerBaseSlot
+            self.location = location
+        }
+    }
+
     public struct SessionKVView: Sendable {
         public let sessionID: Int
         public let tokenLength: Int
         public let logicalPageIDs: [Int]
         public let spineGDPSlot: Int
+    }
+
+    /// Returns physical `indexerBaseSlot`, `tokenFill`, and current `location` for each requested logical page ID.
+    public func describeLogicalPages(_ logicalPageIDs: [Int]) throws -> [LogicalPageBinding] {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        var out: [LogicalPageBinding] = []
+        out.reserveCapacity(logicalPageIDs.count)
+        for pid in logicalPageIDs {
+            guard pid >= 0 && pid < pages.count,
+                  let meta = pages[pid],
+                  meta.refCount > 0 && !deferredFreePages.contains(pid) else {
+                throw StatePoolError.invalidPageID(pid)
+            }
+            out.append(
+                LogicalPageBinding(
+                    logicalPageID: pid,
+                    tokenFill: meta.tokenFill,
+                    indexerBaseSlot: meta.indexerBaseSlot,
+                    location: meta.location
+                )
+            )
+        }
+        return out
+    }
+
+    /// Swaps a session's active `GDP` spine slot with one of its owned speculative scratch `GDP` slots in `O(1)`
+    /// (`0` bytes copied across all 32 `GDP` layers!). Returns the session's previous spine slot, which is now registered
+    /// inside `specGDPInUse` so the caller can return it cleanly via `releaseSpeculativeGDPSlots(_:)`.
+    @discardableResult
+    public func swapSessionSpineWithSpeculativeGDPSlot(
+        sessionID: Int,
+        speculativeSlot: Int
+    ) throws -> Int {
+        guard (0..<Self.maxSessions).contains(sessionID) else {
+            throw StatePoolError.invalidSession(sessionID)
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard sessionActive[sessionID] else {
+            throw StatePoolError.sessionNotOpen(sessionID)
+        }
+        guard (0..<Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots).contains(speculativeSlot),
+              specGDPInUse.contains(speculativeSlot)
+        else {
+            throw StatePoolError.invalidGDPSlot(speculativeSlot)
+        }
+        let oldSpineSlot = sessionSpineSlots[sessionID]
+        guard oldSpineSlot != speculativeSlot else {
+            return oldSpineSlot
+        }
+        specGDPInUse.remove(speculativeSlot)
+        specGDPInUse.insert(oldSpineSlot)
+        sessionSpineSlots[sessionID] = speculativeSlot
+        return oldSpineSlot
     }
 
     /// A retained, single-owner token-prefix checkpoint. The object identity and
@@ -221,6 +295,9 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     // Exact tokens for the current partial tail. Storing them lets fragmented
     // appends use the same one-shot XXH64 as an aligned 64-token append.
     private var sessionPartialTokens: [[Int]]
+    // Dynamic mapping from sessionID (0..<16) -> active full-model GDP spine slot (0..<52).
+    // Allows `O(1)` zero-copy Tree-GDP state commits by swapping with a speculative scratch slot!
+    private var sessionSpineSlots: [Int]
 
     // GDP slots
     private var freeSpecGDPSlots: [Int]
@@ -265,6 +342,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         self.sessionPages = [[Int]](repeating: [], count: Self.maxSessions)
         self.sessionChainHashes = [[UInt64]](repeating: [], count: Self.maxSessions)
         self.sessionPartialTokens = [[Int]](repeating: [], count: Self.maxSessions)
+        self.sessionSpineSlots = Array(0..<Self.maxSessions)
         self.freeSpecGDPSlots = Array((Self.gdpSessionSpineSlots..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).reversed())
     }
 
@@ -496,8 +574,10 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         sessionTokenCount[targetSession] = sessionTokenCount[sourceSession]
 
         if let base = stateAndKVBase {
-            let srcGDP = base.advanced(by: Self.gdpPoolOffset + sourceSession * Self.gdpFullModelSlotBytes)
-            let dstGDP = base.advanced(by: Self.gdpPoolOffset + targetSession * Self.gdpFullModelSlotBytes)
+            let srcSpine = sessionSpineSlots[sourceSession]
+            let dstSpine = sessionSpineSlots[targetSession]
+            let srcGDP = base.advanced(by: Self.gdpPoolOffset + srcSpine * Self.gdpFullModelSlotBytes)
+            let dstGDP = base.advanced(by: Self.gdpPoolOffset + dstSpine * Self.gdpFullModelSlotBytes)
             memcpy(dstGDP, srcGDP, Self.gdpFullModelSlotBytes)
             let srcMTP = base.advanced(by: Self.mtpSlotByteOffset(sessionID: sourceSession, slotInSession: 0))
             let dstMTP = base.advanced(by: Self.mtpSlotByteOffset(sessionID: targetSession, slotInSession: 0))
@@ -640,11 +720,12 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             sessionTokenCount[targetSession] = checkpoint.tokenCount
             sessionActive[targetSession] = true
             if let base = stateAndKVBase {
+                let dstSpine = sessionSpineSlots[targetSession]
                 let src = base.advanced(
                     by: Self.gdpPoolOffset + checkpoint.gdpCheckpointSlot * Self.gdpFullModelSlotBytes
                 )
                 let dst = base.advanced(
-                    by: Self.gdpPoolOffset + targetSession * Self.gdpFullModelSlotBytes
+                    by: Self.gdpPoolOffset + dstSpine * Self.gdpFullModelSlotBytes
                 )
                 memcpy(dst, src, Self.gdpFullModelSlotBytes)
             }
@@ -790,8 +871,9 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
         precondition(Set(slots).count == slots.count, "duplicate GDP slot release")
         precondition(slots.allSatisfy {
-            (Self.gdpSessionSpineSlots..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).contains($0)
+            (0..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).contains($0)
                 && specGDPInUse.contains($0)
+                && !sessionSpineSlots.contains($0)
         }, "release of an unowned GDP slot")
         for slot in slots {
             specGDPInUse.remove(slot)
@@ -814,7 +896,8 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             throw StatePoolError.outOfGDPSlots
         }
         if let base = stateAndKVBase {
-            let src = base.advanced(by: Self.gdpPoolOffset + sourceSession * Self.gdpFullModelSlotBytes)
+            let srcSpine = sessionSpineSlots[sourceSession]
+            let src = base.advanced(by: Self.gdpPoolOffset + srcSpine * Self.gdpFullModelSlotBytes)
             let dst = base.advanced(by: Self.gdpPoolOffset + slot * Self.gdpFullModelSlotBytes)
             memcpy(dst, src, Self.gdpFullModelSlotBytes)
         }
@@ -1018,7 +1101,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             sessionID: sessionID,
             tokenLength: sessionTokenCount[sessionID],
             logicalPageIDs: sessionPages[sessionID],
-            spineGDPSlot: sessionID
+            spineGDPSlot: sessionSpineSlots[sessionID]
         )
     }
 
@@ -1554,8 +1637,9 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     private func clearSessionRuntimeStateLocked(_ sessionID: Int) {
         sessionPartialTokens[sessionID].removeAll(keepingCapacity: true)
         if let base = stateAndKVBase {
+            let spineSlot = sessionSpineSlots[sessionID]
             memset(
-                base.advanced(by: Self.gdpPoolOffset + sessionID * Self.gdpFullModelSlotBytes),
+                base.advanced(by: Self.gdpPoolOffset + spineSlot * Self.gdpFullModelSlotBytes),
                 0,
                 Self.gdpFullModelSlotBytes
             )

@@ -128,6 +128,7 @@ public enum V2ServeCommand {
             rank: rankInt,
             geometry: geometry,
             metricsDirectory: metricsDirectory,
+            sourcePackagesDirectory: options.packagesDirectory,
             loaderOptions: loaderOptions
         )
         let servingAdapter = V2OpenAIServingAdapter(
@@ -141,6 +142,21 @@ public enum V2ServeCommand {
         if rankInt != 0 {
             try servingAdapter.runWorkerLoop()
             return
+        }
+
+        // Pre-warm and pin the universal `TTDDSystemPrompt` into Radix-CoW (`< 0.5 ms` zero-KV-copy restore
+        // across all 16 sessions!) before starting the Rank-0 Continuous-16 coordinator loop!
+        if ProcessInfo.processInfo.environment["TTDD_V2_PIN_SYSTEM_PROMPT"] != "0" {
+            let sysChatWire = try? Mistral5NanoServeCommand.encodeChatPrompt(
+                messages: [OpenAIChatMessage(role: "system", content: TTDDSystemPrompt.defaultPrompt)],
+                options: ChatTemplateOptions()
+            )
+            if let sysChatWire,
+               let sysTokens = try? Mistral5NanoServeCommand.tokenizePrompt(sysChatWire, tokenizer: tokenizer),
+               sysTokens.count >= V2SequentialPrefill.radixPageTokens
+            {
+                try? servingAdapter.pinStartupSystemPrefixRank0(promptTokens: sysTokens)
+            }
         }
 
         try servingAdapter.startRank0Coordinator()
@@ -204,25 +220,48 @@ public enum V2ServeCommand {
                 if cancellation?.isCancelled == true {
                     throw OpenAIServerError.cancelled
                 }
+
+                var mediaExpansions: [[Int]] = []
+                var mediaRowsF32: [Float] = []
                 if !attachments.isEmpty {
                     guard visionAvailable else {
                         throw OpenAIServerError.invalidRequest(
                             "vision sidecar is not installed under \(options.packagesDirectory.path)"
                         )
                     }
+                    do {
+                        let encoded: (expansions: [[Int]], rows: [Float]) = try autoreleasepool {
+                            try Mistral5NanoServeCommand.encodeMediaAttachments(
+                                attachments,
+                                packagesRoot: options.packagesDirectory,
+                                tokenizer: tokenizer
+                            )
+                        }
+                        mediaExpansions = encoded.expansions
+                        mediaRowsF32 = encoded.rows
+                    } catch {
+                        throw OpenAIServerError.invalidRequest("invalid or unsupported media input: \(error)")
+                    }
                 }
+
+                var tokenMaskSource: XGrammarTokenMaskSource? = nil
                 if let activeConstraint = V2ServeConstraintTLS.current(),
                    let grammarEngine = resolveGrammarEngineIfNeeded()
                 {
-                    _ = try grammarEngine.prepare(activeConstraint)
+                    let prepared = try grammarEngine.prepare(activeConstraint)
+                    tokenMaskSource = try prepared.makeSource()
                 }
-                _ = V2ServeSamplingTLS.current()
+                let sampling = V2ServeSamplingTLS.current()
+                let diagnosticGreedy = ProcessInfo.processInfo.environment["MISTRAL_SERVE_DIAGNOSTIC_GREEDY"] == "1"
+                let effectiveTemp: Float = diagnosticGreedy ? 0.0 : Float(sampling.temperature)
+                let effectiveMinP: Float = (effectiveTemp > 0) ? max(0.005, Float(sampling.minP)) : 0.0
 
                 let promptIDs: [Int]
                 do {
                     promptIDs = try Mistral5NanoServeCommand.tokenizePrompt(
                         prompt,
-                        tokenizer: tokenizer
+                        tokenizer: tokenizer,
+                        mediaExpansions: attachments.isEmpty ? nil : mediaExpansions
                     )
                 } catch {
                     throw OpenAIServerError.invalidRequest("invalid Mistral V2 prompt: \(error)")
@@ -230,6 +269,29 @@ public enum V2ServeCommand {
                 guard !promptIDs.isEmpty else {
                     throw OpenAIServerError.invalidRequest("prompt produced no tokens")
                 }
+
+                var visionEmbeddingsBF16: [Int: [UInt16]] = [:]
+                if !mediaRowsF32.isEmpty {
+                    let hidden = Mistral5NanoVisionEncoder.textHiddenSize
+                    let imgTokID = Mistral5NanoVisionEncoder.imageTokenID
+                    var mediaCursor = 0
+                    for (tokPos, tokID) in promptIDs.enumerated() where tokID == imgTokID {
+                        let rowStart = mediaCursor * hidden
+                        guard rowStart + hidden <= mediaRowsF32.count else {
+                            throw OpenAIServerError.invalidRequest("media placeholder count exceeds encoded vision rows")
+                        }
+                        var bf16Row = [UInt16](repeating: 0, count: hidden)
+                        for c in 0..<hidden {
+                            bf16Row[c] = BF16.fromFloat(mediaRowsF32[rowStart + c])
+                        }
+                        visionEmbeddingsBF16[tokPos] = bf16Row
+                        mediaCursor += 1
+                    }
+                    guard mediaCursor * hidden == mediaRowsF32.count else {
+                        throw OpenAIServerError.invalidRequest("media placeholder count does not match encoded vision rows")
+                    }
+                }
+
                 let limit = min(maxTokens, max(0, options.maxContextLength - promptIDs.count))
                 guard limit > 0 else {
                     throw OpenAIServerError.invalidRequest(
@@ -242,6 +304,15 @@ public enum V2ServeCommand {
                     promptTokens: promptIDs,
                     maxTokens: limit,
                     eosTokenID: tokenizer.eosID,
+                    temperature: effectiveTemp,
+                    minP: effectiveMinP,
+                    seed: sampling.seed,
+                    visionEmbeddingsBF16: visionEmbeddingsBF16,
+                    tokenMaskSource: tokenMaskSource,
+                    onKeepalive: {
+                        // Emit empty delta so OpenAIURLService flushes an SSE heartbeat/keepalive check on the socket
+                        try emit(OpenAIGeneratedDelta(text: ""))
+                    },
                     onToken: { tok in
                         let deltaText: String = try streamState.withLock { state in
                             state.ids.append(tok)
@@ -325,9 +396,10 @@ public enum V2ServeCommand {
 
         print(
             String(
-                format: "TTDD Mistral 5 Nano V2 server listening on http://%@:%d [continuous-sixteen, iogpu=%.1fMiB, tier2_warm=%d]",
+                format: "TTDD Mistral 5 Nano V2 server listening on http://%@:%d [continuous-sixteen, treemtp=%@, iogpu=%.1fMiB, tier2_warm=%d]",
                 options.host,
                 server.port,
+                servingAdapter.enableTreeMTP && runner.isTreeMTPAvailable ? "v3" : "off",
                 runner.artifacts.arena.wiredIOGPUMiB,
                 runner.artifacts.preloadedTier2ExpertCount
             )

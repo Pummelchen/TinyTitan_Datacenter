@@ -190,6 +190,35 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         try pool.validateInvariants()
     }
 
+    func testO1SpineWithSpeculativeGDPSlotSwapAndLogicalPageBindings() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.appendTokens(sessionID: 0, tokens: Array(0..<96))
+        XCTAssertEqual(pool.sessionView(0).spineGDPSlot, 0)
+
+        let bindings = try pool.describeLogicalPages(pool.sessionView(0).logicalPageIDs)
+        XCTAssertEqual(bindings.count, 2)
+        XCTAssertEqual(bindings[0].tokenFill, 64)
+        XCTAssertEqual(bindings[1].tokenFill, 32)
+        XCTAssertNotEqual(bindings[0].indexerBaseSlot, bindings[1].indexerBaseSlot)
+
+        var scratch = try pool.acquireSpeculativeGDPSlots(count: 5)
+        XCTAssertEqual(scratch.count, 5)
+        let winningScratchSlot = scratch[2]
+        let previousSpine = try pool.swapSessionSpineWithSpeculativeGDPSlot(
+            sessionID: 0,
+            speculativeSlot: winningScratchSlot
+        )
+        XCTAssertEqual(previousSpine, 0)
+        XCTAssertEqual(pool.sessionView(0).spineGDPSlot, winningScratchSlot)
+        scratch[2] = previousSpine
+
+        // Old spine slot `0` is now a valid speculative scratch slot and releases cleanly back to the pool!
+        pool.releaseSpeculativeGDPSlots(scratch)
+        try pool.closeSession(0)
+        try pool.validateInvariants()
+    }
+
     func testTokenPrefixAlignedCaptureRestoreAndGDPOwnership() throws {
         let pool = V2RadixCoWStatePool(arena: nil)
         let tokens = Array(0..<128)

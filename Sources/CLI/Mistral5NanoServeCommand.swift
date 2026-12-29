@@ -2926,7 +2926,7 @@ public enum Mistral5NanoServeCommand {
         }
     }
 
-    private static func encodeMediaAttachments(
+    internal static func encodeMediaAttachments(
         _ attachments: [OpenAIMediaAttachment], packagesRoot: URL,
         tokenizer: Mistral5NanoTokenizer
     ) throws -> (expansions: [[Int]], rows: [Float]) {

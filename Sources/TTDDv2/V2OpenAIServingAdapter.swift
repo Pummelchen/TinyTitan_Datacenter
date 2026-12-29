@@ -1,19 +1,33 @@
 import Darwin
 import Foundation
+import Transport
 
 /// Continuous-16 (`S in 1...16`) 4-rank lockstep session scheduler & serving adapter for `TTDD v2` (`V2-M5.3`).
 ///
 /// Coordinates up to `16` concurrent sessions on `V2DistributedModelRunner` using:
 /// - Rank-0 -> Ranks `1..3` broadcast control frames over `V2PolledRingEngine.broadcastBF16` (`ownerRank = 0`),
 ///   requiring **zero** secondary TCP/L2 sockets beyond `V2PolledRingEngine`!
-/// - Dynamic `1-Wave` (`S = 1..4`) / `2-Wave` (`S = 5..16`) adaptive decode batching via `stepDecodeK0`.
-/// - Interleaved sequential prefill (`<= 8` prompt tokens per scheduler tick when decode sessions are active,
-///   or `<= 64` prompt tokens when idle) with lockstep per-slot client-disconnect cancellation (`0` ring aborts!).
+/// - Dynamic `1-Wave` (`S = 1..4`) / `2-Wave` (`S = 5..16`) adaptive `Tree-MTP v3` (`V = 6 / 5 / 3 / 2`)
+///   speculative multi-token decode batching (`stepDecodeTreeMTP`), with automatic `K = 0` (`stepDecodeK0`)
+///   single-token fallback when a session carries an active per-token XGrammar state machine (`DistributedTokenMaskSource`)
+///   or when `TTDD_V2_DISABLE_MTP=1`.
+/// - Batched `B <= 32` causal sub-chunk prefill (`prefillSession`) with automatic Radix-CoW prefix checkpoint reuse,
+///   Pixtral multimodal `BF16` vision row broadcast, 5-second keepalive hook, and lockstep per-slot client-disconnect
+///   cancellation (`0` ring aborts!).
 public final class V2OpenAIServingAdapter: @unchecked Sendable {
     public struct GenerationJob: @unchecked Sendable {
         public let promptTokens: [Int]
         public let maxTokens: Int
         public let eosTokenID: Int
+        public let temperature: Float
+        public let minP: Float
+        public let seed: UInt64
+        /// Optional Pixtral multimodal vision `BF16` `[3072]` embeddings keyed by prompt token index.
+        public let visionEmbeddingsBF16: [Int: [UInt16]]
+        /// Optional stateful XGrammar token mask source (updated after every accepted token on Rank 0 & broadcast per step).
+        public let tokenMaskSource: (any DistributedTokenMaskSource)?
+        /// Optional periodic prefill keepalive callback (invoked at >= 5 s prefill boundaries).
+        public let onKeepalive: (@Sendable () throws -> Void)?
         public let onToken: (@Sendable (Int) throws -> Void)?
         public let shouldCancel: (@Sendable () -> Bool)?
 
@@ -21,12 +35,24 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             promptTokens: [Int],
             maxTokens: Int,
             eosTokenID: Int,
+            temperature: Float = 0,
+            minP: Float = 0,
+            seed: UInt64 = 0x5454_4444_5632_0001,
+            visionEmbeddingsBF16: [Int: [UInt16]] = [:],
+            tokenMaskSource: (any DistributedTokenMaskSource)? = nil,
+            onKeepalive: (@Sendable () throws -> Void)? = nil,
             onToken: (@Sendable (Int) throws -> Void)? = nil,
             shouldCancel: (@Sendable () -> Bool)? = nil
         ) {
             self.promptTokens = promptTokens
             self.maxTokens = maxTokens
             self.eosTokenID = eosTokenID
+            self.temperature = temperature
+            self.minP = minP
+            self.seed = seed
+            self.visionEmbeddingsBF16 = visionEmbeddingsBF16
+            self.tokenMaskSource = tokenMaskSource
+            self.onKeepalive = onKeepalive
             self.onToken = onToken
             self.shouldCancel = shouldCancel
         }
@@ -64,11 +90,13 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
     // Wire opcodes broadcast from Rank 0 to Ranks 1..3 over `V2PolledRingEngine.broadcastBF16`
     private enum WireOpcode: UInt16 {
-        case openAndPrefillChunk = 1
-        case prefillChunk        = 2
-        case decodeStepBatch     = 3
-        case closeSession        = 4
-        case shutdown            = 99
+        case openSession        = 1
+        case prefillBatchChunk  = 2 // batched `B <= 32` prompt tokens (+ optional vision row count)
+        case decodeStepK0       = 3 // `K = 0` single-token batch
+        case closeSession       = 4
+        case decodeStepTreeMTP  = 5 // `Tree-MTP v3` multi-token speculative batch (`S in 1..16`, `V in 2..6`)
+        case pinSystemPrefix    = 6 // lockstep startup system-prompt Radix-CoW checkpoint capture
+        case shutdown           = 99
     }
 
     private final class PendingSubmission: @unchecked Sendable {
@@ -109,13 +137,16 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         var nextDecodeToken: Int
         var generated: [Int]
         var streamFailed: Bool
+        var lastKeepaliveNs: UInt64
     }
 
     public static let maxConcurrentSessions = V2RadixCoWStatePool.maxSessions // 16
-    private static let controlFrameUInt16Count = 128 // 256 bytes per control broadcast
+    private static let controlFrameUInt16Count = 192 // 384 bytes per control broadcast (`<= 1` raw-L2 frame!)
+    private static let grammarMaskWords = (V2TekkenDraftHead.vocabularySize + 31) / 32 // 8,192 UInt32 words = 32 KiB
 
     public let runner: V2DistributedModelRunner
     public let useRingControlBroadcast: Bool
+    public let enableTreeMTP: Bool
 
     private let queueCondition = NSCondition()
     private var pendingQueue: [PendingSubmission] = []
@@ -125,10 +156,39 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
     public init(
         runner: V2DistributedModelRunner,
-        useRingControlBroadcast: Bool = true
+        useRingControlBroadcast: Bool = true,
+        enableTreeMTP: Bool = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_MTP"] != "1"
     ) {
         self.runner = runner
         self.useRingControlBroadcast = useRingControlBroadcast
+        self.enableTreeMTP = enableTreeMTP
+    }
+
+    /// Pre-warms and pins an aligned `64`-token system prefix across all 4 ranks in lockstep BEFORE starting
+    /// `startRank0Coordinator()`, so shared system prompts (`TTDDSystemPrompt`) restore in `< 0.5 ms`!
+    public func pinStartupSystemPrefixRank0(promptTokens: [Int]) throws {
+        precondition(runner.rank == 0)
+        let aligned = (promptTokens.count / V2SequentialPrefill.radixPageTokens) * V2SequentialPrefill.radixPageTokens
+        guard aligned >= V2SequentialPrefill.radixPageTokens else { return }
+        let slice = Array(promptTokens.prefix(aligned))
+
+        if useRingControlBroadcast {
+            var frame = [UInt16](repeating: 0, count: Self.controlFrameUInt16Count)
+            frame[0] = WireOpcode.pinSystemPrefix.rawValue
+            let u32 = UInt32(slice.count)
+            frame[1] = UInt16(truncatingIfNeeded: u32)
+            frame[2] = UInt16(truncatingIfNeeded: u32 >> 16)
+            try broadcastControlFrame(&frame)
+
+            var packed = [UInt16](repeating: 0, count: slice.count * 2)
+            for (i, tok) in slice.enumerated() {
+                let v = UInt32(tok)
+                packed[i * 2] = UInt16(truncatingIfNeeded: v)
+                packed[i * 2 + 1] = UInt16(truncatingIfNeeded: v >> 16)
+            }
+            try broadcastU16Buffer(&packed)
+        }
+        _ = try runner.pinSystemPrefix(promptTokens: slice)
     }
 
     /// Starts the dedicated Rank-0 Continuous-16 coordinator thread.
@@ -198,36 +258,86 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             case .shutdown:
                 return
 
-            case .openAndPrefillChunk:
+            case .pinSystemPrefix:
+                let count = Int(UInt32(frame[1]) | (UInt32(frame[2]) << 16))
+                var packed = [UInt16](repeating: 0, count: count * 2)
+                try broadcastU16Buffer(&packed)
+                let tokens = decodePackedTokens(from: packed, startU16: 0, tokenCount: count)
+                _ = try runner.pinSystemPrefix(promptTokens: tokens)
+
+            case .openSession:
+                let sessionID = Int(frame[1])
+                let seedLo = UInt64(frame[2]) | (UInt64(frame[3]) << 16)
+                let seedHi = UInt64(frame[4]) | (UInt64(frame[5]) << 16)
+                let seed = seedLo | (seedHi << 32)
+                try runner.openSession(sessionID, seed: seed)
+
+            case .prefillBatchChunk:
                 let sessionID = Int(frame[1])
                 let count = Int(frame[2])
-                try runner.openSession(sessionID)
-                let tokens = decodePackedTokens(from: frame, startU16: 4, tokenCount: count)
-                for tok in tokens {
-                    _ = try runner.stepDecodeK0(activeSessions: [(sessionID: sessionID, tokenID: tok)])
+                let visionRowCount = Int(frame[3])
+                let captureCkpt = frame[4] != 0
+                let tokens = decodePackedTokens(from: frame, startU16: 6, tokenCount: count)
+                var visionMap: [Int: [UInt16]] = [:]
+                if visionRowCount > 0 {
+                    for _ in 0..<visionRowCount {
+                        var hdr = [UInt16](repeating: 0, count: 2)
+                        try broadcastU16Buffer(&hdr)
+                        let localIdx = Int(UInt32(hdr[0]) | (UInt32(hdr[1]) << 16))
+                        var vec = [UInt16](repeating: 0, count: V2Constants.hiddenSize)
+                        try broadcastU16Buffer(&vec)
+                        visionMap[localIdx] = vec
+                    }
                 }
+                _ = try runner.prefillSession(
+                    sessionID: sessionID,
+                    promptTokens: tokens,
+                    visionEmbeddingsBF16: visionMap,
+                    captureAlignedPrefixCheckpoint: captureCkpt
+                )
 
-            case .prefillChunk:
-                let sessionID = Int(frame[1])
-                let count = Int(frame[2])
-                let tokens = decodePackedTokens(from: frame, startU16: 4, tokenCount: count)
-                for tok in tokens {
-                    _ = try runner.stepDecodeK0(activeSessions: [(sessionID: sessionID, tokenID: tok)])
-                }
-
-            case .decodeStepBatch:
+            case .decodeStepK0:
                 let count = Int(frame[1])
                 var batch: [(sessionID: Int, tokenID: Int)] = []
                 batch.reserveCapacity(count)
                 for i in 0..<count {
                     let base = 4 + i * 3
                     let sid = Int(frame[base])
-                    let lo = UInt32(frame[base + 1])
-                    let hi = UInt32(frame[base + 2])
-                    let tok = Int(lo | (hi << 16))
+                    let tok = Int(UInt32(frame[base + 1]) | (UInt32(frame[base + 2]) << 16))
                     batch.append((sessionID: sid, tokenID: tok))
                 }
                 _ = try runner.stepDecodeK0(activeSessions: batch)
+
+            case .decodeStepTreeMTP:
+                let count = Int(frame[1])
+                var inputs: [V2DistributedModelRunner.TreeDecodeSessionInput] = []
+                inputs.reserveCapacity(count)
+                for i in 0..<count {
+                    let base = 4 + i * 8
+                    let sid = Int(frame[base])
+                    let tok = Int(UInt32(frame[base + 1]) | (UInt32(frame[base + 2]) << 16))
+                    let tempBits = UInt32(frame[base + 3]) | (UInt32(frame[base + 4]) << 16)
+                    let minPBits = UInt32(frame[base + 5]) | (UInt32(frame[base + 6]) << 16)
+                    let hasMask = frame[base + 7] != 0
+                    var maskBools: [Bool]? = nil
+                    if hasMask {
+                        var maskU16 = [UInt16](repeating: 0, count: Self.grammarMaskWords * 2)
+                        try broadcastU16Buffer(&maskU16)
+                        maskBools = Self.unpackGrammarBitmaskU16(maskU16)
+                    }
+                    inputs.append(
+                        V2DistributedModelRunner.TreeDecodeSessionInput(
+                            sessionID: sid,
+                            rootTokenID: tok,
+                            sampling: V2SamplingParameters(
+                                temperature: Float(bitPattern: tempBits),
+                                minP: Float(bitPattern: minPBits),
+                                grammarMask: maskBools
+                            )
+                        )
+                    )
+                }
+                _ = try runner.stepDecodeTreeMTP(activeSessions: inputs)
 
             case .closeSession:
                 let sessionID = Int(frame[1])
@@ -276,41 +386,17 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     break
                 }
                 do {
-                    try runner.openSession(sid)
-                    // Send initial prefill chunk (`<= 40` tokens per 256 B control frame) synchronously with open!
-                    let firstChunkCount = min(40, sub.job.promptTokens.count)
-                    let chunkTokens = Array(sub.job.promptTokens[0..<firstChunkCount])
-                    if useRingControlBroadcast {
-                        encodeTokenChunkFrame(
-                            opcode: .openAndPrefillChunk,
-                            sessionID: sid,
-                            tokens: chunkTokens,
-                            into: &frame
-                        )
-                        try broadcastControlFrame(&frame)
-                    }
-                    var lastOut = 0
-                    for tok in chunkTokens {
-                        let out = try runner.stepDecodeK0(activeSessions: [(sessionID: sid, tokenID: tok)])
-                        lastOut = out[0]
-                    }
-
-                    var slotState = ActiveRank0Slot(
+                    try openSlotLockstep(sid, seed: sub.job.seed, frame: &frame)
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    let slotState = ActiveRank0Slot(
                         sessionID: sid,
                         submission: sub,
-                        prefillCursor: firstChunkCount,
-                        nextDecodeToken: lastOut,
+                        prefillCursor: 0,
+                        nextDecodeToken: 0,
                         generated: [],
-                        streamFailed: false
+                        streamFailed: false,
+                        lastKeepaliveNs: nowNs
                     )
-                    if slotState.prefillCursor >= sub.job.promptTokens.count {
-                        // First generated token (`lastOut`) is already produced by terminal prompt token!
-                        if try finishOrEmitFirstToken(slot: &slotState) {
-                            try closeSlotLockstep(sid, frame: &frame)
-                            freeSlots.append(sid)
-                            continue
-                        }
-                    }
                     activeSlots[sid] = slotState
                 } catch {
                     try? closeSlotLockstep(sid, frame: &frame)
@@ -322,8 +408,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             if activeSlots.isEmpty { continue }
 
             // 2. Check cooperative per-slot cancellations in lockstep BEFORE running GPU/ring collectives
-            let sortedIDs = activeSlots.keys.sorted()
-            for sid in sortedIDs {
+            for sid in activeSlots.keys.sorted() {
                 guard let st = activeSlots[sid] else { continue }
                 if st.streamFailed || (st.submission.job.shouldCancel?() == true) {
                     activeSlots.removeValue(forKey: sid)
@@ -336,8 +421,8 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             }
             if activeSlots.isEmpty { continue }
 
-            // 3. Advance one interleaved prefill chunk (at most `8` tokens when decode sessions exist,
-            //    or `40` tokens when all active slots are still prefilling)
+            // 3. Advance one batched prefill chunk (`B <= 32` tokens when no decode sessions are waiting,
+            //    or `B <= 16` tokens interleaved between decode steps so active decode p99 ITL stays `<= 180 ms`!)
             let decodeReadyIDs = activeSlots.keys.sorted().filter { sid in
                 guard let s = activeSlots[sid] else { return false }
                 return s.prefillCursor >= s.submission.job.promptTokens.count
@@ -348,32 +433,56 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             }
 
             if let pfSid = prefillingIDs.first, var pfSlot = activeSlots[pfSid] {
-                let maxChunk = decodeReadyIDs.isEmpty ? 40 : 8
-                let rem = pfSlot.submission.job.promptTokens.count - pfSlot.prefillCursor
+                let job = pfSlot.submission.job
+                // Emit 5-second SSE keepalive if prefill has been running >= 5 s
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs &- pfSlot.lastKeepaliveNs >= 5_000_000_000 {
+                    pfSlot.lastKeepaliveNs = nowNs
+                    do {
+                        try job.onKeepalive?()
+                    } catch {
+                        pfSlot.streamFailed = true
+                    }
+                }
+
+                // When `prefillCursor == 0` and no decode sessions are active and prompt <= 512 tokens (no vision),
+                // we can send up to `64` tokens at a time in one `prefillSession` call (`2 x 32`-token batched GEMMs
+                // + automatic Radix-CoW prefix restore on the very first call!).
+                let maxChunk = decodeReadyIDs.isEmpty
+                    ? (pfSlot.prefillCursor == 0 && job.visionEmbeddingsBF16.isEmpty ? min(job.promptTokens.count, 64) : 32)
+                    : 16
+                let rem = job.promptTokens.count - pfSlot.prefillCursor
                 let take = min(maxChunk, rem)
-                let slice = Array(
-                    pfSlot.submission.job.promptTokens[pfSlot.prefillCursor..<(pfSlot.prefillCursor + take)]
-                )
+                let rangeStart = pfSlot.prefillCursor
+                let rangeEnd = rangeStart + take
+                let slice = Array(job.promptTokens[rangeStart..<rangeEnd])
+
+                var localVision: [Int: [UInt16]] = [:]
+                if !job.visionEmbeddingsBF16.isEmpty {
+                    for (localIdx, globalIdx) in (rangeStart..<rangeEnd).enumerated() {
+                        if let vec = job.visionEmbeddingsBF16[globalIdx] {
+                            localVision[localIdx] = vec
+                        }
+                    }
+                }
+
                 do {
-                    if useRingControlBroadcast {
-                        encodeTokenChunkFrame(
-                            opcode: .prefillChunk,
-                            sessionID: pfSid,
-                            tokens: slice,
-                            into: &frame
-                        )
-                        try broadcastControlFrame(&frame)
-                    }
-                    var lastTok = pfSlot.nextDecodeToken
-                    for tok in slice {
-                        let out = try runner.stepDecodeK0(activeSessions: [(sessionID: pfSid, tokenID: tok)])
-                        lastTok = out[0]
-                    }
-                    pfSlot.prefillCursor += take
+                    let lastTok = try runLockstepPrefillChunk(
+                        sessionID: pfSid,
+                        tokens: slice,
+                        visionMap: localVision,
+                        captureCheckpoint: (rangeStart == 0 && rangeEnd == job.promptTokens.count),
+                        frame: &frame
+                    )
+                    pfSlot.prefillCursor = rangeEnd
                     pfSlot.nextDecodeToken = lastTok
 
-                    if pfSlot.prefillCursor >= pfSlot.submission.job.promptTokens.count {
-                        if try finishOrEmitFirstToken(slot: &pfSlot) {
+                    if pfSlot.prefillCursor >= job.promptTokens.count {
+                        // Apply XGrammar mask if active on first token or accept first token into XGrammar state
+                        if let maskSrc = job.tokenMaskSource {
+                            maskSrc.acceptToken(lastTok)
+                        }
+                        if try finishOrEmitToken(lastTok, slot: &pfSlot) {
                             activeSlots.removeValue(forKey: pfSid)
                             try closeSlotLockstep(pfSid, frame: &frame)
                             freeSlots.append(pfSid)
@@ -391,67 +500,130 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                 }
             }
 
-            // 4. Execute one batched Continuous-16 (`1-Wave` for `S=1..4`, `2-Wave` for `S=5..16`) decode step
+            // 4. Execute one batched Continuous-16 decode step (`Tree-MTP v3` `V = 6 / 5 / 3 / 2` by default!)
             let currentDecodeIDs = activeSlots.keys.sorted().filter { sid in
                 guard let s = activeSlots[sid] else { return false }
                 return s.prefillCursor >= s.submission.job.promptTokens.count
             }
             guard !currentDecodeIDs.isEmpty else { continue }
 
-            var decodeBatch: [(sessionID: Int, tokenID: Int)] = []
-            decodeBatch.reserveCapacity(currentDecodeIDs.count)
-            for sid in currentDecodeIDs {
-                if let st = activeSlots[sid] {
-                    decodeBatch.append((sessionID: sid, tokenID: st.nextDecodeToken))
-                }
-            }
+            let useTree = enableTreeMTP && runner.isTreeMTPAvailable
 
             do {
-                if useRingControlBroadcast {
-                    memset(&frame, 0, frame.count * 2)
-                    frame[0] = WireOpcode.decodeStepBatch.rawValue
-                    frame[1] = UInt16(decodeBatch.count)
-                    for (i, item) in decodeBatch.enumerated() {
-                        let base = 4 + i * 3
-                        let u32 = UInt32(item.tokenID)
-                        frame[base] = UInt16(item.sessionID)
-                        frame[base + 1] = UInt16(truncatingIfNeeded: u32)
-                        frame[base + 2] = UInt16(truncatingIfNeeded: u32 >> 16)
-                    }
-                    try broadcastControlFrame(&frame)
-                }
+                if useTree {
+                    var treeInputs: [V2DistributedModelRunner.TreeDecodeSessionInput] = []
+                    treeInputs.reserveCapacity(currentDecodeIDs.count)
+                    var packedMasksToBroadcast: [[UInt16]] = []
 
-                let nextTokens = try runner.stepDecodeK0(activeSessions: decodeBatch)
-                for (idx, sid) in currentDecodeIDs.enumerated() {
-                    guard var st = activeSlots[sid] else { continue }
-                    let tok = nextTokens[idx]
-                    if tok == st.submission.job.eosTokenID {
-                        activeSlots.removeValue(forKey: sid)
-                        try closeSlotLockstep(sid, frame: &frame)
-                        freeSlots.append(sid)
-                        st.submission.complete(
-                            .success(GenerationOutput(tokens: st.generated, stoppedByEOS: true))
+                    memset(&frame, 0, frame.count * 2)
+                    frame[0] = WireOpcode.decodeStepTreeMTP.rawValue
+                    frame[1] = UInt16(currentDecodeIDs.count)
+
+                    for (i, sid) in currentDecodeIDs.enumerated() {
+                        guard let st = activeSlots[sid] else { continue }
+                        let job = st.submission.job
+                        var maskBools: [Bool]? = nil
+                        var hasMask: UInt16 = 0
+                        if let maskSrc = job.tokenMaskSource {
+                            let words = maskSrc.nextTokenMask()
+                            maskBools = Self.unpackGrammarWordsToBool(words)
+                            packedMasksToBroadcast.append(Self.packGrammarWordsToU16(words))
+                            hasMask = 1
+                        }
+                        let base = 4 + i * 8
+                        let tokU32 = UInt32(st.nextDecodeToken)
+                        let tempBits = job.temperature.bitPattern
+                        let minPBits = job.minP.bitPattern
+                        frame[base] = UInt16(sid)
+                        frame[base + 1] = UInt16(truncatingIfNeeded: tokU32)
+                        frame[base + 2] = UInt16(truncatingIfNeeded: tokU32 >> 16)
+                        frame[base + 3] = UInt16(truncatingIfNeeded: tempBits)
+                        frame[base + 4] = UInt16(truncatingIfNeeded: tempBits >> 16)
+                        frame[base + 5] = UInt16(truncatingIfNeeded: minPBits)
+                        frame[base + 6] = UInt16(truncatingIfNeeded: minPBits >> 16)
+                        frame[base + 7] = hasMask
+
+                        treeInputs.append(
+                            V2DistributedModelRunner.TreeDecodeSessionInput(
+                                sessionID: sid,
+                                rootTokenID: st.nextDecodeToken,
+                                sampling: V2SamplingParameters(
+                                    temperature: job.temperature,
+                                    minP: job.minP,
+                                    grammarMask: maskBools
+                                )
+                            )
                         )
-                        continue
                     }
-                    st.generated.append(tok)
-                    st.nextDecodeToken = tok
-                    if let onToken = st.submission.job.onToken, !st.streamFailed {
-                        do {
-                            try onToken(tok)
-                        } catch {
-                            st.streamFailed = true
+
+                    if useRingControlBroadcast {
+                        try broadcastControlFrame(&frame)
+                        for var maskU16 in packedMasksToBroadcast {
+                            try broadcastU16Buffer(&maskU16)
                         }
                     }
-                    if st.generated.count >= st.submission.job.maxTokens {
-                        activeSlots.removeValue(forKey: sid)
-                        try closeSlotLockstep(sid, frame: &frame)
-                        freeSlots.append(sid)
-                        st.submission.complete(
-                            .success(GenerationOutput(tokens: st.generated, stoppedByEOS: false))
-                        )
-                    } else {
-                        activeSlots[sid] = st
+
+                    let stepOut = try runner.stepDecodeTreeMTP(activeSessions: treeInputs)
+                    for (idx, sid) in currentDecodeIDs.enumerated() {
+                        guard var st = activeSlots[sid] else { continue }
+                        let verifyRes = stepOut.sessionResults[idx]
+                        var finished = false
+                        // Emit all `1...4` verified tokens (`acceptedDraftTokens + [bonusToken]`) in causal order!
+                        for emittedTok in verifyRes.acceptedTokens {
+                            if let maskSrc = st.submission.job.tokenMaskSource {
+                                maskSrc.acceptToken(emittedTok)
+                            }
+                            if try finishOrEmitToken(emittedTok, slot: &st) {
+                                finished = true
+                                break
+                            }
+                        }
+                        if finished {
+                            activeSlots.removeValue(forKey: sid)
+                            try closeSlotLockstep(sid, frame: &frame)
+                            freeSlots.append(sid)
+                        } else {
+                            st.nextDecodeToken = verifyRes.bonusToken
+                            activeSlots[sid] = st
+                        }
+                    }
+                } else {
+                    var decodeBatch: [(sessionID: Int, tokenID: Int)] = []
+                    decodeBatch.reserveCapacity(currentDecodeIDs.count)
+                    for sid in currentDecodeIDs {
+                        if let st = activeSlots[sid] {
+                            decodeBatch.append((sessionID: sid, tokenID: st.nextDecodeToken))
+                        }
+                    }
+                    if useRingControlBroadcast {
+                        memset(&frame, 0, frame.count * 2)
+                        frame[0] = WireOpcode.decodeStepK0.rawValue
+                        frame[1] = UInt16(decodeBatch.count)
+                        for (i, item) in decodeBatch.enumerated() {
+                            let base = 4 + i * 3
+                            let u32 = UInt32(item.tokenID)
+                            frame[base] = UInt16(item.sessionID)
+                            frame[base + 1] = UInt16(truncatingIfNeeded: u32)
+                            frame[base + 2] = UInt16(truncatingIfNeeded: u32 >> 16)
+                        }
+                        try broadcastControlFrame(&frame)
+                    }
+
+                    let nextTokens = try runner.stepDecodeK0(activeSessions: decodeBatch)
+                    for (idx, sid) in currentDecodeIDs.enumerated() {
+                        guard var st = activeSlots[sid] else { continue }
+                        let tok = nextTokens[idx]
+                        if let maskSrc = st.submission.job.tokenMaskSource {
+                            maskSrc.acceptToken(tok)
+                        }
+                        if try finishOrEmitToken(tok, slot: &st) {
+                            activeSlots.removeValue(forKey: sid)
+                            try closeSlotLockstep(sid, frame: &frame)
+                            freeSlots.append(sid)
+                        } else {
+                            st.nextDecodeToken = tok
+                            activeSlots[sid] = st
+                        }
                     }
                 }
             } catch {
@@ -466,18 +638,61 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         }
     }
 
-    private func finishOrEmitFirstToken(slot: inout ActiveRank0Slot) throws -> Bool {
-        let firstTok = slot.nextDecodeToken
-        if firstTok == slot.submission.job.eosTokenID {
+    private func runLockstepPrefillChunk(
+        sessionID: Int,
+        tokens: [Int],
+        visionMap: [Int: [UInt16]],
+        captureCheckpoint: Bool,
+        frame: inout [UInt16]
+    ) throws -> Int {
+        // Each 384-byte control frame holds up to `90` `UInt32` token IDs (`6 + 90*2 = 186 <= 192`).
+        precondition(tokens.count <= 90)
+        if useRingControlBroadcast {
+            memset(&frame, 0, frame.count * 2)
+            frame[0] = WireOpcode.prefillBatchChunk.rawValue
+            frame[1] = UInt16(sessionID)
+            frame[2] = UInt16(tokens.count)
+            frame[3] = UInt16(visionMap.count)
+            frame[4] = captureCheckpoint ? 1 : 0
+            for (i, tok) in tokens.enumerated() {
+                let u32 = UInt32(tok)
+                frame[6 + i * 2] = UInt16(truncatingIfNeeded: u32)
+                frame[6 + i * 2 + 1] = UInt16(truncatingIfNeeded: u32 >> 16)
+            }
+            try broadcastControlFrame(&frame)
+
+            if !visionMap.isEmpty {
+                for localIdx in visionMap.keys.sorted() {
+                    guard var vec = visionMap[localIdx] else { continue }
+                    let u32 = UInt32(localIdx)
+                    var hdr: [UInt16] = [
+                        UInt16(truncatingIfNeeded: u32),
+                        UInt16(truncatingIfNeeded: u32 >> 16)
+                    ]
+                    try broadcastU16Buffer(&hdr)
+                    try broadcastU16Buffer(&vec)
+                }
+            }
+        }
+        return try runner.prefillSession(
+            sessionID: sessionID,
+            promptTokens: tokens,
+            visionEmbeddingsBF16: visionMap,
+            captureAlignedPrefixCheckpoint: captureCheckpoint
+        )
+    }
+
+    private func finishOrEmitToken(_ tok: Int, slot: inout ActiveRank0Slot) throws -> Bool {
+        if tok == slot.submission.job.eosTokenID {
             slot.submission.complete(
-                .success(GenerationOutput(tokens: [], stoppedByEOS: true))
+                .success(GenerationOutput(tokens: slot.generated, stoppedByEOS: true))
             )
             return true
         }
-        slot.generated.append(firstTok)
-        if let onToken = slot.submission.job.onToken {
+        slot.generated.append(tok)
+        if let onToken = slot.submission.job.onToken, !slot.streamFailed {
             do {
-                try onToken(firstTok)
+                try onToken(tok)
             } catch {
                 slot.streamFailed = true
             }
@@ -491,6 +706,20 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         return false
     }
 
+    private func openSlotLockstep(_ sessionID: Int, seed: UInt64, frame: inout [UInt16]) throws {
+        if useRingControlBroadcast {
+            memset(&frame, 0, frame.count * 2)
+            frame[0] = WireOpcode.openSession.rawValue
+            frame[1] = UInt16(sessionID)
+            frame[2] = UInt16(truncatingIfNeeded: seed)
+            frame[3] = UInt16(truncatingIfNeeded: seed >> 16)
+            frame[4] = UInt16(truncatingIfNeeded: seed >> 32)
+            frame[5] = UInt16(truncatingIfNeeded: seed >> 48)
+            try broadcastControlFrame(&frame)
+        }
+        try runner.openSession(sessionID, seed: seed)
+    }
+
     private func closeSlotLockstep(_ sessionID: Int, frame: inout [UInt16]) throws {
         if useRingControlBroadcast {
             memset(&frame, 0, frame.count * 2)
@@ -499,24 +728,6 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             try broadcastControlFrame(&frame)
         }
         try runner.closeSession(sessionID)
-    }
-
-    private func encodeTokenChunkFrame(
-        opcode: WireOpcode,
-        sessionID: Int,
-        tokens: [Int],
-        into frame: inout [UInt16]
-    ) {
-        precondition(4 + tokens.count * 2 <= frame.count)
-        memset(&frame, 0, frame.count * 2)
-        frame[0] = opcode.rawValue
-        frame[1] = UInt16(sessionID)
-        frame[2] = UInt16(tokens.count)
-        for (i, tok) in tokens.enumerated() {
-            let u32 = UInt32(tok)
-            frame[4 + i * 2] = UInt16(truncatingIfNeeded: u32)
-            frame[4 + i * 2 + 1] = UInt16(truncatingIfNeeded: u32 >> 16)
-        }
     }
 
     private func decodePackedTokens(
@@ -534,11 +745,51 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         return out
     }
 
+    private static func unpackGrammarWordsToBool(_ words: [UInt32]) -> [Bool] {
+        var out = [Bool](repeating: false, count: V2TekkenDraftHead.vocabularySize)
+        for tok in 0..<V2TekkenDraftHead.vocabularySize {
+            let wIdx = tok >> 5
+            if wIdx < words.count && ((words[wIdx] >> UInt32(tok & 31)) & 1) != 0 {
+                out[tok] = true
+            }
+        }
+        return out
+    }
+
+    private static func packGrammarWordsToU16(_ words: [UInt32]) -> [UInt16] {
+        var u16 = [UInt16](repeating: 0, count: grammarMaskWords * 2)
+        for i in 0..<min(grammarMaskWords, words.count) {
+            let w = words[i]
+            u16[i * 2] = UInt16(truncatingIfNeeded: w)
+            u16[i * 2 + 1] = UInt16(truncatingIfNeeded: w >> 16)
+        }
+        return u16
+    }
+
+    private static func unpackGrammarBitmaskU16(_ u16: [UInt16]) -> [Bool] {
+        var out = [Bool](repeating: false, count: V2TekkenDraftHead.vocabularySize)
+        for tok in 0..<V2TekkenDraftHead.vocabularySize {
+            let wIdx = tok >> 5
+            let base = wIdx * 2
+            if base + 1 < u16.count {
+                let w = UInt32(u16[base]) | (UInt32(u16[base + 1]) << 16)
+                if ((w >> UInt32(tok & 31)) & 1) != 0 {
+                    out[tok] = true
+                }
+            }
+        }
+        return out
+    }
+
     private func broadcastControlFrame(_ frame: inout [UInt16]) throws {
+        try broadcastU16Buffer(&frame)
+    }
+
+    private func broadcastU16Buffer(_ buffer: inout [UInt16]) throws {
         guard useRingControlBroadcast else { return }
         controlSeq &+= 1
         let seq = controlSeq
-        try frame.withUnsafeMutableBufferPointer { buf in
+        try buffer.withUnsafeMutableBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             try runner.ringEngine.broadcastBF16(
                 ptr: base,

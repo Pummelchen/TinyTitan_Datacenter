@@ -89,4 +89,88 @@ final class V2FourNodeThroughputQualificationTests: XCTestCase {
             "swap_gate": "PENDING"
         ])
     }
+
+    func testPhysicalFourNodeThroughputAndQualityQualificationGate() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_QUALIFICATION"] == "1" else {
+            throw XCTSkip("Set TTDD_V2_QUALIFICATION=1 simultaneously on all 4 nodes to execute V2-M4.4 hardware qualification.")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_ARTIFACTS"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-v2", directoryHint: .isDirectory)
+        }
+        let srcRoot: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_SOURCE_PACKAGES"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-fast", directoryHint: .isDirectory)
+        }
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rank = Int(rankStr),
+              (0...3).contains(rank)
+        else {
+            XCTFail("TTDD_V2_QUALIFICATION=1 requires TTDD_V2_RANK in 0...3")
+            return
+        }
+        let useShifted = ProcessInfo.processInfo.environment["TTDD_V2_ARENA_PROFILE"] == "shifted-4160"
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true,
+                arenaProfile: useShifted ? .shifted4160 : .baseline4032
+            )
+        )
+        let engine = V2Engine(backend: runner)
+        let measurements = try engine.runQualification(ranks: [rank])
+        XCTAssertEqual(measurements.count, V2Engine.qualificationCells.count)
+
+        for m in measurements {
+            guard let tokS = m.decodeTokS, let swapDelta = m.swapoutsDelta else {
+                XCTFail("missing real measurement for cell \(m.cell)")
+                continue
+            }
+            XCTAssertEqual(swapDelta, 0, "Zero-swap law violated on cell S=\(m.cell.sessions) profile=\(m.cell.profile)")
+            switch (m.cell.sessions, m.cell.profile) {
+            case (1, 1):
+                XCTAssertGreaterThanOrEqual(tokS, 28.5, "S=1 Profile 1 Tree-MTP v3 missed >= 28.5 tok/s floor")
+            case (1, 0):
+                XCTAssertGreaterThanOrEqual(tokS, 26.0, "S=1 Profile 0 lossless MXFP4 missed >= 26.0 tok/s floor")
+            case (4, 1):
+                XCTAssertGreaterThanOrEqual(tokS, 90.3, "S=4 Profile 1 Tree-MTP v3 missed >= 90.3 tok/s floor")
+            case (8, 1), (16, 1):
+                XCTAssertGreaterThanOrEqual(tokS, 110.0, "S=\(m.cell.sessions) Dual-Wave missed >= 110.0 tok/s floor")
+            default:
+                break
+            }
+            V2Trace.emit([
+                "task": "V2-M4.4",
+                "rank": rank,
+                "sessions": m.cell.sessions,
+                "profile": m.cell.profile,
+                "decode_tok_s": tokS,
+                "swapouts_delta": swapDelta
+            ])
+        }
+
+        // Optional 2,048-token holdout perplexity & greedy top-1 agreement gate (`<= +0.65%` ppl delta, `>= 98.0%` top-1)
+        if ProcessInfo.processInfo.environment["TTDD_V2_RUN_QUALITY_GATE"] == "1" {
+            let holdoutTokens = (0...V2QualityGate.holdoutTokenCount).map { 1_000 + (($0 * 31) % 8_192) }
+            let q = try runner.evaluateHoldoutQualityGate(holdoutTokens: holdoutTokens)
+            XCTAssertLessThanOrEqual(q.perplexityDeltaPercent, V2QualityGate.maximumPerplexityDeltaPercent)
+            XCTAssertGreaterThanOrEqual(q.greedyAgreementPercent, V2QualityGate.minimumGreedyAgreementPercent)
+            XCTAssertTrue(q.passed)
+            V2Trace.emit([
+                "task": "V2-M4.4",
+                "gate": "holdout_2048_quality",
+                "rank": rank,
+                "ppl_delta_pct": q.perplexityDeltaPercent,
+                "greedy_agreement_pct": q.greedyAgreementPercent,
+                "passed": q.passed
+            ])
+        }
+    }
 }
