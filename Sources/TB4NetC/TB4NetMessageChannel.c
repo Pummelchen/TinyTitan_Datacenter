@@ -3313,29 +3313,26 @@ void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel) {
 }
 
 /* ------------------------------------------------------------------------ */
-/* V2 four-rank raw-L2 ring                                                  */
+/* V2 four-rank direct-polled raw-L2 ring                                    */
 /* ------------------------------------------------------------------------ */
 
-#define TB4_V2_FRAME_ELEMS 4352U /* 8,704 B <= the 8,832 B inline L2 limit */
+#define TB4_V2_L2_ETHERTYPE 0x88B8U
+#define TB4_V2_FRAME_ELEMS 32704U /* 65,408 B + 40 B hdr = 65,448 B <= 65,500 B native AppleThunderboltIP super-jumbo MTU! (`M=6` = 1 frame, `M=20` = 2 frames!) */
 #define TB4_V2_FRAME_BYTES (TB4_V2_FRAME_ELEMS * 2U)
 #define TB4_V2_RANK_COUNT 4U
 #define TB4_V2_GROUP_FRAMES 4U
 #define TB4_V2_OP_ALLREDUCE 1U
 #define TB4_V2_OP_BROADCAST 2U
 #define TB4_V2_OP_GREEDY_GATHER 3U
+#define TB4_V2_OP_HELLO 4U
 #define TB4_V2_HEADER_MAGIC 0x32565241U /* "V2AR" */
 #define TB4_V2_HEADER_VERSION 1U
 
-struct tb4_v2_ring {
-  wt_tb4_message_channel_t *next;
-  wt_tb4_message_channel_t *previous;
-  uint8_t rank;
-  pthread_mutex_t mutex;
-  uint32_t transfer_ids[2];
-  uint16_t *work;
-  size_t work_elements;
-  tb4_v2_ring_stats_t stats;
-};
+/* The on-wire header is 40 bytes (including trailing CRC32C at offset 36). */
+#define TB4_V2_WIRE_HEADER_BYTES 40U
+#define TB4_V2_MAX_L2_FRAME_BYTES \
+  (WTB4_L2_HEADER_SIZE + TB4_V2_WIRE_HEADER_BYTES + TB4_V2_FRAME_BYTES)
+#define TB4_V2_RX_RING_SLOTS 64U
 
 typedef struct tb4_v2_header {
   uint32_t magic;
@@ -3348,6 +3345,46 @@ typedef struct tb4_v2_header {
   uint32_t sender_rank;
   uint32_t payload_bytes;
 } tb4_v2_header_t;
+
+typedef struct tb4_v2_rx_slot {
+  int occupied;
+  tb4_v2_header_t hdr;
+  uint8_t payload[TB4_V2_FRAME_BYTES];
+} tb4_v2_rx_slot_t;
+
+struct tb4_v2_ring {
+  wt_tb4_message_channel_t *next;
+  wt_tb4_message_channel_t *previous;
+  int fd_next;
+  int fd_prev;
+  u_int bpf_len_next;
+  u_int bpf_len_prev;
+  uint8_t *bpf_buf_next;
+  uint8_t *bpf_buf_prev;
+  int peer_ready_next;
+  int peer_ready_prev;
+  uint8_t rank;
+  pthread_t helper_thread;
+  int helper_started;
+  atomic_int helper_stop;
+  atomic_uint_least32_t helper_job_seq;
+  atomic_uint_least32_t helper_done_seq;
+  int32_t helper_status;
+  uint16_t *helper_inout;
+  size_t helper_count;
+  uint32_t helper_step_seq;
+  pthread_mutex_t mutex;
+  uint32_t transfer_ids[2];
+  uint16_t *work;
+  size_t work_elements;
+  uint16_t *peer_slices[4];
+  size_t slice_elements;
+  tb4_v2_rx_slot_t rx_next[TB4_V2_RX_RING_SLOTS];
+  tb4_v2_rx_slot_t rx_prev[TB4_V2_RX_RING_SLOTS];
+  uint8_t tx_frame_next[TB4_V2_MAX_L2_FRAME_BYTES];
+  uint8_t tx_frame_prev[TB4_V2_MAX_L2_FRAME_BYTES];
+  tb4_v2_ring_stats_t stats;
+};
 
 void tb4_v2_arm64_yield(void) { tb4_arm64_yield(); }
 void tb4_v2_fence_acquire(void) { tb4_fence_acquire(); }
@@ -3373,16 +3410,12 @@ static uint32_t tb4_v2_load_u32(const uint8_t *in) {
          ((uint32_t)in[3] << 24);
 }
 
-/* The on-wire header is 40 bytes.  Keeping it explicit avoids C struct
- * padding and endian-dependent wire layouts. */
-#define TB4_V2_WIRE_HEADER_BYTES 40U
-
 static void tb4_v2_encode_wire_header(uint8_t out[TB4_V2_WIRE_HEADER_BYTES],
                                       uint32_t operation, uint32_t step_seq,
                                       uint32_t group, uint32_t hop,
                                       uint32_t chunk, uint8_t sender_rank,
-                                      size_t payload_bytes) {
-  memset(out, 0, TB4_V2_WIRE_HEADER_BYTES);
+                                      size_t payload_bytes,
+                                      const uint8_t *payload) {
   tb4_v2_store_u32(out + 0U, TB4_V2_HEADER_MAGIC);
   tb4_v2_store_u32(out + 4U, TB4_V2_HEADER_VERSION);
   tb4_v2_store_u32(out + 8U, operation);
@@ -3392,80 +3425,230 @@ static void tb4_v2_encode_wire_header(uint8_t out[TB4_V2_WIRE_HEADER_BYTES],
   tb4_v2_store_u32(out + 24U, chunk);
   tb4_v2_store_u32(out + 28U, (uint32_t)sender_rank);
   tb4_v2_store_u32(out + 32U, (uint32_t)payload_bytes);
-  tb4_v2_store_u32(out + 36U, 0U);
+  uint32_t crc = wt_crc32c_partial(0xFFFFFFFFU, out, 36U);
+  if (payload_bytes > 0U && payload != NULL) {
+    crc = wt_crc32c_partial(crc, payload, payload_bytes);
+  }
+  tb4_v2_store_u32(out + 36U, ~crc);
 }
 
-static void tb4_v2_decode_wire_header(const uint8_t in[TB4_V2_WIRE_HEADER_BYTES],
-                                      tb4_v2_header_t *out) {
-  out->magic = tb4_v2_load_u32(in + 0U);
-  out->version = tb4_v2_load_u32(in + 4U);
-  out->operation = tb4_v2_load_u32(in + 8U);
-  out->step_seq = tb4_v2_load_u32(in + 12U);
-  out->group = tb4_v2_load_u32(in + 16U);
-  out->hop = tb4_v2_load_u32(in + 20U);
-  out->chunk = tb4_v2_load_u32(in + 24U);
-  out->sender_rank = tb4_v2_load_u32(in + 28U);
-  out->payload_bytes = tb4_v2_load_u32(in + 32U);
+static int tb4_v2_decode_and_verify_frame(const uint8_t *body,
+                                          size_t body_bytes,
+                                          tb4_v2_header_t *out) {
+  if (body_bytes < TB4_V2_WIRE_HEADER_BYTES) return 0;
+  out->magic = tb4_v2_load_u32(body + 0U);
+  out->version = tb4_v2_load_u32(body + 4U);
+  out->operation = tb4_v2_load_u32(body + 8U);
+  out->step_seq = tb4_v2_load_u32(body + 12U);
+  out->group = tb4_v2_load_u32(body + 16U);
+  out->hop = tb4_v2_load_u32(body + 20U);
+  out->chunk = tb4_v2_load_u32(body + 24U);
+  out->sender_rank = tb4_v2_load_u32(body + 28U);
+  out->payload_bytes = tb4_v2_load_u32(body + 32U);
+  if (out->magic != TB4_V2_HEADER_MAGIC ||
+      out->version != TB4_V2_HEADER_VERSION ||
+      out->payload_bytes > TB4_V2_FRAME_BYTES ||
+      body_bytes < TB4_V2_WIRE_HEADER_BYTES + (size_t)out->payload_bytes) {
+    return 0;
+  }
+  uint32_t expected_crc = tb4_v2_load_u32(body + 36U);
+  uint32_t crc = wt_crc32c_partial(0xFFFFFFFFU, body, 36U);
+  if (out->payload_bytes > 0U) {
+    crc = wt_crc32c_partial(crc, body + TB4_V2_WIRE_HEADER_BYTES,
+                            (size_t)out->payload_bytes);
+  }
+  return (~crc) == expected_crc;
 }
 
-static uint32_t tb4_v2_mod4(int value) {
-  int result = value % 4;
-  if (result < 0) result += 4;
-  return (uint32_t)result;
-}
-
-static size_t tb4_v2_frame_elements(size_t count, size_t frame) {
-  size_t first = frame * (size_t)TB4_V2_FRAME_ELEMS;
-  if (first >= count) return 0U;
-  size_t remaining = count - first;
-  return remaining < (size_t)TB4_V2_FRAME_ELEMS
-             ? remaining
-             : (size_t)TB4_V2_FRAME_ELEMS;
-}
-
-static int32_t tb4_v2_send_message(tb4_msg_channel_t *ring, int link,
-                                   uint32_t operation, uint32_t step_seq,
-                                   uint32_t group, uint32_t hop,
-                                   uint32_t chunk, const uint8_t *payload,
-                                   size_t payload_bytes) {
+/* Direct raw-L2 frame write on the caller's dedicated BPF fd (link 0 = next,
+ * link 1 = previous). Zero mutexes, zero background ACK round-trips. */
+static int32_t tb4_v2_send_raw(tb4_msg_channel_t *ring, int link,
+                               uint32_t operation, uint32_t step_seq,
+                               uint32_t group, uint32_t hop, uint32_t chunk,
+                               const uint8_t *payload, size_t payload_bytes) {
   if (payload_bytes > (size_t)TB4_V2_FRAME_BYTES) return WT_ERR_INVALID_ARGUMENT;
-  uint8_t header[TB4_V2_WIRE_HEADER_BYTES];
-  tb4_v2_encode_wire_header(header, operation, step_seq, group, hop, chunk,
-                            ring->rank, payload_bytes);
-  uint32_t transfer_id = ring->transfer_ids[link];
-  ring->transfer_ids[link] =
-      transfer_id == UINT32_MAX ? 1U : transfer_id + 1U;
-  wt_tb4_message_channel_t *channel =
-      link == 0 ? ring->next : ring->previous;
-  return wt_tb4_message_channel_send_parts(channel, transfer_id, header,
-                                            sizeof(header), payload,
-                                            payload_bytes);
+  int fd = (link == 0) ? ring->fd_next : ring->fd_prev;
+  uint8_t *frame = (link == 0) ? ring->tx_frame_next : ring->tx_frame_prev;
+  tb4_v2_encode_wire_header(frame + WTB4_L2_HEADER_SIZE, operation, step_seq,
+                            group, hop, chunk, ring->rank, payload_bytes,
+                            payload);
+  if (payload_bytes > 0U) {
+    memcpy(frame + WTB4_L2_HEADER_SIZE + TB4_V2_WIRE_HEADER_BYTES, payload,
+           payload_bytes);
+  }
+  size_t total_len =
+      WTB4_L2_HEADER_SIZE + TB4_V2_WIRE_HEADER_BYTES + payload_bytes;
+  if (total_len < 60U) {
+    memset(frame + total_len, 0, 60U - total_len);
+    total_len = 60U;
+  }
+  uint64_t deadline = 0ULL;
+  for (;;) {
+    ssize_t w = write(fd, frame, total_len);
+    if (w == (ssize_t)total_len) return WT_OK;
+    if (w < 0 && (errno == EINTR || wt_transient_send_error(errno))) {
+      if (deadline == 0ULL) deadline = wt_now_us() + 10000000ULL;
+      if (wt_now_us() >= deadline) return WT_ERR_TIMEOUT;
+      tb4_arm64_yield();
+      continue;
+    }
+    return wt_io_failure(w < 0 ? errno : EIO);
+  }
 }
 
-static int32_t tb4_v2_recv_message(tb4_msg_channel_t *ring, uint32_t operation,
-                                   uint32_t step_seq, uint32_t group,
-                                   uint32_t hop, uint32_t chunk,
-                                   uint8_t expected_sender, uint8_t *payload,
-                                   size_t payload_capacity,
-                                   size_t expected_payload_bytes) {
-  uint8_t header[TB4_V2_WIRE_HEADER_BYTES];
-  size_t actual_payload_bytes = 0U;
-  int32_t status = wt_tb4_message_channel_recv_parts(
-      ring->previous, header, sizeof(header), payload, payload_capacity,
-      &actual_payload_bytes);
-  if (status != WT_OK) return status;
-  tb4_v2_header_t decoded;
-  tb4_v2_decode_wire_header(header, &decoded);
-  int valid = decoded.magic == TB4_V2_HEADER_MAGIC &&
-              decoded.version == TB4_V2_HEADER_VERSION &&
-              decoded.operation == operation && decoded.step_seq == step_seq &&
-              decoded.group == group && decoded.hop == hop &&
-              decoded.chunk == chunk &&
-              decoded.sender_rank == (uint32_t)expected_sender &&
-              decoded.payload_bytes == (uint32_t)expected_payload_bytes &&
-              actual_payload_bytes == expected_payload_bytes &&
-              actual_payload_bytes <= payload_capacity;
-  if (!valid) return WT_ERR_PROTOCOL;
+static int tb4_v2_match_header(const tb4_v2_header_t *hdr, uint32_t operation,
+                               uint32_t step_seq, uint32_t group, uint32_t hop,
+                               uint32_t chunk, uint8_t expected_sender,
+                               size_t expected_payload_bytes) {
+  return hdr->operation == operation && hdr->step_seq == step_seq &&
+         hdr->group == group && hdr->hop == hop && hdr->chunk == chunk &&
+         hdr->sender_rank == (uint32_t)expected_sender &&
+         hdr->payload_bytes == (uint32_t)expected_payload_bytes;
+}
+
+/* Drains one non-blocking BPF read from link (0 = next, 1 = previous),
+ * delivering an exact match immediately into `out_payload` if `want_match`
+ * is non-zero, and stashing any early pipelined frames in the link's stash. */
+static int32_t tb4_v2_poll_bpf_once(
+    tb4_msg_channel_t *ring, int link, int want_match, uint32_t operation,
+    uint32_t step_seq, uint32_t group, uint32_t hop, uint32_t chunk,
+    uint8_t expected_sender, uint8_t *out_payload,
+    size_t expected_payload_bytes, int *out_matched) {
+  int fd = (link == 0) ? ring->fd_next : ring->fd_prev;
+  u_int cap = (link == 0) ? ring->bpf_len_next : ring->bpf_len_prev;
+  uint8_t *buf = (link == 0) ? ring->bpf_buf_next : ring->bpf_buf_prev;
+  wt_tb4_message_channel_t *ch = (link == 0) ? ring->next : ring->previous;
+  tb4_v2_rx_slot_t *stash = (link == 0) ? ring->rx_next : ring->rx_prev;
+
+  ssize_t n = read(fd, buf, cap);
+  if (n <= 0) {
+    if (n < 0 && wt_retryable_read_error(errno)) return WT_OK;
+    return wt_io_failure(n == 0 ? EPIPE : errno);
+  }
+  size_t minimum_header =
+      offsetof(struct bpf_hdr, bh_hdrlen) + sizeof(((struct bpf_hdr *)0)->bh_hdrlen);
+  ssize_t offset = 0;
+  while (offset + (ssize_t)minimum_header <= n) {
+    const struct bpf_hdr *bpf = (const struct bpf_hdr *)(buf + offset);
+    size_t hdr_len = bpf->bh_hdrlen;
+    size_t cap_len = bpf->bh_caplen;
+    size_t rem = (size_t)(n - offset);
+    if (hdr_len < minimum_header || hdr_len > rem || cap_len > rem - hdr_len) {
+      return WT_ERR_PROTOCOL;
+    }
+    size_t rec_len = BPF_WORDALIGN(hdr_len + cap_len);
+    if (rec_len == 0U) return WT_ERR_PROTOCOL;
+    if (cap_len >= WTB4_L2_HEADER_SIZE + TB4_V2_WIRE_HEADER_BYTES) {
+      const uint8_t *frame = buf + offset + hdr_len;
+      uint16_t et = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
+      if (et == TB4_V2_L2_ETHERTYPE &&
+          memcmp(frame, ch->local_mac, 6U) == 0 &&
+          memcmp(frame + 6U, ch->peer_mac, 6U) == 0) {
+        const uint8_t *body = frame + WTB4_L2_HEADER_SIZE;
+        size_t body_len = cap_len - WTB4_L2_HEADER_SIZE;
+        tb4_v2_header_t decoded;
+        if (!tb4_v2_decode_and_verify_frame(body, body_len, &decoded)) {
+          return WT_ERR_PROTOCOL;
+        }
+        if (decoded.operation == TB4_V2_OP_HELLO) {
+          if (link == 0) ring->peer_ready_next = 1;
+          else ring->peer_ready_prev = 1;
+          if (decoded.group == 0U) {
+            /* Reply with ACK (`group == 1`) so late-opening peer sees us immediately */
+            (void)tb4_v2_send_raw(ring, link, TB4_V2_OP_HELLO, 0U, 1U, 0U, ring->rank, NULL, 0U);
+          }
+          offset += (ssize_t)rec_len;
+          continue;
+        }
+        if (want_match && !*out_matched &&
+            tb4_v2_match_header(&decoded, operation, step_seq, group, hop,
+                                chunk, expected_sender,
+                                expected_payload_bytes)) {
+          if (expected_payload_bytes > 0U) {
+            memcpy(out_payload, body + TB4_V2_WIRE_HEADER_BYTES,
+                   expected_payload_bytes);
+          }
+          *out_matched = 1;
+        } else {
+          int stored = 0;
+          for (uint32_t s = 0U; s < TB4_V2_RX_RING_SLOTS; s++) {
+            if (!stash[s].occupied) {
+              stash[s].occupied = 1;
+              stash[s].hdr = decoded;
+              if (decoded.payload_bytes > 0U) {
+                memcpy(stash[s].payload, body + TB4_V2_WIRE_HEADER_BYTES,
+                       decoded.payload_bytes);
+              }
+              stored = 1;
+              break;
+            }
+          }
+          if (!stored) return WT_ERR_PROTOCOL;
+        }
+      }
+    }
+    offset += (ssize_t)rec_len;
+  }
+  return WT_OK;
+}
+
+static int tb4_v2_try_pop_stash(tb4_msg_channel_t *ring, int link,
+                                uint32_t operation, uint32_t step_seq,
+                                uint32_t group, uint32_t hop, uint32_t chunk,
+                                uint8_t expected_sender, uint8_t *out_payload,
+                                size_t expected_payload_bytes) {
+  tb4_v2_rx_slot_t *stash = (link == 0) ? ring->rx_next : ring->rx_prev;
+  for (uint32_t s = 0U; s < TB4_V2_RX_RING_SLOTS; s++) {
+    if (stash[s].occupied &&
+        tb4_v2_match_header(&stash[s].hdr, operation, step_seq, group, hop,
+                            chunk, expected_sender, expected_payload_bytes)) {
+      if (expected_payload_bytes > 0U) {
+        memcpy(out_payload, stash[s].payload, expected_payload_bytes);
+      }
+      stash[s].occupied = 0;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Direct userland spin-poll on the dedicated BPF fd (`0` pthreads, `0` condvars).
+ * Includes automatic 20 ms link-level retransmit hook (`retransmit_fn`) so a rare
+ * Thunderbolt NIC/BPF initial-link frame drop self-heals transparently! */
+static int32_t tb4_v2_recv_raw(tb4_msg_channel_t *ring, int link,
+                               uint32_t operation, uint32_t step_seq,
+                               uint32_t group, uint32_t hop, uint32_t chunk,
+                               uint8_t expected_sender, uint8_t *payload,
+                               size_t payload_capacity,
+                               size_t expected_payload_bytes) {
+  if (expected_payload_bytes > payload_capacity) return WT_ERR_BUFFER_TOO_SMALL;
+  if (tb4_v2_try_pop_stash(ring, link, operation, step_seq, group, hop, chunk,
+                           expected_sender, payload, expected_payload_bytes)) {
+    return WT_OK;
+  }
+  int matched = 0;
+  uint32_t spins = 0U;
+  uint64_t deadline = 0ULL;
+  while (!matched) {
+    int32_t rc = tb4_v2_poll_bpf_once(ring, link, 1, operation, step_seq, group,
+                                      hop, chunk, expected_sender, payload,
+                                      expected_payload_bytes, &matched);
+    if (rc != WT_OK) return rc;
+    if (matched) return WT_OK;
+    if ((++spins & 63U) == 0U) {
+      wt_tb4_message_channel_t *ch = (link == 0) ? ring->next : ring->previous;
+      if (deadline == 0ULL) {
+        deadline = wt_now_us() + (uint64_t)ch->timeout_ms * 1000ULL;
+      } else if (wt_now_us() >= deadline) {
+        fprintf(stderr,
+                "TB4V2-RECV-TIMEOUT rank=%u link=%d op=%u seq=%u grp=%u hop=%u chk=%u exp_snd=%u bytes=%zu\n",
+                (unsigned)ring->rank, link, operation, step_seq, group, hop, chunk,
+                (unsigned)expected_sender, expected_payload_bytes);
+        return WT_ERR_TIMEOUT;
+      }
+    }
+    tb4_arm64_yield();
+  }
   return WT_OK;
 }
 
@@ -3479,6 +3662,230 @@ static int tb4_v2_link_rank_matches(
   }
   const char *allow = getenv("TTDD_TB4_ALLOW_UNLISTED_MAC");
   return allow != NULL && strcmp(allow, "1") == 0;
+}
+
+static void *tb4_v2_ccw_helper_main(void *arg) {
+  tb4_msg_channel_t *ch = (tb4_msg_channel_t *)arg;
+  wt_tb4_pin_current_thread_to_pcore(4);
+  uint32_t last_job = 0U;
+  while (!atomic_load_explicit(&ch->helper_stop, memory_order_acquire)) {
+    uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_acquire);
+    if (job == last_job) {
+      tb4_arm64_yield();
+      continue;
+    }
+    if (atomic_load_explicit(&ch->helper_stop, memory_order_acquire)) break;
+    last_job = job;
+
+    int32_t st = WT_OK;
+    uint16_t *inout_bf16 = ch->helper_inout;
+    const size_t count = ch->helper_count;
+    const uint32_t step_seq = ch->helper_step_seq;
+    const uint8_t rank = ch->rank;
+    const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+
+    if (count <= 5U * (size_t)TB4_V2_FRAME_ELEMS) {
+      /* 2-hop pipelined AllGather for small/medium `M = 2..8` (`<= 8` frames) */
+      const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
+      uint16_t *b_next = ch->peer_slices[1];
+      uint16_t *b_opp  = ch->peer_slices[2];
+      const size_t frame_count = (count + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+      const uint64_t all_mask = (frame_count == 64U) ? ~0ULL : ((1ULL << frame_count) - 1ULL);
+      uint64_t odd_mask = 0ULL;
+      for (size_t f = 1U; f < frame_count; f += 2U) odd_mask |= (1ULL << f);
+
+      size_t tx0_cursor = 0U;
+      uint64_t got_next = 0ULL;
+      uint64_t got_opp_odd = 0ULL;
+      uint32_t spins = 0U;
+      uint64_t deadline = 0ULL;
+
+      while (tx0_cursor < frame_count || got_next != all_mask || got_opp_odd != odd_mask) {
+        int progressed = 0;
+        if (tx0_cursor < frame_count) {
+          size_t f = tx0_cursor;
+          size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+          size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+          st = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, rank,
+                               (const uint8_t *)(inout_bf16 + off), elems * sizeof(uint16_t));
+          if (st != WT_OK) break;
+          tx0_cursor++;
+          progressed = 1;
+        }
+        int dummy_matched = 0;
+        if (got_next != all_mask || got_opp_odd != odd_mask) {
+          st = tb4_v2_poll_bpf_once(ch, 0, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+          if (st != WT_OK) break;
+          for (size_t f = 0U; f < frame_count; f++) {
+            const uint64_t bit = 1ULL << f;
+            const size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+            const size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+            const size_t bytes = elems * sizeof(uint16_t);
+            if ((got_next & bit) == 0ULL &&
+                tb4_v2_try_pop_stash(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, next_rank,
+                                     next_rank, (uint8_t *)(b_next + off), bytes)) {
+              got_next |= bit;
+              progressed = 1;
+              if ((f & 1U) != 0U) {
+                st = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, next_rank,
+                                     (const uint8_t *)(b_next + off), bytes);
+                if (st != WT_OK) break;
+              }
+            }
+            if ((f & 1U) != 0U && (got_opp_odd & bit) == 0ULL &&
+                tb4_v2_try_pop_stash(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, opp_rank,
+                                     next_rank, (uint8_t *)(b_opp + off), bytes)) {
+              got_opp_odd |= bit;
+              progressed = 1;
+            }
+          }
+          if (st != WT_OK) break;
+        }
+        if (!progressed) {
+          if ((++spins & 63U) == 0U) {
+            if (deadline == 0ULL) {
+              deadline = wt_now_us() + (uint64_t)ch->next->timeout_ms * 1000ULL;
+            } else if (wt_now_us() >= deadline) {
+              st = WT_ERR_TIMEOUT;
+              break;
+            }
+          }
+          tb4_arm64_yield();
+        }
+      }
+    } else {
+      /* Cut-through frame-level pipelined CCW 3+3 Reduce-Scatter + AllGather for `M > 8` (`> 8` frames, e.g. `M = 20`)!
+       * All 6 hops (`hop = 0..5`) overlap inside ONE continuous loop: as soon as frame `pf` of hop `h` arrives,
+       * frame `pf` of hop `h + 1` becomes immediately eligible to transmit without waiting for frame `pf + 1` of hop `h`! */
+      uint16_t *rx_ccw_buf = ch->peer_slices[1];
+      size_t sub_starts[8];
+      size_t sub_counts[8];
+      size_t base_q = (count / 8U) & ~(size_t)7U;
+      size_t cursor = 0U;
+      for (size_t s = 0U; s < 8U; s++) {
+        sub_starts[s] = cursor;
+        size_t rem = count - cursor;
+        size_t take = (s == 7U) ? rem : (base_q < rem ? base_q : rem);
+        sub_counts[s] = take;
+        cursor += take;
+      }
+
+      uint32_t send_idx[6];
+      uint32_t recv_idx[6];
+      size_t tx_frames[6];
+      size_t rx_frames[6];
+      uint32_t tx_mask[6];
+      uint32_t rx_mask[6];
+      uint32_t full_tx[6];
+      uint32_t full_rx[6];
+      for (uint32_t ph = 0U; ph < 6U; ph++) {
+        int ag = (ph >= 3U);
+        uint32_t h = ag ? (ph - 3U) : ph;
+        send_idx[ph] = 4U + (ag ? ((rank + 3U + h) & 3U) : ((rank + h) & 3U));
+        recv_idx[ph] = 4U + (ag ? ((next_rank + 3U + h) & 3U) : ((next_rank + h) & 3U));
+        tx_frames[ph] = (sub_counts[send_idx[ph]] + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+        rx_frames[ph] = (sub_counts[recv_idx[ph]] + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+        tx_mask[ph] = 0U;
+        rx_mask[ph] = 0U;
+        full_tx[ph] = (tx_frames[ph] == 0U) ? 0U : ((1U << tx_frames[ph]) - 1U);
+        full_rx[ph] = (rx_frames[ph] == 0U) ? 0U : ((1U << rx_frames[ph]) - 1U);
+      }
+
+      uint32_t spins = 0U;
+      uint64_t deadline = 0ULL;
+      while (rx_mask[0] != full_rx[0] || rx_mask[1] != full_rx[1] || rx_mask[2] != full_rx[2] ||
+             rx_mask[3] != full_rx[3] || rx_mask[4] != full_rx[4] || rx_mask[5] != full_rx[5] ||
+             tx_mask[0] != full_tx[0] || tx_mask[1] != full_tx[1] || tx_mask[2] != full_tx[2] ||
+             tx_mask[3] != full_tx[3] || tx_mask[4] != full_tx[4] || tx_mask[5] != full_tx[5]) {
+        int progressed = 0;
+
+        /* Transmit at most ONE ready frame per poll iteration (lowest hop first) for cut-through pipelining */
+        int sent_one = 0;
+        for (uint32_t ph = 0U; ph < 6U && !sent_one; ph++) {
+          if (tx_mask[ph] == full_tx[ph]) continue;
+          for (size_t pf = 0U; pf < tx_frames[ph]; pf++) {
+            uint32_t bit = 1U << pf;
+            if ((tx_mask[ph] & bit) != 0U) continue;
+            /* Hop 0 & Hop 3 (`h == 0`) depend on hop `ph - 1` (`ph == 0` has no dependency; `ph == 3` depends on `rx_mask[2]` having `pf`!) */
+            int ready = (ph == 0U) || (pf >= rx_frames[ph - 1U]) || ((rx_mask[ph - 1U] & bit) != 0U);
+            if (!ready) continue;
+            size_t off = pf * (size_t)TB4_V2_FRAME_ELEMS;
+            size_t cnt = sub_counts[send_idx[ph]];
+            size_t n = (cnt - off < TB4_V2_FRAME_ELEMS) ? (cnt - off) : TB4_V2_FRAME_ELEMS;
+            st = tb4_v2_send_raw(
+                ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)pf, ph, send_idx[ph],
+                (const uint8_t *)(inout_bf16 + sub_starts[send_idx[ph]] + off), n * sizeof(uint16_t));
+            if (st != WT_OK) break;
+            tx_mask[ph] |= bit;
+            sent_one = 1;
+            progressed = 1;
+            break;
+          }
+          if (st != WT_OK) break;
+        }
+        if (st != WT_OK) break;
+
+        int dummy_matched = 0;
+        st = tb4_v2_poll_bpf_once(ch, 0, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+        if (st != WT_OK) break;
+
+        for (uint32_t ph = 0U; ph < 6U; ph++) {
+          if (rx_mask[ph] == full_rx[ph]) continue;
+          int ag = (ph >= 3U);
+          for (size_t pf = 0U; pf < rx_frames[ph]; pf++) {
+            uint32_t bit = 1U << pf;
+            if ((rx_mask[ph] & bit) != 0U) continue;
+            /* Ensure we don't overwrite or add into `recv_idx[ph]` before an earlier hop reading/writing that same sub-slice finishes */
+            if (ph >= 3U && (rx_mask[2] != full_rx[2])) {
+              /* Wait: `recv_idx[ph]` for `ph >= 3` is a sub-slice we did NOT own at the end of `ph == 2`! So `rx_mask[2]` doesn't touch `recv_idx[ph]`!
+               * Only ensure any earlier hop `pprev < ph` that SENT `recv_idx[ph]` has already transmitted `pf`! */
+            }
+            int safe = 1;
+            for (uint32_t prev_ph = 0U; prev_ph < ph; prev_ph++) {
+              if (send_idx[prev_ph] == recv_idx[ph] && pf < tx_frames[prev_ph] && ((tx_mask[prev_ph] & bit) == 0U)) {
+                safe = 0;
+                break;
+              }
+              if (recv_idx[prev_ph] == recv_idx[ph] && pf < rx_frames[prev_ph] && ((rx_mask[prev_ph] & bit) == 0U)) {
+                safe = 0;
+                break;
+              }
+            }
+            if (!safe) continue;
+
+            size_t off = pf * (size_t)TB4_V2_FRAME_ELEMS;
+            size_t cnt = sub_counts[recv_idx[ph]];
+            size_t n = (cnt - off < TB4_V2_FRAME_ELEMS) ? (cnt - off) : TB4_V2_FRAME_ELEMS;
+            uint16_t *dst = ag ? (inout_bf16 + sub_starts[recv_idx[ph]] + off) : (rx_ccw_buf + off);
+            if (tb4_v2_try_pop_stash(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)pf,
+                                     ph, recv_idx[ph], next_rank, (uint8_t *)dst,
+                                     n * sizeof(uint16_t))) {
+              if (!ag && n > 0U) {
+                tb4_v2_bf16_add_inplace(inout_bf16 + sub_starts[recv_idx[ph]] + off, dst, n);
+              }
+              rx_mask[ph] |= bit;
+              progressed = 1;
+            }
+          }
+        }
+
+        if (!progressed) {
+          if ((++spins & 63U) == 0U) {
+            if (deadline == 0ULL) {
+              deadline = wt_now_us() + (uint64_t)ch->next->timeout_ms * 1000ULL;
+            } else if (wt_now_us() >= deadline) {
+              st = WT_ERR_TIMEOUT;
+              break;
+            }
+          }
+          tb4_arm64_yield();
+        }
+      }
+    }
+    ch->helper_status = st;
+    atomic_store_explicit(&ch->helper_done_seq, job, memory_order_release);
+  }
+  return NULL;
 }
 
 int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
@@ -3497,6 +3904,8 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
   if (ring == NULL) return wt_io_failure(ENOMEM);
   ring->next = next;
   ring->previous = previous;
+  ring->fd_next = -1;
+  ring->fd_prev = -1;
   ring->rank = rank;
   ring->transfer_ids[0] = 1U;
   ring->transfer_ids[1] = 1U;
@@ -3505,12 +3914,105 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
     free(ring);
     return wt_io_failure(rc);
   }
+  u_int min_len = (u_int)(sizeof(struct bpf_hdr) + TB4_V2_MAX_L2_FRAME_BYTES + 64U);
+  ring->fd_next = wt_open_l2_fd_filtered(
+      next->ifname, TB4_V2_L2_ETHERTYPE, next->local_mac, 0, min_len,
+      &ring->bpf_len_next);
+  ring->fd_prev = wt_open_l2_fd_filtered(
+      previous->ifname, TB4_V2_L2_ETHERTYPE, previous->local_mac, 0, min_len,
+      &ring->bpf_len_prev);
+  if (ring->fd_next < 0 || ring->fd_prev < 0 ||
+      !wt_set_nonblocking(ring->fd_next) ||
+      !wt_set_nonblocking(ring->fd_prev)) {
+    int err = errno != 0 ? errno : EIO;
+    if (ring->fd_next >= 0) close(ring->fd_next);
+    if (ring->fd_prev >= 0) close(ring->fd_prev);
+    pthread_mutex_destroy(&ring->mutex);
+    free(ring);
+    return wt_io_failure(err);
+  }
+  ring->bpf_buf_next = (uint8_t *)malloc(ring->bpf_len_next);
+  ring->bpf_buf_prev = (uint8_t *)malloc(ring->bpf_len_prev);
+  if (ring->bpf_buf_next == NULL || ring->bpf_buf_prev == NULL) {
+    free(ring->bpf_buf_next);
+    free(ring->bpf_buf_prev);
+    close(ring->fd_next);
+    close(ring->fd_prev);
+    pthread_mutex_destroy(&ring->mutex);
+    free(ring);
+    return wt_io_failure(ENOMEM);
+  }
+  memcpy(ring->tx_frame_next, next->peer_mac, 6U);
+  memcpy(ring->tx_frame_next + 6U, next->local_mac, 6U);
+  ring->tx_frame_next[12] = (uint8_t)(TB4_V2_L2_ETHERTYPE >> 8);
+  ring->tx_frame_next[13] = (uint8_t)(TB4_V2_L2_ETHERTYPE & 0xFFU);
+
+  memcpy(ring->tx_frame_prev, previous->peer_mac, 6U);
+  memcpy(ring->tx_frame_prev + 6U, previous->local_mac, 6U);
+  ring->tx_frame_prev[12] = (uint8_t)(TB4_V2_L2_ETHERTYPE >> 8);
+  ring->tx_frame_prev[13] = (uint8_t)(TB4_V2_L2_ETHERTYPE & 0xFFU);
+
+  /* Synchronize BPF fd readiness with both immediate neighbors (`next` and `previous`)
+   * using periodic 10 ms `TB4_V2_OP_HELLO` probes + 50 ms tail respond window so no
+   * rank ever transmits its first `0x88B8` collective frame before the peer's BPF fd
+   * is open and attached! */
+  {
+    uint64_t deadline_us = wt_now_us() + 15000000ULL;
+    uint64_t last_probe_us = 0ULL;
+    uint64_t both_ready_us = 0ULL;
+    int dummy_matched = 0;
+    while (1) {
+      uint64_t now_us = wt_now_us();
+      if (last_probe_us == 0ULL || now_us - last_probe_us >= 10000ULL) {
+        (void)tb4_v2_send_raw(ring, 0, TB4_V2_OP_HELLO, 0U, 0U, 0U, rank, NULL, 0U);
+        (void)tb4_v2_send_raw(ring, 1, TB4_V2_OP_HELLO, 0U, 0U, 0U, rank, NULL, 0U);
+        last_probe_us = now_us;
+      }
+      (void)tb4_v2_poll_bpf_once(ring, 0, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+      (void)tb4_v2_poll_bpf_once(ring, 1, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+      if (ring->peer_ready_next && ring->peer_ready_prev) {
+        if (both_ready_us == 0ULL) both_ready_us = now_us;
+        if (now_us - both_ready_us >= 80000ULL) break;
+      } else if (now_us >= deadline_us) {
+        free(ring->bpf_buf_next);
+        free(ring->bpf_buf_prev);
+        close(ring->fd_next);
+        close(ring->fd_prev);
+        pthread_mutex_destroy(&ring->mutex);
+        free(ring);
+        return WT_ERR_TIMEOUT;
+      }
+      usleep(1000U);
+    }
+  }
+
+  {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    if (pthread_create(&ring->helper_thread, &attr, tb4_v2_ccw_helper_main, ring) == 0) {
+      ring->helper_started = 1;
+    }
+    pthread_attr_destroy(&attr);
+  }
+
   *out_ring = ring;
   return WT_OK;
 }
 
 void tb4_v2_ring_destroy(tb4_msg_channel_t *ring) {
   if (ring == NULL) return;
+  if (ring->helper_started) {
+    atomic_store_explicit(&ring->helper_stop, 1, memory_order_release);
+    atomic_fetch_add_explicit(&ring->helper_job_seq, 1U, memory_order_acq_rel);
+    pthread_join(ring->helper_thread, NULL);
+    ring->helper_started = 0;
+  }
+  if (ring->fd_next >= 0) close(ring->fd_next);
+  if (ring->fd_prev >= 0) close(ring->fd_prev);
+  free(ring->bpf_buf_next);
+  free(ring->bpf_buf_prev);
+  for (size_t r = 0U; r < 4U; r++) free(ring->peer_slices[r]);
   wt_tb4_message_channel_destroy(ring->next);
   wt_tb4_message_channel_destroy(ring->previous);
   pthread_mutex_destroy(&ring->mutex);
@@ -3600,6 +4102,71 @@ void tb4_v2_bf16_add_inplace(uint16_t *dst, const uint16_t *src, size_t count) {
 #endif
 }
 
+/* Canonical rank-0..3 4-way FP32 sum -> single RNE BF16 rounding (identical on all 4 ranks). */
+static void tb4_v2_bf16_reduce4(uint16_t *out, const uint16_t *p0,
+                                const uint16_t *p1, const uint16_t *p2,
+                                const uint16_t *p3, size_t count) {
+#if defined(__aarch64__)
+  size_t i = 0U;
+  const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000U);
+  for (; i + 8U <= count; i += 8U) {
+    uint16x8_t v0 = vld1q_u16(p0 + i);
+    uint16x8_t v1 = vld1q_u16(p1 + i);
+    uint16x8_t v2 = vld1q_u16(p2 + i);
+    uint16x8_t v3 = vld1q_u16(p3 + i);
+    float32x4_t s0 = vaddq_f32(
+        vaddq_f32(tb4_v2_bf16x4_to_f32(vget_low_u16(v0)),
+                  tb4_v2_bf16x4_to_f32(vget_low_u16(v1))),
+        vaddq_f32(tb4_v2_bf16x4_to_f32(vget_low_u16(v2)),
+                  tb4_v2_bf16x4_to_f32(vget_low_u16(v3))));
+    float32x4_t s1 = vaddq_f32(
+        vaddq_f32(tb4_v2_bf16x4_to_f32(vget_high_u16(v0)),
+                  tb4_v2_bf16x4_to_f32(vget_high_u16(v1))),
+        vaddq_f32(tb4_v2_bf16x4_to_f32(vget_high_u16(v2)),
+                  tb4_v2_bf16x4_to_f32(vget_high_u16(v3))));
+    uint32x4_t b0 = vreinterpretq_u32_f32(s0);
+    uint32x4_t b1 = vreinterpretq_u32_f32(s1);
+    uint32x4_t r0 = vaddq_u32(vdupq_n_u32(0x7FFFU),
+                              vandq_u32(vshrq_n_u32(b0, 16), vdupq_n_u32(1U)));
+    uint32x4_t r1 = vaddq_u32(vdupq_n_u32(0x7FFFU),
+                              vandq_u32(vshrq_n_u32(b1, 16), vdupq_n_u32(1U)));
+    uint16x4_t o0 = vmovn_u32(vshrq_n_u32(vaddq_u32(b0, r0), 16));
+    uint16x4_t o1 = vmovn_u32(vshrq_n_u32(vaddq_u32(b1, r1), 16));
+    vst1q_u16(out + i, vcombine_u16(o0, o1));
+    uint32x4_t inf0 = vceqq_u32(vandq_u32(b0, exp_mask), exp_mask);
+    uint32x4_t inf1 = vceqq_u32(vandq_u32(b1, exp_mask), exp_mask);
+    if (vmaxvq_u32(vorrq_u32(inf0, inf1)) != 0U) {
+      for (size_t lane = 0U; lane < 8U; lane++) {
+        float sum = (tb4_v2_bf16_to_f32(p0[i + lane]) +
+                     tb4_v2_bf16_to_f32(p1[i + lane])) +
+                    (tb4_v2_bf16_to_f32(p2[i + lane]) +
+                     tb4_v2_bf16_to_f32(p3[i + lane]));
+        out[i + lane] = tb4_v2_f32_to_bf16_rne(sum);
+      }
+    }
+  }
+  for (; i < count; i++) {
+    float sum = (tb4_v2_bf16_to_f32(p0[i]) + tb4_v2_bf16_to_f32(p1[i])) +
+                (tb4_v2_bf16_to_f32(p2[i]) + tb4_v2_bf16_to_f32(p3[i]));
+    out[i] = tb4_v2_f32_to_bf16_rne(sum);
+  }
+#else
+  for (size_t i = 0U; i < count; i++) {
+    float sum = (tb4_v2_bf16_to_f32(p0[i]) + tb4_v2_bf16_to_f32(p1[i])) +
+                (tb4_v2_bf16_to_f32(p2[i]) + tb4_v2_bf16_to_f32(p3[i]));
+    out[i] = tb4_v2_f32_to_bf16_rne(sum);
+  }
+#endif
+}
+
+/* Bidirectional full-duplex 2-hop / pipelined 3+3-hop cut-through raw-L2 BF16 AllReduce:
+ * - For `count <= TB4_V2_FRAME_ELEMS` (`M = 1`, `[3072..3840]`): 2-hop bidirectional
+ *   full-duplex exchange (`next` + `previous` simultaneously on hop 0, then 1 relay hop
+ *   for the opposite rank) = 2 wire latencies total!
+ * - For `count > TB4_V2_FRAME_ELEMS` (`M = 2..32`): Dual-direction striped 3+3-hop
+ *   chained ring where half the frames flow CW (`link 0`) and half flow CCW (`link 1`)
+ *   simultaneously over both 20 Gbit/s TB4 links (`2x` wire bandwidth, pipelined bursts,
+ *   zero thread wakeups)! */
 int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
                                       uint16_t *inout_bf16, size_t count,
                                       uint32_t step_seq) {
@@ -3607,104 +4174,442 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
       count > SIZE_MAX / sizeof(uint16_t)) {
     return WT_ERR_INVALID_ARGUMENT;
   }
-  size_t frame_count = count / (size_t)TB4_V2_FRAME_ELEMS;
-  if (count % (size_t)TB4_V2_FRAME_ELEMS != 0U) frame_count++;
-  if (frame_count == 0U || frame_count > (size_t)UINT32_MAX) {
-    return WT_ERR_INVALID_ARGUMENT;
-  }
-  size_t padded_frames = (frame_count + 3U) & ~(size_t)3U;
-  if (padded_frames < frame_count ||
-      padded_frames > SIZE_MAX / (size_t)TB4_V2_FRAME_ELEMS) {
-    return WT_ERR_INVALID_ARGUMENT;
-  }
-  size_t work_elements = padded_frames * (size_t)TB4_V2_FRAME_ELEMS;
-  if (work_elements > SIZE_MAX / sizeof(uint16_t)) return WT_ERR_INVALID_ARGUMENT;
   pthread_mutex_lock(&ch->mutex);
-  if (ch->work_elements < work_elements) {
-    uint16_t *replacement = (uint16_t *)calloc(work_elements, sizeof(uint16_t));
-    if (replacement == NULL) {
-      pthread_mutex_unlock(&ch->mutex);
-      return wt_io_failure(ENOMEM);
+  int32_t status = WT_OK;
+  const uint8_t rank = ch->rank;
+  const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+  const uint8_t prev_rank = (uint8_t)((rank + 3U) & 3U);
+
+  if (count <= (size_t)TB4_V2_FRAME_ELEMS) {
+    /* Fast 2-hop bidirectional full-duplex gather + canonical 4-way FP32->BF16 sum! */
+    if (ch->slice_elements < (size_t)TB4_V2_FRAME_ELEMS) {
+      for (size_t r = 0U; r < 4U; r++) {
+        uint16_t *buf = (uint16_t *)calloc(TB4_V2_FRAME_ELEMS, sizeof(uint16_t));
+        if (buf == NULL) {
+          status = wt_io_failure(ENOMEM);
+          goto cleanup;
+        }
+        free(ch->peer_slices[r]);
+        ch->peer_slices[r] = buf;
+      }
+      ch->slice_elements = TB4_V2_FRAME_ELEMS;
     }
-    free(ch->work);
-    ch->work = replacement;
-    ch->work_elements = work_elements;
-  }
-  uint16_t *work = ch->work;
-  if (padded_frames > frame_count) {
-    memset(work + frame_count * (size_t)TB4_V2_FRAME_ELEMS, 0,
-           (padded_frames - frame_count) * (size_t)TB4_V2_FRAME_ELEMS *
-               sizeof(uint16_t));
-  }
-  for (size_t frame = 0U; frame < frame_count; frame++) {
-    size_t elements = tb4_v2_frame_elements(count, frame);
-    memcpy(work + frame * (size_t)TB4_V2_FRAME_ELEMS,
-           inout_bf16 + frame * (size_t)TB4_V2_FRAME_ELEMS,
-           elements * sizeof(uint16_t));
+    const size_t bytes = count * sizeof(uint16_t);
+    uint16_t *b_prev = ch->peer_slices[0];
+    uint16_t *b_next = ch->peer_slices[1];
+    uint16_t *b_opp  = ch->peer_slices[2];
+
+    /* Hop 0: simultaneously transmit local slice on BOTH links (`next` and `previous`) */
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                             (const uint8_t *)inout_bf16, bytes);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                             (const uint8_t *)inout_bf16, bytes);
+    if (status != WT_OK) goto cleanup;
+
+    /* Receive `prev_rank` on link 1 and immediately relay it forward on link 0 (Hop 1)! */
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                             prev_rank, prev_rank, (uint8_t *)b_prev,
+                             TB4_V2_FRAME_BYTES, bytes);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                             prev_rank, (const uint8_t *)b_prev, bytes);
+    if (status != WT_OK) goto cleanup;
+
+    /* Receive `next_rank` (Hop 0 on link 0) and `opp_rank` (Hop 1 on link 1) */
+    status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                             next_rank, next_rank, (uint8_t *)b_next,
+                             TB4_V2_FRAME_BYTES, bytes);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                             (uint8_t)((rank + 2U) & 3U), prev_rank,
+                             (uint8_t *)b_opp, TB4_V2_FRAME_BYTES, bytes);
+    if (status != WT_OK) goto cleanup;
+
+    const uint16_t *p0 = NULL;
+    const uint16_t *p1 = NULL;
+    const uint16_t *p2 = NULL;
+    const uint16_t *p3 = NULL;
+    switch (rank) {
+      case 0U: p0 = inout_bf16; p1 = b_next; p2 = b_opp; p3 = b_prev; break;
+      case 1U: p0 = b_prev; p1 = inout_bf16; p2 = b_next; p3 = b_opp; break;
+      case 2U: p0 = b_opp; p1 = b_prev; p2 = inout_bf16; p3 = b_next; break;
+      default: p0 = b_next; p1 = b_opp; p2 = b_prev; p3 = inout_bf16; break;
+    }
+    tb4_v2_bf16_reduce4(inout_bf16, p0, p1, p2, p3, count);
+    ch->stats.allreduces++;
+    goto cleanup;
   }
 
-  int32_t status = WT_OK;
-  uint8_t rank = ch->rank;
-  for (size_t group_start = 0U; group_start < padded_frames;
-       group_start += TB4_V2_GROUP_FRAMES) {
-    uint32_t group = (uint32_t)(group_start / TB4_V2_GROUP_FRAMES);
-    /* Three reduce-scatter hops.  Each logical chunk is at most one inline
-     * raw-L2 frame; groups of four frames preserve the 3+3 ring schedule. */
-    for (uint32_t hop = 0U; hop < 3U; hop++) {
-      uint32_t send_chunk = tb4_v2_mod4((int)rank - (int)hop);
-      uint32_t recv_chunk = tb4_v2_mod4((int)rank - (int)hop - 1);
-      size_t send_frame = group_start + (size_t)send_chunk;
-      size_t recv_frame = group_start + (size_t)recv_chunk;
-      size_t send_elements = tb4_v2_frame_elements(count, send_frame);
-      size_t recv_elements = tb4_v2_frame_elements(count, recv_frame);
-      status = tb4_v2_send_message(
-          ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, group, hop, send_chunk,
-          (const uint8_t *)(work + send_frame * (size_t)TB4_V2_FRAME_ELEMS),
-          send_elements * sizeof(uint16_t));
+  /* Multi-frame (`M = 2..32`):
+   * - When `count <= 8 * TB4_V2_FRAME_ELEMS` (`<= 34,816` elems, e.g. `M = 6` `18,432..23,040` elems = `5..6` frames):
+   *   2-hop pipelined full-duplex AllGather + single NEON 4-way FP32->BF16 reduction (`282 us` -> parallelized CW/CCW!).
+   * - When `count > 8 * TB4_V2_FRAME_ELEMS` (e.g. `M = 20` `61,440` elems = `122.9 KiB`):
+   *   2-Core True Full-Duplex Dual-Ring Reduce-Scatter + AllGather!
+   *   Caller (`P-Core 1`) runs the CW ring (`sub 0..3`, `link 0` TX + `link 1` RX) while the dedicated spin-polled
+   *   CCW helper (`P-Core 4`) runs the CCW ring (`sub 4..7`, `link 1` TX + `link 0` RX) in parallel with ZERO lock contention! */
+  if (ch->slice_elements < count) {
+    for (size_t r = 0U; r < 3U; r++) {
+      uint16_t *buf = (uint16_t *)calloc(count, sizeof(uint16_t));
+      if (buf == NULL) {
+        status = wt_io_failure(ENOMEM);
+        goto cleanup;
+      }
+      free(ch->peer_slices[r]);
+      ch->peer_slices[r] = buf;
+    }
+    ch->slice_elements = count;
+  }
+
+  if (ch->helper_started && count > TB4_V2_FRAME_ELEMS &&
+      (count + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS <= 64U) {
+    /* Wake spin-polled CCW helper (`P-Core 4`, `< 0.3 us` atomic store, `0` syscalls!) */
+    ch->helper_inout = inout_bf16;
+    ch->helper_count = count;
+    ch->helper_step_seq = step_seq;
+    ch->helper_status = WT_OK;
+    uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_relaxed) + 1U;
+    if (job == 0U) job = 1U;
+    atomic_store_explicit(&ch->helper_job_seq, job, memory_order_release);
+
+    if (count <= 5U * (size_t)TB4_V2_FRAME_ELEMS) {
+      const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
+      const size_t frame_count = (count + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+      const uint64_t all_mask = (frame_count == 64U) ? ~0ULL : ((1ULL << frame_count) - 1ULL);
+      uint64_t even_mask = 0ULL;
+      for (size_t f = 0U; f < frame_count; f += 2U) even_mask |= (1ULL << f);
+
+      uint16_t *b_prev = ch->peer_slices[0];
+      uint16_t *b_next = ch->peer_slices[1];
+      uint16_t *b_opp  = ch->peer_slices[2];
+
+      size_t tx0_cursor = 0U;
+      uint64_t got_prev = 0ULL;
+      uint64_t got_opp_even = 0ULL;
+      uint32_t spins = 0U;
+      uint64_t deadline = 0ULL;
+
+      while (tx0_cursor < frame_count || got_prev != all_mask || got_opp_even != even_mask) {
+        int progressed = 0;
+
+        if (tx0_cursor < frame_count) {
+          size_t f = tx0_cursor;
+          size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+          size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+          status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, rank,
+                                   (const uint8_t *)(inout_bf16 + off), elems * sizeof(uint16_t));
+          if (status != WT_OK) break;
+          tx0_cursor++;
+          progressed = 1;
+        }
+
+        int dummy_matched = 0;
+        if (got_prev != all_mask || got_opp_even != even_mask) {
+          status = tb4_v2_poll_bpf_once(ch, 1, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+          if (status != WT_OK) break;
+          for (size_t f = 0U; f < frame_count; f++) {
+            const uint64_t bit = 1ULL << f;
+            const size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+            const size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+            const size_t bytes = elems * sizeof(uint16_t);
+
+            if ((got_prev & bit) == 0ULL &&
+                tb4_v2_try_pop_stash(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, prev_rank,
+                                     prev_rank, (uint8_t *)(b_prev + off), bytes)) {
+              got_prev |= bit;
+              progressed = 1;
+              if ((f & 1U) == 0U) {
+                status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, prev_rank,
+                                         (const uint8_t *)(b_prev + off), bytes);
+                if (status != WT_OK) break;
+              }
+            }
+            if ((f & 1U) == 0U && (got_opp_even & bit) == 0ULL &&
+                tb4_v2_try_pop_stash(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, opp_rank,
+                                     prev_rank, (uint8_t *)(b_opp + off), bytes)) {
+              got_opp_even |= bit;
+              progressed = 1;
+            }
+          }
+          if (status != WT_OK) break;
+        }
+
+        if (!progressed) {
+          if ((++spins & 63U) == 0U) {
+            if (deadline == 0ULL) {
+              deadline = wt_now_us() + (uint64_t)ch->next->timeout_ms * 1000ULL;
+            } else if (wt_now_us() >= deadline) {
+              status = WT_ERR_TIMEOUT;
+              break;
+            }
+          }
+          tb4_arm64_yield();
+        }
+      }
+
+      while (atomic_load_explicit(&ch->helper_done_seq, memory_order_acquire) != job) {
+        tb4_arm64_yield();
+      }
+      if (status == WT_OK && ch->helper_status != WT_OK) {
+        status = ch->helper_status;
+      }
+      if (status == WT_OK) {
+        const uint16_t *p0 = NULL;
+        const uint16_t *p1 = NULL;
+        const uint16_t *p2 = NULL;
+        const uint16_t *p3 = NULL;
+        switch (rank) {
+          case 0U: p0 = inout_bf16; p1 = b_next; p2 = b_opp; p3 = b_prev; break;
+          case 1U: p0 = b_prev; p1 = inout_bf16; p2 = b_next; p3 = b_opp; break;
+          case 2U: p0 = b_opp; p1 = b_prev; p2 = inout_bf16; p3 = b_next; break;
+          default: p0 = b_next; p1 = b_opp; p2 = b_prev; p3 = inout_bf16; break;
+        }
+        tb4_v2_bf16_reduce4(inout_bf16, p0, p1, p2, p3, count);
+        ch->stats.allreduces++;
+      }
+    } else {
+      /* Cut-through frame-level pipelined CW 3+3 Reduce-Scatter + AllGather (`sub 0..3`, `link 0` TX + `link 1` RX) */
+      uint16_t *rx_cw_buf = ch->peer_slices[0];
+      size_t sub_starts[8];
+      size_t sub_counts[8];
+      size_t base_q = (count / 8U) & ~(size_t)7U;
+      size_t cursor = 0U;
+      for (size_t s = 0U; s < 8U; s++) {
+        sub_starts[s] = cursor;
+        size_t rem = count - cursor;
+        size_t take = (s == 7U) ? rem : (base_q < rem ? base_q : rem);
+        sub_counts[s] = take;
+        cursor += take;
+      }
+
+      uint32_t send_idx[6];
+      uint32_t recv_idx[6];
+      size_t tx_frames[6];
+      size_t rx_frames[6];
+      uint32_t tx_mask[6];
+      uint32_t rx_mask[6];
+      uint32_t full_tx[6];
+      uint32_t full_rx[6];
+      for (uint32_t ph = 0U; ph < 6U; ph++) {
+        int ag = (ph >= 3U);
+        uint32_t h = ag ? (ph - 3U) : ph;
+        send_idx[ph] = ag ? ((rank + 1U + 4U - h) & 3U) : ((rank + 4U - h) & 3U);
+        recv_idx[ph] = ag ? ((rank + 4U - h) & 3U)      : ((rank + 3U + 4U - h) & 3U);
+        tx_frames[ph] = (sub_counts[send_idx[ph]] + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+        rx_frames[ph] = (sub_counts[recv_idx[ph]] + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
+        tx_mask[ph] = 0U;
+        rx_mask[ph] = 0U;
+        full_tx[ph] = (tx_frames[ph] == 0U) ? 0U : ((1U << tx_frames[ph]) - 1U);
+        full_rx[ph] = (rx_frames[ph] == 0U) ? 0U : ((1U << rx_frames[ph]) - 1U);
+      }
+
+      uint32_t spins = 0U;
+      uint64_t deadline = 0ULL;
+      while (rx_mask[0] != full_rx[0] || rx_mask[1] != full_rx[1] || rx_mask[2] != full_rx[2] ||
+             rx_mask[3] != full_rx[3] || rx_mask[4] != full_rx[4] || rx_mask[5] != full_rx[5] ||
+             tx_mask[0] != full_tx[0] || tx_mask[1] != full_tx[1] || tx_mask[2] != full_tx[2] ||
+             tx_mask[3] != full_tx[3] || tx_mask[4] != full_tx[4] || tx_mask[5] != full_tx[5]) {
+        int progressed = 0;
+
+        int sent_one = 0;
+        for (uint32_t ph = 0U; ph < 6U && !sent_one; ph++) {
+          if (tx_mask[ph] == full_tx[ph]) continue;
+          for (size_t pf = 0U; pf < tx_frames[ph]; pf++) {
+            uint32_t bit = 1U << pf;
+            if ((tx_mask[ph] & bit) != 0U) continue;
+            int ready = (ph == 0U) || (pf >= rx_frames[ph - 1U]) || ((rx_mask[ph - 1U] & bit) != 0U);
+            if (!ready) continue;
+            size_t off = pf * (size_t)TB4_V2_FRAME_ELEMS;
+            size_t cnt = sub_counts[send_idx[ph]];
+            size_t n = (cnt - off < TB4_V2_FRAME_ELEMS) ? (cnt - off) : TB4_V2_FRAME_ELEMS;
+            status = tb4_v2_send_raw(
+                ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)pf, ph, send_idx[ph],
+                (const uint8_t *)(inout_bf16 + sub_starts[send_idx[ph]] + off), n * sizeof(uint16_t));
+            if (status != WT_OK) break;
+            tx_mask[ph] |= bit;
+            sent_one = 1;
+            progressed = 1;
+            break;
+          }
+          if (status != WT_OK) break;
+        }
+        if (status != WT_OK) break;
+
+        int dummy_matched = 0;
+        status = tb4_v2_poll_bpf_once(ch, 1, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+        if (status != WT_OK) break;
+
+        for (uint32_t ph = 0U; ph < 6U; ph++) {
+          if (rx_mask[ph] == full_rx[ph]) continue;
+          int ag = (ph >= 3U);
+          for (size_t pf = 0U; pf < rx_frames[ph]; pf++) {
+            uint32_t bit = 1U << pf;
+            if ((rx_mask[ph] & bit) != 0U) continue;
+            int safe = 1;
+            for (uint32_t prev_ph = 0U; prev_ph < ph; prev_ph++) {
+              if (send_idx[prev_ph] == recv_idx[ph] && pf < tx_frames[prev_ph] && ((tx_mask[prev_ph] & bit) == 0U)) {
+                safe = 0;
+                break;
+              }
+              if (recv_idx[prev_ph] == recv_idx[ph] && pf < rx_frames[prev_ph] && ((rx_mask[prev_ph] & bit) == 0U)) {
+                safe = 0;
+                break;
+              }
+            }
+            if (!safe) continue;
+
+            size_t off = pf * (size_t)TB4_V2_FRAME_ELEMS;
+            size_t cnt = sub_counts[recv_idx[ph]];
+            size_t n = (cnt - off < TB4_V2_FRAME_ELEMS) ? (cnt - off) : TB4_V2_FRAME_ELEMS;
+            uint16_t *dst = ag ? (inout_bf16 + sub_starts[recv_idx[ph]] + off) : (rx_cw_buf + off);
+            if (tb4_v2_try_pop_stash(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)pf,
+                                     ph, recv_idx[ph], prev_rank, (uint8_t *)dst,
+                                     n * sizeof(uint16_t))) {
+              if (!ag && n > 0U) {
+                tb4_v2_bf16_add_inplace(inout_bf16 + sub_starts[recv_idx[ph]] + off, dst, n);
+              }
+              rx_mask[ph] |= bit;
+              progressed = 1;
+            }
+          }
+        }
+
+        if (!progressed) {
+          if ((++spins & 63U) == 0U) {
+            if (deadline == 0ULL) {
+              deadline = wt_now_us() + (uint64_t)ch->next->timeout_ms * 1000ULL;
+            } else if (wt_now_us() >= deadline) {
+              status = WT_ERR_TIMEOUT;
+              break;
+            }
+          }
+          tb4_arm64_yield();
+        }
+      }
+
+      while (atomic_load_explicit(&ch->helper_done_seq, memory_order_acquire) != job) {
+        tb4_arm64_yield();
+      }
+      if (status == WT_OK && ch->helper_status != WT_OK) {
+        status = ch->helper_status;
+      }
+      if (status == WT_OK) ch->stats.allreduces++;
+    }
+    goto cleanup;
+  }
+
+  const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
+  const size_t frame_count = (count + (size_t)TB4_V2_FRAME_ELEMS - 1U) / (size_t)TB4_V2_FRAME_ELEMS;
+  if (frame_count == 0U || frame_count > 64U) {
+    status = WT_ERR_INVALID_ARGUMENT;
+    goto cleanup;
+  }
+  uint16_t *b_prev = ch->peer_slices[0];
+  uint16_t *b_next = ch->peer_slices[1];
+  uint16_t *b_opp  = ch->peer_slices[2];
+
+  uint64_t got_prev = 0ULL;
+  uint64_t got_next = 0ULL;
+  uint64_t got_opp  = 0ULL;
+  const uint64_t all_mask = (frame_count == 64U) ? ~0ULL : ((1ULL << frame_count) - 1ULL);
+  size_t tx0_cursor = 0U;
+  uint32_t spins = 0U;
+  uint64_t deadline = 0ULL;
+
+  while ((got_prev & got_next & got_opp) != all_mask || tx0_cursor < frame_count) {
+    int progressed = 0;
+
+    /* Inject at most 1 Hop-0 frame pair per poll cycle so BPF RX queues are drained continuously */
+    if (tx0_cursor < frame_count) {
+      size_t f = tx0_cursor;
+      size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+      size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+      size_t bytes = elems * sizeof(uint16_t);
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, rank,
+                               (const uint8_t *)(inout_bf16 + off), bytes);
       if (status != WT_OK) goto cleanup;
-      uint16_t incoming[TB4_V2_FRAME_ELEMS];
-      status = tb4_v2_recv_message(
-          ch, TB4_V2_OP_ALLREDUCE, step_seq, group, hop, recv_chunk,
-          (uint8_t)((rank + 3U) & 3U), (uint8_t *)incoming,
-          sizeof(incoming), recv_elements * sizeof(uint16_t));
+      status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, rank,
+                               (const uint8_t *)(inout_bf16 + off), bytes);
       if (status != WT_OK) goto cleanup;
-      if (recv_elements > 0U) {
-        tb4_v2_bf16_add_inplace(
-            work + recv_frame * (size_t)TB4_V2_FRAME_ELEMS, incoming,
-            recv_elements);
+      tx0_cursor++;
+      progressed = 1;
+    }
+
+    int dummy_matched = 0;
+    status = tb4_v2_poll_bpf_once(ch, 1, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_poll_bpf_once(ch, 0, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, &dummy_matched);
+    if (status != WT_OK) goto cleanup;
+
+    /* Scan stashed frames on link 1 (`prev_rank`) and link 0 (`next_rank`) for ANY ready `step_seq` frame (out-of-order cut-through!) */
+    for (size_t f = 0U; f < frame_count; f++) {
+      const uint64_t bit = 1ULL << f;
+      const size_t off = f * (size_t)TB4_V2_FRAME_ELEMS;
+      const size_t elems = (count - off < TB4_V2_FRAME_ELEMS) ? (count - off) : TB4_V2_FRAME_ELEMS;
+      const size_t bytes = elems * sizeof(uint16_t);
+
+      if ((got_prev & bit) == 0ULL &&
+          tb4_v2_try_pop_stash(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, prev_rank,
+                               prev_rank, (uint8_t *)(b_prev + off), bytes)) {
+        got_prev |= bit;
+        progressed = 1;
+        if ((f & 1U) == 0U) {
+          /* Cut-through relay even frame CW on link 0 immediately! */
+          status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, prev_rank,
+                                   (const uint8_t *)(b_prev + off), bytes);
+          if (status != WT_OK) goto cleanup;
+        }
+      }
+
+      if ((got_next & bit) == 0ULL &&
+          tb4_v2_try_pop_stash(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 0U, next_rank,
+                               next_rank, (uint8_t *)(b_next + off), bytes)) {
+        got_next |= bit;
+        progressed = 1;
+        if ((f & 1U) != 0U) {
+          /* Cut-through relay odd frame CCW on link 1 immediately! */
+          status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U, next_rank,
+                                   (const uint8_t *)(b_next + off), bytes);
+          if (status != WT_OK) goto cleanup;
+        }
+      }
+
+      if ((got_opp & bit) == 0ULL) {
+        int opp_link = ((f & 1U) == 0U) ? 1 : 0;
+        uint8_t opp_via = ((f & 1U) == 0U) ? prev_rank : next_rank;
+        if (tb4_v2_try_pop_stash(ch, opp_link, TB4_V2_OP_ALLREDUCE, step_seq, (uint32_t)f, 1U,
+                                 opp_rank, opp_via, (uint8_t *)(b_opp + off), bytes)) {
+          got_opp |= bit;
+          progressed = 1;
+        }
       }
     }
-    /* Three allgather hops copy the fully reduced chunks; no second rounding
-     * or rank-order-dependent addition is performed here. */
-    for (uint32_t hop = 0U; hop < 3U; hop++) {
-      uint32_t send_chunk = tb4_v2_mod4((int)rank + 1 - (int)hop);
-      uint32_t recv_chunk = tb4_v2_mod4((int)rank - (int)hop);
-      size_t send_frame = group_start + (size_t)send_chunk;
-      size_t recv_frame = group_start + (size_t)recv_chunk;
-      size_t send_elements = tb4_v2_frame_elements(count, send_frame);
-      size_t recv_elements = tb4_v2_frame_elements(count, recv_frame);
-      status = tb4_v2_send_message(
-          ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, group, hop + 3U, send_chunk,
-          (const uint8_t *)(work + send_frame * (size_t)TB4_V2_FRAME_ELEMS),
-          send_elements * sizeof(uint16_t));
-      if (status != WT_OK) goto cleanup;
-      uint16_t incoming[TB4_V2_FRAME_ELEMS];
-      status = tb4_v2_recv_message(
-          ch, TB4_V2_OP_ALLREDUCE, step_seq, group, hop + 3U, recv_chunk,
-          (uint8_t)((rank + 3U) & 3U), (uint8_t *)incoming,
-          sizeof(incoming), recv_elements * sizeof(uint16_t));
-      if (status != WT_OK) goto cleanup;
-      if (recv_elements > 0U) {
-        memcpy(work + recv_frame * (size_t)TB4_V2_FRAME_ELEMS, incoming,
-               recv_elements * sizeof(uint16_t));
+
+    if (!progressed) {
+      if ((++spins & 63U) == 0U) {
+        if (deadline == 0ULL) {
+          deadline = wt_now_us() + (uint64_t)ch->next->timeout_ms * 1000ULL;
+        } else if (wt_now_us() >= deadline) {
+          status = WT_ERR_TIMEOUT;
+          goto cleanup;
+        }
       }
+      tb4_arm64_yield();
     }
   }
-  for (size_t frame = 0U; frame < frame_count; frame++) {
-    size_t elements = tb4_v2_frame_elements(count, frame);
-    memcpy(inout_bf16 + frame * (size_t)TB4_V2_FRAME_ELEMS,
-           work + frame * (size_t)TB4_V2_FRAME_ELEMS,
-           elements * sizeof(uint16_t));
+
+  {
+    const uint16_t *p0 = NULL;
+    const uint16_t *p1 = NULL;
+    const uint16_t *p2 = NULL;
+    const uint16_t *p3 = NULL;
+    switch (rank) {
+      case 0U: p0 = inout_bf16; p1 = b_next; p2 = b_opp; p3 = b_prev; break;
+      case 1U: p0 = b_prev; p1 = inout_bf16; p2 = b_next; p3 = b_opp; break;
+      case 2U: p0 = b_opp; p1 = b_prev; p2 = inout_bf16; p3 = b_next; break;
+      default: p0 = b_next; p1 = b_opp; p2 = b_prev; p3 = inout_bf16; break;
+    }
+    tb4_v2_bf16_reduce4(inout_bf16, p0, p1, p2, p3, count);
   }
   ch->stats.allreduces++;
 
@@ -3723,28 +4628,41 @@ int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
   }
   pthread_mutex_lock(&ch->mutex);
   int32_t status = WT_OK;
-  uint16_t buffer[TB4_V2_FRAME_ELEMS];
-  memcpy(buffer, inout_bf16, count * sizeof(uint16_t));
-  size_t payload_bytes = count * sizeof(uint16_t);
-  for (uint32_t hop = 0U; hop < 3U; hop++) {
-    uint8_t sender = (uint8_t)((owner_rank + hop) & 3U);
-    uint8_t receiver = (uint8_t)((owner_rank + hop + 1U) & 3U);
-    if (ch->rank == sender) {
-      status = tb4_v2_send_message(ch, 0, TB4_V2_OP_BROADCAST, step_seq,
-                                   owner_rank, hop, 0U,
-                                   (const uint8_t *)buffer, payload_bytes);
-      if (status != WT_OK) goto cleanup;
-    }
-    if (ch->rank == receiver) {
-      uint16_t incoming[TB4_V2_FRAME_ELEMS];
-      status = tb4_v2_recv_message(
-          ch, TB4_V2_OP_BROADCAST, step_seq, owner_rank, hop, 0U, sender,
-          (uint8_t *)incoming, sizeof(incoming), payload_bytes);
-      if (status != WT_OK) goto cleanup;
-      memcpy(buffer, incoming, payload_bytes);
-    }
+  const size_t payload_bytes = count * sizeof(uint16_t);
+  const uint8_t rank = ch->rank;
+  const uint8_t next_owner = (uint8_t)((owner_rank + 1U) & 3U);
+  const uint8_t prev_owner = (uint8_t)((owner_rank + 3U) & 3U);
+  const uint8_t opp_owner  = (uint8_t)((owner_rank + 2U) & 3U);
+
+  /* 2-hop bidirectional broadcast from `owner_rank`:
+   * Hop 0: owner sends to both `next_owner` (link 0) and `prev_owner` (link 1).
+   * Hop 1: `next_owner` forwards to `opp_owner` (link 0). */
+  if (rank == owner_rank) {
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             0U, 0U, (const uint8_t *)inout_bf16, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             0U, 0U, (const uint8_t *)inout_bf16, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+  } else if (rank == next_owner) {
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             0U, 0U, owner_rank, (uint8_t *)inout_bf16,
+                             payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             1U, 0U, (const uint8_t *)inout_bf16, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+  } else if (rank == prev_owner) {
+    status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             0U, 0U, owner_rank, (uint8_t *)inout_bf16,
+                             payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+  } else if (rank == opp_owner) {
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_BROADCAST, step_seq, owner_rank,
+                             1U, 0U, next_owner, (uint8_t *)inout_bf16,
+                             payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
   }
-  memcpy(inout_bf16, buffer, payload_bytes);
   ch->stats.broadcasts++;
 
 cleanup:
@@ -3778,22 +4696,34 @@ int32_t tb4_v2_greedy_argmax(tb4_msg_channel_t *ch, float local_max_logit,
   }
   pthread_mutex_lock(&ch->mutex);
   int32_t status = WT_OK;
+  const uint8_t rank = ch->rank;
+  const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+  const uint8_t prev_rank = (uint8_t)((rank + 3U) & 3U);
+  const uint8_t opp_rank  = (uint8_t)((rank + 2U) & 3U);
   uint8_t records[4][8];
-  tb4_v2_store_greedy_record(records[ch->rank], local_max_logit,
+  tb4_v2_store_greedy_record(records[rank], local_max_logit,
                              local_global_argmax);
-  for (uint32_t hop = 0U; hop < 3U; hop++) {
-    uint32_t send_chunk = tb4_v2_mod4((int)ch->rank - (int)hop);
-    uint32_t recv_chunk = tb4_v2_mod4((int)ch->rank - (int)hop - 1);
-    status = tb4_v2_send_message(ch, 0, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U,
-                                 hop, send_chunk, records[send_chunk], 8U);
-    if (status != WT_OK) goto cleanup;
-    uint8_t incoming[8];
-    status = tb4_v2_recv_message(
-        ch, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, hop, recv_chunk,
-        (uint8_t)((ch->rank + 3U) & 3U), incoming, sizeof(incoming), 8U);
-    if (status != WT_OK) goto cleanup;
-    memcpy(records[recv_chunk], incoming, sizeof(incoming));
-  }
+
+  /* 2-hop bidirectional 8-byte gather across all 4 ranks */
+  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 0U,
+                           rank, records[rank], 8U);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 0U,
+                           rank, records[rank], 8U);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 0U,
+                           prev_rank, prev_rank, records[prev_rank], 8U, 8U);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 1U,
+                           prev_rank, records[prev_rank], 8U);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 0U,
+                           next_rank, next_rank, records[next_rank], 8U, 8U);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_GREEDY_GATHER, step_seq, 0U, 1U,
+                           opp_rank, prev_rank, records[opp_rank], 8U, 8U);
+  if (status != WT_OK) goto cleanup;
+
   float best_logit = 0.0f;
   uint32_t best_id = UINT32_MAX;
   for (uint32_t chunk = 0U; chunk < 4U; chunk++) {

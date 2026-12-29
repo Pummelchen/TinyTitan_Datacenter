@@ -198,10 +198,9 @@ def build_24_stage_schedule(
                 f"python3 {src_dir}/tools/capture_v2_m0_trace.py --trace-dir {v2_models}; "
                 f"{src_dir}/.build/release/ttdd-pack-v2 --mode profile-hot --model-root {fast_models} "
                 f"--trace {v2_models}/v1_router_trace.json --out {v2_models}/top96_experts_per_layer.json && "
-                f"for peer in node2 node3 node4; do "
-                f"ssh -T -o BatchMode=yes \"$peer\" 'mkdir -p {v2_models}' && "
-                f"rsync -az {v2_models}/v1_router_trace.json {v2_models}/shortcut_samples_f32.bin "
-                f"{v2_models}/top96_experts_per_layer.json \"$peer:{v2_models}/\"; done"
+                f"~/Downloads/TTDD/bin/ttdd-tb4-copy {v2_models}/v1_router_trace.json '~/Downloads/TTDD/models/mistral5nano-v2/v1_router_trace.json' && "
+                f"~/Downloads/TTDD/bin/ttdd-tb4-copy {v2_models}/shortcut_samples_f32.bin '~/Downloads/TTDD/models/mistral5nano-v2/shortcut_samples_f32.bin' && "
+                f"~/Downloads/TTDD/bin/ttdd-tb4-copy {v2_models}/top96_experts_per_layer.json '~/Downloads/TTDD/models/mistral5nano-v2/top96_experts_per_layer.json'"
             ),
         ),
         (
@@ -218,7 +217,7 @@ def build_24_stage_schedule(
                 f"--samples {v2_models}/shortcut_samples_f32.bin --out {v2_models}' && "
                 f"EMBED_SHA=$(shasum -a 256 {v2_models}/node1/embed_top16k_q8.bin | awk '{{print $1}}') && "
                 f"for idx in 2 3 4; do peer=\"node$idx\"; "
-                f"rsync -az {v2_models}/node1/embed_top16k_q8.bin \"$peer:{v2_models}/node$idx/embed_top16k_q8.bin\" && "
+                f"~/Downloads/TTDD/bin/ttdd-tb4-copy --target \"$peer\" {v2_models}/node1/embed_top16k_q8.bin \"~/Downloads/TTDD/models/mistral5nano-v2/node$idx/embed_top16k_q8.bin\" && "
                 f"PEER_SHA=$(ssh -T -o BatchMode=yes \"$peer\" \"shasum -a 256 {v2_models}/node$idx/embed_top16k_q8.bin\" | awk '{{print $1}}') && "
                 f"test \"$EMBED_SHA\" = \"$PEER_SHA\"; done"
             ),
@@ -1499,12 +1498,29 @@ def execute_hardware_schedule(
             ),
             timeout_sec=1800,
         )
-        for peer in NODES[1:]:
-            tx.run_ssh(
-                "node1",
-                f"rsync -az --delete ~/Downloads/TTDD/{src_rel}/ {peer}:~/Downloads/TTDD/{src_rel}/",
-                timeout_sec=900,
-            )
+        tx.run_ssh(
+            "node1",
+            (
+                f"STAGE_DIR=$(mktemp -d /tmp/ttdd-v2-tb4-stage.XXXXXX) && "
+                f"mkdir -p \"$STAGE_DIR/.build/out/Products/Release\" && "
+                f"ln -sfn out/Products/Release \"$STAGE_DIR/.build/release\" && "
+                f"cp -R ~/Downloads/TTDD/{src_rel}/Package.swift ~/Downloads/TTDD/{src_rel}/Sources "
+                f"~/Downloads/TTDD/{src_rel}/Tests ~/Downloads/TTDD/{src_rel}/tools "
+                f"~/Downloads/TTDD/{src_rel}/Vendor ~/Downloads/TTDD/{src_rel}/docs \"$STAGE_DIR/\" && "
+                f"cp -R ~/Downloads/TTDD/{src_rel}/.build/out/Products/Release/ttdd "
+                f"~/Downloads/TTDD/{src_rel}/.build/out/Products/Release/ttdd-pack-v2 "
+                f"~/Downloads/TTDD/{src_rel}/.build/out/Products/Release/ttdd-monitor "
+                f"~/Downloads/TTDD/{src_rel}/.build/out/Products/Release/TTDDv2Tests.xctest "
+                f"~/Downloads/TTDD/{src_rel}/.build/out/Products/Release/*.bundle "
+                f"\"$STAGE_DIR/.build/out/Products/Release/\" && "
+                f"if [ -f ~/Downloads/TTDD/{src_rel}/.build/release/compile_v2_ane_prefill_chunks ]; then "
+                f"cp -f ~/Downloads/TTDD/{src_rel}/.build/release/compile_v2_ane_prefill_chunks "
+                f"\"$STAGE_DIR/.build/out/Products/Release/\"; fi && "
+                f"~/Downloads/TTDD/bin/ttdd-tb4-copy \"$STAGE_DIR\" \"~/Downloads/TTDD/{src_rel}\" && "
+                f"rm -rf \"$STAGE_DIR\""
+            ),
+            timeout_sec=600,
+        )
 
     collected_traces: list[dict[str, Any]] = []
 
@@ -1546,8 +1562,7 @@ def execute_hardware_schedule(
                 "node1",
                 (
                     f"cp ~/Downloads/TTDD/{src_rel}/.build/release/ttdd ~/Downloads/TTDD/mistral-run/ttdd && "
-                    f"for peer in node2 node3 node4; do "
-                    f"rsync -az ~/Downloads/TTDD/{src_rel}/.build/release/ttdd \"$peer:~/Downloads/TTDD/mistral-run/ttdd\"; done"
+                    f"~/Downloads/TTDD/bin/ttdd-tb4-copy ~/Downloads/TTDD/{src_rel}/.build/release/ttdd '~/Downloads/TTDD/mistral-run/ttdd'"
                 ),
                 timeout_sec=300,
             )

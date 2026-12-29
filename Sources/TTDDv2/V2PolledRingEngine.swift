@@ -322,7 +322,11 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         } else {
             status = -1
         }
-        precondition(status == 0, "TB4 raw-L2 AllReduce failed: \(status)")
+        if status != 0 {
+            fputs("TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)\n", stderr)
+            fflush(stderr)
+        }
+        precondition(status == 0, "TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)")
         tb4ReleaseFence()
         event.signaledValue = waitVal &+ 1
     }

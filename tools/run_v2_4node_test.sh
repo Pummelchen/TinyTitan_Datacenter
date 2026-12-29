@@ -238,10 +238,12 @@ if [[ "$NODE1_ONLY" == "0" ]]; then
   rm -rf "$tb4_tmp"
 fi
 
+TB4_HOSTS=(127.0.0.1 10.44.12.2 10.44.23.2 10.44.41.2)
 run_on_rank() {
   local rank="$1"
   local node="${NODES[$rank]}"
-  ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$node" \
+  local target_host="${TB4_HOSTS[$rank]}"
+  ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "${node}@${target_host}" \
     "export PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin TTDD_RANK=${rank} TTDD_V2_RANK=${rank} TTDD_V2_RANKS=4 TTDD_V2_NODE_DIR=\$HOME/Downloads/TTDD/models/mistral5nano-v2/node$((rank + 1)); cd ${SOURCE_DIR} || exit 78; ${REMOTE_CMD}"
 }
 

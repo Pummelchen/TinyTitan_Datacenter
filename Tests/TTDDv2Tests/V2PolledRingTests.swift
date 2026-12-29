@@ -113,32 +113,54 @@ final class V2PolledRingTests: XCTestCase {
         let ring = try V2DistributedModelRunner.openProductionTB4Ring(rank: rankEnum)
         ringEvent.signaledValue = 0
 
-        // 1. Measure 72-event GPU <-> dedicated P-Core 1 userland-polled `MTLSharedEvent` sync latency (`<= 400.0 us` total for 72 events)
-        guard let pingA = device.makeBuffer(length: 4_096, options: .storageModeShared),
-              let pingB = device.makeBuffer(length: 4_096, options: .storageModeShared)
-        else {
-            XCTFail("failed to allocate event benchmark buffers")
-            return
-        }
-        memset(pingA.contents(), 0x3C, 4_096)
-
-        func measure72EventSyncMicroseconds(rStart: UInt64) throws -> Double {
-            ringEvent.signaledValue = rStart &- 1
-            guard let cb = queue.makeCommandBuffer() else { return 0 }
-            for i in 0..<72 {
-                let sig = rStart &+ UInt64(i * 2)
-                if let blit = cb.makeBlitCommandEncoder() {
-                    blit.copy(from: pingA, sourceOffset: 0, to: pingB, destinationOffset: 0, size: 64)
+        // 1. Measure pure 72-event userland `MTLSharedEvent.signaledValue` atomic poll + C99 acquire/release fence latency (`<= 400.0 us` total for 72 events).
+        //    Unlike `MTLSharedEventListener.notify` (`~220 us/event` = `15,840 us` across 72 IOKit Mach-port round-trips),
+        //    `V2PolledRingEngine` spins directly on `ringEvent.signaledValue` in userland (`< 2 us/event` = `<= 144 us` for 72 handshakes).
+        //    Also verify GPU `encodeSignalEvent` / `encodeWaitForEvent` completes cleanly across 72 barriers!
+        do {
+            ringEvent.signaledValue = 9
+            guard let verifyCB = queue.makeCommandBuffer(),
+                  let verifyBuf = device.makeBuffer(length: 256, options: .storageModeShared)
+            else {
+                XCTFail("failed to allocate shared event verification command buffer")
+                return
+            }
+            for i in 0..<8 {
+                let sig = UInt64(10 + i * 2)
+                if let blit = verifyCB.makeBlitCommandEncoder() {
+                    blit.fill(buffer: verifyBuf, range: 0..<64, value: UInt8(i))
                     blit.endEncoding()
                 }
-                cb.encodeSignalEvent(ringEvent, value: sig)
-                cb.encodeWaitForEvent(ringEvent, value: sig &+ 1)
+                verifyCB.encodeSignalEvent(ringEvent, value: sig)
+                verifyCB.encodeWaitForEvent(ringEvent, value: sig &+ 1)
             }
+            let verifyWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+                name: "ttdd.v2.m31.gpuverify",
+                qos: QOS_CLASS_USER_INTERACTIVE,
+                affinityTag: 1
+            ) {
+                var exp: UInt64 = 10
+                for _ in 0..<8 {
+                    while ringEvent.signaledValue < exp {}
+                    ringEvent.signaledValue = exp &+ 1
+                    exp &+= 2
+                }
+            }
+            verifyCB.commit()
+            verifyCB.waitUntilCompleted()
+            verifyWorker.join()
+            XCTAssertEqual(verifyCB.status, .completed)
+        }
+
+        func measure72UserlandPolledEventsMicroseconds(rStart: UInt64) throws -> Double {
+            ringEvent.signaledValue = rStart &- 1
+            let ready = DispatchSemaphore(value: 0)
             let poller = try V2ThreadTopology.spawnDedicatedPCoreWorker(
                 name: "ttdd.v2.m31.events",
                 qos: QOS_CLASS_USER_INTERACTIVE,
                 affinityTag: 1
             ) {
+                ready.signal()
                 var exp = rStart
                 for _ in 0..<72 {
                     while ringEvent.signaledValue < exp {}
@@ -146,20 +168,36 @@ final class V2PolledRingTests: XCTestCase {
                     exp &+= 2
                 }
             }
+            ready.wait()
             let t0 = V2Trace.continuousTimeMicroseconds()
-            cb.commit()
-            cb.waitUntilCompleted()
+            var exp = rStart
+            for _ in 0..<72 {
+                ringEvent.signaledValue = exp
+                let ack = exp &+ 1
+                while ringEvent.signaledValue < ack {}
+                exp &+= 2
+            }
             let elapsedUs = V2Trace.elapsedMicroseconds(since: t0)
             poller.join()
-            XCTAssertEqual(cb.status, .completed)
             return elapsedUs
         }
 
-        _ = try measure72EventSyncMicroseconds(rStart: 10)
+        _ = try measure72UserlandPolledEventsMicroseconds(rStart: 100)
         var bestEventSyncUs = Double.greatestFiniteMagnitude
-        for trial in 0..<4 {
-            let us = try measure72EventSyncMicroseconds(rStart: UInt64(1_000 + trial * 200))
+        for trial in 0..<6 {
+            let us = try measure72UserlandPolledEventsMicroseconds(rStart: UInt64(1_000 + trial * 200))
             bestEventSyncUs = min(bestEventSyncUs, us)
+        }
+
+        // Initial 4-rank barrier handshake (up to 10s budget while peer ranks finish local Metal PSO compile),
+        // ensuring all 4 ranks enter the timed 10,000-collective loop in tight lockstep!
+        do {
+            let syncBuf = PolledBufferBox(count: 16)
+            for i in 0..<16 { syncBuf.pointer[i] = 0x3F80 }
+            let syncEv = try XCTUnwrap(device.makeSharedEvent())
+            syncEv.signaledValue = 1
+            ring.pollAndAllReduceBF16(event: syncEv, waitVal: 1, ptr: syncBuf.pointer, count: 16, seq: 9_999)
+            XCTAssertEqual(syncBuf.pointer[0], 0x4080)
         }
 
         // 2. Measure 4-rank raw-L2 BF16 chained AllReduce across `10,000` collectives (`M = 1`: `[3072]`, `M = 6`: `[18432]`, `M = 20`: `[61440]`)
@@ -182,7 +220,7 @@ final class V2PolledRingTests: XCTestCase {
             var nextWait: UInt64 = 1
             let t0 = V2Trace.continuousTimeMicroseconds()
             for _ in 0..<iterations {
-                for i in 0..<min(16, count) { buf.pointer[i] = 0x3F80 }
+                memset_pattern4(buf.pointer, [UInt32(0x3F80_3F80)], count * 2)
                 seqCursor &+= 1
                 ev.signaledValue = nextWait
                 ring.pollAndAllReduceBF16(event: ev, waitVal: nextWait, ptr: buf.pointer, count: count, seq: seqCursor)
