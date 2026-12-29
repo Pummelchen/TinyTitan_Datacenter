@@ -45,19 +45,28 @@ internal final class V2TreeMTPPipelines: @unchecked Sendable {
         device ushort*                yBF16    [[buffer(2)]], // [M, cols]
         constant V2MTPRMSNormParams&  p        [[buffer(3)]],
         uint m    [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_threadgroup]] // 0..31
+        uint tid  [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint nSg [[simdgroups_per_threadgroup]]
     ) {
-        if (m >= p.batchM || lane >= 32u) return;
+        if (m >= p.batchM) return;
+        const uint nThreads = nSg << 5u;
+        threadgroup float tg_partial[8];
         device const ushort* xRow = xBF16 + ulong(m) * ulong(p.cols);
         device ushort*       yRow = yBF16 + ulong(m) * ulong(p.cols);
         float sumSq = 0.0f;
-        for (uint c = lane; c < p.cols; c += 32u) {
+        for (uint c = tid; c < p.cols; c += nThreads) {
             const float v = v2_bf16_to_f32(xRow[c]);
             sumSq = fma(v, v, sumSq);
         }
-        sumSq = simd_sum(sumSq);
-        const float inv = rsqrt(sumSq / float(p.cols) + p.eps);
-        for (uint c = lane; c < p.cols; c += 32u) {
+        const float sg = simd_sum(sumSq);
+        if (laneId == 0u) tg_partial[simdId] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float totalSq = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) totalSq += tg_partial[s];
+        const float inv = rsqrt(totalSq / float(p.cols) + p.eps);
+        for (uint c = tid; c < p.cols; c += nThreads) {
             const float v = v2_bf16_to_f32(xRow[c]);
             const float w = v2_bf16_to_f32(wBF16[c]);
             yRow[c] = v2_f32_to_bf16_rne(v * inv * w);
@@ -82,24 +91,33 @@ internal final class V2TreeMTPPipelines: @unchecked Sendable {
         device ushort*                sliceOut   [[buffer(4)]], // [M, 1536]
         constant V2EagleSliceParams&  p          [[buffer(5)]],
         uint m    [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_threadgroup]] // 0..31
+        uint tid  [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint nSg [[simdgroups_per_threadgroup]]
     ) {
-        if (m >= p.batchM || lane >= 32u) return;
+        if (m >= p.batchM) return;
+        const uint nThreads = nSg << 5u;
+        threadgroup float tg_partial[8];
         const bool useHidden = (p.rankIndex >= 2u);
         const uint colBase = (p.rankIndex & 1u) * 1536u;
         device const ushort* srcRow = (useHidden ? hidBF16 : embBF16) + ulong(m) * 3072ul;
         device const ushort* normW  = useHidden ? normHW : normEW;
 
         float sumSq = 0.0f;
-        for (uint c = lane; c < 3072u; c += 32u) {
+        for (uint c = tid; c < 3072u; c += nThreads) {
             const float v = v2_bf16_to_f32(srcRow[c]);
             sumSq = fma(v, v, sumSq);
         }
-        sumSq = simd_sum(sumSq);
-        const float inv = rsqrt(sumSq * (1.0f / 3072.0f) + p.eps);
+        const float sg = simd_sum(sumSq);
+        if (laneId == 0u) tg_partial[simdId] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float totalSq = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) totalSq += tg_partial[s];
+        const float inv = rsqrt(totalSq * (1.0f / 3072.0f) + p.eps);
 
         device ushort* dstRow = sliceOut + ulong(m) * 1536ul;
-        for (uint c = lane; c < 1536u; c += 32u) {
+        for (uint c = tid; c < 1536u; c += nThreads) {
             const uint gCol = colBase + c;
             const float v = v2_bf16_to_f32(srcRow[gCol]);
             const float w = v2_bf16_to_f32(normW[gCol]);
@@ -135,26 +153,40 @@ internal final class V2TreeMTPPipelines: @unchecked Sendable {
         device ushort*                  yBF16 [[buffer(3)]], // [M, cols]
         constant V2AuxLayerNormParams&  p     [[buffer(4)]],
         uint m    [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_threadgroup]] // 0..31
+        uint tid  [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint nSg [[simdgroups_per_threadgroup]]
     ) {
-        if (m >= p.batchM || lane >= 32u) return;
+        if (m >= p.batchM) return;
+        const uint nThreads = nSg << 5u;
+        threadgroup float tg_partial[8];
         device const ushort* xRow = xBF16 + ulong(m) * ulong(p.cols);
         device ushort*       yRow = yBF16 + ulong(m) * ulong(p.cols);
 
         float sum = 0.0f;
-        for (uint c = lane; c < p.cols; c += 32u) {
-            sum += v2_bf16_to_f32(xRow[c]);
-        }
-        const float mean = simd_sum(sum) / float(p.cols);
+        for (uint c = tid; c < p.cols; c += nThreads) sum += v2_bf16_to_f32(xRow[c]);
+        const float sg = simd_sum(sum);
+        if (laneId == 0u) tg_partial[simdId] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) total += tg_partial[s];
+        const float mean = total / float(p.cols);
 
         float varSum = 0.0f;
-        for (uint c = lane; c < p.cols; c += 32u) {
+        for (uint c = tid; c < p.cols; c += nThreads) {
             const float d = v2_bf16_to_f32(xRow[c]) - mean;
             varSum = fma(d, d, varSum);
         }
-        const float invStd = rsqrt(simd_sum(varSum) / float(p.cols) + p.eps);
+        const float vg = simd_sum(varSum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (laneId == 0u) tg_partial[simdId] = vg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float totalVar = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) totalVar += tg_partial[s];
+        const float invStd = rsqrt(totalVar / float(p.cols) + p.eps);
 
-        for (uint c = lane; c < p.cols; c += 32u) {
+        for (uint c = tid; c < p.cols; c += nThreads) {
             const float normVal = (v2_bf16_to_f32(xRow[c]) - mean) * invStd;
             const float w = v2_bf16_to_f32(wBF16[c]);
             const float b = v2_bf16_to_f32(bBF16[c]);

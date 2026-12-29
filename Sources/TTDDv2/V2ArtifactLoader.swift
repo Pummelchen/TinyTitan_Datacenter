@@ -921,6 +921,12 @@ public enum V2ArtifactLoader {
         // Sort globally by physical LBA fileOffset so the startup preload sweeps `experts_tail_v2.bin` sequentially!
         selected.sort { $0.fileOffset < $1.fileOffset }
 
+        // Distribute the warm Tier-2 preload across Main (80% = 960 slots) and Small (20% = 240 slots)
+        // so every MoE layer keeps ~34 main + ~9 small warmed experts instead of churning one tiny FIFO!
+        let mainTotal = (selected.count * 4) / 5
+        let mainQuotaBase = mainTotal / max(1, V2Constants.moeBlockCount)
+        let mainQuotaRemainder = mainTotal - mainQuotaBase * V2Constants.moeBlockCount
+        var perLayerWarmInserted = [Int](repeating: 0, count: V2Constants.moeBlockCount)
         let window = nvmeReader.bounceWindowSlices
         var loaded = 0
         for batchStart in stride(from: 0, to: selected.count, by: window) {
@@ -944,6 +950,10 @@ public enum V2ArtifactLoader {
             for idx in batchStart..<batchEnd {
                 let item = selected[idx]
                 let req = reqs[idx - batchStart]
+                let ord = item.moeOrdinal
+                let mainQuota = mainQuotaBase + (ord < mainQuotaRemainder ? 1 : 0)
+                let intoMain = perLayerWarmInserted[ord] < mainQuota
+                perLayerWarmInserted[ord] += 1
                 // Epoch 0 / activeGPUEpoch 0 leaves Dynamic Tier-1 unpinned so active runtime steps can freely
                 // rotate the 370 Dynamic Tier-1 slots while evicted slices stay preserved in the 1,200-slot Tier-2 S3-FIFO!
                 _ = try expertCache.insertColdMiss(
@@ -951,7 +961,8 @@ public enum V2ArtifactLoader {
                     expertID: item.expertID,
                     sliceData: req.destination,
                     epoch: 0,
-                    activeGPUEpoch: 0
+                    activeGPUEpoch: 0,
+                    intoMain: intoMain
                 )
                 loaded += 1
             }

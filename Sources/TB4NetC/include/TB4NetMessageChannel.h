@@ -38,6 +38,8 @@ static inline void tb4_fence_release(void) { atomic_thread_fence(memory_order_re
 void tb4_v2_arm64_yield(void);
 void tb4_v2_fence_acquire(void);
 void tb4_v2_fence_release(void);
+uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr);
+void tb4_v2_flag_store_release(uint32_t *ptr, uint32_t value);
 
 /* Opens a V2 ring from two already-open raw-L2 channels.  `next` connects to
  * rank+1 and `previous` connects to rank-1 (mod 4).  No TCP/UDP/Unix socket
@@ -57,6 +59,12 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
 int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
                               size_t count, uint32_t step_seq,
                               uint8_t owner_rank);
+/* 2-hop bidirectional full-duplex all-gather: `packets` holds
+ * `4 * count_per_rank` UInt16 slots; on entry slot `rank` holds the local
+ * packet, on exit every slot holds the packet of that rank.  All four ranks
+ * call with the same `count_per_rank` and `step_seq`. */
+int32_t tb4_v2_allgather_bf16(tb4_msg_channel_t *ch, uint16_t *packets,
+                              size_t count_per_rank, uint32_t step_seq);
 int32_t tb4_v2_greedy_argmax(tb4_msg_channel_t *ch, float local_max_logit,
                              uint32_t local_global_argmax, uint32_t step_seq,
                              float *out_max_logit,

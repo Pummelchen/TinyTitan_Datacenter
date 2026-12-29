@@ -3325,6 +3325,7 @@ void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel) {
 #define TB4_V2_OP_BROADCAST 2U
 #define TB4_V2_OP_GREEDY_GATHER 3U
 #define TB4_V2_OP_HELLO 4U
+#define TB4_V2_OP_ALLGATHER 5U
 #define TB4_V2_HEADER_MAGIC 0x32565241U /* "V2AR" */
 #define TB4_V2_HEADER_VERSION 1U
 
@@ -3389,6 +3390,12 @@ struct tb4_v2_ring {
 void tb4_v2_arm64_yield(void) { tb4_arm64_yield(); }
 void tb4_v2_fence_acquire(void) { tb4_fence_acquire(); }
 void tb4_v2_fence_release(void) { tb4_fence_release(); }
+uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr) {
+  return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+void tb4_v2_flag_store_release(uint32_t *ptr, uint32_t value) {
+  __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+}
 
 int32_t wt_tb4_message_channel_is_l2(const wt_tb4_message_channel_t *channel) {
   if (channel == NULL) return 0;
@@ -4663,6 +4670,58 @@ int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
                              payload_bytes, payload_bytes);
     if (status != WT_OK) goto cleanup;
   }
+  ch->stats.broadcasts++;
+
+cleanup:
+  if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+int32_t tb4_v2_allgather_bf16(tb4_msg_channel_t *ch, uint16_t *packets,
+                              size_t count_per_rank, uint32_t step_seq) {
+  if (ch == NULL || packets == NULL || count_per_rank == 0U ||
+      count_per_rank > (size_t)TB4_V2_FRAME_ELEMS ||
+      count_per_rank > SIZE_MAX / (4U * sizeof(uint16_t))) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int32_t status = WT_OK;
+  const size_t payload_bytes = count_per_rank * sizeof(uint16_t);
+  const uint8_t rank = ch->rank;
+  const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+  const uint8_t prev_rank = (uint8_t)((rank + 3U) & 3U);
+  const uint8_t opp_rank  = (uint8_t)((rank + 2U) & 3U);
+  uint16_t *local = packets + (size_t)rank * count_per_rank;
+  uint16_t *prev_slot = packets + (size_t)prev_rank * count_per_rank;
+  uint16_t *next_slot = packets + (size_t)next_rank * count_per_rank;
+  uint16_t *opp_slot  = packets + (size_t)opp_rank * count_per_rank;
+
+  /* 2-hop bidirectional full-duplex all-gather: every rank sends its local
+   * packet to both neighbors on hop 0, relays its previous neighbor's packet
+   * on hop 1, and receives next (hop 0), prev (hop 0), and opp (hop 1). */
+  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                           (uint32_t)rank, (const uint8_t *)local, payload_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                           (uint32_t)rank, (const uint8_t *)local, payload_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                           (uint32_t)prev_rank, prev_rank,
+                           (uint8_t *)prev_slot, payload_bytes, payload_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
+                           (uint32_t)prev_rank, (const uint8_t *)prev_slot,
+                           payload_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                           (uint32_t)next_rank, next_rank,
+                           (uint8_t *)next_slot, payload_bytes, payload_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
+                           (uint32_t)opp_rank, prev_rank,
+                           (uint8_t *)opp_slot, payload_bytes, payload_bytes);
+  if (status != WT_OK) goto cleanup;
   ch->stats.broadcasts++;
 
 cleanup:

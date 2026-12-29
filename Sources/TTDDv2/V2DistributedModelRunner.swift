@@ -22,6 +22,9 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
     let finalNormReadoutPSO: MTLComputePipelineState
     let gpuArgmaxRowsPSO: MTLComputePipelineState
     let gpuShortlistTop8PSO: MTLComputePipelineState
+    let prefetchReadPSO: MTLComputePipelineState
+    let storeFlagPSO: MTLComputePipelineState
+    let waitFlagPSO: MTLComputePipelineState
 
     private static let mslSource: String = """
     // 1. Initialize 3-stream NemoChonk wide residual state (`streams[m, s, col] = emb[m, col]` for s in 0..2)
@@ -270,49 +273,64 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         const uint f = tgid.x;
         if (f >= p.frontierCount) return;
 
-        threadgroup float tg_v[128];
-        threadgroup uint  tg_i[128];
+        threadgroup float tg_v[512];
+        threadgroup uint  tg_i[512];
+        threadgroup uint  tg_ci[8];
 
         device const ushort* slRow = slLogitsBF16 + ulong(f) * ulong(p.shortlistRows);
         device const float*  acRow = actLogitsF32 + ulong(f) * ulong(p.activeCount);
-        const uint total = p.shortlistRows + p.activeCount;
-
-        uint  chosenGid[8];
-        float chosenVal[8];
+        const uint slRows = p.shortlistRows;
+        const uint total = slRows + p.activeCount;
 
         for (uint k = 0u; k < 8u; ++k) {
-            float bVal = -INFINITY;
-            uint  bGid = 0xFFFFFFFFu;
-            for (uint idx = tid; idx < total; idx += 128u) {
-                float v;
-                uint  gid;
-                if (idx < p.shortlistRows) {
-                    v   = v2_bf16_to_f32(slRow[idx]);
-                    gid = p.localStart + idx;
-                } else {
-                    const uint aIdx = idx - p.shortlistRows;
-                    v   = acRow[aIdx];
-                    gid = p.localStart + actRowIDs[aIdx];
-                }
-                if (!isfinite(v)) continue;
-                bool dup = false;
-                for (uint prev = 0u; prev < k; ++prev) {
-                    if (gid == chosenGid[prev]) { dup = true; break; }
-                }
-                if (dup) continue;
-                if (v > bVal || (v == bVal && gid < bGid)) {
-                    bVal = v;
-                    bGid = gid;
+            float bv = -INFINITY;
+            uint  bi = 0xFFFFFFFFu;
+            // Vectorized 4-logit loads over the shortlist (512 threads x 4 = 2048 logits/step).
+            for (uint base = tid * 4u; base + 4u <= slRows; base += 2048u) {
+                const ulong pk = *(device const ulong*)(slRow + base);
+                const float4 vals = v2_bf16x4_to_f32(pk);
+                const float cand[4] = {vals.x, vals.y, vals.z, vals.w};
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint gid = p.localStart + base + j;
+                    bool dup = false;
+                    for (uint prev = 0u; prev < k; ++prev) {
+                        if (gid == tg_ci[prev]) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    const float v = cand[j];
+                    if (isfinite(v) && (v > bv || (v == bv && gid < bi))) {
+                        bv = v;
+                        bi = gid;
+                    }
                 }
             }
-            tg_v[tid] = bVal;
-            tg_i[tid] = (bGid == 0xFFFFFFFFu) ? 0u : bGid;
+            for (uint idx = (slRows & ~3u) + tid; idx < slRows; idx += 512u) {
+                const uint gid = p.localStart + idx;
+                bool dup = false;
+                for (uint prev = 0u; prev < k; ++prev) {
+                    if (gid == tg_ci[prev]) { dup = true; break; }
+                }
+                if (dup) continue;
+                const float v = v2_bf16_to_f32(slRow[idx]);
+                if (isfinite(v) && (v > bv || (v == bv && gid < bi))) { bv = v; bi = gid; }
+            }
+            for (uint idx = tid; idx < p.activeCount; idx += 512u) {
+                const uint gid = p.localStart + actRowIDs[idx];
+                bool dup = false;
+                for (uint prev = 0u; prev < k; ++prev) {
+                    if (gid == tg_ci[prev]) { dup = true; break; }
+                }
+                if (dup) continue;
+                const float v = acRow[idx];
+                if (isfinite(v) && (v > bv || (v == bv && gid < bi))) { bv = v; bi = gid; }
+            }
+            tg_v[tid] = bv;
+            tg_i[tid] = bi;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint s = 64u; s > 0u; s >>= 1u) {
-                if (tid < s) {
-                    const float rv = tg_v[tid + s];
-                    const uint  ri = tg_i[tid + s];
+            for (uint stride = 256u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) {
+                    const float rv = tg_v[tid + stride];
+                    const uint  ri = tg_i[tid + stride];
                     const float lv = tg_v[tid];
                     const uint  li = tg_i[tid];
                     if (rv > lv || (rv == lv && ri < li)) {
@@ -322,53 +340,78 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            chosenVal[k] = tg_v[0];
-            chosenGid[k] = tg_i[0];
+            if (tid == 0u) tg_ci[k] = tg_i[0];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        const float rowMax = chosenVal[0];
-        float localSum = 0.0f;
-        if (isfinite(rowMax)) {
-            for (uint idx = tid; idx < total; idx += 128u) {
-                const float v = (idx < p.shortlistRows)
-                    ? v2_bf16_to_f32(slRow[idx])
-                    : acRow[idx - p.shortlistRows];
-                if (isfinite(v)) {
-                    localSum += precise::exp(v - rowMax);
-                }
-            }
-        }
-        tg_v[tid] = localSum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 64u; s > 0u; s >>= 1u) {
-            if (tid < s) tg_v[tid] += tg_v[tid + s];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
+        // Recompute the ordered top-8 (values + tie-broken IDs) in a single thread from the 8 winners.
         if (tid == 0u) {
+            float ov[8];
+            uint oi[8];
+            for (uint k = 0u; k < 8u; ++k) { ov[k] = -INFINITY; oi[k] = 0xFFFFFFFFu; }
+            for (uint pass = 0u; pass < 8u; ++pass) {
+                uint bestIdx = pass;
+                float bestV = -INFINITY;
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint gid = tg_ci[j];
+                    float v;
+                    if (gid < p.localStart) { v = -INFINITY; }
+                    else {
+                        const uint rel = gid - p.localStart;
+                        if (rel < slRows) v = v2_bf16_to_f32(slRow[rel]);
+                        else if (rel - slRows < p.activeCount) v = acRow[rel - slRows];
+                        else v = -INFINITY;
+                    }
+                    // mark already used by scanning oi
+                    bool used = false;
+                    for (uint u = 0u; u < pass; ++u) if (oi[u] == gid) { used = true; break; }
+                    if (!used && (v > bestV || (v == bestV && gid < tg_ci[bestIdx]))) {
+                        bestV = v; bestIdx = j;
+                    }
+                }
+                ov[pass] = bestV;
+                oi[pass] = tg_ci[bestIdx];
+            }
             device uint* dst32 = (device uint*)(outPackU16 + ulong(f) * 36ul);
             for (uint k = 0u; k < 8u; ++k) {
-                dst32[k * 2u + 0u] = as_type<uint>(chosenVal[k]);
-                dst32[k * 2u + 1u] = chosenGid[k];
+                dst32[k * 2u + 0u] = as_type<uint>(ov[k]);
+                dst32[k * 2u + 1u] = oi[k];
             }
-            const float totSum = tg_v[0];
-            const float lseF = (isfinite(rowMax) && totSum > 0.0f) ? (rowMax + precise::log(totSum)) : -INFINITY;
-            // Store exact IEEE-754 Float64 bitPattern of `Double(lseF)` (`1` exponent conversion in integer ops, since MSL lacks `double`)
-            ulong f64Bits;
-            if (!isfinite(lseF)) {
-                f64Bits = 0xFFF0000000000000ul; // -Double.infinity
-            } else if (lseF == 0.0f) {
-                f64Bits = 0ul;
-            } else {
-                const uint b32 = as_type<uint>(lseF);
-                const ulong sign = ulong(b32 >> 31u) << 63ul;
-                const int exp32 = int((b32 >> 23u) & 0xFFu) - 127;
-                const ulong mant = ulong(b32 & 0x7FFFFFu) << 29ul;
-                f64Bits = sign | (ulong(exp32 + 1023) << 52ul) | mant;
-            }
-            dst32[16u] = uint(f64Bits & 0xFFFFFFFFul);
-            dst32[17u] = uint(f64Bits >> 32ul);
+            dst32[16u] = 0u;
+            dst32[17u] = 0xFFF00000u;
+        }
+    }
+
+    kernel void v2_aux_prefetch_uint4(
+        device const uint4* src [[buffer(0)]],
+        device uint*        sink [[buffer(1)]],
+        constant uint&      countVec4 [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid >= countVec4) return;
+        const uint4 v = src[gid];
+        const uint x = v.x ^ v.y ^ v.z ^ v.w;
+        if (x == 0xDEADBEEFu) sink[0] = 1u;
+    }
+
+    kernel void v2_aux_store_flag(
+        device atomic_uint* flags [[buffer(0)]],
+        constant uint&      idx [[buffer(1)]],
+        constant uint&      value [[buffer(2)]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        if (tid != 0u) return;
+        atomic_store_explicit(&flags[idx], value, memory_order_relaxed);
+    }
+
+    kernel void v2_aux_wait_flag(
+        device const atomic_uint* flags [[buffer(0)]],
+        constant uint&            idx [[buffer(1)]],
+        constant uint&            value [[buffer(2)]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        if (tid != 0u) return;
+        device atomic_uint* p = (device atomic_uint*)&flags[idx];
+        while (atomic_fetch_add_explicit(p, 0u, memory_order_relaxed) < value) {
         }
     }
     """
@@ -393,6 +436,9 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         self.finalNormReadoutPSO = try makePSO("v2_aux_bf16_to_f32_row")
         self.gpuArgmaxRowsPSO = try makePSO("v2_aux_gpu_argmax_rows_bf16")
         self.gpuShortlistTop8PSO = try makePSO("v2_aux_gpu_shortlist_top8_bf16")
+        self.prefetchReadPSO = try makePSO("v2_aux_prefetch_uint4")
+        self.storeFlagPSO = try makePSO("v2_aux_store_flag")
+        self.waitFlagPSO = try makePSO("v2_aux_wait_flag")
     }
 }
 
@@ -522,6 +568,85 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
     }
 }
 
+/// Temporary dispatch-boundary GPU timestamp profiler for `V2-M4.1` hop analysis (`TTDD_V2_MTP_FINEPROFILE=1`).
+private final class MTPHopBenchState: @unchecked Sendable {
+    var trees: [[Int]]
+    var proposals: [[Int: [Float]]]
+    var hiddens: [[[UInt16]]]
+    init(trees: [[Int]], proposals: [[Int: [Float]]], hiddens: [[[UInt16]]]) {
+        self.trees = trees
+        self.proposals = proposals
+        self.hiddens = hiddens
+    }
+}
+
+private final class MTPHopBenchConfig: @unchecked Sendable {
+    let rows: [V2DistributedModelRunner.MTPHopRowInput]
+    let sessions: [V2DistributedModelRunner.TreeDecodeSessionInput]
+    let template: V2TreeTemplate
+    let mtpHandles: V2TrunkTensorLayout.MTPBlockHandles
+    init(
+        rows: [V2DistributedModelRunner.MTPHopRowInput],
+        sessions: [V2DistributedModelRunner.TreeDecodeSessionInput],
+        template: V2TreeTemplate,
+        mtpHandles: V2TrunkTensorLayout.MTPBlockHandles
+    ) {
+        self.rows = rows
+        self.sessions = sessions
+        self.template = template
+        self.mtpHandles = mtpHandles
+    }
+}
+
+private final class MTPFineProfiler: @unchecked Sendable {
+    let sampleBuffer: MTLCounterSampleBuffer
+    var labels: [String] = []
+    var nextIndex: Int = 0
+    let maxSamples: Int
+
+    init(sampleBuffer: MTLCounterSampleBuffer, maxSamples: Int) {
+        self.sampleBuffer = sampleBuffer
+        self.maxSamples = maxSamples
+    }
+
+    @inline(__always)
+    func mark(_ enc: MTLComputeCommandEncoder, _ label: String) {
+        guard nextIndex < maxSamples else { return }
+        enc.sampleCounters(sampleBuffer: sampleBuffer, sampleIndex: nextIndex, barrier: true)
+        labels.append(label)
+        nextIndex += 1
+    }
+
+    func resolveDeltasUs() -> [(String, Double)] {
+        guard nextIndex > 0 else { return [] }
+        let resolvedData: Data?
+        do {
+            resolvedData = try sampleBuffer.resolveCounterRange(0..<nextIndex)
+        } catch {
+            return []
+        }
+        guard let data = resolvedData else { return [] }
+        var out: [(String, Double)] = []
+        data.withUnsafeBytes { raw in
+            let count = min(nextIndex, raw.count / MemoryLayout<MTLCounterResultTimestamp>.stride)
+            let ts = raw.bindMemory(to: MTLCounterResultTimestamp.self)
+            if count > 0 {
+                // First sample is baseline; emit per-label deltas from the prior sample.
+                for i in 1..<count {
+                    let a = ts[i - 1].timestamp
+                    let b = ts[i].timestamp
+                    let deltaUs = Double(b &- a) / 1_000.0
+                    out.append((labels[i], deltaUs))
+                }
+                let first = ts[0].timestamp
+                let last = ts[count - 1].timestamp
+                out.insert(("TOTAL_GPU_SPAN", Double(last &- first) / 1_000.0), at: 0)
+            }
+        }
+        return out
+    }
+}
+
 /// Concrete 4-node `TTDD v2` ("HyperPipe-MoE") Distributed Model Runner (`V2-M3.3`, `V2-M4.4`, `V2-M5.1..M5.5`).
 ///
 /// Wires the sealed `V2MemoryArena`, `V2TrunkTensorLayout`, `V2S3FIFOExpertCache`, `V2RadixCoWStatePool`,
@@ -563,6 +688,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     public let slotEventA: MTLSharedEvent
     public let ringEventB: MTLSharedEvent
     public let slotEventB: MTLSharedEvent
+    private let prefetchEvent: MTLSharedEvent
+    private var prefetchSeq: UInt64 = 1
 
     public let artifacts: V2LoadedNodeArtifacts
     public let statePool: V2RadixCoWStatePool
@@ -594,6 +721,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     public private(set) var totalMTPVerifySteps: UInt64 = 0
     public private(set) var totalMTPAcceptedTokens: UInt64 = 0
     public private(set) var lastStepMeanAcceptedTokens: Double? = nil
+    public private(set) var lastMTPActiveLocalCount: Int = 0
 
     private let stepLock = NSLock()
     private var ringSeqA: UInt64 = 1
@@ -603,6 +731,62 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var collectiveSeq: UInt32 = 1_000_000
     private var stepEpoch: UInt64 = 1_024
     private let baselineSwapSnapshot: V2SwapSnapshot
+
+    // Env-gated Block-40 MTP hop profiling (`TTDD_V2_MTP_PROFILE=1`); inactive in production and gates.
+    private static let mtpProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_PROFILE"] == "1"
+    private static let mtpFineProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FINEPROFILE"] == "1"
+    private static let mtpSubProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_SUBPROFILE"] == "1"
+    private static let mtpLocalRingDiag = ProcessInfo.processInfo.environment["TTDD_V2_MTP_LOCAL_RING"] == "1"
+    private static let mtpSplitCB = ProcessInfo.processInfo.environment["TTDD_V2_MTP_SPLIT_CB"] == "1"
+    private static let mtpPrefetchMask: UInt32 = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH"] ?? "0") ?? 0
+    private static let mtpFlagSync = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_SYNC"] == "1"
+    private static let mtpFlagPoll = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_POLL"] == "1"
+    private static let mtpFlagWait = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_WAIT"] == "1"
+    private static let mtpFlagDebug = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_DEBUG"] == "1"
+    private static let mtpStageProfile = ProcessInfo.processInfo.environment["TTDD_V2_MTP_STAGEPROFILE"] == "1"
+    private static let mtpPrefetchInCB = ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH_INCB"] == "1"
+    private static let mtpPrefetchExactMask: UInt32 = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH_EXACT"] ?? "0") ?? 0
+    private static let debugTreeMTPEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_TREE"] == "1"
+    private static let debugPrefillEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_PREFILL"] == "1"
+    private static let k0ProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_K0_PROFILE"] == "1"
+    private static let disablePrefetch = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_PREFETCH"] == "1"
+    private var mtpProfileCollecting = false
+    private var mtpProfileTotals: [String: Double] = [:]
+    private var mtpProfileCounts: [String: Int] = [:]
+
+    @inline(__always)
+    private func mtpProfileNow() -> Double {
+        mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+    }
+
+    @inline(__always)
+    private func mtpProfileMark(_ name: String, _ mark: inout Double) {
+        guard mtpProfileCollecting else { return }
+        let now = V2Trace.continuousTimeMicroseconds()
+        mtpProfileTotals[name, default: 0] += now - mark
+        mtpProfileCounts[name, default: 0] += 1
+        mark = now
+    }
+
+    private func makeFineProfileSampleBuffer(
+        device: MTLDevice,
+        counterSet: MTLCounterSet,
+        maxSamples: Int
+    ) throws -> MTLCounterSampleBuffer {
+        let desc = MTLCounterSampleBufferDescriptor()
+        desc.counterSet = counterSet
+        desc.label = "ttdd.v2.mtp.fine"
+        desc.storageMode = .shared
+        desc.sampleCount = maxSamples
+        return try device.makeCounterSampleBuffer(descriptor: desc)
+    }
+
+    @inline(__always)
+    private func mtpProfileAdd(_ name: String, _ value: Double) {
+        guard mtpProfileCollecting else { return }
+        mtpProfileTotals[name, default: 0] += value
+        mtpProfileCounts[name, default: 0] += 1
+    }
 
     /// Opens the production fail-closed Thunderbolt raw-L2 `V2PolledRingEngine` for `rank`.
     public static func openProductionTB4Ring(
@@ -653,7 +837,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
               let rEvA = dev.makeSharedEvent(),
               let sEvA = dev.makeSharedEvent(),
               let rEvB = dev.makeSharedEvent(),
-              let sEvB = dev.makeSharedEvent()
+              let sEvB = dev.makeSharedEvent(),
+              let pEv = dev.makeSharedEvent()
         else {
             throw RunnerError.metalUnavailable("cannot create command queues or MTLSharedEvents")
         }
@@ -730,6 +915,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         self.slotEventA = sEvA
         self.ringEventB = rEvB
         self.slotEventB = sEvB
+        self.prefetchEvent = pEv
         self.artifacts = loaded
         self.statePool = pool
         self.mtpKV = mtpKVStore
@@ -833,41 +1019,1018 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 emitsLogits: true
             )
         }
-        var trees = Array(repeating: [Int](repeating: 10, count: template.treeWidthV), count: batchM)
-        var proposals = Array(repeating: [Int: [Float]](), count: batchM)
-        var nodeHiddens = Array(
+        let trees = Array(repeating: [Int](repeating: 10, count: template.treeWidthV), count: batchM)
+        let proposals = Array(repeating: [Int: [Float]](), count: batchM)
+        let nodeHiddens = Array(
             repeating: Array(repeating: [UInt16](), count: template.treeWidthV),
             count: batchM
         )
 
-        // Warmup 16 hops so all 4 ranks' GPU IOMMU page tables, instruction caches, and pinned Block-40 expert pages are hot
-        for _ in 0..<16 {
-            try runMTPBlock40SubBatch(
-                rows: rows,
-                sessions: sessions,
-                template: template,
-                mtpHandles: mtpHandles,
-                trees: &trees,
-                proposals: &proposals,
-                nodeMTPHiddens: &nodeHiddens
-            )
+        let benchConfig = MTPHopBenchConfig(
+            rows: rows, sessions: sessions, template: template, mtpHandles: mtpHandles
+        )
+        let benchState = MTPHopBenchState(trees: trees, proposals: proposals, hiddens: nodeHiddens)
+        let benchResult = Mutex<(elapsedUs: Double, nvmeDelta: Int, error: String?)>((0, 0, nil))
+        let benchWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+            name: "ttdd.v2.m41.bench",
+            qos: QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: 1
+        ) { [self] in
+            do {
+                var localTrees = benchState.trees
+                var localProposals = benchState.proposals
+                var localHiddens = benchState.hiddens
+                for _ in 0..<16 {
+                    try runMTPBlock40SubBatch(
+                        rows: benchConfig.rows,
+                        sessions: benchConfig.sessions,
+                        template: benchConfig.template,
+                        mtpHandles: benchConfig.mtpHandles,
+                        trees: &localTrees,
+                        proposals: &localProposals,
+                        nodeMTPHiddens: &localHiddens
+                    )
+                }
+                mtpProfileTotals.removeAll(keepingCapacity: true)
+                mtpProfileCounts.removeAll(keepingCapacity: true)
+                mtpProfileCollecting = Self.mtpProfileEnabled
+                let nvmeBytesBefore = artifacts.nvmeReader.totalBytesRead
+                let t0 = V2Trace.continuousTimeMicroseconds()
+                for _ in 0..<iterations {
+                    try runMTPBlock40SubBatch(
+                        rows: benchConfig.rows,
+                        sessions: benchConfig.sessions,
+                        template: benchConfig.template,
+                        mtpHandles: benchConfig.mtpHandles,
+                        trees: &localTrees,
+                        proposals: &localProposals,
+                        nodeMTPHiddens: &localHiddens
+                    )
+                }
+                let elapsed = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
+                let delta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(Hobbit2D32Layout.sliceBytes))
+                benchState.trees = localTrees
+                benchState.proposals = localProposals
+                benchState.hiddens = localHiddens
+                mtpProfileCollecting = false
+                benchResult.withLock { $0 = (elapsed, delta, nil) }
+            } catch {
+                mtpProfileCollecting = false
+                benchResult.withLock { $0 = (0, 0, "\(error)") }
+            }
         }
+        benchWorker.join()
+        let benchOutcome = benchResult.withLock { $0 }
+        if let err = benchOutcome.error {
+            throw RunnerError.gpuExecutionFailed("M4.1 hop benchmark worker failed: \(err)")
+        }
+        let elapsedUs = benchOutcome.elapsedUs
+        let nvmeDelta = benchOutcome.nvmeDelta
 
-        let nvmeBytesBefore = artifacts.nvmeReader.totalBytesRead
-        let t0 = V2Trace.continuousTimeMicroseconds()
-        for _ in 0..<iterations {
-            try runMTPBlock40SubBatch(
-                rows: rows,
-                sessions: sessions,
-                template: template,
-                mtpHandles: mtpHandles,
-                trees: &trees,
-                proposals: &proposals,
-                nodeMTPHiddens: &nodeHiddens
-            )
+        if Self.mtpFineProfileEnabled {
+            if let timestampSet = device.counterSets?.first(where: { $0.name == "timestamp" }),
+               device.supportsCounterSampling(.atDispatchBoundary),
+               let sampleBuffer = try? makeFineProfileSampleBuffer(device: device, counterSet: timestampSet, maxSamples: 64)
+            {
+                let profiler = MTPFineProfiler(sampleBuffer: sampleBuffer, maxSamples: 64)
+                try runMTPBlock40SubBatch(
+                    rows: rows,
+                    sessions: sessions,
+                    template: template,
+                    mtpHandles: mtpHandles,
+                    trees: &benchState.trees,
+                    proposals: &benchState.proposals,
+                    nodeMTPHiddens: &benchState.hiddens,
+                    fineProfiler: profiler
+                )
+                var fields: [String: Any] = [
+                    "task": "V2-M4.1-FINEPROFILE",
+                    "rank": rank,
+                    "batch_m": batchM
+                ]
+                let numActivePtr = scratchPtr.advanced(by: wave0Scratch.numActiveOffset)
+                    .assumingMemoryBound(to: UInt32.self)
+                fields["num_active"] = Int(numActivePtr[0])
+                fields["route_error_flags"] = Int(numActivePtr[1])
+                for (label, us) in profiler.resolveDeltasUs() {
+                    fields[label] = Double(String(format: "%.2f", us)) ?? us
+                }
+                V2Trace.emit(fields)
+            } else {
+                V2Trace.emit([
+                    "task": "V2-M4.1-FINEPROFILE",
+                    "rank": rank,
+                    "error": "timestamp counter sampling unavailable"
+                ])
+            }
         }
-        let elapsedUs = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
-        let nvmeDelta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(Hobbit2D32Layout.sliceBytes))
+        if Self.mtpSubProfileEnabled {
+            let ws = wave0Scratch
+            let mtpBiasOff = ws.gdpProjScratchOffset
+            let embOff = mtpBiasOff + 4_096
+            let hidInOff = embOff + 32 * 3_072 * 2
+            let slice1536Off = hidInOff + 32 * 3_072 * 2
+            let spQOff = ws.sparseScratchOffset
+            let spKOff = spQOff + 32 * 1_024 * 2
+            let spVOff = spKOff + 32 * 256 * 2
+            let spKIdxRawOff = spVOff + 32 * 256 * 2
+            let spKIdxNormOff = spKIdxRawOff + 32 * 128 * 2
+            let spOutOff = spKIdxNormOff + 32 * 128 * 2
+            let h0Off = slice1536Off + 32 * 1_536 * 2
+            let h1Off = h0Off + 32 * 3_072 * 2
+            let h2Off = h1Off + 32 * 3_072 * 2
+            let hOutOff = h2Off + 32 * 3_072 * 2
+            let dstSlotsOff = spOutOff + 32 * 1_024 * 2
+            let visCntsOff = dstSlotsOff + 256
+            let visSlotsOff = visCntsOff + 256
+            let routedLatentOff = ws.ringBufferOffset + 3_072 * batchM * 2
+            let numActivePtr = scratchPtr.advanced(by: ws.numActiveOffset)
+                .assumingMemoryBound(to: UInt32.self)
+
+            func timeOpUs(_ body: (MTLComputeCommandEncoder) -> Void, iterations: Int = 8) throws -> Double {
+                var best = Double.greatestFiniteMagnitude
+                for iter in 0..<(iterations + 1) {
+                    guard let cb = queueA.makeCommandBuffer(),
+                          let enc = cb.makeComputeCommandEncoder()
+                    else { throw RunnerError.gpuExecutionFailed("subprofile CB failed") }
+                    enc.label = "ttdd.v2.mtp.subprofile"
+                    body(enc)
+                    enc.endEncoding()
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    guard cb.status == .completed else {
+                        throw RunnerError.gpuExecutionFailed("subprofile CB status=\(cb.status.rawValue)")
+                    }
+                    if iter > 0 {
+                        let us = (cb.gpuEndTime - cb.gpuStartTime) * 1_000_000.0
+                        if us < best { best = us }
+                    }
+                }
+                return best
+            }
+
+            var fields: [String: Any] = [
+                "task": "V2-M4.1-SUBPROFILE",
+                "rank": rank,
+                "batch_m": batchM,
+                "num_active": Int(numActivePtr[0])
+            ]
+            let ownedCountDiag = Int(numActivePtr[3])
+            let ownedBucketsDiag = scratchPtr.advanced(by: ws.activeBucketsOffset)
+                .assumingMemoryBound(to: BimodalLatentMoEShaders.ActiveExpertBucket.self)
+            var ownedPairsDiag = 0
+            var ownedMaxCountDiag = 0
+            var ownedCountsDiag: [Int] = []
+            var ownedC12Diag = 0
+            var ownedC4Diag = 0
+            for i in 0..<min(ownedCountDiag, 64) {
+                let c = Int(ownedBucketsDiag[i].count)
+                ownedCountsDiag.append(c)
+                ownedPairsDiag += c
+                if c > ownedMaxCountDiag { ownedMaxCountDiag = c }
+                if c > 0 && c <= 2 { ownedC12Diag += 1 }
+                if c >= 3 && c <= 4 { ownedC4Diag += 1 }
+            }
+            fields["owned_buckets"] = ownedCountDiag
+            fields["owned_pairs"] = ownedPairsDiag
+            fields["owned_max_count"] = ownedMaxCountDiag
+            fields["owned_counts"] = ownedCountsDiag
+            fields["owned_c12_buckets"] = ownedC12Diag
+            fields["owned_c4_buckets"] = ownedC4Diag
+            let shortlistRowsTimed = try V2TekkenDraftHead.draftPrefixRows(rank: rank)
+            let tb = artifacts.arena.trunkBuffer
+            let eb = artifacts.arena.expertArenaBuffer
+            let sb = artifacts.arena.scratchRingBuffer
+            let kb = artifacts.arena.stateAndKVBuffer
+            let exec = adaptiveEngine.executor
+
+            func encoderSetMoeW1Buffers(_ enc: MTLComputeCommandEncoder, dp: BimodalLatentMoEShaders.MoEDispatchParams) {
+                var d = dp
+                enc.setBuffer(eb, offset: 0, index: 0)
+                enc.setBuffer(tb, offset: artifacts.trunkLayout.codebooksOffsetInTrunk, index: 1)
+                enc.setBuffer(sb, offset: ws.zLatentOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 3)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 4)
+                enc.setBuffer(sb, offset: ws.moeIntermOffset, index: 5)
+                enc.setBytes(&d, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
+            }
+            func encoderSetMoeW2Buffers(_ enc: MTLComputeCommandEncoder, dp: BimodalLatentMoEShaders.MoEDispatchParams) {
+                var d = dp
+                enc.setBuffer(eb, offset: 0, index: 0)
+                enc.setBuffer(tb, offset: artifacts.trunkLayout.codebooksOffsetInTrunk, index: 1)
+                enc.setBuffer(sb, offset: ws.moeIntermOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 3)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 4)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 5)
+                enc.setBuffer(sb, offset: ws.moePairLatentOffset, index: 6)
+                enc.setBytes(&d, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
+            }
+
+            fields["s_mtp_linear_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.linearShard.qsOffset, scalesOffset: mtpHandles.linearShard.scalesOffset,
+                    xBuf: sb, xOffset: slice1536Off,
+                    yBuf: sb, yOffset: ws.ringBufferOffset,
+                    rows: 3_072, cols: 1_536, batchM: batchM
+                )
+            }
+            fields["s_shortcut_down_gate_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeShortcutDownAndGate(
+                    encoder: enc,
+                    xScBuf: sb, xScOffset: ws.xShortcutOffset,
+                    downWeightsBuf: tb, downQsOffset: mtpHandles.moe.downProj.qsOffset, downScalesOffset: mtpHandles.moe.downProj.scalesOffset,
+                    gateBuf: tb, gateOffset: mtpHandles.moe.gate.offset,
+                    zLatentBuf: sb, zLatentOffset: ws.zLatentOffset,
+                    gateLogitsBuf: sb, gateLogitsOffset: ws.gateLogitsOffset,
+                    batchM: batchM
+                )
+            }
+            fields["s_moe_us"] = try timeOpUs { enc in
+                var mU32 = UInt32(batchM)
+                enc.setComputePipelineState(exec.moePipelines.radixBucket512PSO)
+                enc.setBuffer(sb, offset: ws.top10IDsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.top10WeightsOffset, index: 1)
+                enc.setBuffer(sb, offset: ws.isPrimarySpineOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.slotTableOffset(moeOrdinal: 28), index: 3)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 4)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 5)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 6)
+                enc.setBuffer(sb, offset: ws.numActiveOffset, index: 7)
+                var rankU32 = UInt32(rank)
+                enc.setBytes(&mU32, length: 4, index: 8)
+                enc.setBytes(&rankU32, length: 4, index: 9)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+                )
+                enc.setComputePipelineState(exec.moePipelines.rankCompact512PSO)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 1)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.numActiveOffset, index: 3)
+                var rankCompact = UInt32(rank)
+                enc.setBytes(&rankCompact, length: 4, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+                )
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                exec.moePipelines.encodeSplitRoutedW1W2IndirectAuto(
+                    encoder: enc,
+                    expertArenaBuf: eb,
+                    codebooksBuf: tb, codebooksOffset: artifacts.trunkLayout.codebooksOffsetInTrunk,
+                    zLatentBuf: sb, zLatentOffset: ws.zLatentOffset,
+                    activeBucketsBuf: sb, activeBucketsOffset: ws.activeBucketsOffset,
+                    compactedPairsBuf: sb, compactedPairsOffset: ws.compactedPairsOffset,
+                    effectiveWeightsBuf: sb, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                    intermBuf: sb, intermOffset: ws.moeIntermOffset,
+                    pairLatentOutBuf: sb, pairLatentOutOffset: ws.moePairLatentOffset,
+                    indirectArgsBuf: sb,
+                    w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                    w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                    params: dp
+                )
+                enc.setComputePipelineState(exec.moePipelines.combineTop10PSO)
+                enc.setBuffer(sb, offset: ws.moePairLatentOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 1)
+                enc.setBuffer(sb, offset: routedLatentOff, index: 2)
+                enc.setBytes(&mU32, length: 4, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 768 / 64, height: batchM, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+            }
+            fields["s_fused_attn_qkv_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeFusedMultiLinear(
+                    encoder: enc, weightsBuf: tb, xBuf: sb,
+                    xOffset: ws.xAttnOffset, yBuf: sb, cols: 3_072, batchM: batchM,
+                    slices: [
+                        .init(qsOffset: mtpHandles.attention.wq.qsOffset, scalesOffset: mtpHandles.attention.wq.scalesOffset, yOffset: spQOff, rows: 1_024),
+                        .init(qsOffset: mtpHandles.attention.wk.qsOffset, scalesOffset: mtpHandles.attention.wk.scalesOffset, yOffset: spKOff, rows: 256),
+                        .init(qsOffset: mtpHandles.attention.wv.qsOffset, scalesOffset: mtpHandles.attention.wv.scalesOffset, yOffset: spVOff, rows: 256),
+                        .init(qsOffset: mtpHandles.attention.indexerWK.qsOffset, scalesOffset: mtpHandles.attention.indexerWK.scalesOffset, yOffset: spKIdxRawOff, rows: 128),
+                    ]
+                )
+            }
+            fields["s_attn_wo_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.attention.wo.qsOffset, scalesOffset: mtpHandles.attention.wo.scalesOffset,
+                    xBuf: sb, xOffset: spOutOff,
+                    yBuf: sb, yOffset: ws.ringBufferOffset,
+                    rows: 3_072, cols: 1_024, batchM: batchM
+                )
+            }
+            fields["s_shared_w1_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.moe.sharedW1.qsOffset, scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                    xBuf: sb, xOffset: ws.xFFNOffset,
+                    yBuf: sb, yOffset: ws.denseOrSharedIntermOffset,
+                    rows: mtpHandles.moe.sharedW1.rows, cols: 3_072, batchM: batchM,
+                    activation: .tanhClampedSqReLU
+                )
+            }
+            fields["s_shared_w2_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.moe.sharedW2.qsOffset, scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                    xBuf: sb, xOffset: ws.denseOrSharedIntermOffset,
+                    yBuf: sb, yOffset: ws.ringBufferOffset,
+                    rows: 3_072, cols: mtpHandles.moe.sharedW2.cols, batchM: batchM
+                )
+            }
+            fields["s_up_add_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeRoutedNormShardedUpAdd(
+                    encoder: enc,
+                    routedLatentBuf: sb, routedLatentOffset: routedLatentOff,
+                    latentNormBuf: tb, latentNormOffset: mtpHandles.moe.latentNorm.offset,
+                    upWeightsBuf: tb, upQsOffset: mtpHandles.moe.upProjShard.qsOffset, upScalesOffset: mtpHandles.moe.upProjShard.scalesOffset,
+                    sharedOutBuf: sb, sharedOutOffset: ws.ringBufferOffset,
+                    batchM: batchM, rankIndex: rank
+                )
+            }
+            fields["s_lmhead_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                    scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                    xBuf: sb, xOffset: ws.xAttnOffset,
+                    yBuf: sb, yOffset: ws.lmHeadLogitsOffset,
+                    rows: shortlistRowsTimed, cols: 3_072, batchM: batchM
+                )
+            }
+            func timeMma8Us(
+                rows: Int, cols: Int, qsOffset: Int, scalesOffset: Int,
+                xOffset: Int, yOffset: Int, activation: Q8G32LinearShaders.ActivationMode = .none
+            ) throws -> Double {
+                let params = Q8G32LinearShaders.LinearParams(rows: rows, cols: cols, batchM: batchM, activation: activation)
+                return try timeOpUs { enc in
+                    enc.setComputePipelineState(exec.linearPipelines.mmaM5To8PSO)
+                    enc.setBuffer(tb, offset: qsOffset, index: 0)
+                    enc.setBuffer(tb, offset: scalesOffset, index: 1)
+                    enc.setBuffer(sb, offset: xOffset, index: 2)
+                    enc.setBuffer(sb, offset: yOffset, index: 3)
+                    var p = params
+                    enc.setBytes(&p, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 63) / 64, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            func timeMmaM4Us(
+                rows: Int, cols: Int, qsOffset: Int, scalesOffset: Int,
+                xOffset: Int, yOffset: Int, activation: Q8G32LinearShaders.ActivationMode = .none
+            ) throws -> Double {
+                let params = Q8G32LinearShaders.LinearParams(rows: rows, cols: cols, batchM: batchM, activation: activation)
+                return try timeOpUs { enc in
+                    enc.setComputePipelineState(exec.linearPipelines.mmaM1To4PSO)
+                    enc.setBuffer(tb, offset: qsOffset, index: 0)
+                    enc.setBuffer(tb, offset: scalesOffset, index: 1)
+                    enc.setBuffer(sb, offset: xOffset, index: 2)
+                    enc.setBuffer(sb, offset: yOffset, index: 3)
+                    var p = params
+                    enc.setBytes(&p, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            func timeMmaBK128Us(
+                rows: Int, cols: Int, qsOffset: Int, scalesOffset: Int,
+                xOffset: Int, yOffset: Int, activation: Q8G32LinearShaders.ActivationMode = .none
+            ) throws -> Double {
+                let params = Q8G32LinearShaders.LinearParams(rows: rows, cols: cols, batchM: batchM, activation: activation)
+                return try timeOpUs { enc in
+                    enc.setComputePipelineState(exec.linearPipelines.mmaM1To4BK128PSO)
+                    enc.setBuffer(tb, offset: qsOffset, index: 0)
+                    enc.setBuffer(tb, offset: scalesOffset, index: 1)
+                    enc.setBuffer(sb, offset: xOffset, index: 2)
+                    enc.setBuffer(sb, offset: yOffset, index: 3)
+                    var p = params
+                    enc.setBytes(&p, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            func timeWarpM4Us(
+                rows: Int, cols: Int, qsOffset: Int, scalesOffset: Int,
+                xOffset: Int, yOffset: Int, activation: Q8G32LinearShaders.ActivationMode = .none
+            ) throws -> Double {
+                let params = Q8G32LinearShaders.LinearParams(rows: rows, cols: cols, batchM: batchM, activation: activation)
+                return try timeOpUs { enc in
+                    enc.setComputePipelineState(exec.linearPipelines.mmaWarpM1To4PSO)
+                    enc.setBuffer(tb, offset: qsOffset, index: 0)
+                    enc.setBuffer(tb, offset: scalesOffset, index: 1)
+                    enc.setBuffer(sb, offset: xOffset, index: 2)
+                    enc.setBuffer(sb, offset: yOffset, index: 3)
+                    var p = params
+                    enc.setBytes(&p, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            func timeMmaBK32Us(
+                rows: Int, cols: Int, qsOffset: Int, scalesOffset: Int,
+                xOffset: Int, yOffset: Int, activation: Q8G32LinearShaders.ActivationMode = .none
+            ) throws -> Double {
+                let params = Q8G32LinearShaders.LinearParams(rows: rows, cols: cols, batchM: batchM, activation: activation)
+                return try timeOpUs { enc in
+                    enc.setComputePipelineState(exec.linearPipelines.mmaM1To4BK32PSO)
+                    enc.setBuffer(tb, offset: qsOffset, index: 0)
+                    enc.setBuffer(tb, offset: scalesOffset, index: 1)
+                    enc.setBuffer(sb, offset: xOffset, index: 2)
+                    enc.setBuffer(sb, offset: yOffset, index: 3)
+                    var p = params
+                    enc.setBytes(&p, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            fields["s_lmhead_mma_us"] = try timeMma8Us(
+                rows: shortlistRowsTimed, cols: 3_072,
+                qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                xOffset: ws.xAttnOffset, yOffset: ws.lmHeadLogitsOffset
+            )
+            fields["s_lmhead_m4_us"] = try timeMmaM4Us(
+                rows: shortlistRowsTimed, cols: 3_072,
+                qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                xOffset: ws.xAttnOffset, yOffset: ws.lmHeadLogitsOffset
+            )
+            fields["s_lmhead_bk128_us"] = try timeMmaBK128Us(
+                rows: shortlistRowsTimed, cols: 3_072,
+                qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                xOffset: ws.xAttnOffset, yOffset: ws.lmHeadLogitsOffset
+            )
+            fields["s_lmhead_warp_us"] = try timeWarpM4Us(
+                rows: shortlistRowsTimed, cols: 3_072,
+                qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                xOffset: ws.xAttnOffset, yOffset: ws.lmHeadLogitsOffset
+            )
+            fields["s_lmhead_bk32_us"] = try timeMmaBK32Us(
+                rows: shortlistRowsTimed, cols: 3_072,
+                qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                xOffset: ws.xAttnOffset, yOffset: ws.lmHeadLogitsOffset
+            )
+            fields["s_mtp_linear_mma_us"] = try timeMma8Us(
+                rows: 3_072, cols: 1_536,
+                qsOffset: mtpHandles.linearShard.qsOffset,
+                scalesOffset: mtpHandles.linearShard.scalesOffset,
+                xOffset: slice1536Off, yOffset: ws.ringBufferOffset
+            )
+            fields["s_mtp_linear_m4_us"] = try timeMmaM4Us(
+                rows: 3_072, cols: 1_536,
+                qsOffset: mtpHandles.linearShard.qsOffset,
+                scalesOffset: mtpHandles.linearShard.scalesOffset,
+                xOffset: slice1536Off, yOffset: ws.ringBufferOffset
+            )
+            fields["s_mtp_linear_bk128_us"] = try timeMmaBK128Us(
+                rows: 3_072, cols: 1_536,
+                qsOffset: mtpHandles.linearShard.qsOffset,
+                scalesOffset: mtpHandles.linearShard.scalesOffset,
+                xOffset: slice1536Off, yOffset: ws.ringBufferOffset
+            )
+            fields["s_mtp_linear_warp_us"] = try timeWarpM4Us(
+                rows: 3_072, cols: 1_536,
+                qsOffset: mtpHandles.linearShard.qsOffset,
+                scalesOffset: mtpHandles.linearShard.scalesOffset,
+                xOffset: slice1536Off, yOffset: ws.ringBufferOffset
+            )
+            fields["s_mtp_linear_bk32_us"] = try timeMmaBK32Us(
+                rows: 3_072, cols: 1_536,
+                qsOffset: mtpHandles.linearShard.qsOffset,
+                scalesOffset: mtpHandles.linearShard.scalesOffset,
+                xOffset: slice1536Off, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w1_mma_us"] = try timeMma8Us(
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072,
+                qsOffset: mtpHandles.moe.sharedW1.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                xOffset: ws.xFFNOffset, yOffset: ws.denseOrSharedIntermOffset,
+                activation: .tanhClampedSqReLU
+            )
+            fields["s_shared_w1_m4_us"] = try timeMmaM4Us(
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072,
+                qsOffset: mtpHandles.moe.sharedW1.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                xOffset: ws.xFFNOffset, yOffset: ws.denseOrSharedIntermOffset,
+                activation: .tanhClampedSqReLU
+            )
+            fields["s_shared_w1_bk128_us"] = try timeMmaBK128Us(
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072,
+                qsOffset: mtpHandles.moe.sharedW1.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                xOffset: ws.xFFNOffset, yOffset: ws.denseOrSharedIntermOffset,
+                activation: .tanhClampedSqReLU
+            )
+            fields["s_shared_w1_warp_us"] = try timeWarpM4Us(
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072,
+                qsOffset: mtpHandles.moe.sharedW1.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                xOffset: ws.xFFNOffset, yOffset: ws.denseOrSharedIntermOffset,
+                activation: .tanhClampedSqReLU
+            )
+            fields["s_shared_w1_bk32_us"] = try timeMmaBK32Us(
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072,
+                qsOffset: mtpHandles.moe.sharedW1.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                xOffset: ws.xFFNOffset, yOffset: ws.denseOrSharedIntermOffset,
+                activation: .tanhClampedSqReLU
+            )
+            fields["s_attn_wo_mma_us"] = try timeMma8Us(
+                rows: 3_072, cols: 1_024,
+                qsOffset: mtpHandles.attention.wo.qsOffset,
+                scalesOffset: mtpHandles.attention.wo.scalesOffset,
+                xOffset: spOutOff, yOffset: ws.ringBufferOffset
+            )
+            fields["s_attn_wo_m4_us"] = try timeMmaM4Us(
+                rows: 3_072, cols: 1_024,
+                qsOffset: mtpHandles.attention.wo.qsOffset,
+                scalesOffset: mtpHandles.attention.wo.scalesOffset,
+                xOffset: spOutOff, yOffset: ws.ringBufferOffset
+            )
+            fields["s_attn_wo_warp_us"] = try timeWarpM4Us(
+                rows: 3_072, cols: 1_024,
+                qsOffset: mtpHandles.attention.wo.qsOffset,
+                scalesOffset: mtpHandles.attention.wo.scalesOffset,
+                xOffset: spOutOff, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w2_mma_us"] = try timeMma8Us(
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols,
+                qsOffset: mtpHandles.moe.sharedW2.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                xOffset: ws.denseOrSharedIntermOffset, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w2_m4_us"] = try timeMmaM4Us(
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols,
+                qsOffset: mtpHandles.moe.sharedW2.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                xOffset: ws.denseOrSharedIntermOffset, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w2_bk128_us"] = try timeMmaBK128Us(
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols,
+                qsOffset: mtpHandles.moe.sharedW2.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                xOffset: ws.denseOrSharedIntermOffset, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w2_warp_us"] = try timeWarpM4Us(
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols,
+                qsOffset: mtpHandles.moe.sharedW2.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                xOffset: ws.denseOrSharedIntermOffset, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shared_w2_bk32_us"] = try timeMmaBK32Us(
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols,
+                qsOffset: mtpHandles.moe.sharedW2.qsOffset,
+                scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                xOffset: ws.denseOrSharedIntermOffset, yOffset: ws.ringBufferOffset
+            )
+            fields["s_shortcut_mma_us"] = try timeOpUs { enc in
+                var scParams = Q8G32LinearShaders.ShortcutEntryParams(batchM: batchM)
+                enc.setComputePipelineState(exec.linearPipelines.shortcutDownAndGateMMAPSO)
+                enc.setBuffer(sb, offset: ws.xShortcutOffset, index: 0)
+                enc.setBuffer(tb, offset: mtpHandles.moe.downProj.qsOffset, index: 1)
+                enc.setBuffer(tb, offset: mtpHandles.moe.downProj.scalesOffset, index: 2)
+                enc.setBuffer(tb, offset: mtpHandles.moe.gate.offset, index: 3)
+                enc.setBuffer(sb, offset: ws.zLatentOffset, index: 4)
+                enc.setBuffer(sb, offset: ws.gateLogitsOffset, index: 5)
+                enc.setBytes(&scParams, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
+                let mStep = (batchM <= 24) ? 24 : 16
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (768 + 512 + 31) / 32, height: (batchM + mStep - 1) / mStep, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
+            fields["s_up_add_mma_us"] = try timeOpUs { enc in
+                var ueParams = Q8G32LinearShaders.RoutedExitParams(batchM: batchM, rankIndex: rank)
+                enc.setComputePipelineState(exec.linearPipelines.routedNormShardedUpAddMMAPSO)
+                enc.setBuffer(sb, offset: routedLatentOff, index: 0)
+                enc.setBuffer(tb, offset: mtpHandles.moe.latentNorm.offset, index: 1)
+                enc.setBuffer(tb, offset: mtpHandles.moe.upProjShard.qsOffset, index: 2)
+                enc.setBuffer(tb, offset: mtpHandles.moe.upProjShard.scalesOffset, index: 3)
+                enc.setBuffer(sb, offset: ws.ringBufferOffset, index: 4)
+                enc.setBytes(&ueParams, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
+                let mStep = (batchM <= 24) ? 24 : 16
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 3_072 / 64, height: (batchM + mStep - 1) / mStep, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
+            fields["s_copy2_gpu_us"] = try timeOpUs { enc in
+                var cU32 = UInt32(3_072 * batchM)
+                for _ in 0..<2 {
+                    enc.setComputePipelineState(auxPipelines.copyBF16RegionPSO)
+                    enc.setBuffer(sb, offset: ws.ringBufferOffset, index: 0)
+                    enc.setBuffer(sb, offset: h0Off, index: 1)
+                    enc.setBytes(&cU32, length: 4, index: 2)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (3_072 * batchM + 127) / 128, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            fields["s_moe_mma_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                encoderSetMoeW1Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w1SqReLUPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                encoderSetMoeW2Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w2PerPairPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+            fields["s_moe_c12_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                encoderSetMoeW1Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w1HobbitC12PSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                encoderSetMoeW2Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w2HobbitC12PSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+            fields["s_moe_c12_half_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                encoderSetMoeW1Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w1HobbitC12HalfPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                encoderSetMoeW2Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w2HobbitC12HalfPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+            fields["s_moe_c4_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                encoderSetMoeW1Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w1HobbitC4PSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                encoderSetMoeW2Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w2HobbitC4PSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+            fields["s_moe_c4_half_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                encoderSetMoeW1Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w1HobbitC4HalfPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                encoderSetMoeW2Buffers(enc, dp: dp)
+                enc.setComputePipelineState(exec.moePipelines.w2HobbitC4HalfPSO)
+                enc.dispatchThreadgroups(indirectBuffer: sb, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+            fields["s_copy_h0_us"] = try timeOpUs { enc in
+                var cU32 = UInt32(3_072 * batchM)
+                enc.setComputePipelineState(auxPipelines.copyBF16RegionPSO)
+                enc.setBuffer(sb, offset: ws.ringBufferOffset, index: 0)
+                enc.setBuffer(sb, offset: h0Off, index: 1)
+                enc.setBytes(&cU32, length: 4, index: 2)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (3_072 * batchM + 127) / 128, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
+            fields["s_router_us"] = try timeOpUs { enc in
+                var mU32 = UInt32(batchM)
+                enc.setComputePipelineState(exec.linearPipelines.routerTopK10PSO)
+                enc.setBuffer(sb, offset: ws.gateLogitsOffset, index: 0)
+                enc.setBuffer(sb, offset: mtpBiasOff, index: 1)
+                enc.setBuffer(sb, offset: ws.top10IDsOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.top10WeightsOffset, index: 3)
+                enc.setBytes(&mU32, length: 4, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: batchM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
+            }
+            fields["s_radix_us"] = try timeOpUs { enc in
+                var mU32 = UInt32(batchM)
+                var rankU32 = UInt32(rank)
+                enc.setComputePipelineState(exec.moePipelines.radixBucket512PSO)
+                enc.setBuffer(sb, offset: ws.top10IDsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.top10WeightsOffset, index: 1)
+                enc.setBuffer(sb, offset: ws.isPrimarySpineOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.slotTableOffset(moeOrdinal: 28), index: 3)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 4)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 5)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 6)
+                enc.setBuffer(sb, offset: ws.numActiveOffset, index: 7)
+                enc.setBytes(&mU32, length: 4, index: 8)
+                enc.setBytes(&rankU32, length: 4, index: 9)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+                )
+                enc.setComputePipelineState(exec.moePipelines.rankCompact512PSO)
+                enc.setBuffer(sb, offset: ws.activeBucketsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.compactedPairsOffset, index: 1)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 2)
+                enc.setBuffer(sb, offset: ws.numActiveOffset, index: 3)
+                var rankCompact = UInt32(rank)
+                enc.setBytes(&rankCompact, length: 4, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+                )
+            }
+            fields["s_moe_split_us"] = try timeOpUs { enc in
+                let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: batchM, layerCodebookIndex: 28)
+                exec.moePipelines.encodeSplitRoutedW1W2IndirectAuto(
+                    encoder: enc,
+                    expertArenaBuf: eb,
+                    codebooksBuf: tb, codebooksOffset: artifacts.trunkLayout.codebooksOffsetInTrunk,
+                    zLatentBuf: sb, zLatentOffset: ws.zLatentOffset,
+                    activeBucketsBuf: sb, activeBucketsOffset: ws.activeBucketsOffset,
+                    compactedPairsBuf: sb, compactedPairsOffset: ws.compactedPairsOffset,
+                    effectiveWeightsBuf: sb, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                    intermBuf: sb, intermOffset: ws.moeIntermOffset,
+                    pairLatentOutBuf: sb, pairLatentOutOffset: ws.moePairLatentOffset,
+                    indirectArgsBuf: sb,
+                    w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                    w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                    params: dp
+                )
+            }
+            fields["s_combine_us"] = try timeOpUs { enc in
+                var mU32 = UInt32(batchM)
+                enc.setComputePipelineState(exec.moePipelines.combineTop10PSO)
+                enc.setBuffer(sb, offset: ws.moePairLatentOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.effectiveWeightsOffset, index: 1)
+                enc.setBuffer(sb, offset: routedLatentOff, index: 2)
+                enc.setBytes(&mU32, length: 4, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 768 / 64, height: batchM, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+            }
+            fields["active_local_count"] = lastMTPActiveLocalCount
+            fields["s_ln128_us"] = try timeOpUs { enc in
+                struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
+                var lnp = LNP(cols: 128, batchM: UInt32(batchM), eps: 1e-6)
+                enc.setComputePipelineState(mtpPipelines.layerNormBF16PSO)
+                enc.setBuffer(sb, offset: spKIdxRawOff, index: 0)
+                enc.setBuffer(tb, offset: mtpHandles.attention.kNormWeight.offset, index: 1)
+                enc.setBuffer(tb, offset: mtpHandles.attention.kNormBias.offset, index: 2)
+                enc.setBuffer(sb, offset: spKIdxNormOff, index: 3)
+                enc.setBytes(&lnp, length: MemoryLayout<LNP>.stride, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: batchM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
+            fields["s_packkv_us"] = try timeOpUs { enc in
+                var mU32 = UInt32(batchM)
+                enc.setComputePipelineState(mtpPipelines.mtpPackKVAndIdxRowsPSO)
+                enc.setBuffer(sb, offset: spKOff, index: 0)
+                enc.setBuffer(sb, offset: spVOff, index: 1)
+                enc.setBuffer(sb, offset: spKIdxNormOff, index: 2)
+                enc.setBuffer(sb, offset: dstSlotsOff, index: 3)
+                enc.setBuffer(kb, offset: V2RadixCoWStatePool.mtpKVPoolOffset, index: 4)
+                enc.setBytes(&mU32, length: 4, index: 5)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 9, height: batchM, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
+            }
+            fields["s_mqa_us"] = try timeOpUs { enc in
+                struct MTPSpP { var batchM: UInt32; var maxVisibleSlots: UInt32; var scale: Float }
+                var mspp = MTPSpP(batchM: UInt32(batchM), maxVisibleSlots: 264, scale: 0.0625)
+                enc.setComputePipelineState(mtpPipelines.mtpSlidingSparseMQAPSO)
+                enc.setBuffer(sb, offset: spQOff, index: 0)
+                enc.setBuffer(kb, offset: V2RadixCoWStatePool.mtpKVPoolOffset, index: 1)
+                enc.setBuffer(sb, offset: visSlotsOff, index: 2)
+                enc.setBuffer(sb, offset: visCntsOff, index: 3)
+                enc.setBuffer(sb, offset: spOutOff, index: 4)
+                enc.setBytes(&mspp, length: MemoryLayout<MTPSpP>.stride, index: 5)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 4, height: batchM, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
+            }
+            fields["s_eagle_slice_us"] = try timeOpUs { enc in
+                struct EagleP { var batchM: UInt32; var rankIndex: UInt32; var eps: Float }
+                var ep = EagleP(batchM: UInt32(batchM), rankIndex: UInt32(rank), eps: 1e-5)
+                enc.setComputePipelineState(mtpPipelines.eagleInputSlicePSO)
+                enc.setBuffer(sb, offset: embOff, index: 0)
+                enc.setBuffer(sb, offset: hidInOff, index: 1)
+                enc.setBuffer(tb, offset: mtpHandles.normE.offset, index: 2)
+                enc.setBuffer(tb, offset: mtpHandles.normH.offset, index: 3)
+                enc.setBuffer(sb, offset: slice1536Off, index: 4)
+                enc.setBytes(&ep, length: MemoryLayout<EagleP>.stride, index: 5)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: batchM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+            }
+            fields["s_rmsnorm_us"] = try timeOpUs { enc in
+                struct RNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
+                var rp = RNP(cols: 3_072, batchM: UInt32(batchM), eps: 1e-5)
+                enc.setComputePipelineState(mtpPipelines.rmsNormBF16PSO)
+                enc.setBuffer(sb, offset: h0Off, index: 0)
+                enc.setBuffer(tb, offset: mtpHandles.shortcutPreNorm.offset, index: 1)
+                enc.setBuffer(sb, offset: ws.xShortcutOffset, index: 2)
+                enc.setBytes(&rp, length: MemoryLayout<RNP>.stride, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: batchM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+            }
+            fields["s_add_us"] = try timeOpUs { enc in
+                var cU32 = UInt32(3_072 * batchM)
+                enc.setComputePipelineState(mtpPipelines.residualAddBF16PSO)
+                enc.setBuffer(sb, offset: h0Off, index: 0)
+                enc.setBuffer(sb, offset: ws.ringBufferOffset, index: 1)
+                enc.setBuffer(sb, offset: h1Off, index: 2)
+                enc.setBytes(&cU32, length: 4, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (3_072 * batchM + 127) / 128, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
+            fields["s_copy4_us"] = try timeOpUs { enc in
+                var cU32 = UInt32(3_072)
+                for m in 0..<batchM {
+                    enc.setComputePipelineState(auxPipelines.copyBF16RegionPSO)
+                    enc.setBuffer(sb, offset: hOutOff + m * 3_072 * 2, index: 0)
+                    enc.setBuffer(sb, offset: hOutOff + m * 3_072 * 2, index: 1)
+                    enc.setBytes(&cU32, length: 4, index: 2)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (3_072 + 127) / 128, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                }
+            }
+            func encodeStageCDiag(_ enc: MTLComputeCommandEncoder) {
+                var cU32 = UInt32(3_072 * batchM)
+                enc.setComputePipelineState(mtpPipelines.residualAddBF16PSO)
+                enc.setBuffer(sb, offset: h1Off, index: 0)
+                enc.setBuffer(sb, offset: h0Off, index: 1)
+                enc.setBuffer(sb, offset: h1Off, index: 2)
+                enc.setBytes(&cU32, length: 4, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (3_072 * batchM + 127) / 128, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+                struct RNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
+                var rp = RNP(cols: 3_072, batchM: UInt32(batchM), eps: 1e-5)
+                enc.setComputePipelineState(mtpPipelines.rmsNormBF16PSO)
+                enc.setBuffer(sb, offset: h1Off, index: 0)
+                enc.setBuffer(tb, offset: mtpHandles.ffnNorm.offset, index: 1)
+                enc.setBuffer(sb, offset: ws.xFFNOffset, index: 2)
+                enc.setBytes(&rp, length: MemoryLayout<RNP>.stride, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: batchM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.moe.sharedW1.qsOffset, scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
+                    xBuf: sb, xOffset: ws.xFFNOffset,
+                    yBuf: sb, yOffset: ws.denseOrSharedIntermOffset,
+                    rows: mtpHandles.moe.sharedW1.rows, cols: 3_072, batchM: batchM,
+                    activation: .tanhClampedSqReLU
+                )
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: mtpHandles.moe.sharedW2.qsOffset, scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
+                    xBuf: sb, xOffset: ws.denseOrSharedIntermOffset,
+                    yBuf: sb, yOffset: ws.ringBufferOffset,
+                    rows: 3_072, cols: mtpHandles.moe.sharedW2.cols, batchM: batchM
+                )
+                exec.linearPipelines.encodeRoutedNormShardedUpAdd(
+                    encoder: enc,
+                    routedLatentBuf: sb, routedLatentOffset: routedLatentOff,
+                    latentNormBuf: tb, latentNormOffset: mtpHandles.moe.latentNorm.offset,
+                    upWeightsBuf: tb, upQsOffset: mtpHandles.moe.upProjShard.qsOffset, upScalesOffset: mtpHandles.moe.upProjShard.scalesOffset,
+                    sharedOutBuf: sb, sharedOutOffset: ws.ringBufferOffset,
+                    batchM: batchM, rankIndex: rank
+                )
+            }
+            fields["s_stageC_seq_gpu_us"] = try timeOpUs { enc in
+                encodeStageCDiag(enc)
+            }
+            // Pure raw-L2 ring timing inside this runner/benchmark thread (isolated from GPU stages)
+            if let ringStats = try? ringEngine.readStatistics(), ringStats.allreduces >= 0 {
+                let pureEv = device.makeSharedEvent() ?? ringEventA
+                let ringPtrDiag = scratchPtr.advanced(by: ws.ringBufferOffset).assumingMemoryBound(to: UInt16.self)
+                let pureCount = 3_840 * batchM
+                var wait: UInt64 = 1
+                // warmup 2
+                for i in 0..<2 {
+                    pureEv.signaledValue = wait
+                    ringEngine.pollAndAllReduceBF16(event: pureEv, waitVal: wait, ptr: ringPtrDiag, count: pureCount, seq: UInt32(9_100_000 + i))
+                    wait &+= 2
+                }
+                let rt0 = V2Trace.continuousTimeMicroseconds()
+                for i in 0..<16 {
+                    pureEv.signaledValue = wait
+                    ringEngine.pollAndAllReduceBF16(event: pureEv, waitVal: wait, ptr: ringPtrDiag, count: pureCount, seq: UInt32(9_100_100 + i))
+                    wait &+= 2
+                }
+                fields["ring_pure_allreduce_us"] = V2Trace.elapsedMicroseconds(since: rt0) / 16.0
+
+                var packets = [UInt16](repeating: 0, count: 4 * 36 * batchM)
+                try? packets.withUnsafeMutableBufferPointer { buf in
+                    guard let ptr = buf.baseAddress else { return }
+                    try ringEngine.allGatherBF16(packets: ptr, countPerRank: 36 * batchM, seq: UInt32(9_200_000))
+                    let at0 = V2Trace.continuousTimeMicroseconds()
+                    for i in 0..<16 {
+                        try ringEngine.allGatherBF16(packets: ptr, countPerRank: 36 * batchM, seq: UInt32(9_200_100 + i))
+                    }
+                    fields["ring_pure_allgather_us"] = V2Trace.elapsedMicroseconds(since: at0) / 16.0
+                }
+            }
+            fields["s_prefetch_sw1_us"] = try timeOpUs { enc in
+                let byteCount = mtpHandles.moe.sharedW1.byteCount
+                let nv = byteCount / 16
+                var cVec4 = UInt32(nv)
+                enc.setComputePipelineState(auxPipelines.prefetchReadPSO)
+                enc.setBuffer(tb, offset: mtpHandles.moe.sharedW1.qsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.denseOrSharedIntermOffset, index: 1)
+                enc.setBytes(&cVec4, length: 4, index: 2)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (nv + 255) / 256, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+            }
+            fields["s_prefetch_lmhead_us"] = try timeOpUs { enc in
+                let prefRows = min(shortlistRowsTimed, 2_048)
+                let nv = (prefRows * 3_072) / 16
+                var cVec4 = UInt32(nv)
+                enc.setComputePipelineState(auxPipelines.prefetchReadPSO)
+                enc.setBuffer(tb, offset: artifacts.trunkLayout.topLevel.lmHead.qsOffset, index: 0)
+                enc.setBuffer(sb, offset: ws.lmHeadLogitsOffset, index: 1)
+                enc.setBytes(&cVec4, length: 4, index: 2)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (nv + 255) / 256, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+            }
+            fields["s_lmhead_late_us"] = try timeOpUs { enc in
+                exec.linearPipelines.encodeLinear(
+                    encoder: enc, weightsBuf: tb,
+                    qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                    scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
+                    xBuf: sb, xOffset: ws.xAttnOffset,
+                    yBuf: sb, yOffset: ws.lmHeadLogitsOffset,
+                    rows: shortlistRowsTimed, cols: 3_072, batchM: batchM
+                )
+            }
+            if true {
+                var copyRoofBest = Double.greatestFiniteMagnitude
+                let elems: UInt32 = 16_777_216 // 32 MiB BF16 source + 32 MiB destination
+                for iter in 0..<6 {
+                    guard let cb = queueA.makeCommandBuffer(),
+                          let enc = cb.makeComputeCommandEncoder() else { break }
+                    var cU32 = elems
+                    enc.setComputePipelineState(auxPipelines.copyBF16RegionPSO)
+                    enc.setBuffer(sb, offset: 0, index: 0)
+                    enc.setBuffer(sb, offset: 33_554_432, index: 1)
+                    enc.setBytes(&cU32, length: 4, index: 2)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (Int(elems) + 127) / 128, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                    )
+                    enc.endEncoding()
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    guard cb.status == .completed else { break }
+                    if iter > 0 {
+                        let us = (cb.gpuEndTime - cb.gpuStartTime) * 1_000_000.0
+                        if us < copyRoofBest { copyRoofBest = us }
+                    }
+                }
+                if copyRoofBest < Double.greatestFiniteMagnitude {
+                    fields["s_copy_roof_us"] = copyRoofBest
+                    fields["s_copy_roof_gbs"] = (64.0 * 1024.0 * 1024.0) / (copyRoofBest * 1_000.0)
+                }
+            }
+            V2Trace.emit(fields)
+        }
+        if Self.mtpProfileEnabled {
+            var fields: [String: Any] = [
+                "task": "V2-M4.1-PROFILE",
+                "rank": rank,
+                "batch_m": batchM,
+                "iterations": iterations,
+                "hop_us": elapsedUs
+            ]
+            for (key, total) in mtpProfileTotals {
+                let count = Double(mtpProfileCounts[key] ?? 1)
+                let avg = total / count
+                fields[key] = Double(String(format: "%.2f", avg)) ?? avg
+            }
+            V2Trace.emit(fields)
+        }
         return (elapsedUs, nvmeDelta)
     }
 
@@ -1334,6 +2497,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         let slotErrorBox = Mutex<String?>(nil)
         let scratchBase = UnsafeSendableMutPtr(scratchPtr)
+        let expertsBase = UnsafeSendableMutPtr(artifacts.arena.expertArenaBuffer.contents())
         let ringFinishedPrefill = Mutex<Int>(-1)
         var firstMoERingIdx = [Int](repeating: -1, count: V2Constants.moeBlockCount)
         let topoBlocks = adaptiveEngine.executor.blocks
@@ -1351,6 +2515,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 event: planA.slotEvent,
                 ringEngine: ringEngine,
                 resolve: { handshake in
+                    let expertsBaseLocal = expertsBase.ptr
                     do {
                         let topIDs = scratchBase.ptr
                             .advanced(by: wave0Scratch.top10IDsOffset)
@@ -1380,6 +2545,32 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         let dstTable = scratchBase.ptr
                             .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
                             .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+                        if Self.debugPrefillEnabled {
+                            let row0IDs = (0..<10).map { Int(topIDs[$0]) }
+                            let row0Fmts = row0IDs.map { Int(resolved.descriptors[$0].format) }
+                            var cks = [UInt32]()
+                            cks.reserveCapacity(10)
+                            for id in row0IDs {
+                                let off = Int(resolved.descriptors[id].arenaByteOffset)
+                                let p = expertsBaseLocal.advanced(by: off).assumingMemoryBound(to: UInt8.self)
+                                var h: UInt32 = 2166136261
+                                for i in stride(from: 0, to: 256, by: 4) {
+                                    h = (h ^ UInt32(p[i])) &* 16777619
+                                    h = (h ^ UInt32(p[4096 + i])) &* 16777619
+                                }
+                                cks.append(h)
+                            }
+                            V2Trace.emit([
+                                "debug": "prefill_moe",
+                                "rank": self.rank,
+                                "session": sessionID,
+                                "ord": handshake.moeOrdinal,
+                                "top10_row0": row0IDs,
+                                "fmts_row0": row0Fmts,
+                                "ck_row0": cks,
+                                "spine0": Int(spine[0])
+                            ])
+                        }
                         _ = resolved.descriptors.withUnsafeBufferPointer { buf in
                             memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
                         }
@@ -1439,6 +2630,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             localMaxLogit: Float(bitPattern: gpuPairPtr[0]),
             localGlobalArgmax: gpuPairPtr[1]
         )
+        if Self.debugPrefillEnabled {
+            V2Trace.emit([
+                "debug": "prefill_sample",
+                "rank": rank,
+                "session": sessionID,
+                "pair_bits": String(format: "0x%08x", gpuPairPtr[0]),
+                "pair_gid": gpuPairPtr[1],
+                "sampled": sampledToken,
+                "t1_pinned_hits": artifacts.expertCache.tier1PinnedHits,
+                "t1_dynamic_hits": artifacts.expertCache.tier1DynamicHits,
+                "t2_hits": artifacts.expertCache.tier2PosixHits,
+                "nvme_misses": artifacts.expertCache.nvmeMisses,
+                "nvme_bytes": artifacts.nvmeReader.totalBytesRead
+            ])
+        }
 
         // Save Eagle `(sampledToken, h_final[B - 1])` so Decode Step 1 can launch `Tree-MTP v3` immediately!
         let hFinalPtr = scratchPtr
@@ -1480,6 +2686,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 throw RunnerError.invalidTokenBatch("tokenID \(item.tokenID) out of range")
             }
         }
+        let k0Start = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+        let k0NvmeBefore = artifacts.nvmeReader.totalBytesRead
 
         // Advance `stepEpoch` by 32 per 40-block forward pass so each of the 28 MoE layers (`handshake.moeOrdinal in 0..<28`)
         // gets its own monotonic layer epoch while `activeGPUEpoch = layerEpoch - min(4, moeOrdinal)` protects ONLY the
@@ -1509,6 +2717,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
             : nil
 
+        let k0AfterPrep = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         try executeDualOrSingleWave40Blocks(
             waveABatchM: waveASlice.count,
             waveAPrep: waveAPrep,
@@ -1518,6 +2727,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             activeGPUEpoch: activeGPUEpoch,
             useProfile0LosslessMXFP4: useProfile0LosslessMXFP4
         )
+        let k0AfterExec = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
         if activeGPUEpoch > 0 {
             try? statePool.releaseTier1Leases(epoch: activeGPUEpoch)
@@ -1528,6 +2738,23 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         try collectGreedyOutputs(context: waveAPrep, rowCount: waveASlice.count, into: &sampledTokens)
         if let waveBPrep, !waveBSlice.isEmpty {
             try collectGreedyOutputs(context: waveBPrep, rowCount: waveBSlice.count, into: &sampledTokens)
+        }
+        if Self.k0ProfileEnabled {
+            let k0End = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit([
+                "debug": "k0_profile",
+                "rank": rank,
+                "sessions": S,
+                "prep_us": k0AfterPrep - k0Start,
+                "exec_us": k0AfterExec - k0AfterPrep,
+                "collect_us": k0End - k0AfterExec,
+                "step_us": k0End - k0Start,
+                "nvme_bytes": artifacts.nvmeReader.totalBytesRead &- k0NvmeBefore,
+                "t1_pinned_hits": artifacts.expertCache.tier1PinnedHits,
+                "t1_dynamic_hits": artifacts.expertCache.tier1DynamicHits,
+                "t2_hits": artifacts.expertCache.tier2PosixHits,
+                "nvme_misses": artifacts.expertCache.nvmeMisses
+            ])
         }
 
         if recordEaglePair {
@@ -1659,6 +2886,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             template: template,
             mtpHandles: mtpHandles
         )
+        if Self.debugTreeMTPEnabled {
+            V2Trace.emit([
+                "debug": "mtp_drafts",
+                "rank": rank,
+                "session0_root": activeSessions[0].rootTokenID,
+                "session0_tree": drafted.treesBySession[0],
+                "session0_prop_keys": drafted.proposalsBySession[0].keys.sorted()
+            ])
+        }
         // `draftSpeculativeTreesBlock40` uses `wave0Scratch.gdpProjScratchOffset` + `sparseScratchOffset`,
         // so mark `staticWave0Staged = false` to re-stage target router biases + GDP `a_log`/`dt_bias` before verification!
         self.staticWave0Staged = false
@@ -1788,6 +3024,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             treeTemplate: template,
             waveMode: partition.mode
         )
+        if Self.debugTreeMTPEnabled {
+            V2Trace.emit([
+                "debug": "mtp_results",
+                "rank": rank,
+                "accepted": allResults[0].acceptedTokens,
+                "bonus": allResults[0].bonusToken,
+                "correction": allResults[0].isCorrection,
+                "nodes": allResults[0].acceptedNodes
+            ])
+        }
         totalMTPVerifySteps &+= UInt64(S)
         totalMTPAcceptedTokens &+= UInt64(stepOut.totalEmittedTokens)
         lastStepMeanAcceptedTokens = stepOut.meanAcceptedTokens
@@ -2158,7 +3404,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return DraftedTreesBundle(treesBySession: trees, proposalsBySession: proposals)
     }
 
-    private struct MTPHopRowInput {
+    fileprivate struct MTPHopRowInput {
         let sIdx: Int
         let sessionID: Int
         let treeNode: Int
@@ -2201,10 +3447,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         mtpHandles: V2TrunkTensorLayout.MTPBlockHandles,
         trees: inout [[Int]],
         proposals: inout [[Int: [Float]]],
-        nodeMTPHiddens: inout [[[UInt16]]]
+        nodeMTPHiddens: inout [[[UInt16]]],
+        fineProfiler: MTPFineProfiler? = nil
     ) throws {
         let M = rows.count
         precondition((1...32).contains(M))
+        var profMark = mtpProfileNow()
 
         let trunkBuf = artifacts.arena.trunkBuffer
         let expertsBuf = artifacts.arena.expertArenaBuffer
@@ -2238,7 +3486,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let visSlotsOff   = visCntsOff + 256        // [32, 264] UInt32 = 33,792 B
         let actRowIDsOff  = visSlotsOff + 32 * maxVis * 4 // [4096] UInt32 = 16,384 B
         let actLogitsOff  = actRowIDsOff + 16_384   // [32, 4096] F32 = 524,288 B
-        let top8PackOff   = actLogitsOff + 524_288  // [32 * 36] UInt16 = 2,304 B (GPU shortlist Top-8 + LSE output!)
 
         // 1. Stage token embeddings (`0` ring ops for Top-16K!), input hiddens, and MTP KV slot tables
         let embPtr = scratchPtr.advanced(by: embOff).assumingMemoryBound(to: UInt16.self)
@@ -2284,17 +3531,54 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             activeRowIDsPtr[i] = lr
         }
         let activeLocalCount = min(4_096, sortedActiveLocalRows.count)
+        lastMTPActiveLocalCount = activeLocalCount
 
         let frontierIndices = rows.indices.filter { rows[$0].emitsLogits }
         let F = frontierIndices.count
 
+        mtpProfileMark("setup_embed", &profMark)
+
         // 2. Encode the entire Block-40 Eagle MTP hop into ONE `MTLCommandBuffer` synchronized via `ringEventA`
         //    for the `3` tensor-parallel AllReduces (`mtp_linear`, fused `[3840, M]`, `moeOut`)!
         ringEventA.signaledValue = ringSeqA &- 1
-        guard let cb = queueA.makeCommandBuffer() else {
+        let splitCB = Self.mtpSplitCB
+        var splitBuffers: [MTLCommandBuffer] = []
+        if splitCB {
+            for idx in 0..<4 {
+                guard let c = queueA.makeCommandBuffer() else {
+                    throw RunnerError.gpuExecutionFailed("failed to create Block-40 MTP split command buffer \(idx)")
+                }
+                c.label = "ttdd.v2.mtp.block40.s\(idx)"
+                splitBuffers.append(c)
+            }
+        }
+        let singleCB: MTLCommandBuffer? = splitCB ? nil : queueA.makeCommandBuffer()
+        guard let baseCB = splitCB ? splitBuffers[0] : singleCB else {
             throw RunnerError.gpuExecutionFailed("failed to create Block-40 MTP command buffer")
         }
-        cb.label = "ttdd.v2.mtp.block40"
+        if !splitCB { baseCB.label = "ttdd.v2.mtp.block40" }
+        var cb = baseCB
+        let stageProfEv: MTLSharedEvent? = Self.mtpStageProfile ? device.makeSharedEvent() : nil
+
+        func retireCommandBuffers() throws {
+            if splitCB {
+                for c in splitBuffers {
+                    c.waitUntilCompleted()
+                    guard c.status == .completed else {
+                        throw RunnerError.gpuExecutionFailed(
+                            c.error?.localizedDescription ?? "Block-40 MTP split command buffer status=\(c.status.rawValue)"
+                        )
+                    }
+                }
+            } else {
+                cb.waitUntilCompleted()
+                guard cb.status == .completed else {
+                    throw RunnerError.gpuExecutionFailed(
+                        cb.error?.localizedDescription ?? "Block-40 MTP command buffer status=\(cb.status.rawValue)"
+                    )
+                }
+            }
+        }
 
         func withEnc(_ body: (MTLComputeCommandEncoder) -> Void) throws {
             guard let enc = cb.makeComputeCommandEncoder() else {
@@ -2319,9 +3603,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBuffer(trunkBuf, offset: wOff, index: 1)
             enc.setBuffer(scratchBuf, offset: yOff, index: 2)
             enc.setBytes(&p, length: MemoryLayout<P>.stride, index: 3)
+            let rmsThreads = cols >= 1_024 ? 256 : 128
             enc.dispatchThreadgroups(
                 MTLSize(width: batch, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: rmsThreads, height: 1, depth: 1)
             )
         }
 
@@ -2350,12 +3635,113 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
 
+        func encodePrefetch(
+            _ enc: MTLComputeCommandEncoder,
+            srcBuf: MTLBuffer,
+            srcOffset: Int,
+            byteCount: Int,
+            sinkOffset: Int
+        ) {
+            let n = byteCount / 16
+            guard n > 0 else { return }
+            var cVec4 = UInt32(n)
+            enc.setComputePipelineState(auxPipelines.prefetchReadPSO)
+            enc.setBuffer(srcBuf, offset: srcOffset, index: 0)
+            enc.setBuffer(scratchBuf, offset: sinkOffset, index: 1)
+            enc.setBytes(&cVec4, length: 4, index: 2)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (n + 255) / 256, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            )
+        }
+
+        let mtpFlagByteOffset = V2MemoryArena.scratchRingBytes - 2_048
+        let mtpFlagStride = 32
+        let mtpFlagPtr = scratchPtr.advanced(by: mtpFlagByteOffset).assumingMemoryBound(to: UInt32.self)
+        if Self.mtpFlagSync || Self.mtpFlagPoll || Self.mtpFlagWait {
+            for i in 0..<8 { tb4V2FlagStoreRelease(mtpFlagPtr + i * mtpFlagStride, 0) }
+        }
+
+        func encodeStoreFlag(_ enc: MTLComputeCommandEncoder, _ idx: Int, _ value: UInt32) {
+            var i = UInt32(idx * mtpFlagStride)
+            var v = value
+            enc.setComputePipelineState(auxPipelines.storeFlagPSO)
+            enc.setBuffer(scratchBuf, offset: mtpFlagByteOffset, index: 0)
+            enc.setBytes(&i, length: 4, index: 1)
+            enc.setBytes(&v, length: 4, index: 2)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+            )
+        }
+
+        func encodeWaitFlag(_ enc: MTLComputeCommandEncoder, _ idx: Int, _ value: UInt32) {
+            var i = UInt32(idx * mtpFlagStride)
+            var v = value
+            enc.setComputePipelineState(auxPipelines.waitFlagPSO)
+            enc.setBuffer(scratchBuf, offset: mtpFlagByteOffset, index: 0)
+            enc.setBytes(&i, length: 4, index: 1)
+            enc.setBytes(&v, length: 4, index: 2)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+            )
+        }
+
+        var prefetchCBs = [MTLCommandBuffer?](repeating: nil, count: 3)
+        var prefetchVals = [UInt64](repeating: 0, count: 3)
+        if !Self.mtpPrefetchInCB && (Self.mtpPrefetchMask & 7) != 0 {
+            prefetchEvent.signaledValue = prefetchSeq &- 1
+            for bIdx in 0..<3 where (Self.mtpPrefetchMask & (1 << UInt32(bIdx))) != 0 {
+                guard let pcb = queueB.makeCommandBuffer(),
+                      let penc = pcb.makeComputeCommandEncoder() else {
+                    throw RunnerError.gpuExecutionFailed("failed to create MTP prefetch command buffer")
+                }
+                pcb.label = "ttdd.v2.mtp.prefetch.\(bIdx)"
+                switch bIdx {
+                case 0:
+                    let gateStart = mtpHandles.moe.gate.offset
+                    let gateEnd = gateStart + mtpHandles.moe.gate.byteCount
+                    let downStart = mtpHandles.moe.downProj.qsOffset
+                    let downEnd = downStart + mtpHandles.moe.downProj.byteCount
+                    let lo = min(gateStart, downStart)
+                    let hi = max(gateEnd, downEnd)
+                    encodePrefetch(penc, srcBuf: trunkBuf, srcOffset: lo,
+                                   byteCount: hi - lo, sinkOffset: ws.xAttnOffset)
+                case 1:
+                    let a0 = mtpHandles.moe.sharedW1.qsOffset
+                    let a1 = a0 + mtpHandles.moe.sharedW1.byteCount
+                    let b0 = mtpHandles.moe.sharedW2.qsOffset
+                    let b1 = b0 + mtpHandles.moe.sharedW2.byteCount
+                    let c0 = mtpHandles.moe.upProjShard.qsOffset
+                    let c1 = c0 + mtpHandles.moe.upProjShard.byteCount
+                    let lo = min(a0, min(b0, c0))
+                    let hi = max(a1, max(b1, c1))
+                    encodePrefetch(penc, srcBuf: trunkBuf, srcOffset: lo,
+                                   byteCount: hi - lo, sinkOffset: ws.denseOrSharedIntermOffset)
+                default:
+                    let prefRows = min(shortlistRows, 2_048)
+                    encodePrefetch(penc, srcBuf: trunkBuf,
+                                   srcOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
+                                   byteCount: prefRows * 3_072,
+                                   sinkOffset: ws.lmHeadLogitsOffset)
+                }
+                penc.endEncoding()
+                let val = prefetchSeq &+ UInt64(bIdx)
+                pcb.encodeSignalEvent(prefetchEvent, value: val)
+                prefetchVals[bIdx] = val
+                prefetchCBs[bIdx] = pcb
+            }
+            prefetchSeq &+= 4
+        }
+
         var rSeq = ringSeqA
         var mtpBarriers: [(signal: UInt64, count: Int)] = []
 
         // Stage A (Ring Op 1): Eagle Dual-RMSNorm + slice1536 -> `mtp_linear [3072, 1536]` -> `ws.ringBufferOffset`
         try withEnc { enc in
             struct EagleP { var batchM: UInt32; var rankIndex: UInt32; var eps: Float }
+            fineProfiler?.mark(enc, "A.start")
             var ep = EagleP(batchM: UInt32(M), rankIndex: UInt32(rank), eps: 1e-5)
             enc.setComputePipelineState(mtpPipelines.eagleInputSlicePSO)
             enc.setBuffer(scratchBuf, offset: embOff, index: 0)
@@ -2366,8 +3752,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBytes(&ep, length: MemoryLayout<EagleP>.stride, index: 5)
             enc.dispatchThreadgroups(
                 MTLSize(width: M, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
             )
+            fineProfiler?.mark(enc, "A.eagleSlice")
 
             exec.linearPipelines.encodeLinear(
                 encoder: enc, weightsBuf: trunkBuf,
@@ -2376,18 +3763,54 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 yBuf: scratchBuf, yOffset: ws.ringBufferOffset,
                 rows: 3_072, cols: 1_536, batchM: M
             )
+            fineProfiler?.mark(enc, "A.mtpLinear")
+            if Self.mtpFlagSync || Self.mtpFlagPoll { encodeStoreFlag(enc, 0, UInt32(truncatingIfNeeded: rSeq)) }
+            if Self.mtpFlagDebug { encodeStoreFlag(enc, 4, UInt32(truncatingIfNeeded: rSeq)) }
         }
-        cb.encodeSignalEvent(ringEventA, value: rSeq)
-        cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        if Self.mtpFlagWait {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+        } else if Self.mtpFlagPoll {
+            cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        } else if !Self.mtpFlagSync {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+            if !splitCB && (Self.mtpPrefetchExactMask & 1) != 0 {
+                try withEnc { enc in
+                    // Prefetch Stage-B weights during ring AllReduce #1, reverse-use order.
+                    let wo = mtpHandles.attention.wo
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: wo.qsOffset, byteCount: wo.byteCount, sinkOffset: ws.xAttnOffset)
+                    let idxW = mtpHandles.attention.indexerWK
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: idxW.qsOffset, byteCount: idxW.byteCount, sinkOffset: ws.xAttnOffset)
+                    let wv = mtpHandles.attention.wv
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: wv.qsOffset, byteCount: wv.byteCount, sinkOffset: ws.xAttnOffset)
+                    let wk = mtpHandles.attention.wk
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: wk.qsOffset, byteCount: wk.byteCount, sinkOffset: ws.xAttnOffset)
+                    let wq = mtpHandles.attention.wq
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: wq.qsOffset, byteCount: wq.byteCount, sinkOffset: ws.xAttnOffset)
+                    let gate = mtpHandles.moe.gate
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: gate.offset, byteCount: gate.byteCount, sinkOffset: ws.xAttnOffset)
+                    let down = mtpHandles.moe.downProj
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: down.qsOffset, byteCount: down.byteCount, sinkOffset: ws.xAttnOffset)
+                }
+            }
+            if !splitCB {
+                cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+                if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 1) }
+            }
+        }
         mtpBarriers.append((rSeq, 3_072 * M))
         rSeq &+= 2
 
         // Stage B (Ring Op 2): Parallel Shortcut-MoE (`512/512` pinned HOBBIT) + Sliding-Sink NoPE Sparse MQA -> Fused `[3840, M]` AllReduce!
+        if splitCB { cb = splitBuffers[1] }
         try withEnc { enc in
+            if Self.mtpFlagSync { encodeWaitFlag(enc, 4, UInt32(truncatingIfNeeded: rSeq &- 2)) }
+            if Self.mtpFlagWait { encodeWaitFlag(enc, 0, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             encodeCopy(enc, srcOff: ws.ringBufferOffset, dstOff: h0Off, count: 3_072 * M)
+            fineProfiler?.mark(enc, "B.copyH0")
 
             // Shortcut pre-norm -> down_proj + gate -> routerTopK10 -> 512/512 pinned HOBBIT experts -> `ringBufferOffset + 3072*M*2`
             encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.shortcutPreNorm.offset, yOff: ws.xShortcutOffset, batch: M)
+            fineProfiler?.mark(enc, "B.rmsnormSc")
             exec.linearPipelines.encodeShortcutDownAndGate(
                 encoder: enc,
                 xScBuf: scratchBuf, xScOffset: ws.xShortcutOffset,
@@ -2397,6 +3820,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 gateLogitsBuf: scratchBuf, gateLogitsOffset: ws.gateLogitsOffset,
                 batchM: M
             )
+            fineProfiler?.mark(enc, "B.shortcutDownGate")
 
             var mU32 = UInt32(M)
             enc.setComputePipelineState(exec.linearPipelines.routerTopK10PSO)
@@ -2407,10 +3831,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBytes(&mU32, length: 4, index: 4)
             enc.dispatchThreadgroups(
                 MTLSize(width: M, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
             )
 
             enc.setComputePipelineState(exec.moePipelines.radixBucket512PSO)
+            fineProfiler?.mark(enc, "B.routerTopK")
             enc.setBuffer(scratchBuf, offset: ws.top10IDsOffset, index: 0)
             enc.setBuffer(scratchBuf, offset: ws.top10WeightsOffset, index: 1)
             enc.setBuffer(scratchBuf, offset: ws.isPrimarySpineOffset, index: 2)
@@ -2419,14 +3844,28 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBuffer(scratchBuf, offset: ws.effectiveWeightsOffset, index: 5)
             enc.setBuffer(scratchBuf, offset: ws.activeBucketsOffset, index: 6)
             enc.setBuffer(scratchBuf, offset: ws.numActiveOffset, index: 7)
+            var rankU32 = UInt32(rank)
             enc.setBytes(&mU32, length: 4, index: 8)
+            enc.setBytes(&rankU32, length: 4, index: 9)
             enc.dispatchThreadgroups(
                 MTLSize(width: 1, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
             )
+            enc.setComputePipelineState(exec.moePipelines.rankCompact512PSO)
+            enc.setBuffer(scratchBuf, offset: ws.activeBucketsOffset, index: 0)
+            enc.setBuffer(scratchBuf, offset: ws.compactedPairsOffset, index: 1)
+            enc.setBuffer(scratchBuf, offset: ws.effectiveWeightsOffset, index: 2)
+            enc.setBuffer(scratchBuf, offset: ws.numActiveOffset, index: 3)
+            var rankCompact = UInt32(rank)
+            enc.setBytes(&rankCompact, length: 4, index: 4)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+            )
+            fineProfiler?.mark(enc, "B.radixBucket")
 
             let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: M, layerCodebookIndex: 28)
-            exec.moePipelines.encodeSplitRoutedW1W2Indirect(
+            exec.moePipelines.encodeSplitRoutedW1W2IndirectAuto(
                 encoder: enc,
                 expertArenaBuf: expertsBuf,
                 codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
@@ -2441,6 +3880,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 w2IndirectOffset: ws.numActiveOffset + 5 * 4,
                 params: dp
             )
+            fineProfiler?.mark(enc, "B.moeW1W2")
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
             enc.setComputePipelineState(exec.moePipelines.combineTop10PSO)
@@ -2452,9 +3892,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 MTLSize(width: 768 / 64, height: M, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
             )
+            fineProfiler?.mark(enc, "B.combine")
 
             // Attention norm -> fused 4-way wq/wk/wv/indexerWK -> k_norm -> pack `676 B` rows into `mtpKVPool` -> Sliding-Sink Sparse MQA -> `wo`!
             encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.attentionNorm.offset, yOff: ws.xAttnOffset, batch: M)
+            fineProfiler?.mark(enc, "B.rmsnormAttn")
             exec.linearPipelines.encodeFusedMultiLinear(
                 encoder: enc,
                 weightsBuf: trunkBuf,
@@ -2470,6 +3912,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     .init(qsOffset: mtpHandles.attention.indexerWK.qsOffset, scalesOffset: mtpHandles.attention.indexerWK.scalesOffset, yOffset: spKIdxRawOff, rows: 128),
                 ]
             )
+            fineProfiler?.mark(enc, "B.fusedAttnQKV")
 
             struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
             var lnp = LNP(cols: 128, batchM: UInt32(M), eps: 1e-6)
@@ -2481,10 +3924,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBytes(&lnp, length: MemoryLayout<LNP>.stride, index: 4)
             enc.dispatchThreadgroups(
                 MTLSize(width: M, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
 
             enc.setComputePipelineState(mtpPipelines.mtpPackKVAndIdxRowsPSO)
+            fineProfiler?.mark(enc, "B.layerNorm")
             enc.setBuffer(scratchBuf, offset: spKOff, index: 0)
             enc.setBuffer(scratchBuf, offset: spVOff, index: 1)
             enc.setBuffer(scratchBuf, offset: spKIdxNormOff, index: 2)
@@ -2495,6 +3939,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 MTLSize(width: 9, height: M, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
             )
+            fineProfiler?.mark(enc, "B.packKV")
 
             struct MTPSpP { var batchM: UInt32; var maxVisibleSlots: UInt32; var scale: Float }
             var mspp = MTPSpP(batchM: UInt32(M), maxVisibleSlots: UInt32(maxVis), scale: 0.0625)
@@ -2509,6 +3954,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 MTLSize(width: 4, height: M, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
             )
+            fineProfiler?.mark(enc, "B.sparseMQA")
 
             exec.linearPipelines.encodeLinear(
                 encoder: enc, weightsBuf: trunkBuf,
@@ -2517,16 +3963,44 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 yBuf: scratchBuf, yOffset: ws.ringBufferOffset,
                 rows: 3_072, cols: 1_024, batchM: M
             )
+            fineProfiler?.mark(enc, "B.attnWo")
+            if Self.mtpFlagSync || Self.mtpFlagPoll { encodeStoreFlag(enc, 1, UInt32(truncatingIfNeeded: rSeq)) }
+            if Self.mtpFlagDebug { encodeStoreFlag(enc, 5, UInt32(truncatingIfNeeded: rSeq)) }
         }
-        cb.encodeSignalEvent(ringEventA, value: rSeq)
-        cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        if Self.mtpFlagWait {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+        } else if Self.mtpFlagPoll {
+            cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        } else if !Self.mtpFlagSync {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+            if !splitCB && (Self.mtpPrefetchExactMask & 2) != 0 {
+                try withEnc { enc in
+                    // Prefetch Stage-C weights during ring AllReduce #2, reverse-use order.
+                    let up = mtpHandles.moe.upProjShard
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: up.qsOffset, byteCount: up.byteCount, sinkOffset: ws.xFFNOffset)
+                    let sw2 = mtpHandles.moe.sharedW2
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: sw2.qsOffset, byteCount: sw2.byteCount, sinkOffset: ws.xFFNOffset)
+                    let sw1 = mtpHandles.moe.sharedW1
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: sw1.qsOffset, byteCount: sw1.byteCount, sinkOffset: ws.xFFNOffset)
+                }
+            }
+            if !splitCB {
+                cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+                if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 2) }
+            }
+        }
         mtpBarriers.append((rSeq, 3_840 * M))
         rSeq &+= 2
 
         // Stage C (Ring Op 3): `h1 = h0 + attnOut` -> `ffn_norm` -> `sharedW1/W2 + routedNormShardedUpAdd` -> `AllReduce [3072, M]`!
+        if splitCB { cb = splitBuffers[2] }
         try withEnc { enc in
+            if Self.mtpFlagSync { encodeWaitFlag(enc, 5, UInt32(truncatingIfNeeded: rSeq &- 2)) }
+            if Self.mtpFlagWait { encodeWaitFlag(enc, 1, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             encodeAdd(enc, aOff: h0Off, bOff: ws.ringBufferOffset, yOff: h1Off, count: 3_072 * M)
+            fineProfiler?.mark(enc, "C.add")
             encodeRMSNorm(enc, xOff: h1Off, wOff: mtpHandles.ffnNorm.offset, yOff: ws.xFFNOffset, batch: M)
+            fineProfiler?.mark(enc, "C.rmsnorm")
 
             exec.linearPipelines.encodeLinear(
                 encoder: enc, weightsBuf: trunkBuf,
@@ -2536,6 +4010,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 rows: mtpHandles.moe.sharedW1.rows, cols: 3_072, batchM: M,
                 activation: .tanhClampedSqReLU
             )
+            fineProfiler?.mark(enc, "C.sharedW1")
             exec.linearPipelines.encodeLinear(
                 encoder: enc, weightsBuf: trunkBuf,
                 qsOffset: mtpHandles.moe.sharedW2.qsOffset, scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
@@ -2543,6 +4018,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 yBuf: scratchBuf, yOffset: ws.ringBufferOffset,
                 rows: 3_072, cols: mtpHandles.moe.sharedW2.cols, batchM: M
             )
+            fineProfiler?.mark(enc, "C.sharedW2")
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
             exec.linearPipelines.encodeRoutedNormShardedUpAdd(
@@ -2554,35 +4030,68 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 batchM: M,
                 rankIndex: rank
             )
+            fineProfiler?.mark(enc, "C.upAdd")
+            if Self.mtpFlagSync || Self.mtpFlagPoll { encodeStoreFlag(enc, 2, UInt32(truncatingIfNeeded: rSeq)) }
+            if Self.mtpFlagDebug { encodeStoreFlag(enc, 6, UInt32(truncatingIfNeeded: rSeq)) }
         }
-        cb.encodeSignalEvent(ringEventA, value: rSeq)
-        cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        if Self.mtpFlagWait {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+        } else if Self.mtpFlagPoll {
+            cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+        } else if !Self.mtpFlagSync {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+            if !splitCB && (Self.mtpPrefetchExactMask & 4) != 0 {
+                try withEnc { enc in
+                    // Prefetch leading lm_head prefix during ring AllReduce #3.
+                    let lm = artifacts.trunkLayout.topLevel.lmHead
+                    let prefRows = min(shortlistRows, 4_096)
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: lm.scalesOffset,
+                                   byteCount: prefRows * (lm.cols / 32) * 2, sinkOffset: ws.lmHeadLogitsOffset)
+                    encodePrefetch(enc, srcBuf: trunkBuf, srcOffset: lm.qsOffset,
+                                   byteCount: prefRows * lm.cols, sinkOffset: ws.lmHeadLogitsOffset)
+                }
+            }
+            if !splitCB {
+                cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
+                if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 3) }
+            }
+        }
         mtpBarriers.append((rSeq, 3_072 * M))
         rSeq &+= 2
 
         // Stage D: `h2 = h1 + moeOut` -> `h_mtp = RMSNorm(h2, mtp_norm)` -> Shortlist `lm_head` ONLY on the `F` frontier rows!
+        if splitCB { cb = splitBuffers[3] }
         try withEnc { enc in
+            if Self.mtpFlagSync { encodeWaitFlag(enc, 6, UInt32(truncatingIfNeeded: rSeq &- 2)) }
+            if Self.mtpFlagWait { encodeWaitFlag(enc, 2, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             encodeAdd(enc, aOff: h1Off, bOff: ws.ringBufferOffset, yOff: h2Off, count: 3_072 * M)
+            fineProfiler?.mark(enc, "D.add")
             encodeRMSNorm(enc, xOff: h2Off, wOff: mtpHandles.normOut.offset, yOff: hOutOff, batch: M)
+            fineProfiler?.mark(enc, "D.rmsnorm")
 
             if F > 0 {
-                for (fIdx, m) in frontierIndices.enumerated() {
-                    encodeCopy(
-                        enc,
-                        srcOff: hOutOff + m * 3_072 * 2,
-                        dstOff: frontierHOff + fIdx * 3_072 * 2,
-                        count: 3_072
-                    )
+                let frontierIsContiguous = frontierIndices == Array(0..<M)
+                if !frontierIsContiguous {
+                    for (fIdx, m) in frontierIndices.enumerated() {
+                        encodeCopy(
+                            enc,
+                            srcOff: hOutOff + m * 3_072 * 2,
+                            dstOff: frontierHOff + fIdx * 3_072 * 2,
+                            count: 3_072
+                        )
+                    }
+                    fineProfiler?.mark(enc, "D.copies")
                 }
                 // Contiguous leading Tekken shortlist rows (`12,288` on rank 0 = `40.1 MiB` = `~0.48 ms`; `4,096` on ranks 1..3)!
                 exec.linearPipelines.encodeLinear(
                     encoder: enc, weightsBuf: trunkBuf,
                     qsOffset: artifacts.trunkLayout.topLevel.lmHead.qsOffset,
                     scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
-                    xBuf: scratchBuf, xOffset: frontierHOff,
+                    xBuf: scratchBuf, xOffset: frontierIsContiguous ? hOutOff : frontierHOff,
                     yBuf: scratchBuf, yOffset: ws.lmHeadLogitsOffset,
                     rows: shortlistRows, cols: 3_072, batchM: F
                 )
+                fineProfiler?.mark(enc, "D.lmHead")
 
                 if activeLocalCount > 0 {
                     struct ActP { var activeRowCount: UInt32; var frontierCount: UInt32 }
@@ -2591,60 +4100,267 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     enc.setBuffer(trunkBuf, offset: artifacts.trunkLayout.topLevel.lmHead.qsOffset, index: 0)
                     enc.setBuffer(trunkBuf, offset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset, index: 1)
                     enc.setBuffer(scratchBuf, offset: actRowIDsOff, index: 2)
-                    enc.setBuffer(scratchBuf, offset: frontierHOff, index: 3)
+                    enc.setBuffer(scratchBuf, offset: frontierIsContiguous ? hOutOff : frontierHOff, index: 3)
                     enc.setBuffer(scratchBuf, offset: actLogitsOff, index: 4)
                     enc.setBytes(&ap, length: MemoryLayout<ActP>.stride, index: 5)
                     enc.dispatchThreadgroups(
                         MTLSize(width: activeLocalCount, height: F, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
                     )
+                    fineProfiler?.mark(enc, "D.activeScore")
                 }
 
-                // GPU-side parallel Top-8 + LSE reduction across all `F` frontier rows (`< 15 us`, `0` CPU `98K`-logit scan!)
-                struct Top8P {
-                    var shortlistRows: UInt32
-                    var activeCount: UInt32
-                    var frontierCount: UInt32
-                    var localStart: UInt32
-                }
-                var t8p = Top8P(
-                    shortlistRows: UInt32(shortlistRows),
-                    activeCount: UInt32(activeLocalCount),
-                    frontierCount: UInt32(F),
-                    localStart: UInt32(localStart)
-                )
-                enc.setComputePipelineState(auxPipelines.gpuShortlistTop8PSO)
-                enc.setBuffer(scratchBuf, offset: ws.lmHeadLogitsOffset, index: 0)
-                enc.setBuffer(scratchBuf, offset: actLogitsOff, index: 1)
-                enc.setBuffer(scratchBuf, offset: actRowIDsOff, index: 2)
-                enc.setBuffer(scratchBuf, offset: top8PackOff, index: 3)
-                enc.setBytes(&t8p, length: MemoryLayout<Top8P>.stride, index: 4)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: F, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-                )
             }
+            if Self.mtpFlagSync || Self.mtpFlagPoll { encodeStoreFlag(enc, 3, UInt32(truncatingIfNeeded: rSeq)) }
+            if Self.mtpFlagDebug { encodeStoreFlag(enc, 7, UInt32(truncatingIfNeeded: rSeq)) }
         }
-
-        ringSeqA = rSeq
-        cb.commit()
+        if Self.mtpFlagWait || (!Self.mtpFlagSync && !Self.mtpFlagPoll) {
+            cb.encodeSignalEvent(ringEventA, value: rSeq)
+        }
+        let finalHopSignal = rSeq
+        ringSeqA = rSeq &+ 1
+        let stageProfCommit = stageProfEv != nil ? V2Trace.continuousTimeMicroseconds() : 0
+        if splitCB {
+            splitBuffers[0].commit()
+        } else {
+            cb.commit()
+        }
+        mtpProfileMark("encode_cpu", &profMark)
+        var spWaitStart = [Double](repeating: 0, count: 3)
+        var spReady = [Double](repeating: 0, count: 3)
+        var spRelease = [Double](repeating: 0, count: 3)
+        var spStart = [Double](repeating: 0, count: 3)
 
         let ringPtr = scratchPtr.advanced(by: ws.ringBufferOffset).assumingMemoryBound(to: UInt16.self)
-        for b in mtpBarriers {
-            ringEngine.pollAndAllReduceBF16(
-                event: ringEventA,
-                waitVal: b.signal,
-                ptr: ringPtr,
-                count: b.count,
-                seq: UInt32(truncatingIfNeeded: b.signal)
-            )
+        for (bIdx, b) in mtpBarriers.enumerated() {
+            if Self.mtpFlagWait && !Self.mtpFlagSync {
+                let waitStart = V2Trace.continuousTimeMicroseconds()
+                let wsStart = mtpProfileCollecting ? waitStart : 0
+                var spins = 0
+                while ringEventA.signaledValue < b.signal {
+                    spins &+= 1
+                    if (spins & 7) == 0 { sched_yield() }
+                    if (spins & 0x3F) == 0,
+                       V2Trace.continuousTimeMicroseconds() - waitStart > 100_000.0 {
+                        break
+                    }
+                }
+                if ringEventA.signaledValue < b.signal {
+                    let fl = (0..<8).map { tb4V2FlagLoadAcquire(mtpFlagPtr + $0 * mtpFlagStride) }
+                    fputs("V2FLAGWAIT timeout stage=\(bIdx) want=\(b.signal) got=\(ringEventA.signaledValue) flags=\(fl)\n", stderr)
+                    fflush(stderr)
+                    throw RunnerError.gpuExecutionFailed("MTP flag wait timeout stage \(bIdx)")
+                }
+                let ready = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEngine.allReduceOnlyBF16(
+                    ptr: ringPtr,
+                    count: b.count,
+                    seq: UInt32(truncatingIfNeeded: b.signal)
+                )
+                tb4V2FlagStoreRelease(mtpFlagPtr + bIdx * mtpFlagStride, UInt32(truncatingIfNeeded: b.signal))
+                if mtpProfileCollecting {
+                    let done = V2Trace.continuousTimeMicroseconds()
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ready - wsStart)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", done - ready)
+                }
+            } else if Self.mtpFlagPoll && !Self.mtpFlagSync {
+                let fv = UInt32(truncatingIfNeeded: b.signal)
+                let flagWaitStart = V2Trace.continuousTimeMicroseconds()
+                let wsStart = mtpProfileCollecting ? flagWaitStart : 0
+                var spins = 0
+                var timedOut = false
+                while tb4V2FlagLoadAcquire(mtpFlagPtr + bIdx * mtpFlagStride) < fv {
+                    spins &+= 1
+                    if (spins & 0x3F) == 0 {
+                        sched_yield()
+                        if V2Trace.continuousTimeMicroseconds() - flagWaitStart > 100_000.0 {
+                            timedOut = true
+                            break
+                        }
+                    }
+                }
+                if timedOut {
+                    let got = tb4V2FlagLoadAcquire(mtpFlagPtr + bIdx * mtpFlagStride)
+                    fputs("V2FLAGPOLL timeout stage=\(bIdx) want=\(fv) got=\(got)\n", stderr)
+                    fflush(stderr)
+                    throw RunnerError.gpuExecutionFailed("MTP flag poll timeout stage \(bIdx)")
+                }
+                let ready = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEngine.allReduceOnlyBF16(
+                    ptr: ringPtr,
+                    count: b.count,
+                    seq: UInt32(truncatingIfNeeded: b.signal)
+                )
+                let done = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEventA.signaledValue = b.signal &+ 1
+                if mtpProfileCollecting {
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ready - wsStart)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", done - ready)
+                }
+            } else if Self.mtpFlagSync {
+                let fv = UInt32(truncatingIfNeeded: b.signal)
+                let flagWaitStart = V2Trace.continuousTimeMicroseconds()
+                let wsStart = mtpProfileCollecting ? flagWaitStart : 0
+                var spins = 0
+                var flagTimedOut = false
+                while tb4V2FlagLoadAcquire(mtpFlagPtr + bIdx * mtpFlagStride) < fv {
+                    spins &+= 1
+                    if (spins & 0x3F) == 0 {
+                        sched_yield()
+                        if V2Trace.continuousTimeMicroseconds() - flagWaitStart > 100_000.0 {
+                            flagTimedOut = true
+                            break
+                        }
+                    }
+                }
+                if flagTimedOut {
+                    let got = tb4V2FlagLoadAcquire(mtpFlagPtr + bIdx * mtpFlagStride)
+                    fputs("V2FLAG timeout stage=\(bIdx) want=\(fv) got=\(got) spins=\(spins)\n", stderr)
+                    fflush(stderr)
+                    throw RunnerError.gpuExecutionFailed("MTP flag sync timeout stage \(bIdx)")
+                }
+                let ready = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEngine.allReduceOnlyBF16(
+                    ptr: ringPtr,
+                    count: b.count,
+                    seq: UInt32(truncatingIfNeeded: b.signal)
+                )
+                tb4V2FlagStoreRelease(mtpFlagPtr + (4 + bIdx) * mtpFlagStride, fv)
+                if mtpProfileCollecting {
+                    let done = V2Trace.continuousTimeMicroseconds()
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ready - wsStart)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", done - ready)
+                }
+            } else if Self.mtpLocalRingDiag {
+                let wsStart = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                while ringEventA.signaledValue < b.signal {
+                    sched_yield()
+                }
+                let ready = mtpProfileCollecting ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEventA.signaledValue = b.signal &+ 1
+                if mtpProfileCollecting {
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ready - wsStart)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", 0)
+                }
+            } else if let pcb = prefetchCBs[bIdx] {
+                let pVal = prefetchVals[bIdx]
+                let pEv = prefetchEvent
+                ringEngine.pollAndAllReduceBF16(
+                    event: ringEventA,
+                    waitVal: b.signal,
+                    ptr: ringPtr,
+                    count: b.count,
+                    seq: UInt32(truncatingIfNeeded: b.signal),
+                    onGpuReady: { pcb.commit() },
+                    beforeRelease: {
+                        let deadline = V2Trace.continuousTimeMicroseconds() + 500.0
+                        while pEv.signaledValue < pVal {
+                            if V2Trace.continuousTimeMicroseconds() >= deadline { break }
+                            sched_yield()
+                        }
+                    }
+                )
+                if mtpProfileCollecting {
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ringEngine.lastPollWaitMicroseconds)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", ringEngine.lastCollectiveMicroseconds)
+                }
+            } else {
+                let spWS = stageProfEv != nil ? V2Trace.continuousTimeMicroseconds() : 0
+                ringEngine.pollAndAllReduceBF16(
+                    event: ringEventA,
+                    waitVal: b.signal,
+                    ptr: ringPtr,
+                    count: b.count,
+                    seq: UInt32(truncatingIfNeeded: b.signal)
+                )
+                if mtpProfileCollecting {
+                    mtpProfileAdd("barrier\(bIdx)_gpu_wait", ringEngine.lastPollWaitMicroseconds)
+                    mtpProfileAdd("barrier\(bIdx)_allreduce", ringEngine.lastCollectiveMicroseconds)
+                }
+                if let pev = stageProfEv, bIdx < 3 {
+                    spWaitStart[bIdx] = spWS
+                    spReady[bIdx] = spWS + ringEngine.lastPollWaitMicroseconds
+                    spRelease[bIdx] = V2Trace.continuousTimeMicroseconds()
+                    let want = UInt64(bIdx + 1)
+                    while pev.signaledValue < want { sched_yield() }
+                    spStart[bIdx] = V2Trace.continuousTimeMicroseconds()
+                }
+            }
+            if splitCB {
+                if bIdx == 0 { splitBuffers[1].commit() }
+                else if bIdx == 1 { splitBuffers[2].commit() }
+                else if bIdx == 2 { splitBuffers[3].commit() }
+            }
         }
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else {
-            throw RunnerError.gpuExecutionFailed(
-                cb.error?.localizedDescription ?? "Block-40 MTP command buffer status=\(cb.status.rawValue)"
-            )
+        mtpProfileMark("barriers_total", &profMark)
+        let finalPollStart = V2Trace.continuousTimeMicroseconds()
+        var finalSpins = 0
+        var spFinalObserved = 0.0
+        if Self.mtpFlagWait {
+            while ringEventA.signaledValue < finalHopSignal {
+                finalSpins &+= 1
+                if (finalSpins & 7) == 0 { sched_yield() }
+                if (finalSpins & 0x3F) == 0,
+                   V2Trace.continuousTimeMicroseconds() - finalPollStart > 100_000.0 {
+                    break
+                }
+            }
+            if ringEventA.signaledValue < finalHopSignal {
+                fputs("V2FLAGWAIT timeout final want=\(finalHopSignal) got=\(ringEventA.signaledValue)\n", stderr)
+                fflush(stderr)
+                throw RunnerError.gpuExecutionFailed("MTP flag wait timeout final stage")
+            }
+        } else if Self.mtpFlagSync || Self.mtpFlagPoll {
+            let fv = UInt32(truncatingIfNeeded: finalHopSignal)
+            while tb4V2FlagLoadAcquire(mtpFlagPtr + 3 * mtpFlagStride) < fv {
+                finalSpins &+= 1
+                if (finalSpins & 0xFF) == 0,
+                   V2Trace.continuousTimeMicroseconds() - finalPollStart > 100_000.0 {
+                    break
+                }
+            }
+            if tb4V2FlagLoadAcquire(mtpFlagPtr + 3 * mtpFlagStride) < fv {
+                fputs("V2FLAG timeout final want=\(fv) got=\(tb4V2FlagLoadAcquire(mtpFlagPtr + 3 * mtpFlagStride))\n", stderr)
+                fflush(stderr)
+                throw RunnerError.gpuExecutionFailed("MTP flag sync timeout final stage")
+            }
+        } else {
+            while ringEventA.signaledValue < finalHopSignal {
+                finalSpins &+= 1
+                if (finalSpins & 0xFF) == 0,
+                   V2Trace.continuousTimeMicroseconds() - finalPollStart > 1_000_000.0 {
+                    break
+                }
+            }
+            if stageProfEv != nil { spFinalObserved = V2Trace.continuousTimeMicroseconds() }
         }
+        if stageProfEv != nil, spReady[0] > 0 {
+            var f: [String: Any] = ["task": "V2-M4.1-STAGEPROFILE", "rank": rank, "batch_m": M]
+            f["sp_total_us"] = spFinalObserved - stageProfCommit
+            f["sp_stageA_us"] = spReady[0] - stageProfCommit
+            f["sp_ringA_us"] = spRelease[0] - spReady[0]
+            f["sp_wakeB_us"] = spStart[0] - spRelease[0]
+            f["sp_stageB_us"] = spReady[1] - spStart[0]
+            f["sp_ringB_us"] = spRelease[1] - spReady[1]
+            f["sp_wakeC_us"] = spStart[1] - spRelease[1]
+            f["sp_stageC_us"] = spReady[2] - spStart[1]
+            f["sp_ringC_us"] = spRelease[2] - spReady[2]
+            f["sp_wakeD_us"] = spStart[2] - spRelease[2]
+            f["sp_stageD_us"] = spFinalObserved - spStart[2]
+            V2Trace.emit(f)
+        }
+        if Self.mtpFlagWait {
+            if ringEventA.signaledValue < finalHopSignal {
+                try retireCommandBuffers()
+            }
+        } else if Self.mtpFlagSync || Self.mtpFlagPoll {
+            if tb4V2FlagLoadAcquire(mtpFlagPtr + 3 * mtpFlagStride) < UInt32(truncatingIfNeeded: finalHopSignal) {
+                try retireCommandBuffers()
+            }
+        } else if ringEventA.signaledValue < finalHopSignal {
+            try retireCommandBuffers()
+        }
+        mtpProfileMark("gpu_tail_wait", &profMark)
 
         // Save `nodeMTPHiddens` for frontier rows so subsequent hops `2..K` can consume them as Eagle `parentHidden`
         let hOutBase = scratchPtr.advanced(by: hOutOff).assumingMemoryBound(to: UInt16.self)
@@ -2653,8 +4369,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 UnsafeBufferPointer(start: hOutBase.advanced(by: m * 3_072), count: 3_072)
             )
         }
+        mtpProfileMark("hiddens_copy", &profMark)
 
-        guard F > 0 else { return }
+        guard F > 0 else {
+            try retireCommandBuffers()
+            return
+        }
 
         // Ring Op 4: Extract local top-8 `(logit, globalTokenID)` + `logSumExp` across shortlist + active rows for all `F`
         // frontier rows, exchange `1` tiny compact packet across the 4 ranks, and select child draft tokens!
@@ -2662,99 +4382,111 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let actLogitsBase = scratchPtr.advanced(by: actLogitsOff).assumingMemoryBound(to: Float.self)
 
         // Each frontier row packs `8 * (Float32 logit, UInt32 tokenID) + Float64 logSumExp` = `72 B` (`36` `UInt16`s).
-        // Fast path (`grammarMask == nil`): already reduced in `< 15 us` on the GPU at `top8PackOff`!
+        // `F <= 4` rows are scanned in parallel on the CPU from the shared logits buffer (~10-20 us total),
+        // which removes a low-occupancy 4-threadgroup GPU reduction from the critical path.
         let u16PerRow = 36
-        let gpuPackBase = scratchPtr.advanced(by: top8PackOff).assumingMemoryBound(to: UInt16.self)
-        var localPack = Array(UnsafeBufferPointer(start: gpuPackBase, count: F * u16PerRow))
-
-        for fIdx in 0..<F {
-            let r = rows[frontierIndices[fIdx]]
-            guard let grammarMask = sessions[r.sIdx].sampling.grammarMask else { continue }
-            var top8Val = [Float](repeating: -.infinity, count: 8)
-            var top8Tok = [UInt32](repeating: 0, count: 8)
-            var maxVal = -Double.infinity
-
-            @inline(__always)
-            func consider(_ val: Float, _ gid: Int) {
-                if gid < grammarMask.count, !grammarMask[gid] { return }
-                guard val.isFinite else { return }
-                if Double(val) > maxVal { maxVal = Double(val) }
-                if val > top8Val[7] || (val == top8Val[7] && UInt32(gid) < top8Tok[7]) {
-                    var pos = 7
-                    while pos > 0 && (val > top8Val[pos - 1] || (val == top8Val[pos - 1] && UInt32(gid) < top8Tok[pos - 1])) {
-                        top8Val[pos] = top8Val[pos - 1]
-                        top8Tok[pos] = top8Tok[pos - 1]
-                        pos -= 1
+        var localPack = [UInt16](repeating: 0, count: F * u16PerRow)
+        if F > 0 {
+            let slBox = UnsafeSendableMutPtr(UnsafeMutableRawPointer(mutating: slLogitsBase))
+            let actBox = UnsafeSendableMutPtr(UnsafeMutableRawPointer(mutating: actLogitsBase))
+            let activeRowsSnapshot = sortedActiveLocalRows
+            let localStartVal = localStart
+            let slRowsVal = shortlistRows
+            let activeCountVal = activeLocalCount
+            let grammars: [[Bool]?] = frontierIndices.map { idx in
+                sessions[rows[idx].sIdx].sampling.grammarMask
+            }
+            localPack.withUnsafeMutableBufferPointer { lpb in
+                guard let outBase = lpb.baseAddress else { return }
+                let outRaw = UnsafeMutableRawPointer(outBase)
+                let outBox = UnsafeSendableMutPtr(outRaw)
+                let scanRow: @Sendable (Int) -> Void = { fIdx in
+                    let sl = slBox.ptr.assumingMemoryBound(to: UInt16.self).advanced(by: fIdx * slRowsVal)
+                    var tVal = [Float](repeating: -.infinity, count: 8)
+                    var tTok = [UInt32](repeating: 0, count: 8)
+                    let mask = grammars[fIdx]
+                    var minVal = -Float.infinity
+                    var minTok = UInt32.max
+                    @inline(__always)
+                    func consider(_ val: Float, _ gid: UInt32) {
+                        guard val.isFinite else { return }
+                        if let m = mask {
+                            let gi = Int(gid)
+                            if gi < m.count, !m[gi] { return }
+                        }
+                        if val > minVal || (val == minVal && gid < minTok) {
+                            var pos = 7
+                            while pos > 0 && (val > tVal[pos - 1] || (val == tVal[pos - 1] && gid < tTok[pos - 1])) {
+                                tVal[pos] = tVal[pos - 1]
+                                tTok[pos] = tTok[pos - 1]
+                                pos -= 1
+                            }
+                            tVal[pos] = val
+                            tTok[pos] = gid
+                            minVal = tVal[7]
+                            minTok = tTok[7]
+                        }
                     }
-                    top8Val[pos] = val
-                    top8Tok[pos] = UInt32(gid)
-                }
-            }
-
-            let slRow = slLogitsBase.advanced(by: fIdx * shortlistRows)
-            for i in 0..<shortlistRows {
-                let v = Float(bitPattern: UInt32(slRow[i]) << 16)
-                consider(v, localStart + i)
-            }
-            if activeLocalCount > 0 {
-                let actRow = actLogitsBase.advanced(by: fIdx * activeLocalCount)
-                for i in 0..<activeLocalCount {
-                    consider(actRow[i], localStart + Int(sortedActiveLocalRows[i]))
-                }
-            }
-
-            var sumExp = 0.0
-            if maxVal.isFinite {
-                for i in 0..<shortlistRows {
-                    let gid = localStart + i
-                    if gid < grammarMask.count, !grammarMask[gid] { continue }
-                    let v = Double(Float(bitPattern: UInt32(slRow[i]) << 16))
-                    if v.isFinite { sumExp += exp(v - maxVal) }
-                }
-                if activeLocalCount > 0 {
-                    let actRow = actLogitsBase.advanced(by: fIdx * activeLocalCount)
-                    for i in 0..<activeLocalCount {
-                        let gid = localStart + Int(sortedActiveLocalRows[i])
-                        if gid < grammarMask.count, !grammarMask[gid] { continue }
-                        let v = Double(actRow[i])
-                        if v.isFinite { sumExp += exp(v - maxVal) }
+                    let baseGid = UInt32(localStartVal)
+                    for i in 0..<slRowsVal {
+                        consider(Float(bitPattern: UInt32(sl[i]) << 16), baseGid &+ UInt32(i))
                     }
+                    if activeCountVal > 0 {
+                        let ac = actBox.ptr.assumingMemoryBound(to: Float.self)
+                            .advanced(by: fIdx * activeCountVal)
+                        for i in 0..<activeCountVal {
+                            consider(ac[i], baseGid &+ UInt32(activeRowsSnapshot[i]))
+                        }
+                    }
+                    let dst = outBox.ptr.advanced(by: fIdx * u16PerRow * 2)
+                    for k in 0..<8 {
+                        dst.storeBytes(of: tVal[k].bitPattern, toByteOffset: k * 8, as: UInt32.self)
+                        dst.storeBytes(of: tTok[k], toByteOffset: k * 8 + 4, as: UInt32.self)
+                    }
+                    dst.storeBytes(of: UInt64(0xFFF0_0000_0000_0000), toByteOffset: 64, as: UInt64.self)
                 }
-            }
-            let localLSE = (maxVal.isFinite && sumExp > 0) ? (maxVal + log(sumExp)) : -Double.infinity
-
-            localPack.withUnsafeMutableBytes { raw in
-                guard let base = raw.baseAddress?.advanced(by: fIdx * u16PerRow * 2) else { return }
-                for k in 0..<8 {
-                    base.storeBytes(of: top8Val[k].bitPattern, toByteOffset: k * 8, as: UInt32.self)
-                    base.storeBytes(of: top8Tok[k], toByteOffset: k * 8 + 4, as: UInt32.self)
+                if F > 1 {
+                    DispatchQueue.concurrentPerform(iterations: F) { fIdx in
+                        scanRow(fIdx)
+                    }
+                } else {
+                    scanRow(0)
                 }
-                base.storeBytes(of: localLSE.bitPattern, toByteOffset: 64, as: UInt64.self)
             }
         }
+
+        mtpProfileMark("local_pack", &profMark)
 
         // Gather all 4 ranks' `[F * 36]` `UInt16` packets (`<= 1,152` `UInt16`s = `2.3 KiB`, `1` raw-L2 frame!)
-        var allRanksPackets = [[UInt16]](repeating: localPack, count: 4)
-        if (try? ringEngine.readStatistics()) != nil {
+        // in a single 2-hop bidirectional all-gather instead of 4 sequential broadcasts.
+        let hasRing = !Self.mtpLocalRingDiag && (try? ringEngine.readStatistics()) != nil
+        let packetCount = localPack.count
+        var allPackets = [UInt16](repeating: 0, count: 4 * packetCount)
+        if hasRing {
+            allPackets.withUnsafeMutableBufferPointer { buf in
+                buf.baseAddress!.advanced(by: rank * packetCount).update(from: localPack, count: packetCount)
+            }
+            collectiveSeq &+= 1
+            let seq = collectiveSeq
+            try allPackets.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                try ringEngine.allGatherBF16(
+                    packets: ptr,
+                    countPerRank: packetCount,
+                    seq: seq
+                )
+            }
+        } else {
             for owner in 0..<4 {
-                var pkt = (owner == rank) ? localPack : [UInt16](repeating: 0, count: localPack.count)
-                collectiveSeq &+= 1
-                let seq = collectiveSeq
-                try pkt.withUnsafeMutableBufferPointer { buf in
-                    guard let ptr = buf.baseAddress else { return }
-                    try ringEngine.broadcastBF16(
-                        ptr: ptr,
-                        count: buf.count,
-                        seq: seq,
-                        ownerRank: UInt8(owner)
-                    )
+                allPackets.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress!.advanced(by: owner * packetCount).update(from: localPack, count: packetCount)
                 }
-                allRanksPackets[owner] = pkt
             }
         }
+        mtpProfileMark("allgather", &profMark)
 
         // Merge global top-32 candidates (`4` ranks * `8`) per frontier row and assign child draft tokens (`d1a`, `d1b`, ...)
-        let rankCount = (try? ringEngine.readStatistics()) != nil ? 4 : 1
+        let rankCount = hasRing ? 4 : 1
         for fIdx in 0..<F {
             let r = rows[frontierIndices[fIdx]]
             let children = template.children(of: r.treeNode)
@@ -2765,8 +4497,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             merged.reserveCapacity(rankCount * 8)
             var seen = Set<Int>()
             for rk in 0..<rankCount {
-                allRanksPackets[rk].withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress?.advanced(by: fIdx * u16PerRow * 2) else { return }
+                allPackets.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.advanced(by: (rk * packetCount + fIdx * u16PerRow) * 2) else { return }
                     for k in 0..<8 {
                         let val = Float(bitPattern: base.loadUnaligned(fromByteOffset: k * 8, as: UInt32.self))
                         let tok = Int(base.loadUnaligned(fromByteOffset: k * 8 + 4, as: UInt32.self))
@@ -2852,6 +4584,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
         }
+        mtpProfileMark("merge", &profMark)
+        // Retire the command buffer after the CPU Top-8 merge; by now the GPU
+        // has been finished for ~150+ us, so this avoids both the immediate
+        // waitUntilCompleted latency and a growing pending-command-buffer queue.
+        try retireCommandBuffers()
     }
 
     // MARK: - Internal Wave Input, 64K DSA Indexer, 40-Block Callbacks, & Tree Commit Helpers
@@ -3261,7 +4998,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBytes(&lnp, length: MemoryLayout<LNP>.stride, index: 4)
             enc.dispatchThreadgroups(
                 MTLSize(width: 1, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
             )
 
             exec.linearPipelines.encodeLinear(
@@ -3660,6 +5397,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         activeGPUEpoch: UInt64,
         useProfile0LosslessMXFP4: Bool
     ) throws {
+        let epStart = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         ringEventA.signaledValue = ringSeqA &- 1
         slotEventA.signaledValue = slotSeqA &- 1
         let callbacksA = makeWaveCallbacks(
@@ -3804,7 +5542,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     // Dispatch 3-layer AMX lookahead asynchronously onto `P-Core 3` (`tryDispatchIfIdle`: `< 50 ns`
                     // non-blocking handoff!) so `P-Core 2` IMMEDIATELY returns to polling the next block's `slotEvent`
                     // with ZERO synchronous `pread` stalls on `P-Core 2`!
-                    guard !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
+                    guard !Self.disablePrefetch, !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
                     let blockIdx = handshake.blockIndex
                     let rowCnt = min(V2LookaheadStreamer.maxSpineRows, waveABatchM)
                     let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
@@ -3905,10 +5643,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
+        let epEncoded = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         for cb in planA.macroCommandBuffers { cb.commit() }
         if let encodedB = planB {
             for cb in encodedB.macroCommandBuffers { cb.commit() }
         }
+        let epCommitted = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
         let ringPtrA = artifacts.arena.scratchRingBuffer.contents()
             .advanced(by: wave0Scratch.ringBufferOffset)
@@ -3938,10 +5678,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
 
+        let epPumped = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         persistentSlotWorkerA.waitUntilIdle()
         if planB != nil {
             persistentSlotWorkerB.waitUntilIdle()
         }
+        let epSlotsDone = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
         if let slotErr = slotErrorBox.withLock({ $0 }) {
             throw RunnerError.lookaheadFailed(slotErr)
@@ -3949,6 +5691,20 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         planA.macroCommandBuffers.last?.waitUntilCompleted()
         planB?.macroCommandBuffers.last?.waitUntilCompleted()
+        if Self.k0ProfileEnabled {
+            let epEnd = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit([
+                "debug": "exec_profile",
+                "rank": rank,
+                "waveA_m": waveABatchM,
+                "dual": planB != nil,
+                "encode_us": epEncoded - epStart,
+                "commit_us": epCommitted - epEncoded,
+                "pump_us": epPumped - epCommitted,
+                "slot_wait_us": epSlotsDone - epPumped,
+                "tail_wait_us": epEnd - epSlotsDone
+            ])
+        }
 
         if let failedA = planA.macroCommandBuffers.first(where: { $0.status != .completed }) {
             throw RunnerError.gpuExecutionFailed(
@@ -4048,6 +5804,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     }
                 }
 
+                if Self.debugTreeMTPEnabled && sIdx == 0 {
+                    V2Trace.emit([
+                        "debug": "mtp_verify",
+                        "rank": rank,
+                        "draft_row": draftRow,
+                        "node_winners": nodeWinners,
+                        "live_ring": liveRing
+                    ])
+                }
                 // Exact greedy tree walk matching `V2TreeRejectionSampler.verifyGreedy` bit-for-bit!
                 var current = 0
                 var acceptedNodes: [Int] = []
@@ -4559,7 +6324,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     encoder.setBytes(&lnp, length: MemoryLayout<LNP>.stride, index: 4)
                     encoder.dispatchThreadgroups(
                         MTLSize(width: batchM, height: 1, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                     )
 
                     // Split-K `3`-query/TG unioned NoPE `q8Group64` Sparse MQA (`grid = (splitK, (V+2)/3, S)`, `128` threads = `4` heads!)

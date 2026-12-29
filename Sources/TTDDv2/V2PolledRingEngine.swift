@@ -56,6 +56,14 @@ private func tb4BroadcastBF16(
     _ ownerRank: UInt8
 ) -> Int32
 
+@_silgen_name("tb4_v2_allgather_bf16")
+private func tb4AllGatherBF16(
+    _ ring: OpaquePointer,
+    _ packets: UnsafeMutablePointer<UInt16>,
+    _ countPerRank: Int,
+    _ stepSequence: UInt32
+) -> Int32
+
 @_silgen_name("tb4_v2_greedy_argmax")
 private func tb4GreedyArgmax(
     _ ring: OpaquePointer,
@@ -81,6 +89,12 @@ private func tb4AcquireFence()
 
 @_silgen_name("tb4_v2_fence_release")
 private func tb4ReleaseFence()
+
+@_silgen_name("tb4_v2_flag_load_acquire")
+public func tb4V2FlagLoadAcquire(_ ptr: UnsafePointer<UInt32>) -> UInt32
+
+@_silgen_name("tb4_v2_flag_store_release")
+public func tb4V2FlagStoreRelease(_ ptr: UnsafeMutablePointer<UInt32>, _ value: UInt32)
 
 private struct RawV2RingStats {
     var allreduces: UInt64 = 0
@@ -135,6 +149,13 @@ public final class V2PolledRingEngine: @unchecked Sendable {
     public typealias MockBF16Reduce = (
         UnsafeMutablePointer<UInt16>, Int, UInt32
     ) -> Int32
+
+    /// Env-gated per-collective timing (`TTDD_V2_MTP_PROFILE=1`) measured in
+    /// `pollAndAllReduceBF16`: time spent waiting for the GPU event and time
+    /// spent inside the raw-L2 AllReduce.
+    private static let profileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_PROFILE"] == "1"
+    public private(set) var lastPollWaitMicroseconds: Double = 0
+    public private(set) var lastCollectiveMicroseconds: Double = 0
 
     private let ring: OpaquePointer?
     private let mockReduce: MockBF16Reduce?
@@ -242,8 +263,12 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         waitVal: UInt64,
         ptr: UnsafeMutablePointer<UInt16>,
         count: Int,
-        seq: UInt32
+        seq: UInt32,
+        onGpuReady: (() -> Void)? = nil,
+        beforeRelease: (() -> Void)? = nil
     ) {
+        let profile = Self.profileEnabled
+        let waitStart = profile ? V2Trace.continuousTimeMicroseconds() : 0
         var spins = 0
         while event.signaledValue < waitVal {
             spins &+= 1
@@ -251,7 +276,46 @@ public final class V2PolledRingEngine: @unchecked Sendable {
                 tb4Yield()
             }
         }
-        reduceReadyEvent(event: event, waitVal: waitVal, ptr: ptr, count: count, seq: seq)
+        let readyAt = profile ? V2Trace.continuousTimeMicroseconds() : 0
+        onGpuReady?()
+        reduceReadyEvent(event: event, waitVal: waitVal, ptr: ptr, count: count, seq: seq, beforeRelease: beforeRelease)
+        if profile {
+            let doneAt = V2Trace.continuousTimeMicroseconds()
+            lastPollWaitMicroseconds = readyAt - waitStart
+            lastCollectiveMicroseconds = doneAt - readyAt
+        }
+    }
+
+    /// Raw-L2 BF16 all-reduce without MTLSharedEvent synchronization.  Used by
+    /// shared-memory flag polling paths where the caller already observed GPU
+    /// stage completion and will publish its own release flag afterwards.
+    public func allReduceOnlyBF16(
+        ptr: UnsafeMutablePointer<UInt16>,
+        count: Int,
+        seq: UInt32
+    ) {
+        let profile = Self.profileEnabled
+        let start = profile ? V2Trace.continuousTimeMicroseconds() : 0
+        tb4AcquireFence()
+        let status: Int32
+        if let mockReduce {
+            status = mockReduce(ptr, count, seq)
+        } else if let ring {
+            status = tb4AllReduceBF16(ring, ptr, count, seq)
+        } else {
+            status = -1
+        }
+        if status != 0 {
+            fputs("TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)\n", stderr)
+            fflush(stderr)
+        }
+        precondition(status == 0, "TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)")
+        tb4ReleaseFence()
+        if profile {
+            let doneAt = V2Trace.continuousTimeMicroseconds()
+            lastPollWaitMicroseconds = 0
+            lastCollectiveMicroseconds = doneAt - start
+        }
     }
 
     /// Polls a generic slot handshake with the same C99 fence discipline as
@@ -311,7 +375,8 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         waitVal: UInt64,
         ptr: UnsafeMutablePointer<UInt16>,
         count: Int,
-        seq: UInt32
+        seq: UInt32,
+        beforeRelease: (() -> Void)? = nil
     ) {
         tb4AcquireFence()
         let status: Int32
@@ -327,6 +392,7 @@ public final class V2PolledRingEngine: @unchecked Sendable {
             fflush(stderr)
         }
         precondition(status == 0, "TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)")
+        beforeRelease?()
         tb4ReleaseFence()
         event.signaledValue = waitVal &+ 1
     }
@@ -341,6 +407,19 @@ public final class V2PolledRingEngine: @unchecked Sendable {
     ) throws {
         guard let ring else { throw V2PolledRingError.ringFailed(status: -1) }
         let status = tb4BroadcastBF16(ring, ptr, count, seq, ownerRank)
+        guard status == 0 else { throw V2PolledRingError.ringFailed(status: status) }
+    }
+
+    /// 2-hop bidirectional raw-L2 all-gather of a compact fixed-size packet per
+    /// rank (`packets` holds `4 * countPerRank` elements; on entry slot `rank`
+    /// carries this rank's local data, on exit every rank's slot is filled).
+    public func allGatherBF16(
+        packets: UnsafeMutablePointer<UInt16>,
+        countPerRank: Int,
+        seq: UInt32
+    ) throws {
+        guard let ring else { throw V2PolledRingError.ringFailed(status: -1) }
+        let status = tb4AllGatherBF16(ring, packets, countPerRank, seq)
         guard status == 0 else { throw V2PolledRingError.ringFailed(status: status) }
     }
 

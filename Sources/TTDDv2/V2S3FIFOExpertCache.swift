@@ -311,7 +311,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         expertID: Int,
         sliceData: UnsafeRawPointer?,
         epoch: UInt64,
-        activeGPUEpoch: UInt64
+        activeGPUEpoch: UInt64,
+        intoMain: Bool = false
     ) throws -> ResolvedSlot {
         let ord = moeOrdinal(forBlock: blockIdx)
         guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
@@ -375,12 +376,13 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             )
         }
 
-        // 1. Insert into Tier-2 S3-FIFO (Main if present in Ghost, else Small).
+        // 1. Insert into Tier-2 S3-FIFO (Main if present in Ghost or preloading warm set, else Small).
         // Acquisition uses the prefetch epoch for T2 pin protection, independently of the GPU epoch.
         let wasGhost = hasGhostBitLocked(key)
-        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: wasGhost, currentEpoch: epoch)
-        let destinationCount = wasGhost ? mainQueue.count : smallQueue.count
-        let destinationCapacity = wasGhost ? mainQueueCapacity : smallQueueCapacity
+        let useMain = wasGhost || intoMain
+        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: useMain, currentEpoch: epoch)
+        let destinationCount = useMain ? mainQueue.count : smallQueue.count
+        let destinationCapacity = useMain ? mainQueueCapacity : smallQueueCapacity
         guard destinationCount < destinationCapacity, t2Key[t2Slot] < 0 else {
             if t2Key[t2Slot] < 0 { freeT2Slots.append(t2Slot) }
             throw CacheError.cacheInvariant("Tier-2 destination capacity exceeded for key \(key)")
@@ -392,7 +394,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         if let src = sliceData, let t2Base = posixTier2Base {
             memcpy(t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
         }
-        if wasGhost {
+        if useMain {
             clearGhostBitLocked(key)
             mainQueue.append(t2Slot)
         } else {
