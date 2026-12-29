@@ -105,6 +105,9 @@ public final class V2NVMeReader: @unchecked Sendable {
     private var thread0: pthread_t?
     private var thread1: pthread_t?
     private let submitLock = NSLock()
+    private let statsLock = NSLock()
+    public private(set) var lastMeasuredGiBPerSecond: Double? = nil
+    public private(set) var totalBytesRead: UInt64 = 0
 
     public init(fileURL: URL, bounceWindowSlices: Int = 32, dmaAffinityTag: Int32 = 3) throws {
         guard bounceWindowSlices >= 2,
@@ -231,13 +234,30 @@ public final class V2NVMeReader: @unchecked Sendable {
             if (index & 1) == 0 { even.append(request) } else { odd.append(request) }
         }
 
+        let batchStartUs = V2Trace.continuousTimeMicroseconds()
         Self.dispatch(to: worker0, batch: even)
         Self.dispatch(to: worker1, batch: odd)
         let result0 = Self.waitIdle(context: worker0)
         let result1 = Self.waitIdle(context: worker1)
+        let batchElapsedUs = max(1.0, V2Trace.continuousTimeMicroseconds() - batchStartUs)
         if let error = result0.error { throw error }
         if let error = result1.error { throw error }
-        return (result0.timings + result1.timings).sorted { $0.requestIndex < $1.requestIndex }
+        let merged = (result0.timings + result1.timings).sorted { $0.requestIndex < $1.requestIndex }
+        let bytes = merged.reduce(0) { $0 + $1.bytesRead }
+        if bytes > 0 {
+            let gibPerSec = (Double(bytes) / 1_073_741_824.0) / (batchElapsedUs / 1_000_000.0)
+            statsLock.lock()
+            totalBytesRead &+= UInt64(bytes)
+            lastMeasuredGiBPerSecond = gibPerSec
+            statsLock.unlock()
+        }
+        return merged
+    }
+
+    public func latestThroughputGiBPerSecond() -> Double? {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return lastMeasuredGiBPerSecond
     }
 
     private static func spawnWorker(context: WorkerContext) throws -> pthread_t {

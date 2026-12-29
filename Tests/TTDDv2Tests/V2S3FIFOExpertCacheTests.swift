@@ -60,6 +60,35 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
         XCTAssertEqual(cache.combinedHitRate, 0.0)
         XCTAssertEqual(cache.lookupCount, 0)
+        XCTAssertEqual(cache.dynamicTier1SlotCapacity, 370)
+        XCTAssertEqual(cache.tier2SlotCapacity, 1_200)
+        try cache.validateInvariants()
+    }
+
+    func testShifted4160ProfileSupports611DynamicTier1SlotsAndScanProofPrefillStaging() throws {
+        let cache = V2S3FIFOExpertCache(
+            moeBlockIndices: Self.moeBlocks,
+            hotExpertSlots: [],
+            profile: .shifted4160
+        )
+        XCTAssertEqual(cache.dynamicTier1SlotCapacity, 611)
+        XCTAssertEqual(cache.tier2SlotCapacity, 959)
+        XCTAssertEqual(cache.smallQueueCapacity, 191)
+        XCTAssertEqual(cache.mainQueueCapacity, 768)
+
+        // Pin all 611 Dynamic Tier-1 slots simultaneously at `epoch = 10` (`activeGPUEpoch = 10`)!
+        for i in 0..<611 {
+            let ord = i % Self.moeBlocks.count
+            let exp = i / Self.moeBlocks.count
+            let resolved = try cache.insertPrefillScanColdMiss(
+                blockIdx: Self.moeBlocks[ord],
+                expertID: exp,
+                sliceData: nil,
+                epoch: 10,
+                activeGPUEpoch: 10
+            )
+            XCTAssertEqual(resolved.tier1DynamicIndex, i)
+        }
         try cache.validateInvariants()
     }
 

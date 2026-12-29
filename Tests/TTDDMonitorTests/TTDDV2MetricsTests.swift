@@ -118,6 +118,17 @@ final class TTDDV2MetricsTests: XCTestCase {
         XCTAssertEqual(configured.v2.iogpuMaxMiB, 4_096)
         let defaults = try MonitorDynamicConfig.decodeMerged(from: MonitorDynamicConfig.defaultJSONData())
         XCTAssertEqual(defaults.v2, .default)
+        XCTAssertEqual(defaults.v2.iogpuMaxMiB, 4_224)
+
+        var idleK0 = sample()
+        idleK0 = TTDDV2MetricsFile(
+            rank: idleK0.rank, pid: idleK0.pid, activeSessions: 0,
+            waveMode: "1W", treeWidthV: 1,
+            meanAcceptedTokens: nil, tier1HitPercent: nil, tier2HitPercent: nil,
+            indexerTokens: 0, kvRamTokens: 0, nvmeGiBPerSecond: nil,
+            iogpuMiB: 4_160.0625, footprintMiB: 5_020.0,
+            swapoutsDelta: 0, swapinsDelta: 0, updatedAt: idleK0.updatedAt)
+        XCTAssertTrue(idleK0.isValid)
 
         var invalid = sample()
         invalid = TTDDV2MetricsFile(

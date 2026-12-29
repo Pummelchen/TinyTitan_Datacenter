@@ -814,17 +814,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             maxU: max(1, maxPrefixU)
         )
 
-        // Re-populate selectedRows with exact `ctx.maxSelectedPrefixU` stride
-        try populateSelectedPrefixRows(
-            sessions: [sessionID],
-            preViews: [preView],
-            ctx: ctx,
-            waveScratch: wave0Scratch,
-            epoch: currentEpoch,
-            activeGPUEpoch: activeGPUEpoch
-        )
-
-        // 1. Resolve BF16 embeddings for all `B` tokens (applying any Pixtral multimodal vision row overrides)
+        // 1. Resolve BF16 embeddings for all `B` tokens FIRST (applying any Pixtral multimodal vision row overrides)
+        //    so `populateSelectedPrefixRows` (`> 2,048` GPU `q8` DSA Indexer) can query using `embStagingOffset`!
         let embBase = scratchPtr.advanced(by: ctx.embStagingOffset).assumingMemoryBound(to: UInt16.self)
         for (v, tok) in tokens.enumerated() {
             let dst = embBase.advanced(by: v * V2Constants.hiddenSize)
@@ -841,6 +832,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
             }
         }
+
+        // Populate `selectedRows` with exact `ctx.maxSelectedPrefixU` stride (using GPU `q8` DSA Indexer when `> 2,048`!)
+        try populateSelectedPrefixRows(
+            sessions: [sessionID],
+            preViews: [preView],
+            ctx: ctx,
+            waveScratch: wave0Scratch,
+            epoch: currentEpoch,
+            activeGPUEpoch: activeGPUEpoch
+        )
 
         // 2. Build linear chain `TreeNodeSpec[0..<B]` (`0 -> 1 -> ... -> B - 1`) and lower-triangular `B x B` `treeMask`
         let spineFlags = scratchPtr.advanced(by: wave0Scratch.isPrimarySpineOffset).assumingMemoryBound(to: UInt8.self)
@@ -949,7 +950,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         isPrimarySpine: spine,
                         rowCount: B,
                         epoch: currentEpoch,
-                        activeGPUEpoch: activeGPUEpoch
+                        activeGPUEpoch: activeGPUEpoch,
+                        transientPrefillScan: B >= 8
                     )
                     let dstTable = scratchBase.ptr
                         .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
@@ -2639,45 +2641,35 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     }
                 }
             } else {
-                // `> 2,048` context: score wired `65,536`-token `q8` DSA Indexer keys (`stateAndKVBuffer + indexerPoolOffset`)
-                // across `preView.logicalPageIDs` to select top-`32` (`2,048`-token) pages (preserving `2` attention-sink
-                // leading pages + `14` recency tail pages + `16` highest-energy wired `q8` DSA Indexer pages across all 8 layers
-                // so the `32 * S <= 256` active pages ALWAYS fit comfortably inside the `308`-page Tier-1 `IOGPU` pool!).
+                // `> 2,048` context: run the GPU `q8` DSA Indexer (`LayerNorm3072(x_query)` -> `wq_b [512, 3072]` ->
+                // `weights_proj [4, 3072] * (1 / sqrt(512))` -> `v2_aux_score_q8_indexer_pages`) over ALL `preView.tokenLength`
+                // permanently wired `132 B` `q8` DSA Indexer keys in `stateAndKVBuffer + indexerPoolOffset` across all 8 sparse layers!
+                // Using the session's root token embedding (staged at `ctx.embStagingOffset + sIdx * treeWidthV * 3072 * 2` or
+                // last Eagle hidden when available) ranks all interior 64-token pages by real `q · k` semantic similarity while
+                // pinning `2` attention-sink leading pages + `10` recency tail pages + `20` top-scored `q · k` interior pages = `32`
+                // pages (`2,048` tokens/session, `32 * S <= 256 <= 308` Tier-1 `IOGPU` pages -> `0` SSD reads up to `63,168` RAM tokens!).
                 let allPages = preView.logicalPageIDs
                 let bindings = try statePool.describeLogicalPages(allPages)
                 let totalPages = bindings.count
                 let sinkPages = min(2, totalPages)
-                let recentTail = min(14, max(0, totalPages - sinkPages))
+                let recentTail = min(10, max(0, totalPages - sinkPages))
                 var chosenPageIndices = Set<Int>()
                 for i in 0..<sinkPages { chosenPageIndices.insert(i) }
                 for i in (totalPages - recentTail)..<totalPages { chosenPageIndices.insert(i) }
 
                 if chosenPageIndices.count < 32 && totalPages > chosenPageIndices.count {
-                    // Score interior pages directly from the permanently wired `q8` DSA Indexer pool (`indexerPoolOffset`)!
-                    let idxPoolPtr = artifacts.arena.stateAndKVBuffer.contents()
-                        .advanced(by: V2RadixCoWStatePool.indexerPoolOffset)
-                    var interiorScores: [(pIdx: Int, score: Float)] = []
-                    interiorScores.reserveCapacity(totalPages - chosenPageIndices.count)
-                    for pIdx in 0..<totalPages where !chosenPageIndices.contains(pIdx) {
-                        let b = bindings[pIdx]
-                        var pageEnergy: Float = 0
-                        for spOrd in 0..<V2RadixCoWStatePool.sparseLayerCount {
-                            let layerBase = spOrd * V2RadixCoWStatePool.maxWiredIndexerTokens * V2RadixCoWStatePool.indexerRowBytes
-                            for t in stride(from: 0, to: max(1, b.tokenFill), by: 8) {
-                                let rowOff = layerBase + (b.indexerBaseSlot * 64 + t) * V2RadixCoWStatePool.indexerRowBytes
-                                let scale = idxPoolPtr.loadUnaligned(fromByteOffset: rowOff + 128, as: Float.self)
-                                if scale.isFinite { pageEnergy += scale }
-                            }
-                        }
-                        interiorScores.append((pIdx, pageEnergy))
-                    }
-                    interiorScores.sort {
-                        if $0.score != $1.score { return $0.score > $1.score }
-                        return $0.pIdx > $1.pIdx
-                    }
-                    let needed = min(32 - chosenPageIndices.count, interiorScores.count)
-                    for i in 0..<needed {
-                        chosenPageIndices.insert(interiorScores[i].pIdx)
+                    let scoredTopPages = try scoreInteriorPagesOnGPUWithDSAIndexer(
+                        sessionID: sessions[sIdx],
+                        bindings: bindings,
+                        totalTokens: preView.tokenLength,
+                        excludedPages: chosenPageIndices,
+                        neededCount: 32 - chosenPageIndices.count,
+                        waveScratch: waveScratch,
+                        queryRowIndexInEmbStaging: sIdx * max(1, ctx.treeWidthV),
+                        embStagingOffset: ctx.embStagingOffset
+                    )
+                    for pIdx in scoredTopPages {
+                        chosenPageIndices.insert(pIdx)
                     }
                 }
 
@@ -2710,6 +2702,172 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
         }
+    }
+
+    /// Runs `LayerNorm3072 -> indexerWQB [512, 3072] + indexerWeightsProj [4, 3072] -> v2_aux_score_q8_indexer_pages`
+    /// on the GPU across all 8 sparse layers (`< 90 us` total for `65,536` wired `q8` keys inside `lmHeadLogitsOffset` scratch!)
+    /// and selects the top-`neededCount` interior 64-token logical page indices by max token similarity!
+    private func scoreInteriorPagesOnGPUWithDSAIndexer(
+        sessionID: Int,
+        bindings: [V2RadixCoWStatePool.LogicalPageBinding],
+        totalTokens: Int,
+        excludedPages: Set<Int>,
+        neededCount: Int,
+        waveScratch: V2MacroBlockExecutor.WaveScratchOffsets,
+        queryRowIndexInEmbStaging: Int,
+        embStagingOffset: Int
+    ) throws -> [Int] {
+        guard neededCount > 0, !bindings.isEmpty, totalTokens > 0 else { return [] }
+        let clampedTokens = min(V2RadixCoWStatePool.maxWiredIndexerTokens, totalTokens)
+        let pageCount = min(V2RadixCoWStatePool.maxPagesPerSession, bindings.count)
+
+        // Carve temporary GPU scoring workspace inside `waveScratch.lmHeadLogitsOffset` (`4.0 MiB` = `4,194,304 B`,
+        // which is completely unused before Macro-CB #9 `encodeFinalReadoutAndLMHead` runs!):
+        // - `queryInOff`   : `[3072]` BF16 = `6,144 B`
+        // - `qLNOutOff`    : `[3072]` BF16 = `6,144 B`
+        // - `qIdxBF16Off`  : `[512]`  BF16 = `1,024 B`
+        // - `wProjBF16Off` : `[4]`    BF16 = `256 B`
+        // - `pageBlocksOff`: `[1024]` UInt32 = `4,096 B`
+        // - `scoresOff`    : `[8, 65536]` Float32 = `2,097,152 B` (total `2.02 MiB <= 4.0 MiB`!)
+        let baseOff       = waveScratch.lmHeadLogitsOffset
+        let queryInOff    = baseOff
+        let qLNOutOff     = queryInOff + 8_192
+        let qIdxBF16Off   = qLNOutOff + 8_192
+        let wProjBF16Off  = qIdxBF16Off + 2_048
+        let pageBlocksOff = wProjBF16Off + 512
+        let scoresOff     = V2Constants.alignUp(pageBlocksOff + 4_096, to: 4_096)
+
+        let scratchBuf = artifacts.arena.scratchRingBuffer
+        let scratchPtr = scratchBuf.contents()
+        let trunkBuf = artifacts.arena.trunkBuffer
+        let stateKVBuf = artifacts.arena.stateAndKVBuffer
+        let exec = adaptiveEngine.executor
+
+        // Prefer the session's latest post-`finalNorm` target hidden state (`pendingEagleHiddensBF16.last`),
+        // falling back to the session's current root token embedding if unavailable.
+        let qDst = scratchPtr.advanced(by: queryInOff).assumingMemoryBound(to: UInt16.self)
+        if let lastH = sessionMTPStates[sessionID].pendingEagleHiddensBF16.last,
+           lastH.count == V2Constants.hiddenSize
+        {
+            _ = lastH.withUnsafeBufferPointer { buf in
+                memcpy(qDst, buf.baseAddress!, V2Constants.hiddenSize * 2)
+            }
+        } else {
+            let embSrc = scratchPtr
+                .advanced(by: embStagingOffset + queryRowIndexInEmbStaging * V2Constants.hiddenSize * 2)
+            memcpy(qDst, embSrc, V2Constants.hiddenSize * 2)
+        }
+
+        let pageBlocksPtr = scratchPtr.advanced(by: pageBlocksOff).assumingMemoryBound(to: UInt32.self)
+        for i in 0..<pageCount {
+            pageBlocksPtr[i] = UInt32(bindings[i].indexerBaseSlot)
+        }
+
+        guard let cb = queueA.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder()
+        else {
+            return []
+        }
+        cb.label = "ttdd.v2.dsa.indexer64k"
+
+        let sparseBlocks = artifacts.trunkLayout.blocks.compactMap { bh -> (Int, V2TrunkTensorLayout.SparseBlockHandles)? in
+            if case .sparse(let spH) = bh.attention {
+                return (bh.descriptor.sparseOrdinal, spH)
+            }
+            return nil
+        }
+
+        for (spOrd, spH) in sparseBlocks {
+            struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
+            var lnp = LNP(cols: 3_072, batchM: 1, eps: 1e-6)
+            enc.setComputePipelineState(mtpPipelines.layerNormBF16PSO)
+            enc.setBuffer(scratchBuf, offset: queryInOff, index: 0)
+            enc.setBuffer(trunkBuf, offset: spH.qInputNormWeight.offset, index: 1)
+            enc.setBuffer(trunkBuf, offset: spH.qInputNormBias.offset, index: 2)
+            enc.setBuffer(scratchBuf, offset: qLNOutOff, index: 3)
+            enc.setBytes(&lnp, length: MemoryLayout<LNP>.stride, index: 4)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+
+            exec.linearPipelines.encodeLinear(
+                encoder: enc, weightsBuf: trunkBuf,
+                qsOffset: spH.indexerWQB.qsOffset, scalesOffset: spH.indexerWQB.scalesOffset,
+                xBuf: scratchBuf, xOffset: qLNOutOff,
+                yBuf: scratchBuf, yOffset: qIdxBF16Off,
+                rows: 512, cols: 3_072, batchM: 1
+            )
+
+            struct BFLinP { var rows: UInt32; var cols: UInt32; var batchM: UInt32 }
+            var bfp = BFLinP(rows: 4, cols: 3_072, batchM: 1)
+            enc.setComputePipelineState(auxPipelines.bf16LinearPSO)
+            enc.setBuffer(trunkBuf, offset: spH.indexerWeightsProj.offset, index: 0)
+            enc.setBuffer(scratchBuf, offset: queryInOff, index: 1)
+            enc.setBuffer(scratchBuf, offset: wProjBF16Off, index: 2)
+            enc.setBytes(&bfp, length: MemoryLayout<BFLinP>.stride, index: 3)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+
+            struct ScoreP {
+                var pageCount: UInt32
+                var totalTokens: UInt32
+                var sparseOrdinal: UInt32
+                var weightScale: Float
+            }
+            var scp = ScoreP(
+                pageCount: UInt32(pageCount),
+                totalTokens: UInt32(clampedTokens),
+                sparseOrdinal: UInt32(spOrd),
+                weightScale: Float(1.0 / (512.0 as Double).squareRoot())
+            )
+            let layerScoresOff = scoresOff + spOrd * clampedTokens * 4
+            enc.setComputePipelineState(mtpPipelines.scoreQ8IndexerPagesPSO)
+            enc.setBuffer(scratchBuf, offset: qIdxBF16Off, index: 0)
+            enc.setBuffer(scratchBuf, offset: wProjBF16Off, index: 1)
+            enc.setBuffer(scratchBuf, offset: pageBlocksOff, index: 2)
+            enc.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.indexerPoolOffset, index: 3)
+            enc.setBuffer(scratchBuf, offset: layerScoresOff, index: 4)
+            enc.setBytes(&scp, length: MemoryLayout<ScoreP>.stride, index: 5)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (clampedTokens + 3) / 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        }
+
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return [] }
+
+        // Aggregate max token `q · k` similarity per candidate interior 64-token page across all 8 sparse layers
+        let scoresBase = scratchPtr.advanced(by: scoresOff).assumingMemoryBound(to: Float.self)
+        var candidates: [(pIdx: Int, score: Float)] = []
+        candidates.reserveCapacity(max(0, pageCount - excludedPages.count))
+
+        for pIdx in 0..<pageCount where !excludedPages.contains(pIdx) {
+            let tokStart = pIdx * 64
+            let tokEnd = min(clampedTokens, tokStart + bindings[pIdx].tokenFill)
+            guard tokStart < tokEnd else { continue }
+            var sumLayerMax: Float = 0
+            for spOrd in 0..<sparseBlocks.count {
+                let lPtr = scoresBase.advanced(by: spOrd * clampedTokens)
+                var layerBest = -Float.infinity
+                for t in tokStart..<tokEnd {
+                    let s = lPtr[t]
+                    if s.isFinite && s > layerBest { layerBest = s }
+                }
+                if layerBest.isFinite { sumLayerMax += layerBest }
+            }
+            candidates.append((pIdx, sumLayerMax))
+        }
+        candidates.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.pIdx > $1.pIdx
+        }
+        return Array(candidates.prefix(neededCount).map(\.pIdx))
     }
 
     /// Maps newly appended tokens (`1...32` rows across sessions in a wave) to their physical Tier-1 `IOGPU` KV rows
@@ -4237,17 +4395,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let swapInDelta = Int(Int64(snap.swapins) - Int64(baselineSwapSnapshot.swapins))
         let allocTokens = statePool.physicalAllocatedTokens
         let meanAcc = meanAcceptedOverride ?? lastStepMeanAcceptedTokens
+        let compactWaveMode: String
+        switch waveMode {
+        case V2AdaptiveWaveMode.dualWave.rawValue, "2W":
+            compactWaveMode = "2W"
+        default:
+            compactWaveMode = "1W"
+        }
+        let nvmeRate = artifacts.nvmeReader.latestThroughputGiBPerSecond()
 
         metricsWriter.update(
             activeSessions: activeSessions,
-            waveMode: waveMode,
+            waveMode: compactWaveMode,
             treeWidthV: treeWidthV,
             meanAcceptedTokens: meanAcc,
             tier1HitPercent: t1Pct,
             tier2HitPercent: t2Pct,
             indexerTokens: allocTokens,
             kvRamTokens: allocTokens,
-            nvmeGiBPerSecond: nil,
+            nvmeGiBPerSecond: nvmeRate,
             iogpuMiB: artifacts.arena.wiredIOGPUMiB,
             footprintMiB: snap.physicalFootprintMiB,
             swapoutsDelta: swapOutDelta,

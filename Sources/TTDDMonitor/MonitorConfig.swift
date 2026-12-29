@@ -78,7 +78,8 @@ struct MonitorV2Maxima: Codable, Equatable, Sendable {
     var sessionsMax: Int = 16
     var indexerTokensMax: Int = 65_536
     var kvTokensMax: Int = 65_536
-    var iogpuMaxMiB: Double = 4_096.0
+    /// Supports both baseline `4,032 MiB` and `V2-M5.5` `.shifted4160` (`4,160.0625 MiB` <= `4,224 MiB` `wired_lwm_mb`).
+    var iogpuMaxMiB: Double = 4_224.0
 
     static let `default` = MonitorV2Maxima()
 }
@@ -236,7 +237,7 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
                 "sessions_max": 16,
                 "indexer_tokens_max": 65536,
                 "kv_tokens_max": 65536,
-                "iogpu_max_mib": 4096.0
+                "iogpu_max_mib": 4224.0
               }
             }
             """ + "\n"

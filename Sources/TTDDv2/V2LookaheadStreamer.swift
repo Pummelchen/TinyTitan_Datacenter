@@ -474,14 +474,16 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
 
     /// Resolves the exact GPU top-10 route.  A cold expert is skipped only when
     /// no primary-spine row requires it.  Any spine requirement forces a
-    /// synchronous priority DMA and makes failure fatal rather than zero-filling.
+    /// synchronous priority DMA (batched in `dmaWindowSlices`-wide LBA-sorted
+    /// 2-FD parallel reads!) and makes failure fatal rather than zero-filling.
     public func resolveExactSlots(
         blockIndex: Int,
         top10IDs: UnsafePointer<UInt16>,
         isPrimarySpine: UnsafePointer<UInt8>,
         rowCount: Int,
         epoch: UInt64,
-        activeGPUEpoch: UInt64
+        activeGPUEpoch: UInt64,
+        transientPrefillScan: Bool = false
     ) throws -> V2ResolvedMoESlots {
         guard (1...32).contains(rowCount),
               let moeOrdinal = moeBlockIndices.firstIndex(of: blockIndex)
@@ -510,6 +512,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         )
         var localColdReads: UInt64 = 0
         var localOffSpineSkips: UInt64 = 0
+        var pendingColdSpineExperts: [V2LookaheadColdExpert] = []
+
         for (expert, spineRequired) in requiresSpine.keys.sorted().map({ ($0, requiresSpine[$0]!) }) {
             let residence = try cache?.residence(forBlock: blockIndex, expertID: expert) ?? .cold
             if residence != .cold {
@@ -523,29 +527,68 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 continue
             }
             if spineRequired {
-                guard let cache else { throw V2LookaheadError.cacheUnavailable }
-                guard let dma, let window = dmaWindow else {
+                guard cache != nil else { throw V2LookaheadError.cacheUnavailable }
+                guard dma != nil, dmaWindow != nil else {
                     // Never convert a spine miss into a skip or zero-fill.
                     throw V2LookaheadError.dmaUnavailable
                 }
-                let cold = V2LookaheadColdExpert(
-                    moeOrdinal: moeOrdinal, blockIndex: blockIndex, expertID: expert
-                )
-                let destination = window
-                let request = V2NVMeReader.ReadRequest(
-                    fileOffset: cold.fileOffset, destination: destination,
-                    byteCount: Hobbit2D32Layout.sliceBytes
-                )
-                try dma.performBatchLBASortedRead([request])
-                let resolved = try cache.insertColdMiss(
+                // Count the cold miss in S3-FIFO telemetry (matching `lookupOrPromote -> nil`)
+                _ = try cache?.lookupOrPromote(
                     blockIdx: blockIndex, expertID: expert,
-                    sliceData: destination, epoch: epoch,
-                    activeGPUEpoch: activeGPUEpoch
+                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
                 )
-                descriptors[expert] = Self.makeDescriptor(resolved)
-                localColdReads += 1
+                pendingColdSpineExperts.append(
+                    V2LookaheadColdExpert(
+                        moeOrdinal: moeOrdinal, blockIndex: blockIndex, expertID: expert
+                    )
+                )
             } else {
                 localOffSpineSkips += 1
+            }
+        }
+
+        // Fetch all cold primary-spine misses in `dmaWindowSlices`-wide LBA-sorted 2-FD parallel batches!
+        if !pendingColdSpineExperts.isEmpty {
+            guard let cache else { throw V2LookaheadError.cacheUnavailable }
+            guard let dma, let window = dmaWindow else {
+                throw V2LookaheadError.dmaUnavailable
+            }
+            pendingColdSpineExperts.sort { $0.fileOffset < $1.fileOffset }
+            for batchStart in stride(from: 0, to: pendingColdSpineExperts.count, by: dmaWindowSlices) {
+                let batchEnd = min(batchStart + dmaWindowSlices, pendingColdSpineExperts.count)
+                var requests: [V2NVMeReader.ReadRequest] = []
+                requests.reserveCapacity(batchEnd - batchStart)
+                for idx in batchStart..<batchEnd {
+                    let cold = pendingColdSpineExperts[idx]
+                    let destination = window.advanced(by: (idx - batchStart) * Hobbit2D32Layout.sliceBytes)
+                    requests.append(
+                        V2NVMeReader.ReadRequest(
+                            fileOffset: cold.fileOffset,
+                            destination: destination,
+                            byteCount: Hobbit2D32Layout.sliceBytes
+                        )
+                    )
+                }
+                try dma.performBatchLBASortedRead(requests)
+                for (localIdx, request) in requests.enumerated() {
+                    let cold = pendingColdSpineExperts[batchStart + localIdx]
+                    let resolved: V2S3FIFOExpertCache.ResolvedSlot
+                    if transientPrefillScan {
+                        resolved = try cache.insertPrefillScanColdMiss(
+                            blockIdx: blockIndex, expertID: cold.expertID,
+                            sliceData: request.destination, epoch: epoch,
+                            activeGPUEpoch: activeGPUEpoch
+                        )
+                    } else {
+                        resolved = try cache.insertColdMiss(
+                            blockIdx: blockIndex, expertID: cold.expertID,
+                            sliceData: request.destination, epoch: epoch,
+                            activeGPUEpoch: activeGPUEpoch
+                        )
+                    }
+                    descriptors[cold.expertID] = Self.makeDescriptor(resolved)
+                    localColdReads += 1
+                }
             }
         }
         for (expert, spineRequired) in requiresSpine where spineRequired {

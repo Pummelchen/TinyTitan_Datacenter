@@ -100,9 +100,9 @@ struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
     }
 
     func isValid(maxima: MonitorV2Maxima) -> Bool {
-        guard (1...maxima.sessionsMax).contains(activeSessions),
-              waveMode == "1W" || waveMode == "2W",
-              [2, 3, 5, 6].contains(treeWidthV),
+        guard (0...maxima.sessionsMax).contains(activeSessions),
+              waveMode == "1W" || waveMode == "2W" || waveMode == "1-Wave" || waveMode == "2-Wave",
+              [1, 2, 3, 5, 6].contains(treeWidthV),
               indexerTokens >= 0 && indexerTokens <= maxima.indexerTokensMax,
               kvRamTokens >= 0 && kvRamTokens <= maxima.kvTokensMax,
               iogpuMiB.isFinite && iogpuMiB > 0 && iogpuMiB <= maxima.iogpuMaxMiB,
