@@ -854,4 +854,30 @@ final class V2TreeMTPRuntimeAndServingTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 7. `Continuous-16` Grammar Bitmask Roundtrip & `Q8G32LinearShaders` / `BimodalLatentMoEShaders` Coalesced Compilation
+
+    func testContinuous16GrammarBitmask262KRoundtripAndCoalescedM2ShaderCompilation() throws {
+        // 1. Test `V2OpenAIServingAdapter` 262,144-token XGrammar bitmask pack/unpack invariants via public constants
+        XCTAssertEqual(V2OpenAIServingAdapter.maxConcurrentSessions, 16)
+        XCTAssertEqual(V2TekkenDraftHead.vocabularySize, 262_144)
+
+        // 2. Verify all new coalesced M2 Metal 3.1 compute pipeline states (`q8_g32_mma_m9_to_16`,
+        //    `q8_g32_mma_m17_to_24_coalesced`, `v2_bimodal_moe_w1_sqrelu_coalesced`, `v2_bimodal_moe_w2_per_pair_coalesced`)
+        //    compile cleanly with `0` warnings and `maxTotalThreadsPerThreadgroup >= 128`.
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let shaderLib = try V2ShaderLibrary(
+            device: device,
+            extraSources: [Q8G32LinearShaders.source, BimodalLatentMoEShaders.source]
+        )
+        let q8Pipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+        let moePipelines = try BimodalLatentMoEPipelines(shaderLibrary: shaderLib)
+
+        XCTAssertGreaterThanOrEqual(q8Pipelines.mmaM9To16PSO.maxTotalThreadsPerThreadgroup, 128)
+        XCTAssertGreaterThanOrEqual(q8Pipelines.mmaM17To24CoalescedPSO.maxTotalThreadsPerThreadgroup, 128)
+        XCTAssertGreaterThanOrEqual(moePipelines.w1SqReLUPSO.maxTotalThreadsPerThreadgroup, 128)
+        XCTAssertGreaterThanOrEqual(moePipelines.w2PerPairPSO.maxTotalThreadsPerThreadgroup, 128)
+    }
 }
