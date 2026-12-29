@@ -162,6 +162,60 @@ class V2ProfileSafetyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner.verify_v2_hashes("./mistral-run/ttdd")
 
+    def test_emit_v2_m54_trace_summary_matches_gate_driver_schema(self):
+        cells = [
+            {
+                "profile": "v2",
+                "loss_pct": 0,
+                "n_streams": 1,
+                "total_output_tokens": 900,
+                "aggregate_tok_per_s": 33.4,
+                "swap_before": "0,0,0,0",
+                "swap_after": "0,0,0,0",
+                "swapins_before": "0,0,0,0",
+                "swapins_after": "0,0,0,0",
+                "streams": [{"slot": 1, "exit_code": 0, "output_tokens": 900, "ttft_s": 0.21}],
+            },
+            {
+                "profile": "v2",
+                "loss_pct": 0,
+                "n_streams": 4,
+                "total_output_tokens": 3600,
+                "aggregate_tok_per_s": 96.2,
+                "swap_before": "0,0,0,0",
+                "swap_after": "0,0,0,0",
+                "swapins_before": "0,0,0,0",
+                "swapins_after": "0,0,0,0",
+                "streams": [
+                    {"slot": i + 1, "exit_code": 0, "output_tokens": 900, "ttft_s": 0.18}
+                    for i in range(4)
+                ],
+            },
+            {
+                "profile": "v2",
+                "loss_pct": 0,
+                "n_streams": 8,
+                "total_output_tokens": 7200,
+                "aggregate_tok_per_s": 118.5,
+                "swap_before": "0,0,0,0",
+                "swap_after": "0,0,0,0",
+                "swapins_before": "0,0,0,0",
+                "swapins_after": "0,0,0,0",
+                "streams": [
+                    {"slot": i + 1, "exit_code": 0, "output_tokens": 900, "ttft_s": 0.19}
+                    for i in range(8)
+                ],
+            },
+        ]
+        payload = runner.emit_v2_m54_trace_summary(cells)
+        self.assertEqual(payload["task"], "V2-M5.4")
+        self.assertAlmostEqual(payload["s1_opencode_tok_s"], 33.4)
+        self.assertAlmostEqual(payload["s4_opencode_tok_s"], 96.2)
+        self.assertAlmostEqual(payload["s8_swarm_tok_s"], 118.5)
+        self.assertAlmostEqual(payload["staggered_ttft_ms"], 180.0)
+        self.assertEqual(payload["swapouts_delta"], 0)
+        self.assertEqual(payload["ttdd_test_sha256"], runner.V2_FALLBACK_SHA256)
+
 
 if __name__ == "__main__":
     unittest.main()

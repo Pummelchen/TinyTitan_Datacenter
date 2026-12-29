@@ -568,6 +568,89 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         artifacts.trunkLayout.mtp != nil
     }
 
+    /// Benchmarks isolated Block-40 Eagle MTP draft hop execution (`4` ring ops/hop, `512/512` pinned HOBBIT MTP experts,
+    /// `0` NVMe reads!) across `iterations` hops at `batchM` (`1...16`) for the `V2-M4.1` 4-rank hardware gate.
+    public func benchmarkBlock40DraftHop(
+        batchM: Int = 4,
+        iterations: Int = 32
+    ) throws -> (hopMicroseconds: Double, nvmeReadsDelta: Int) {
+        stepLock.lock()
+        defer { stepLock.unlock() }
+        precondition((1...16).contains(batchM) && iterations > 0)
+        guard let mtpHandles = artifacts.trunkLayout.mtp else {
+            throw RunnerError.mtpUnavailable("manifest_v2.json does not include Block-40 MTP weights")
+        }
+
+        let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
+        let mtpSlotTable = scratchPtr
+            .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: 28))
+            .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+        let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
+        for e in 0..<512 {
+            mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
+                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitSliceBytes),
+                format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
+            )
+        }
+        let mtpBiasDst = scratchPtr
+            .advanced(by: wave0Scratch.gdpProjScratchOffset)
+            .assumingMemoryBound(to: Float.self)
+        memcpy(mtpBiasDst, artifacts.routerBiasPointer(moeOrdinal: 28), 512 * 4)
+
+        let dummyHidden = [UInt16](repeating: 0x3C00, count: V2Constants.hiddenSize)
+        let sessions = (0..<batchM).map { s in TreeDecodeSessionInput(sessionID: s, rootTokenID: 10 + s) }
+        let template = V2SpeculativeTree.template(forActiveSessions: min(4, batchM))
+        let rows: [MTPHopRowInput] = (0..<batchM).map { s in
+            let absSlot = UInt32(s * V2RadixCoWStatePool.mtpTotalSlotsPerSession)
+            return MTPHopRowInput(
+                sIdx: s,
+                sessionID: s,
+                treeNode: 0,
+                tokenID: 10 + s,
+                inputHiddenBF16: dummyHidden,
+                absMTPSlot: absSlot,
+                visibleAbsSlots: [absSlot],
+                emitsLogits: true
+            )
+        }
+        var trees = Array(repeating: [Int](repeating: 10, count: template.treeWidthV), count: batchM)
+        var proposals = Array(repeating: [Int: [Float]](), count: batchM)
+        var nodeHiddens = Array(
+            repeating: Array(repeating: [UInt16](), count: template.treeWidthV),
+            count: batchM
+        )
+
+        // Warmup 4 hops
+        for _ in 0..<4 {
+            try runMTPBlock40SubBatch(
+                rows: rows,
+                sessions: sessions,
+                template: template,
+                mtpHandles: mtpHandles,
+                trees: &trees,
+                proposals: &proposals,
+                nodeMTPHiddens: &nodeHiddens
+            )
+        }
+
+        let nvmeBefore = artifacts.nvmeReader.totalSlicesRead
+        let t0 = V2Trace.continuousTimeMicroseconds()
+        for _ in 0..<iterations {
+            try runMTPBlock40SubBatch(
+                rows: rows,
+                sessions: sessions,
+                template: template,
+                mtpHandles: mtpHandles,
+                trees: &trees,
+                proposals: &proposals,
+                nodeMTPHiddens: &nodeHiddens
+            )
+        }
+        let elapsedUs = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
+        let nvmeDelta = Int(artifacts.nvmeReader.totalSlicesRead - nvmeBefore)
+        return (elapsedUs, nvmeDelta)
+    }
+
     // MARK: - Session Management & Radix-CoW Prefix Cache
 
     public func openSession(_ sessionID: Int, seed: UInt64? = nil) throws {

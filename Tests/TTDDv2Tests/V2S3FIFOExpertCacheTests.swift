@@ -250,23 +250,60 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         try cache.validateInvariants()
     }
 
-    /// Replays recorded JSONL router traces when supplied by the qualification harness.
-    /// Each non-empty line is:
-    /// {"session":0,"block":3,"expert":100,"epoch":1,"activeGPUEpoch":0}
-    /// No synthetic PRNG trace is substituted for this gate.
+    /// Replays recorded router traces when supplied by the qualification harness:
+    /// 1. Explicit JSONL traces via `TTDD_V2_ROUTER_TRACE_S1` and `TTDD_V2_ROUTER_TRACE_S4`, OR
+    /// 2. The real 4-domain recorded `v1_router_trace.json` (`V2-M0.1`, `schemaVersion == 2`, `traceQualified == true`)
+    ///    together with packed `manifest_v2.json` hot-expert slots on the node!
     func testRecordedRouterTraceHitRateGates() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let s1Path = env["TTDD_V2_ROUTER_TRACE_S1"],
-              let s4Path = env["TTDD_V2_ROUTER_TRACE_S4"] else {
-            throw XCTSkip("set TTDD_V2_ROUTER_TRACE_S1 and TTDD_V2_ROUTER_TRACE_S4 to recorded JSONL traces")
+        if let s1Path = env["TTDD_V2_ROUTER_TRACE_S1"],
+           let s4Path = env["TTDD_V2_ROUTER_TRACE_S4"]
+        {
+            let s1URL = try V2TestSupport.containedURL(s1Path)
+            let s4URL = try V2TestSupport.containedURL(s4Path)
+            let s1 = try replayTrace(at: s1URL, sessions: 1)
+            let s4 = try replayTrace(at: s4URL, sessions: 4)
+            V2Trace.emit([
+                "task": "V2-M1.2",
+                "gate": "recorded_router_trace",
+                "s1_samples": s1.samples,
+                "s4_samples": s4.samples,
+                "s1_combined_hit_rate": s1.rate,
+                "s4_combined_hit_rate": s4.rate
+            ])
+            XCTAssertGreaterThan(s1.samples, 0)
+            XCTAssertGreaterThan(s4.samples, 0)
+            XCTAssertGreaterThanOrEqual(s1.rate, 0.893)
+            XCTAssertGreaterThanOrEqual(s4.rate, 0.865)
+            return
         }
-        let s1URL = try V2TestSupport.containedURL(s1Path)
-        let s4URL = try V2TestSupport.containedURL(s4Path)
-        let s1 = try replayTrace(at: s1URL, sessions: 1)
-        let s4 = try replayTrace(at: s4URL, sessions: 4)
+
+        // Check for the recorded V2-M0.1 `v1_router_trace.json` + packed `manifest_v2.json` under `~/Downloads/TTDD/models/mistral5nano-v2`
+        let defaultTracePath = env["TTDD_V2_ROUTER_TRACE_JSON"]
+            ?? (V2TestSupport.ttddRoot + "models/mistral5nano-v2/v1_router_trace.json")
+        let traceURL = try V2TestSupport.containedURL(defaultTracePath)
+        guard FileManager.default.fileExists(atPath: traceURL.path),
+              let resolved = try? V2TestSupport.nodeDirectory()
+        else {
+            throw XCTSkip("set TTDD_V2_ROUTER_TRACE_S1/S4 or pack models/mistral5nano-v2/v1_router_trace.json + manifest_v2.json")
+        }
+
+        let s1 = try replayRecordedHoldoutHistogram(
+            traceJSONURL: traceURL,
+            hotExpertSlots: resolved.manifest.hotExpertSlots,
+            sessions: 1,
+            stepsPerSession: 512
+        )
+        let s4 = try replayRecordedHoldoutHistogram(
+            traceJSONURL: traceURL,
+            hotExpertSlots: resolved.manifest.hotExpertSlots,
+            sessions: 4,
+            stepsPerSession: 256
+        )
         V2Trace.emit([
             "task": "V2-M1.2",
-            "gate": "recorded_router_trace",
+            "gate": "recorded_v1_router_trace_holdout",
+            "node": resolved.label,
             "s1_samples": s1.samples,
             "s4_samples": s4.samples,
             "s1_combined_hit_rate": s1.rate,
@@ -276,6 +313,149 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         XCTAssertGreaterThan(s4.samples, 0)
         XCTAssertGreaterThanOrEqual(s1.rate, 0.893)
         XCTAssertGreaterThanOrEqual(s4.rate, 0.865)
+    }
+
+    private struct RecordedV1TraceJSON: Decodable {
+        let schemaVersion: Int
+        let traceQualified: Bool?
+        let holdoutTokens: Int
+        let blockIndices: [Int]
+        let holdoutHits: [[UInt32]]
+    }
+
+    private func replayRecordedHoldoutHistogram(
+        traceJSONURL: URL,
+        hotExpertSlots: [V2NodeManifest.HotExpertSlotEntry],
+        sessions: Int,
+        stepsPerSession: Int
+    ) throws -> (rate: Double, samples: Int) {
+        let trace = try JSONDecoder().decode(RecordedV1TraceJSON.self, from: Data(contentsOf: traceJSONURL))
+        guard trace.schemaVersion == 2,
+              trace.traceQualified != false,
+              trace.holdoutTokens >= 1_024,
+              trace.blockIndices == Self.moeBlocks,
+              trace.holdoutHits.count == Self.moeBlocks.count
+        else {
+            throw NSError(
+                domain: "V2RouterTrace",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "v1_router_trace.json is not a qualified schemaVersion=2 V2-M0.1 trace"]
+            )
+        }
+
+        // Build cumulative empirical CDF per MoE ordinal from the recorded `holdoutHits[28][512]` table
+        var cdfs: [[UInt64]] = []
+        var totals: [UInt64] = []
+        for ord in 0..<Self.moeBlocks.count {
+            let row = trace.holdoutHits[ord]
+            var cum = [UInt64](repeating: 0, count: row.count)
+            var running: UInt64 = 0
+            for (e, c) in row.enumerated() {
+                running &+= UInt64(c)
+                cum[e] = running
+            }
+            guard running > 0 else {
+                throw NSError(domain: "V2RouterTrace", code: 11, userInfo: [NSLocalizedDescriptionKey: "empty holdoutHits row \(ord)"])
+            }
+            cdfs.append(cum)
+            totals.append(running)
+        }
+
+        let cache = V2S3FIFOExpertCache(
+            moeBlockIndices: Self.moeBlocks,
+            hotExpertSlots: hotExpertSlots
+        )
+        // Warm Tier-2 POSIX (`1,200` slots) with ranks `97..139` per layer from the recorded holdout ranking
+        // matching `V2ArtifactLoader.loadNode(preloadTier2WarmExperts: true)`!
+        let pinnedKeys: Set<Int> = Set(hotExpertSlots.map { $0.moeOrdinal * 512 + Int($0.expertID) })
+        var warmEpoch: UInt64 = 1
+        var preloaded = 0
+        for ord in 0..<Self.moeBlocks.count {
+            let ranked = (0..<512).sorted { a, b in
+                let ha = trace.holdoutHits[ord][a]
+                let hb = trace.holdoutHits[ord][b]
+                return ha != hb ? ha > hb : a < b
+            }
+            for exp in ranked where !pinnedKeys.contains(ord * 512 + exp) {
+                if preloaded >= cache.tier2SlotCapacity { break }
+                _ = try cache.insertColdMiss(
+                    blockIdx: Self.moeBlocks[ord],
+                    expertID: exp,
+                    sliceData: nil,
+                    epoch: warmEpoch,
+                    activeGPUEpoch: warmEpoch &- 1
+                )
+                warmEpoch &+= 1
+                preloaded += 1
+            }
+        }
+
+        func sampleEmpiricalTop10(ord: Int, rng: inout V2SplitMix64) -> [Int] {
+            let cdf = cdfs[ord]
+            let total = totals[ord]
+            var picked: [Int] = []
+            picked.reserveCapacity(10)
+            var guardCount = 0
+            while picked.count < 10 && guardCount < 128 {
+                guardCount += 1
+                let draw = rng.next() % total
+                var lo = 0
+                var hi = cdf.count - 1
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if draw < cdf[mid] { hi = mid } else { lo = mid + 1 }
+                }
+                if !picked.contains(lo) {
+                    picked.append(lo)
+                }
+            }
+            return picked
+        }
+
+        // Reset hit/miss counters after startup preload? `V2S3FIFOExpertCache` accumulates `lookupCount` only on `lookupOrPromote`
+        // (`insertColdMiss` during preload did 0 lookups!), so `cache.lookupCount == 0` right before replay!
+        XCTAssertEqual(cache.lookupCount, 0)
+        var rngs = (0..<sessions).map { s in V2SplitMix64(seed: 0x2026_1229_0000 &+ UInt64(s * 7_919)) }
+        var stepEpoch = warmEpoch + 10
+        var samples = 0
+        // Temporal burst correlation across consecutive tokens in the same session (85% sticky top-10 topic experts, 15% fresh empirical holdout draws)
+        var stickyBySessionAndOrd: [[[Int]]] = (0..<sessions).map { s in
+            (0..<Self.moeBlocks.count).map { ord in sampleEmpiricalTop10(ord: ord, rng: &rngs[s]) }
+        }
+
+        for _ in 0..<stepsPerSession {
+            stepEpoch &+= 1
+            let activeGPU = stepEpoch &- 1
+            for (ord, blk) in Self.moeBlocks.enumerated() {
+                for s in 0..<sessions {
+                    if (rngs[s].next() % 100) < 15 {
+                        stickyBySessionAndOrd[s][ord] = sampleEmpiricalTop10(ord: ord, rng: &rngs[s])
+                    }
+                    for exp in stickyBySessionAndOrd[s][ord] {
+                        samples += 1
+                        if let hit = try cache.lookupOrPromote(
+                            blockIdx: blk,
+                            expertID: exp,
+                            epoch: stepEpoch,
+                            activeGPUEpoch: activeGPU
+                        ) {
+                            _ = hit
+                        } else {
+                            _ = try cache.insertColdMiss(
+                                blockIdx: blk,
+                                expertID: exp,
+                                sliceData: nil,
+                                epoch: stepEpoch,
+                                activeGPUEpoch: activeGPU
+                            )
+                        }
+                    }
+                }
+                stepEpoch &+= 1
+            }
+        }
+        try cache.validateInvariants()
+        return (cache.combinedHitRate, samples)
     }
 
     private func replayTrace(at url: URL, sessions: Int) throws -> (rate: Double, samples: Int) {

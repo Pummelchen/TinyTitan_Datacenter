@@ -1,4 +1,6 @@
 import Foundation
+import Metal
+import MetalBackendV2
 import TTDDv2
 import XCTest
 
@@ -210,12 +212,158 @@ final class V2LookaheadStreamerTests: XCTestCase {
             )
         }
         XCTAssertTrue(decision.predictedExpertIDs.contains(5))
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            V2Trace.emit([
+                "task": "V2-M3.2",
+                "amx_lookahead_us_per_layer": "PENDING",
+                "nvme_concurrent_gib_s": "PENDING",
+                "spine_cold_skips": "PENDING",
+                "note": "BNNS correctness only; set TTDD_V2_HARDWARE=1 for hardware AMX+DMA gate"
+            ])
+            return
+        }
+
+        // Hardware Gate (`V2-M3.2`):
+        // 1. Measure real `BNNS` BF16 `planLookahead` (`[4, 3072] x [512, 3072]^T`) on dedicated P-Core 2 (`<= 50.0 us/layer`).
+        let resolved = try V2TestSupport.nodeDirectory()
+        let moeBlocks = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37]
+        let gates = Array(repeating: gate, count: moeBlocks.count)
+        let tailURL = resolved.url.appendingPathComponent("experts_tail_v2.bin")
+        let reader = try V2NVMeReader(fileURL: tailURL, bounceWindowSlices: 32)
+        let cache = V2S3FIFOExpertCache(
+            moeBlockIndices: moeBlocks,
+            hotExpertSlots: resolved.manifest.hotExpertSlots
+        )
+        let hwStreamer = try V2LookaheadStreamer(
+            moeBlockIndices: moeBlocks,
+            gateLayers: gates,
+            cache: cache,
+            dma: reader,
+            dmaWindowSlices: 32
+        )
+
+        let spine4 = [UInt16](repeating: 0x3C00, count: 4 * 3_072)
+        nonisolated(unsafe) var amxUsPerLayer = 0.0
+        let amxWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+            name: "ttdd.v2.m32.amx",
+            qos: QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: 2
+        ) {
+            spine4.withUnsafeBufferPointer { buf in
+                for _ in 0..<8 {
+                    _ = try? hwStreamer.planLookahead(currentBlock: 0, hiddenSpineBF16: buf.baseAddress!, spineRowCount: 4)
+                }
+                let iters = 200
+                let t0 = V2Trace.continuousTimeMicroseconds()
+                for i in 0..<iters {
+                    _ = try? hwStreamer.planLookahead(currentBlock: i % 35, hiddenSpineBF16: buf.baseAddress!, spineRowCount: 4)
+                }
+                amxUsPerLayer = V2Trace.elapsedMicroseconds(since: t0) / Double(iters)
+            }
+        }
+        amxWorker.join()
+
+        // 2. Verify `10/10` exact spine cold-miss resolution (`spine_cold_skips == 0`) + measure concurrent 2-FD NVMe GiB/s under GPU load!
+        var top10 = [UInt16](repeating: 0, count: 4 * 10)
+        for m in 0..<4 {
+            for k in 0..<10 {
+                top10[m * 10 + k] = UInt16((400 + m * 13 + k) % 512)
+            }
+        }
+        let spineFlags: [UInt8] = [1, 1, 0, 1]
+        let exactRes = try top10.withUnsafeBufferPointer { idBuf in
+            try spineFlags.withUnsafeBufferPointer { spBuf in
+                try hwStreamer.resolveExactSlots(
+                    blockIndex: 3,
+                    top10IDs: idBuf.baseAddress!,
+                    isPrimarySpine: spBuf.baseAddress!,
+                    rowCount: 4,
+                    epoch: 10,
+                    activeGPUEpoch: 9
+                )
+            }
+        }
+        XCTAssertEqual(exactRes.spineColdSkips, 0)
+        XCTAssertEqual(hwStreamer.spineColdSkipsValue, 0)
+
+        // 3. Measure concurrent 2-reader `F_NOCACHE` NVMe GiB/s under active Metal 32 MiB copy pressure (`>= 1.15 GiB/s`).
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue()
+        else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let shaderLib = try V2ShaderLibrary(device: device)
+        let copyFn = try XCTUnwrap(shaderLib.library.makeFunction(name: "v2_copy_bandwidth_probe"))
+        let copyPSO = try device.makeComputePipelineState(function: copyFn)
+        let copyBytes = 32 * 1024 * 1024
+        let srcBuf = try XCTUnwrap(device.makeBuffer(length: copyBytes, options: .storageModeShared))
+        let dstBuf = try XCTUnwrap(device.makeBuffer(length: copyBytes, options: .storageModeShared))
+        memset(srcBuf.contents(), 0x5A, copyBytes)
+
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func stop() { lock.lock(); done = true; lock.unlock() }
+            var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+        }
+        let flag = StopFlag()
+        let gpuDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var countVec4 = UInt32(copyBytes / 16)
+            let tg = MTLSize(width: 256, height: 1, depth: 1)
+            let grid = MTLSize(width: (Int(countVec4) + 255) / 256, height: 1, depth: 1)
+            while !flag.isDone {
+                guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { break }
+                enc.setComputePipelineState(copyPSO)
+                enc.setBuffer(srcBuf, offset: 0, index: 0)
+                enc.setBuffer(dstBuf, offset: 0, index: 1)
+                enc.setBytes(&countVec4, length: 4, index: 2)
+                for _ in 0..<8 { enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg) }
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            gpuDone.signal()
+        }
+
+        let sliceCount = 1_024
+        let sliceBytes = Hobbit2D32Layout.sliceBytes
+        // Build clean LBA-sorted 32-slice windows across `1,024` slices (`544 MiB`)
+        let tStart = V2Trace.continuousTimeMicroseconds()
+        for win in stride(from: 0, to: sliceCount, by: 32) {
+            let offsets = (0..<32).map { j -> UInt64 in
+                let sl = ((win + j) * 11 + 7) % V2Constants.totalTargetExperts
+                return UInt64(sl) * UInt64(sliceBytes)
+            }.sorted()
+            var reqs: [V2NVMeReader.ReadRequest] = []
+            reqs.reserveCapacity(32)
+            for (pos, off) in offsets.enumerated() {
+                let bounce = (pos & 1) == 0 ? reader.bounceBuffer0 : reader.bounceBuffer1
+                reqs.append(
+                    V2NVMeReader.ReadRequest(
+                        fileOffset: off,
+                        destination: bounce.advanced(by: (pos / 2) * sliceBytes),
+                        byteCount: sliceBytes
+                    )
+                )
+            }
+            _ = try reader.readBatchLBASorted(reqs)
+        }
+        let elapsedSec = max(1e-6, V2Trace.elapsedMicroseconds(since: tStart) / 1_000_000.0)
+        flag.stop()
+        gpuDone.wait()
+        let nvmeGiBs = (Double(sliceCount * sliceBytes) / (1024.0 * 1024.0 * 1024.0)) / elapsedSec
+
         V2Trace.emit([
             "task": "V2-M3.2",
-            "amx_lookahead_us_per_layer": "PENDING",
-            "nvme_concurrent_gib_s": "PENDING",
-            "spine_cold_skips": "PENDING",
-            "note": "BNNS correctness only; no hardware timing claim"
+            "rank": resolved.manifest.rank,
+            "node": resolved.label,
+            "amx_lookahead_us_per_layer": Double(String(format: "%.2f", amxUsPerLayer)) ?? amxUsPerLayer,
+            "nvme_concurrent_gib_s": Double(String(format: "%.3f", nvmeGiBs)) ?? nvmeGiBs,
+            "spine_cold_skips": hwStreamer.spineColdSkipsValue
         ])
+        XCTAssertLessThanOrEqual(amxUsPerLayer, 50.0)
+        XCTAssertGreaterThanOrEqual(nvmeGiBs, 1.15)
+        XCTAssertEqual(hwStreamer.spineColdSkipsValue, 0)
     }
 }

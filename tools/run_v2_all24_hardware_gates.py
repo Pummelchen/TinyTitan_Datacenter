@@ -156,7 +156,7 @@ def build_24_stage_schedule(
             "per-node-sequential",
             True,
             NODES,
-            f"cd {src_dir} && swift test -c release --skip-build --filter V2BimodalLatentMoETests",
+            f"cd {src_dir} && TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2BimodalLatentMoETests",
         ),
         (
             "V2-M2.3",
@@ -174,7 +174,7 @@ def build_24_stage_schedule(
             "per-node-sequential",
             True,
             NODES,
-            f"cd {src_dir} && swift test -c release --skip-build --filter V2MacroBlockExecutorTests",
+            f"cd {src_dir} && TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2MacroBlockExecutorTests",
         ),
         # Phase 2: M0 Codec Receipt, Live v1 Router Trace, 4-Node Packager & NVMe F_NOCACHE Throughput
         (
@@ -191,25 +191,36 @@ def build_24_stage_schedule(
             "M0",
             "4-Domain Live Router Trace Capture + Zipfian Top-96 Hot Expert Manifest",
             "node1-then-broadcast",
-            False,
+            True,
             NODES,
             (
-                f"python3 {src_dir}/tools/capture_v2_m0_trace.py --trace-dir {v2_models} && "
+                f"test -s {v2_models}/v1_router_trace.json -a -s {v2_models}/shortcut_samples_f32.bin || "
+                f"python3 {src_dir}/tools/capture_v2_m0_trace.py --trace-dir {v2_models}; "
                 f"{src_dir}/.build/release/ttdd-pack-v2 --mode profile-hot --model-root {fast_models} "
-                f"--trace {v2_models}/v1_router_trace.json --out {v2_models}/top96_experts_per_layer.json"
+                f"--trace {v2_models}/v1_router_trace.json --out {v2_models}/top96_experts_per_layer.json && "
+                f"for peer in node2 node3 node4; do "
+                f"ssh -T -o BatchMode=yes \"$peer\" 'mkdir -p {v2_models}' && "
+                f"rsync -az {v2_models}/v1_router_trace.json {v2_models}/shortcut_samples_f32.bin "
+                f"{v2_models}/top96_experts_per_layer.json \"$peer:{v2_models}/\"; done"
             ),
         ),
         (
             "V2-M0.2",
             "M0",
             "4-Node Native Swift/Accelerate ttdd-pack-v2 + Symmetric embed_top16k_q8.bin Broadcast",
-            "per-node-sequential",
+            "node1-then-broadcast",
             True,
             NODES,
             (
-                f"{src_dir}/.build/release/ttdd-pack-v2 --mode pack --model-root {fast_models} "
-                f"--hot {v2_models}/top96_experts_per_layer.json --samples {v2_models}/shortcut_samples_f32.bin "
-                f"--out {v2_models} && broadcast node1:{v2_models}/node1/embed_top16k_q8.bin -> node2..node4 (verify SHA-256)"
+                f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod --sequential -- "
+                f"'{src_dir}/.build/release/ttdd-pack-v2 --mode pack --rank '\"'\"'$TTDD_V2_RANK'\"'\"' "
+                f"--model-root {fast_models} --hot {v2_models}/top96_experts_per_layer.json "
+                f"--samples {v2_models}/shortcut_samples_f32.bin --out {v2_models}' && "
+                f"EMBED_SHA=$(shasum -a 256 {v2_models}/node1/embed_top16k_q8.bin | awk '{{print $1}}') && "
+                f"for idx in 2 3 4; do peer=\"node$idx\"; "
+                f"rsync -az {v2_models}/node1/embed_top16k_q8.bin \"$peer:{v2_models}/node$idx/embed_top16k_q8.bin\" && "
+                f"PEER_SHA=$(ssh -T -o BatchMode=yes \"$peer\" \"shasum -a 256 {v2_models}/node$idx/embed_top16k_q8.bin\" | awk '{{print $1}}') && "
+                f"test \"$EMBED_SHA\" = \"$PEER_SHA\"; done"
             ),
         ),
         (
@@ -247,7 +258,7 @@ def build_24_stage_schedule(
             "per-node-sequential",
             True,
             NODES,
-            f"cd {src_dir} && swift test -c release --skip-build --filter V2RadixCoWStatePoolTests",
+            f"cd {src_dir} && TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2RadixCoWStatePoolTests",
         ),
         (
             "V2-M1.4",
@@ -266,7 +277,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_HARDWARE=1 tools/run_v2_4node_test.sh --pause-prod V2PolledRingTests",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2PolledRingTests\"",
         ),
         (
             "V2-M3.2",
@@ -284,7 +295,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_HARDWARE=1 tools/run_v2_4node_test.sh --pause-prod V2AdaptiveWaveK0Tests",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2AdaptiveWaveK0Tests\"",
         ),
         # Phase 5: M4 Tree-MTP v3 Drafting, Symmetric Trees, Rejection Sampler & 25+/90+ Qualification Matrix
         (
@@ -294,7 +305,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_HARDWARE=1 tools/run_v2_4node_test.sh --pause-prod 'V2TekkenDraftHeadTests|V2TreeMTPRuntimeAndServingTests'",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter 'V2TekkenDraftHeadTests|V2TreeMTPRuntimeAndServingTests'\"",
         ),
         (
             "V2-M4.2",
@@ -312,7 +323,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_HARDWARE=1 tools/run_v2_4node_test.sh --pause-prod V2TreeRejectionSamplerTests",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2TreeRejectionSamplerTests\"",
         ),
         (
             "V2-M4.4",
@@ -321,7 +332,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_QUALIFICATION=1 TTDD_V2_RUN_QUALITY_GATE=1 tools/run_v2_4node_test.sh --pause-prod V2FourNodeThroughputQualificationTests",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_QUALIFICATION=1 TTDD_V2_RUN_QUALITY_GATE=1 swift test -c release --skip-build --filter V2FourNodeThroughputQualificationTests\"",
         ),
         # Phase 6: M5 Sequential Prefill, ANE Super-Prefill, Continuous-16 API, 24-Cell OpenCode CLI & .shifted4160 A/B
         (
@@ -331,7 +342,7 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && TTDD_V2_HARDWARE=1 tools/run_v2_4node_test.sh --pause-prod V2SequentialPrefillTests",
+            f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- \"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2SequentialPrefillTests\"",
         ),
         (
             "V2-M5.2",
@@ -341,10 +352,12 @@ def build_24_stage_schedule(
             True,
             NODES,
             (
-                f"python3 {src_dir}/tools/export_v2_ane_prefill_mlpackages.py --node-dir {v2_models}/node$((RANK+1)) "
-                f"--output-dir {v2_models}/node$((RANK+1))/ane_mlpackages && "
+                f"rm -rf {v2_models}/node$((TTDD_V2_RANK+1))/ane_mlpackages {v2_models}/node$((TTDD_V2_RANK+1))/ane_mlmodelc && "
+                f"python3 {src_dir}/tools/export_v2_ane_prefill_mlpackages.py --blocks 0,1,3 --skip-trunk-sha256 "
+                f"--node-dir {v2_models}/node$((TTDD_V2_RANK+1)) "
+                f"--output-dir {v2_models}/node$((TTDD_V2_RANK+1))/ane_mlpackages && "
                 f"{src_dir}/.build/release/compile_v2_ane_prefill_chunks "
-                f"{v2_models}/node$((RANK+1))/ane_mlpackages {v2_models}/node$((RANK+1))/ane_mlmodelc && "
+                f"{v2_models}/node$((TTDD_V2_RANK+1))/ane_mlpackages {v2_models}/node$((TTDD_V2_RANK+1))/ane_mlmodelc && "
                 f"cd {src_dir} && TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter 'V2ANEPrefillTests|V2ANERelayoutTests'"
             ),
         ),
@@ -355,7 +368,11 @@ def build_24_stage_schedule(
             "4-rank-lockstep",
             True,
             NODES,
-            f"cd {src_dir} && tools/build_ttdd_monitor.sh && swift test -c release --filter TTDDMonitorTests && tools/run_v2_4node_test.sh --pause-prod V2URLServiceConcurrencyTests",
+            (
+                f"cd {src_dir} && tools/build_ttdd_monitor.sh && swift test -c release --filter TTDDMonitorTests && "
+                f"TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- "
+                f"\"TTDD_V2_HARDWARE=1 swift test -c release --skip-build --filter V2URLServiceConcurrencyTests\""
+            ),
         ),
         (
             "V2-M5.4",
@@ -364,7 +381,7 @@ def build_24_stage_schedule(
             "host-opencode-matrix",
             True,
             NODES,
-            "python3 tools/run_opencode_reality_detached.py --profile v2 --binary ./mistral-run/ttdd (neutral /tmp workdir, --archived)",
+            "python3 tools/run_opencode_reality_detached.py --v2 --test-binary ./mistral-run/ttdd --streams 1,2,3,4,8 (neutral /tmp workdir, --archived)",
         ),
         (
             "V2-M5.5",
@@ -374,8 +391,10 @@ def build_24_stage_schedule(
             True,
             NODES,
             (
-                f"cd {src_dir} && TTDD_V2_RUN_ARENA_GATE=1 TTDD_V2_ARENA_PROFILE=shifted-4160 tools/run_v2_4node_test.sh --pause-prod --sequential V2MemoryArenaTests && "
-                f"TTDD_V2_QUALIFICATION=1 TTDD_V2_ARENA_PROFILE=shifted-4160 tools/run_v2_4node_test.sh --pause-prod V2FourNodeThroughputQualificationTests"
+                f"cd {src_dir} && TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod --sequential -- "
+                f"\"TTDD_V2_RUN_ARENA_GATE=1 TTDD_V2_ARENA_PROFILE=shifted-4160 swift test -c release --skip-build --filter V2MemoryArenaTests\" && "
+                f"TTDD_V2_SOURCE_DIR={shlex.quote(src_rel)} tools/run_v2_4node_test.sh --pause-prod -- "
+                f"\"TTDD_V2_QUALIFICATION=1 TTDD_V2_ARENA_PROFILE=shifted-4160 swift test -c release --skip-build --filter V2FourNodeThroughputQualificationTests\""
             ),
         ),
     ]
@@ -1505,15 +1524,28 @@ def execute_hardware_schedule(
             out = tx.run_ssh("node1", stage.command_summary, timeout_sec=3600)
             collected_traces.extend(parse_v2_trace_lines(out))
         elif stage.topology == "host-opencode-matrix":
-            # Per AGENTS.md: run OpenCode CLI from /tmp outside the repository with --archived!
+            # Stage the freshly built V2 release `ttdd` binary into `mistral-run/ttdd` across `node1..node4`
+            # (strictly NEVER touching `bin/ttdd-test` or `mistral-run/ttdd-test`!) before launching the 24-cell
+            # + 8-agent swarm OpenCode CLI matrix from `/tmp` outside the repository with `--archived`!
+            tx.run_ssh(
+                "node1",
+                (
+                    f"cp ~/Downloads/TTDD/{src_rel}/.build/release/ttdd ~/Downloads/TTDD/mistral-run/ttdd && "
+                    f"for peer in node2 node3 node4; do "
+                    f"rsync -az ~/Downloads/TTDD/{src_rel}/.build/release/ttdd \"$peer:~/Downloads/TTDD/mistral-run/ttdd\"; done"
+                ),
+                timeout_sec=300,
+            )
+            verify_all_nodes_fallback_untouched(tx)
             out = tx.run_local(
                 [
                     sys.executable,
                     str(repo_root / "tools" / "run_opencode_reality_detached.py"),
-                    "--profile",
-                    "v2",
-                    "--binary",
+                    "--v2",
+                    "--test-binary",
                     "./mistral-run/ttdd",
+                    "--streams",
+                    "1,2,3,4,8",
                 ],
                 timeout_sec=14400,
                 cwd=Path("/tmp"),

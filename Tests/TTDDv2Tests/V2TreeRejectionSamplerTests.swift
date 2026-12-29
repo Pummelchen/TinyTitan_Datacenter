@@ -436,4 +436,74 @@ final class V2TreeRejectionSamplerTests: XCTestCase {
         )
         XCTAssertEqual(masked, [0, 0, 1])
     }
+
+    /// Real 4-Rank 512-Token `stepDecodeTreeMTP` (`V = 6`) vs `stepDecodeK0` (`100%` Greedy Bit-Exact Token Sequence Parity!) Hardware Gate (`V2-M4.3`).
+    func testHardwareFourRank512TokenRealModelGreedyParityGate() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            throw XCTSkip("set TTDD_V2_HARDWARE=1 across all 4 ranks to run real-model 512-token Tree-MTP vs K=0 greedy parity gate")
+        }
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rank = Int(rankStr),
+              (0...3).contains(rank)
+        else {
+            throw XCTSkip("TTDD_V2_HARDWARE=1 requires TTDD_V2_RANK in 0...3")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_ARTIFACTS"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-v2", directoryHint: .isDirectory)
+        }
+
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+
+        let prompt = [1, 1_045, 2_319, 4_112, 819, 3_709, 5_513, 4_961]
+        let targetTokens = 512
+
+        // 1. Reference 512-token greedy sequence via `stepDecodeK0`
+        try runner.openSession(0, seed: 0x2026_1229_4300)
+        var k0Next = try runner.prefillSession(sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
+        var k0Seq: [Int] = [k0Next]
+        while k0Seq.count < targetTokens {
+            let out = try runner.stepDecodeK0(activeSessions: [(0, k0Next)])
+            k0Next = out[0]
+            k0Seq.append(k0Next)
+        }
+        try runner.closeSession(0)
+
+        // 2. Speculative `Tree-MTP v3` (`V = 6`) 512-token greedy sequence via `stepDecodeTreeMTP`
+        try runner.openSession(1, seed: 0x2026_1229_4300)
+        var mtpNext = try runner.prefillSession(sessionID: 1, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
+        var mtpSeq: [Int] = [mtpNext]
+        while mtpSeq.count < targetTokens {
+            let stepOut = try runner.stepDecodeTreeMTP(
+                activeSessions: [.init(sessionID: 1, rootTokenID: mtpNext, sampling: greedy)]
+            )
+            let res = stepOut.sessionResults[0]
+            mtpSeq.append(contentsOf: res.acceptedTokens)
+            mtpNext = res.bonusToken
+        }
+        try runner.closeSession(1)
+
+        let ref512 = Array(k0Seq.prefix(targetTokens))
+        let cand512 = Array(mtpSeq.prefix(targetTokens))
+        let exactParity = (ref512 == cand512)
+
+        V2Trace.emit([
+            "task": "V2-M4.3",
+            "rank": rank,
+            "greedy_tokens": targetTokens,
+            "greedy_parity": exactParity,
+            "synthetic_reference": false
+        ])
+        XCTAssertEqual(cand512, ref512, "Real-model 512-token Tree-MTP v3 greedy sequence diverged from K=0!")
+    }
 }

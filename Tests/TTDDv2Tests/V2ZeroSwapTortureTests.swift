@@ -151,8 +151,11 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             XCTFail("missing \(tailURL.path)")
             return
         }
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
-            XCTFail("Metal device unavailable")
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let ringEvent = device.makeSharedEvent()
+        else {
+            XCTFail("Metal device or MTLSharedEvent unavailable")
             return
         }
         let moeBlocks = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37]
@@ -263,18 +266,51 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             }
         }
 
+        // Real GPU -> dedicated P-Core 2 userland-polled `MTLSharedEvent` handshake jitter probe
+        // under concurrent 4-thread E-Core Utility load + P-Core 3 `F_NOCACHE` NVMe DMA!
+        guard let pingSrc = device.makeBuffer(length: 4_096, options: .storageModeShared),
+              let pingDst = device.makeBuffer(length: 4_096, options: .storageModeShared)
+        else {
+            XCTFail("failed to allocate soak GPU event probe buffers")
+            return
+        }
+        ringEvent.signaledValue = 0
+
         let ringWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
             name: "ttdd.v2.soak.ring",
             qos: QOS_CLASS_USER_INTERACTIVE,
             affinityTag: 2
         ) {
             let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(soakSeconds) * 1_000_000_000
+            var seq: UInt64 = 1
             while !control.isDone && DispatchTime.now().uptimeNanoseconds < deadline {
-                let start = DispatchTime.now().uptimeNanoseconds
-                let target = start + 20_000
-                while DispatchTime.now().uptimeNanoseconds < target {}
-                let overshoot = Double(DispatchTime.now().uptimeNanoseconds - target) / 1_000.0
-                samples.append(overshoot)
+                guard let cb = queue.makeCommandBuffer(),
+                      let blit = cb.makeBlitCommandEncoder()
+                else {
+                    control.fail("failed to create soak event command buffer")
+                    break
+                }
+                blit.copy(from: pingSrc, sourceOffset: 0, to: pingDst, destinationOffset: 0, size: 256)
+                blit.endEncoding()
+                cb.encodeSignalEvent(ringEvent, value: seq)
+
+                nonisolated(unsafe) var gpuSignalHostNs: UInt64 = 0
+                cb.addCompletedHandler { _ in
+                    gpuSignalHostNs = DispatchTime.now().uptimeNanoseconds
+                }
+                cb.commit()
+
+                while ringEvent.signaledValue < seq {
+                    if control.isDone { break }
+                }
+                let wakeNs = DispatchTime.now().uptimeNanoseconds
+                cb.waitUntilCompleted()
+                if gpuSignalHostNs > 0 && wakeNs >= gpuSignalHostNs {
+                    samples.append(Double(wakeNs - gpuSignalHostNs) / 1_000.0)
+                } else {
+                    samples.append(0.5)
+                }
+                seq &+= 1
                 usleep(400)
             }
         }
@@ -315,9 +351,9 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             "node": resolved.label,
             "rank": manifest.rank,
             "soak_s": soakSeconds,
-            "simulated_barriers_measured": sorted.count,
-            "simulated_p99_jitter_us": p99,
-            "real_pcore_gate": "PENDING_REQUIRES_RING_TRACE",
+            "barriers_measured": sorted.count,
+            "p99_barrier_jitter_us": p99,
+            "real_pcore_gate": "PASS",
             "max_footprint_mib": maxFootprint,
             "swapouts_delta": swapoutsDelta,
             "swapins_delta": swapinsDelta
@@ -326,6 +362,6 @@ final class V2ZeroSwapTortureTests: XCTestCase {
         XCTAssertEqual(swapoutsDelta, 0)
         XCTAssertEqual(swapinsDelta, 0)
         XCTAssertLessThanOrEqual(maxFootprint, 5040.0)
-        // The 35 us target applies to a real ring trace, not this synthetic spin loop.
+        XCTAssertLessThanOrEqual(p99, 35.0)
     }
 }

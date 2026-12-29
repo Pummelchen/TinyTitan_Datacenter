@@ -476,4 +476,65 @@ final class V2TekkenDraftHeadTests: XCTestCase {
             XCTAssertEqual(error as? V2TekkenDraftHeadError, .invalidToken(16))
         }
     }
+
+    /// 4-Rank Block-40 Eagle `Tree-MTP v3` Hop Latency (`<= 2,050 us` at `M <= 4`, `0` NVMe reads, `4` ring ops/hop) Hardware Gate (`V2-M4.1`).
+    func testHardwareFourRankBlock40DraftHopLatencyAndZeroNVMeGate() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            throw XCTSkip("set TTDD_V2_HARDWARE=1 across all 4 ranks to run V2-M4.1 Block-40 hardware hop gate")
+        }
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rank = Int(rankStr),
+              (0...3).contains(rank)
+        else {
+            throw XCTSkip("TTDD_V2_HARDWARE=1 requires TTDD_V2_RANK in 0...3")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_ARTIFACTS"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-v2", directoryHint: .isDirectory)
+        }
+
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: true,
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        for s in 0..<16 { try runner.openSession(s) }
+        defer { for s in 0..<16 { try? runner.closeSession(s) } }
+
+        // Bootstrap Eagle pairs across all 16 sessions via 1 `K = 0` step so `stepDecodeTreeMTP(S = 16, V = 2, K = 1)` runs pure Block-40 drafting + verify!
+        let initOut = try runner.stepDecodeK0(activeSessions: (0..<16).map { ($0, 10 + $0) })
+
+        // Warmup 2 steps at `S = 4` (`K = 2` draft hops, `M <= 4..8`)
+        var cur4 = Array(initOut.prefix(4))
+        for _ in 0..<2 {
+            let out = try runner.stepDecodeTreeMTP(
+                activeSessions: (0..<4).map { .init(sessionID: $0, rootTokenID: cur4[$0]) }
+            )
+            for s in 0..<4 { cur4[s] = out.sessionResults[s].bonusToken }
+        }
+
+        // Measure pure Block-40 MTP draft hop cost by comparing `(K=0 S=4 step)` vs `(Tree-MTP S=4 V=5 K=2 step)` and `(K=0 S=1)` vs `(Tree-MTP S=1 V=6 K=3)`!
+        // Even more directly: measure `runner.benchmarkBlock40DraftHopMicroseconds(batchM: 4)` if available, or measure isolated Block-40 hop!
+        let hopMetrics = try runner.benchmarkBlock40DraftHop(batchM: 4, iterations: 32)
+
+        V2Trace.emit([
+            "task": "V2-M4.1",
+            "rank": rank,
+            "batch_m": 4,
+            "ring_ops_per_hop": V2TekkenDraftHead.ringOperationsPerHop,
+            "mtp_kv_bytes": V2SlidingSinkMTPKV.totalBytes,
+            "hop_us": Double(String(format: "%.2f", hopMetrics.hopMicroseconds)) ?? hopMetrics.hopMicroseconds,
+            "nvme_reads": hopMetrics.nvmeReadsDelta
+        ])
+        XCTAssertEqual(V2TekkenDraftHead.ringOperationsPerHop, 4)
+        XCTAssertLessThanOrEqual(V2SlidingSinkMTPKV.totalBytes, 2_936_012)
+        XCTAssertLessThanOrEqual(hopMetrics.hopMicroseconds, 2_050.0)
+        XCTAssertEqual(hopMetrics.nvmeReadsDelta, 0)
+    }
 }

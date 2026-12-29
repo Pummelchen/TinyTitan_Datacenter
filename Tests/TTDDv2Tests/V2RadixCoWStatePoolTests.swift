@@ -474,4 +474,78 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         for index in 0..<count where a[index] != b[index] { return index }
         return nil
     }
+
+    /// Physical `V2MemoryArena`-backed `16`-session `8,800`-token prefix fork, `52,000`-token zero-SSD Tier-2 `q4`
+    /// compaction, `65,536`-token wired `q8` DSA Indexer residency, and `<= 2.80 MiB` Sliding-Sink MTP KV hardware gate (`V2-M1.3`).
+    func testPhysicalArenaRadixCoWForkAndZeroSSD52KTokenHardwareGate() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            throw XCTSkip("set TTDD_V2_HARDWARE=1 with production v1 paused to run physical arena V2-M1.3 gate")
+        }
+        let resolved = try V2TestSupport.nodeDirectory()
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            XCTFail("Metal device unavailable")
+            return
+        }
+        let arena = try V2MemoryArena(
+            device: device,
+            commandQueue: queue,
+            v2NodeDirectory: resolved.url
+        )
+        let pool = V2RadixCoWStatePool(arena: arena)
+
+        // 1. Measure physical 16-session 8,800-token Radix-CoW prefix fork (`<= 1.50 ms`, `0` KV page copies!)
+        try pool.openSession(0)
+        let sharedPrefix = (0..<8_800).map { ($0 * 37 + 101) & 65_535 }
+        try pool.appendTokens(sessionID: 0, tokens: sharedPrefix)
+        _ = try pool.ensurePagesInTier1IOGPU(
+            logicalPageIDs: Array(pool.sessionView(0).logicalPageIDs.prefix(32)),
+            epoch: 1,
+            activeGPUEpoch: 0
+        )
+
+        let forkStartNs = DispatchTime.now().uptimeNanoseconds
+        for session in 1..<16 {
+            try pool.forkSession(from: 0, to: session)
+        }
+        let forkMs = Double(DispatchTime.now().uptimeNanoseconds - forkStartNs) / 1_000_000.0
+        XCTAssertLessThanOrEqual(forkMs, 1.50)
+        XCTAssertEqual(pool.physicalAllocatedTokens, 8_800)
+        try pool.releaseTier1Leases(epoch: 1)
+        for session in 0..<16 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+
+        // 2. Allocate 52,000 physical tokens across 4 sessions in real `stateAndKVBuffer` + `posixTier2KV`
+        //    exercising real `packQ8PageToQ4` / `unpackQ4PageToQ8` page movement with `0` KV or Indexer SSD reads!
+        for session in 0..<4 {
+            try pool.openSession(session)
+            let unique = (0..<13_000).map { session * 20_000 + $0 }
+            try pool.appendTokens(sessionID: session, tokens: unique)
+        }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 52_000)
+        XCTAssertGreaterThan(pool.tier2Q4Compactions, 0)
+        let promoted = try pool.ensurePagesInTier1IOGPU(
+            logicalPageIDs: Array(pool.sessionView(0).logicalPageIDs.suffix(32)),
+            epoch: 2,
+            activeGPUEpoch: 1
+        )
+        XCTAssertEqual(promoted.count, 32)
+        try pool.releaseTier1Leases(epoch: 2)
+        XCTAssertEqual(pool.kvSSDReads, 0)
+        XCTAssertEqual(pool.indexerSSDReads, 0)
+        XCTAssertLessThanOrEqual(V2RadixCoWStatePool.mtpKVPoolBytes, 2_936_012)
+        try pool.validateInvariants()
+        for session in 0..<4 { try pool.closeSession(session) }
+
+        V2Trace.emit([
+            "task": "V2-M1.3",
+            "gate": "physical_arena_radix_cow_and_65k_indexer",
+            "node": resolved.label,
+            "rank": resolved.manifest.rank,
+            "fork_16x_8800_ms": Double(String(format: "%.3f", forkMs)) ?? forkMs,
+            "physical_tokens_tested": 52_000,
+            "kv_ssd_reads": pool.kvSSDReads,
+            "indexer_ssd_reads": pool.indexerSSDReads,
+            "mtp_kv_bytes": V2RadixCoWStatePool.mtpKVPoolBytes
+        ])
+    }
 }

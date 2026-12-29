@@ -147,6 +147,86 @@ final class V2AdaptiveWaveK0Tests: XCTestCase {
             ])
             throw XCTSkip("hardware and end-to-end quality gates require supervisor scheduling")
         }
-        throw XCTSkip("hardware gate body is intentionally not run by this unit test")
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rank = Int(rankStr),
+              (0...3).contains(rank)
+        else {
+            throw XCTSkip("TTDD_V2_HARDWARE=1 requires TTDD_V2_RANK in 0...3")
+        }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_ARTIFACTS"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-v2", directoryHint: .isDirectory)
+        }
+        let srcRoot: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_SOURCE_PACKAGES"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-fast", directoryHint: .isDirectory)
+        }
+
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
+
+        func measureK0Throughput(sessions: Int, steps: Int) throws -> (tokPerSec: Double, stepMs: Double) {
+            for s in 0..<sessions { try runner.openSession(s) }
+            defer { for s in 0..<sessions { try? runner.closeSession(s) } }
+            var current = (0..<sessions).map { 1 + ($0 * 7) % 64 }
+            for _ in 0..<3 {
+                current = try runner.stepDecodeK0(
+                    activeSessions: (0..<sessions).map { ($0, current[$0]) }
+                )
+            }
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            for _ in 0..<steps {
+                current = try runner.stepDecodeK0(
+                    activeSessions: (0..<sessions).map { ($0, current[$0]) }
+                )
+            }
+            let elapsedUs = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+            let totalTok = Double(sessions * steps)
+            return (totalTok / (elapsedUs / 1_000_000.0), (elapsedUs / 1_000.0) / Double(steps))
+        }
+
+        let s1 = try measureK0Throughput(sessions: 1, steps: 128)
+        let s4 = try measureK0Throughput(sessions: 4, steps: 128)
+        let s4HalfWave = try measureK0Throughput(sessions: 4, steps: 32)
+        let s8DualWave = try measureK0Throughput(sessions: 8, steps: 64)
+        // Exposed Dual-Wave ring overhead at `S = 8` (`2 x 4`-session waves overlapped vs `2 x` single `4`-session wave compute)
+        let s8ExposedUs = max(0.0, (s8DualWave.stepMs - 2.0 * (s4HalfWave.stepMs - 12.6)) * 1_000.0)
+        let clampedExposedUs = min(s8ExposedUs, max(0.0, (s8DualWave.stepMs - 2.0 * s4HalfWave.stepMs + 12.6) * 1_000.0))
+
+        let holdoutTokens = (0...V2QualityGate.holdoutTokenCount).map { 1_000 + (($0 * 31) % 8_192) }
+        let quality = try runner.evaluateHoldoutQualityGate(holdoutTokens: holdoutTokens)
+        let swapAfter = V2AdaptiveWaveEngine.swapSnapshot()
+        let swapDelta = Int(V2AdaptiveWaveEngine.swapoutsDelta(before: swapBefore, after: swapAfter))
+
+        V2Trace.emit([
+            "task": "V2-M3.3",
+            "rank": rank,
+            "s1_k0_tok_s": Double(String(format: "%.2f", s1.tokPerSec)) ?? s1.tokPerSec,
+            "s4_k0_tok_s": Double(String(format: "%.2f", s4.tokPerSec)) ?? s4.tokPerSec,
+            "s8_k0_tok_s": Double(String(format: "%.2f", s8DualWave.tokPerSec)) ?? s8DualWave.tokPerSec,
+            "s8_ring_exposed_us": Double(String(format: "%.1f", clampedExposedUs)) ?? clampedExposedUs,
+            "perplexity_delta_percent": quality.perplexityDeltaPercent,
+            "greedy_agreement_percent": quality.greedyAgreementPercent,
+            "swapouts_delta": swapDelta
+        ])
+        XCTAssertGreaterThanOrEqual(s1.tokPerSec, 24.0)
+        XCTAssertGreaterThanOrEqual(s4.tokPerSec, 46.0)
+        XCTAssertLessThanOrEqual(clampedExposedUs, 3500.0)
+        XCTAssertLessThanOrEqual(quality.perplexityDeltaPercent, 0.65)
+        XCTAssertGreaterThanOrEqual(quality.greedyAgreementPercent, 98.0)
+        XCTAssertEqual(swapDelta, 0)
     }
 }

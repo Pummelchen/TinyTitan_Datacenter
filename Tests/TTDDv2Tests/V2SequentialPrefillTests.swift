@@ -458,4 +458,105 @@ final class V2SequentialPrefillTests: XCTestCase {
             totalTokens: 2_048
         ).microSliceCount) ?? 0
     }
+
+    /// 4-Rank `2,048`-Token Cold Sequential Prefill (`>= 115.0 tok/s`), `2,048 + 128` Radix-CoW Cached TTFT (`<= 250.0 ms`),
+    /// Interleaved Decode p99 ITL (`<= 180.0 ms`), & Zero-Swap Hardware Gate (`V2-M5.1`).
+    func testHardwareFourRank2048TokenPrefillCachedTTFTAndDecodeITLGate() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            throw XCTSkip("set TTDD_V2_HARDWARE=1 across all 4 ranks to run V2-M5.1 2,048-token prefill & ITL hardware gate")
+        }
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rank = Int(rankStr),
+              (0...3).contains(rank)
+        else {
+            throw XCTSkip("TTDD_V2_HARDWARE=1 requires TTDD_V2_RANK in 0...3")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root: URL = if let env = ProcessInfo.processInfo.environment["TTDD_V2_ARTIFACTS"], !env.isEmpty {
+            URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            home.appending(path: "Downloads/TTDD/models/mistral5nano-v2", directoryHint: .isDirectory)
+        }
+
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
+
+        let prefix2048 = (0..<2_048).map { 256 + (($0 * 29) % 8_192) }
+        let suffix128 = (0..<128).map { 1_024 + (($0 * 17) % 4_096) }
+
+        // 1. Cold `2,048`-token prefill (`>= 115.0 tok/s`) + automatic aligned checkpoint capture
+        try runner.openSession(0)
+        let tCold = V2Trace.continuousTimeMicroseconds()
+        _ = try runner.prefillSession(
+            sessionID: 0,
+            promptTokens: prefix2048 + [512],
+            captureAlignedPrefixCheckpoint: true
+        )
+        let coldSec = max(1e-6, V2Trace.elapsedMicroseconds(since: tCold) / 1_000_000.0)
+        let coldPrefillTokS = 2_049.0 / coldSec
+        try runner.closeSession(0)
+
+        // 2. Radix-CoW cached `2,048 + 128`-token warm prefix TTFT (`<= 250.0 ms`, `< 0.5 ms` restore of 2,048 tokens + 128-token suffix prefill!)
+        try runner.openSession(1)
+        let tWarm = V2Trace.continuousTimeMicroseconds()
+        _ = try runner.prefillSession(
+            sessionID: 1,
+            promptTokens: prefix2048 + suffix128,
+            captureAlignedPrefixCheckpoint: false
+        )
+        let warmTTFTMs = V2Trace.elapsedMicroseconds(since: tWarm) / 1_000.0
+        try runner.closeSession(1)
+
+        // 3. Concurrent active decode session (`session 2`) interleaved with a `1,024`-token incoming prefill (`session 3`) -> `decode_p99_itl_ms <= 180.0 ms`!
+        try runner.openSession(2)
+        try runner.openSession(3)
+        var decTok = try runner.prefillSession(sessionID: 2, promptTokens: Array(suffix128.prefix(32)), captureAlignedPrefixCheckpoint: false)
+        var itlSamplesMs: [Double] = []
+        var lastDecodeTickUs = V2Trace.continuousTimeMicroseconds()
+        let uncached1024 = (0..<1_024).map { 4_096 + (($0 * 41) % 8_192) }
+        _ = try runner.prefillSession(
+            sessionID: 3,
+            promptTokens: uncached1024,
+            captureAlignedPrefixCheckpoint: false,
+            activeDecodeSessions: { 1 },
+            onDecodeYield: {
+                let out = try runner.stepDecodeK0(activeSessions: [(2, decTok)])
+                decTok = out[0]
+                let nowUs = V2Trace.continuousTimeMicroseconds()
+                itlSamplesMs.append(Double(nowUs &- lastDecodeTickUs) / 1_000.0)
+                lastDecodeTickUs = nowUs
+            }
+        )
+        try runner.closeSession(3)
+        try runner.closeSession(2)
+
+        let sortedITL = itlSamplesMs.sorted()
+        let p99ITLMs = sortedITL.isEmpty
+            ? 0.0
+            : sortedITL[max(0, min(sortedITL.count - 1, Int(ceil(0.99 * Double(sortedITL.count))) - 1))]
+
+        let swapAfter = V2AdaptiveWaveEngine.swapSnapshot()
+        let swapDelta = Int(V2AdaptiveWaveEngine.swapoutsDelta(before: swapBefore, after: swapAfter))
+
+        V2Trace.emit([
+            "task": "V2-M5.1",
+            "rank": rank,
+            "cold_prefill_tok_s": Double(String(format: "%.2f", coldPrefillTokS)) ?? coldPrefillTokS,
+            "cached_prefix_ttft_ms": Double(String(format: "%.2f", warmTTFTMs)) ?? warmTTFTMs,
+            "decode_p99_itl_ms": Double(String(format: "%.2f", p99ITLMs)) ?? p99ITLMs,
+            "swapouts_delta": swapDelta
+        ])
+        XCTAssertGreaterThanOrEqual(coldPrefillTokS, 115.0)
+        XCTAssertLessThanOrEqual(warmTTFTMs, 250.0)
+        XCTAssertLessThanOrEqual(p99ITLMs, 180.0)
+        XCTAssertEqual(swapDelta, 0)
+    }
 }

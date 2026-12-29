@@ -76,9 +76,12 @@ final class V2SpeculativeTreeTests: XCTestCase {
         XCTAssertEqual(V2SpeculativeTree.dualWaveSessionsV3.isPrimarySpine, [true, true, true])
         XCTAssertEqual(V2SpeculativeTree.dualWaveSessionsV2.isPrimarySpine, [true, true])
 
+        let allValid = V2SpeculativeTree.allTemplates.allSatisfy(V2SpeculativeTree.validate)
         V2Trace.emit([
             "task": "V2-M4.2",
             "templates": V2SpeculativeTree.allTemplates.count,
+            "templates_checked": V2SpeculativeTree.allTemplates.count,
+            "templates_valid": allValid,
             "v6_valid": V2SpeculativeTree.validate(V2SpeculativeTree.singleSessionV6),
             "v5_valid": V2SpeculativeTree.validate(V2SpeculativeTree.multiSessionV5),
             "v3_valid": V2SpeculativeTree.validate(V2SpeculativeTree.dualWaveSessionsV3),
