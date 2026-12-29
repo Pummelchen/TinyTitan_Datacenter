@@ -280,6 +280,44 @@ public final class V2MemoryArena: @unchecked Sendable {
         rSet.commit()
         self.residencySet = rSet
 
+        memset(
+            experts.contents().advanced(by: Self.dynamicTier1Offset),
+            0,
+            profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+        )
+        memset(stateKV.contents(), 0, Self.stateAndKVBytes)
+        memset(scratch.contents(), 0, Self.scratchRingBytes)
+        memset(pT2E, 0, t2ExpBytes)
+
+        // Force-map GPU IOMMU page tables across all 4 `MTLBuffer` allocations (`trunkBuffer`, `expertArenaBuffer`,
+        // `stateAndKVBuffer`, `scratchRingBuffer`) before sealing so the first real forward / MTP hop pays `0` GPU PTE faults!
+        if let commandQueue, let warmCB = commandQueue.makeCommandBuffer() {
+            if let blit = warmCB.makeBlitCommandEncoder() {
+                blit.fill(buffer: scratch, range: 0..<Self.scratchRingBytes, value: 0)
+                blit.fill(buffer: stateKV, range: 0..<Self.stateAndKVBytes, value: 0)
+                let dynLen = profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+                if dynLen > 0 {
+                    blit.fill(buffer: experts, range: Self.dynamicTier1Offset..<(Self.dynamicTier1Offset + dynLen), value: 0)
+                }
+                // Touch 4-byte strides into `trunk` and `experts` via 16-byte self-copies into `scratch` to pre-fault read PTEs!
+                let pageStride = 16 * 1_024 * 1_024
+                var off = 0
+                while off + 16 <= Self.trunkBytes {
+                    blit.copy(from: trunk, sourceOffset: off, to: scratch, destinationOffset: 0, size: 16)
+                    off += pageStride
+                }
+                off = 0
+                while off + 16 <= expBytes {
+                    blit.copy(from: experts, sourceOffset: off, to: scratch, destinationOffset: 0, size: 16)
+                    off += pageStride
+                }
+                blit.fill(buffer: scratch, range: 0..<64, value: 0)
+                blit.endEncoding()
+            }
+            warmCB.commit()
+            warmCB.waitUntilCompleted()
+        }
+
         self.isSealed = true
     }
 

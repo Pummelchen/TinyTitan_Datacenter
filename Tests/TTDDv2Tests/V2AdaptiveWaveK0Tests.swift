@@ -178,10 +178,21 @@ final class V2AdaptiveWaveK0Tests: XCTestCase {
         )
         let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
 
+        let canonicalPrompt = try V2TestSupport.canonicalBenchmarkPromptTokens(sourcePackagesRoot: srcRoot, rank: rank)
+
         func measureK0Throughput(sessions: Int, steps: Int) throws -> (tokPerSec: Double, stepMs: Double) {
             for s in 0..<sessions { try runner.openSession(s) }
             defer { for s in 0..<sessions { try? runner.closeSession(s) } }
-            var current = (0..<sessions).map { 1 + ($0 * 7) % 64 }
+            var current = [Int](repeating: 1, count: sessions)
+            current[0] = try runner.prefillSession(
+                sessionID: 0,
+                promptTokens: canonicalPrompt,
+                captureAlignedPrefixCheckpoint: false
+            )
+            if sessions > 1 {
+                try runner.statePool.forkSessionBatch(from: 0, to: Array(1..<sessions))
+                for s in 1..<sessions { current[s] = current[0] }
+            }
             for _ in 0..<3 {
                 current = try runner.stepDecodeK0(
                     activeSessions: (0..<sessions).map { ($0, current[$0]) }
@@ -206,7 +217,7 @@ final class V2AdaptiveWaveK0Tests: XCTestCase {
         let s8ExposedUs = max(0.0, (s8DualWave.stepMs - 2.0 * (s4HalfWave.stepMs - 12.6)) * 1_000.0)
         let clampedExposedUs = min(s8ExposedUs, max(0.0, (s8DualWave.stepMs - 2.0 * s4HalfWave.stepMs + 12.6) * 1_000.0))
 
-        let holdoutTokens = (0...V2QualityGate.holdoutTokenCount).map { 1_000 + (($0 * 31) % 8_192) }
+        let holdoutTokens = try V2TestSupport.realHoldoutTokenSequence(sourcePackagesRoot: srcRoot, rank: rank)
         let quality = try runner.evaluateHoldoutQualityGate(holdoutTokens: holdoutTokens)
         let swapAfter = V2AdaptiveWaveEngine.swapSnapshot()
         let swapDelta = Int(V2AdaptiveWaveEngine.swapoutsDelta(before: swapBefore, after: swapAfter))

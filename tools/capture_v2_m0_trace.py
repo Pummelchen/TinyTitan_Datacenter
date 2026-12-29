@@ -12,7 +12,7 @@ to accumulate:
   2. >= 1,100 holdout tokens across unseen holdout prompts (`split = "holdout"`).
   3. Atomic output of:
        - `<trace-dir>/v1_router_trace.json` (`schemaVersion == 2`, `traceQualified == true`)
-       - `<trace-dir>/shortcut_samples_f32.bin` (`28 * 256 * 3072 * 4 == 88,473,600` bytes)
+       - `<trace-dir>/shortcut_samples_f32.bin` (`28 * 256 * 3072 * 4 == 88,080,384` bytes)
 
 Supports both local control-file updates (`--trace-dir` directly accessible on the host running
 this script, e.g. `node1`) and remote SSH control-file updates (`--ssh-host node1` when invoked
@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 EXPECTED_MOE_BLOCKS = 28
 EXPECTED_EXPERTS = 512
-EXPECTED_SHORTCUT_BYTES = 28 * 256 * 3072 * 4  # 88,473,600 bytes
+EXPECTED_SHORTCUT_BYTES = 28 * 256 * 3072 * 4  # 88,080,384 bytes
 MIN_CALIBRATION_TOKENS = 4096
 MIN_CALIBRATION_DOMAINS = 4
 MIN_HOLDOUT_TOKENS = 1024
@@ -352,7 +352,7 @@ def verify_artifacts(driver: TraceControlDriver) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Capture real 4-rank V2-M0.1 router trace + 88,473,600-byte shortcut_samples_f32.bin"
+        description="Capture real 4-rank V2-M0.1 router trace + 88,080,384-byte shortcut_samples_f32.bin"
     )
     parser.add_argument(
         "--base-url",
@@ -445,7 +445,14 @@ def main() -> int:
     seed_counter = 20261229
     first_write = True
 
-    # 1. Four calibration domains (>= 1,120 routed tokens each -> >= 4,480 calibration tokens total)
+    # 1. Four calibration domains (>= 1,120 actual routed tokens each -> >= 4,480 calibration tokens total).
+    # Note: `p_toks` includes the cached ~2,048-token system prompt snapshot, so always inspect actual
+    # flushed `calibrationDomainTokens[domain]` (resuming seamlessly if prior rounds already accumulated tokens!).
+    try:
+        initial_trace = driver.read_trace_json() if not args.reset else {}
+    except Exception:  # noqa: BLE001
+        initial_trace = {}
+
     for domain, prompts in domain_prompts.items():
         driver.write_control(
             split="calibration",
@@ -454,8 +461,15 @@ def main() -> int:
             reset=(args.reset and first_write),
         )
         first_write = False
-        observed_domain_tokens = 0
-        round_idx = 0
+        observed_domain_tokens = int(
+            ((initial_trace.get("calibrationDomainTokens") or {}).get(domain)) or 0
+        )
+        round_idx = 1 if observed_domain_tokens > 0 else 0
+        if observed_domain_tokens >= args.min_tokens_per_domain:
+            print(
+                f"[calibration/{domain}] resume_ok routed_actual={observed_domain_tokens} (>= {args.min_tokens_per_domain})"
+            )
+            continue
         while observed_domain_tokens < args.min_tokens_per_domain:
             base_prompt = prompts[round_idx % len(prompts)]
             prompt = (
@@ -475,18 +489,38 @@ def main() -> int:
             )
             seed_counter += 1
             round_idx += 1
-            routed_est = p_toks + max(0, c_toks - 1)
-            observed_domain_tokens += routed_est
+            driver.write_control(split="calibration", domain=domain, flush=True)
+            # Send a 1-token ping so rank 0 immediately executes `pollControlIfNeeded()` and flushes `v1_router_trace.json`
+            send_chat_completion(
+                base_url=args.base_url,
+                model=args.model,
+                prompt="ping",
+                max_tokens=1,
+                api_key=args.api_key,
+                timeout_sec=args.timeout,
+                seed=seed_counter,
+            )
+            seed_counter += 1
+            time.sleep(0.1)
+            try:
+                cur_trace = driver.read_trace_json()
+                actual_dom = int((cur_trace.get("calibrationDomainTokens") or {}).get(domain) or 0)
+            except Exception:  # noqa: BLE001
+                actual_dom = 0
+            if actual_dom > 0:
+                observed_domain_tokens = actual_dom
+            else:
+                routed_est = max(64, p_toks - 2048) + max(0, c_toks - 1)
+                observed_domain_tokens += routed_est
             dt = time.time() - t0
             print(
                 f"[calibration/{domain}] round={round_idx} prompt={p_toks} completion={c_toks} "
-                f"cum_est={observed_domain_tokens} elapsed={dt:.2f}s"
+                f"routed_actual={observed_domain_tokens} elapsed={dt:.2f}s"
             )
-        driver.write_control(split="calibration", domain=domain, flush=True)
 
-    # 2. Holdout split (>= 1,100 unseen holdout tokens)
-    observed_holdout_tokens = 0
-    holdout_round = 0
+    # 2. Holdout split (>= 1,100 actual unseen holdout tokens, factoring out the cached 2,048-tok system prompt)
+    observed_holdout_tokens = int(initial_trace.get("holdoutTokens") or 0)
+    holdout_round = 1 if observed_holdout_tokens > 0 else 0
     while observed_holdout_tokens < max(1120, MIN_HOLDOUT_TOKENS + 64):
         tag, base_prompt = holdout_prompts[holdout_round % len(holdout_prompts)]
         driver.write_control(split="holdout", domain=tag, flush=False)
@@ -507,12 +541,32 @@ def main() -> int:
         )
         seed_counter += 1
         holdout_round += 1
-        routed_est = p_toks + max(0, c_toks - 1)
-        observed_holdout_tokens += routed_est
+        driver.write_control(split="holdout", domain=tag, flush=True)
+        send_chat_completion(
+            base_url=args.base_url,
+            model=args.model,
+            prompt="ping",
+            max_tokens=1,
+            api_key=args.api_key,
+            timeout_sec=args.timeout,
+            seed=seed_counter,
+        )
+        seed_counter += 1
+        time.sleep(0.1)
+        try:
+            cur_trace = driver.read_trace_json()
+            actual_hold = int(cur_trace.get("holdoutTokens") or 0)
+        except Exception:  # noqa: BLE001
+            actual_hold = 0
+        if actual_hold > 0:
+            observed_holdout_tokens = actual_hold
+        else:
+            routed_est = max(64, p_toks - 2048) + max(0, c_toks - 1)
+            observed_holdout_tokens += routed_est
         dt = time.time() - t0
         print(
             f"[holdout/{tag}] round={holdout_round} prompt={p_toks} completion={c_toks} "
-            f"cum_est={observed_holdout_tokens} elapsed={dt:.2f}s"
+            f"routed_actual={observed_holdout_tokens} elapsed={dt:.2f}s"
         )
 
     # Trigger final deterministic flush and send a lightweight 1-token ping if needed so rank 0

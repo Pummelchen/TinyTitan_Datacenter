@@ -158,7 +158,7 @@ final class V2FourNodeThroughputQualificationTests: XCTestCase {
 
         // Optional 2,048-token holdout perplexity & greedy top-1 agreement gate (`<= +0.65%` ppl delta, `>= 98.0%` top-1)
         if ProcessInfo.processInfo.environment["TTDD_V2_RUN_QUALITY_GATE"] == "1" {
-            let holdoutTokens = (0...V2QualityGate.holdoutTokenCount).map { 1_000 + (($0 * 31) % 8_192) }
+            let holdoutTokens = try V2TestSupport.realHoldoutTokenSequence(sourcePackagesRoot: srcRoot, rank: rank)
             let q = try runner.evaluateHoldoutQualityGate(holdoutTokens: holdoutTokens)
             XCTAssertLessThanOrEqual(q.perplexityDeltaPercent, V2QualityGate.maximumPerplexityDeltaPercent)
             XCTAssertGreaterThanOrEqual(q.greedyAgreementPercent, V2QualityGate.minimumGreedyAgreementPercent)

@@ -88,6 +88,108 @@ public enum V2ThreadTopology {
         }
     }
 
+    /// Persistent P-cluster worker thread that executes serial one-shot work items without per-step `pthread_create` / `pthread_join` syscalls.
+    public final class PersistentPCoreWorker: @unchecked Sendable {
+        private var mutex = pthread_mutex_t()
+        private var cond = pthread_cond_t()
+        private var pendingWork: (@Sendable () -> Void)? = nil
+        private var isRunningJob: Bool = false
+        private var shouldShutdown: Bool = false
+        private var workerHandle: DedicatedWorkerHandle? = nil
+
+        public init(
+            name: String,
+            qos: qos_class_t = QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: Int32 = 2
+        ) throws {
+            pthread_mutex_init(&mutex, nil)
+            pthread_cond_init(&cond, nil)
+            self.workerHandle = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+                name: name,
+                qos: qos,
+                affinityTag: affinityTag
+            ) { [weak self] in
+                self?.runLoop()
+            }
+        }
+
+        deinit {
+            shutdown()
+            pthread_cond_destroy(&cond)
+            pthread_mutex_destroy(&mutex)
+        }
+
+        private func runLoop() {
+            while true {
+                var job: (@Sendable () -> Void)? = nil
+                pthread_mutex_lock(&mutex)
+                while pendingWork == nil && !shouldShutdown {
+                    pthread_cond_wait(&cond, &mutex)
+                }
+                if shouldShutdown && pendingWork == nil {
+                    pthread_mutex_unlock(&mutex)
+                    return
+                }
+                job = pendingWork
+                pendingWork = nil
+                pthread_mutex_unlock(&mutex)
+
+                job?()
+
+                pthread_mutex_lock(&mutex)
+                isRunningJob = false
+                pthread_cond_broadcast(&cond)
+                pthread_mutex_unlock(&mutex)
+            }
+        }
+
+        public func dispatch(_ work: @escaping @Sendable () -> Void) {
+            pthread_mutex_lock(&mutex)
+            while isRunningJob || pendingWork != nil {
+                pthread_cond_wait(&cond, &mutex)
+            }
+            pendingWork = work
+            isRunningJob = true
+            pthread_cond_signal(&cond)
+            pthread_mutex_unlock(&mutex)
+        }
+
+        /// Non-blocking opportunistic dispatch for speculative lookahead prefetch (`P-Core 3`):
+        /// if the worker is still completing an earlier prefetch DMA, skips the stale lookahead
+        /// in `< 50 ns` instead of stalling `P-Core 2`'s GPU `slotEvent` poller!
+        @discardableResult
+        public func tryDispatchIfIdle(_ work: @escaping @Sendable () -> Void) -> Bool {
+            pthread_mutex_lock(&mutex)
+            if isRunningJob || pendingWork != nil || shouldShutdown {
+                pthread_mutex_unlock(&mutex)
+                return false
+            }
+            pendingWork = work
+            isRunningJob = true
+            pthread_cond_signal(&cond)
+            pthread_mutex_unlock(&mutex)
+            return true
+        }
+
+        public func waitUntilIdle() {
+            pthread_mutex_lock(&mutex)
+            while isRunningJob || pendingWork != nil {
+                pthread_cond_wait(&cond, &mutex)
+            }
+            pthread_mutex_unlock(&mutex)
+        }
+
+        public func shutdown() {
+            guard let handle = workerHandle else { return }
+            pthread_mutex_lock(&mutex)
+            shouldShutdown = true
+            pthread_cond_broadcast(&cond)
+            pthread_mutex_unlock(&mutex)
+            handle.join()
+            workerHandle = nil
+        }
+    }
+
     /// Spawns a dedicated P-cluster worker. Dedicated workers need unique tags;
     /// the two NVMe pread helpers are the documented exception and intentionally
     /// share P-Core 3 through the `V2NVMeReader` initializer (0 leaves the tag unset).

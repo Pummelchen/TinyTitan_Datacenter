@@ -138,6 +138,8 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
         public let hitCounts: [UInt32]          // count == 96, parallel to hotExpertIDsByHits
         public let mxfp4Count: Int              // 52 or 53, sum across 28 layers == 1,472
         public let estimatedCoverage: Double    // fraction of holdout top-10 routing hits covered by the 96
+        public let tier2WarmExpertIDsByHits: [UInt16]? // optional next-43 warm Tier-2 expert IDs ranked by calibration hits DESC
+        public let estimatedResidentCoverage: Double?  // optional holdout coverage of pinned 96 + preloaded Tier-2 warm experts
 
         public init(
             blockIndex: Int,
@@ -145,7 +147,9 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
             hotExpertIDsByHits: [UInt16],
             hitCounts: [UInt32],
             mxfp4Count: Int,
-            estimatedCoverage: Double
+            estimatedCoverage: Double,
+            tier2WarmExpertIDsByHits: [UInt16]? = nil,
+            estimatedResidentCoverage: Double? = nil
         ) {
             self.blockIndex = blockIndex
             self.ffnLayer = ffnLayer
@@ -153,6 +157,8 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
             self.hitCounts = hitCounts
             self.mxfp4Count = mxfp4Count
             self.estimatedCoverage = estimatedCoverage
+            self.tier2WarmExpertIDsByHits = tier2WarmExpertIDsByHits
+            self.estimatedResidentCoverage = estimatedResidentCoverage
         }
     }
 
@@ -231,7 +237,12 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
         }
 
         var rankedPerLayer: [[(id: UInt16, hits: UInt32)]] = []
+        var tier2WarmPerLayer: [[UInt16]] = []
         rankedPerLayer.reserveCapacity(V2Constants.moeBlockCount)
+        tier2WarmPerLayer.reserveCapacity(V2Constants.moeBlockCount)
+        // Round-robin Tier-2 POSIX (`1,200` slots) across 28 layers: first 24 layers get 43 warm slots, last 4 get 42 (`24*43 + 4*42 == 1,200`).
+        let baseT2 = V2Constants.tier2PosixExpertSlots / V2Constants.moeBlockCount // 42
+        let extraT2 = V2Constants.tier2PosixExpertSlots % V2Constants.moeBlockCount // 24
         for ord in 0..<V2Constants.moeBlockCount {
             let cal = calibrationHits[ord]
             let hold = holdoutHits[ord]
@@ -251,6 +262,10 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
                 return $0.id < $1.id
             }
             rankedPerLayer.append(Array(pairs.prefix(V2Constants.hotExpertsPerLayer)))
+            let t2Count = baseT2 + (ord < extraT2 ? 1 : 0)
+            let warmStart = V2Constants.hotExpertsPerLayer
+            let warmEnd = min(pairs.count, warmStart + t2Count)
+            tier2WarmPerLayer.append(pairs[warmStart..<warmEnd].map(\.id))
         }
 
         let baseMXFP4 = 52
@@ -271,16 +286,21 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
             let top96 = rankedPerLayer[ord]
             let ids = top96.map(\.id)
             let counts = top96.map(\.hits)
+            let warmT2 = tier2WarmPerLayer[ord]
             let hotSet = Set(ids.map(Int.init))
+            let residentSet = hotSet.union(warmT2.map(Int.init))
             let hold = holdoutHits[ord]
             var covered: UInt64 = 0
+            var residentCovered: UInt64 = 0
             var total: UInt64 = 0
             for e in 0..<V2Constants.routedExpertsPerBlock {
                 let h = UInt64(hold[e])
                 total += h
                 if hotSet.contains(e) { covered += h }
+                if residentSet.contains(e) { residentCovered += h }
             }
             let cov = total > 0 ? Double(covered) / Double(total) : 0.0
+            let resCov = total > 0 ? Double(residentCovered) / Double(total) : 0.0
             covSum += cov
             layers.append(
                 LayerHotExperts(
@@ -289,7 +309,9 @@ public struct V2HotExpertManifest: Codable, Equatable, Sendable {
                     hotExpertIDsByHits: ids,
                     hitCounts: counts,
                     mxfp4Count: baseMXFP4 + (extraOrdinals.contains(ord) ? 1 : 0),
-                    estimatedCoverage: cov
+                    estimatedCoverage: cov,
+                    tier2WarmExpertIDsByHits: warmT2,
+                    estimatedResidentCoverage: resCov
                 )
             )
         }

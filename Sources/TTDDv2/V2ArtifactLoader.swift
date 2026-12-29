@@ -107,8 +107,8 @@ public struct V2TrunkTensorLayout: Sendable {
         public let routerBiases: RawSlice    // [512] F32 (or BF16 if legacy; validated below)
         public let latentNorm: RawSlice      // [768] BF16
         public let upProjShard: Q8MatrixSlice // [3072, 192] Q8_G32 (4-way column-sharded in V2!)
-        public let sharedW1: Q8MatrixSlice   // [256, 3072] Q8_G32
-        public let sharedW2: Q8MatrixSlice   // [3072, 256] Q8_G32
+        public let sharedW1: Q8MatrixSlice   // [1024, 3072] Q8_G32 (TP4 shard of 4096 shared intermediate)
+        public let sharedW2: Q8MatrixSlice   // [3072, 1024] Q8_G32 (TP4 shard of 4096 shared intermediate)
     }
 
     public enum AttentionHandles: Equatable, Sendable {
@@ -545,6 +545,7 @@ public enum V2ArtifactLoader {
             preloadedTier2 = try preloadInitialWarmTier2Experts(
                 expertCache: expertCache,
                 nvmeReader: nvmeReader,
+                v2RootDirectory: rootDir,
                 moeBlockIndices: trunkLayout.moeBlockIndices,
                 hotExpertSlots: manifest.hotExpertSlots,
                 routerBiasFloats: routerBiasFloats,
@@ -704,8 +705,8 @@ public enum V2ArtifactLoader {
                 routerBiases: try requireRaw("\(prefix).router_biases", expectedShape: [512], allowedFormats: [.f32, .bf16]),
                 latentNorm: try requireRaw("\(prefix).routed_expert_norm.weight", expectedShape: [768], allowedFormats: [.bf16]),
                 upProjShard: try requireQ8("\(prefix).routed_expert_up_proj.weight", rows: 3_072, cols: 192),
-                sharedW1: try requireQ8("\(prefix).shared_experts.w1.weight", rows: 256, cols: 3_072),
-                sharedW2: try requireQ8("\(prefix).shared_experts.w2.weight", rows: 3_072, cols: 256)
+                sharedW1: try requireQ8("\(prefix).shared_experts.w1.weight", rows: 1_024, cols: 3_072),
+                sharedW2: try requireQ8("\(prefix).shared_experts.w2.weight", rows: 3_072, cols: 1_024)
             )
         }
 
@@ -840,6 +841,7 @@ public enum V2ArtifactLoader {
     private static func preloadInitialWarmTier2Experts(
         expertCache: V2S3FIFOExpertCache,
         nvmeReader: V2NVMeReader,
+        v2RootDirectory: URL,
         moeBlockIndices: [Int],
         hotExpertSlots: [V2NodeManifest.HotExpertSlotEntry],
         routerBiasFloats: [[Float]],
@@ -853,16 +855,41 @@ public enum V2ArtifactLoader {
             pinnedSet.insert(s.moeOrdinal * 512 + Int(s.expertID))
         }
 
-        // Rank non-pinned cold-tail experts per MoE block by router bias DESC (tie: lower expertID),
+        // Prefer empirical next-43 warm Tier-2 rankings from `top96_experts_per_layer.json` (`V2-M0.1` recorded router trace)
+        // when present in `v2RootDirectory`, falling back cleanly to `router_biases` DESC!
+        let hotManifestURL = v2RootDirectory.appendingPathComponent("top96_experts_per_layer.json")
+        let empiricalWarmByOrd: [[UInt16]]? = {
+            guard let data = try? Data(contentsOf: hotManifestURL),
+                  let hot = try? JSONDecoder().decode(V2HotExpertManifest.self, from: data),
+                  hot.layers.count == V2Constants.moeBlockCount
+            else {
+                return nil
+            }
+            let lists = hot.layers.map { $0.tier2WarmExpertIDsByHits ?? [] }
+            return lists.contains(where: { !$0.isEmpty }) ? lists : nil
+        }()
+
+        // Rank non-pinned cold-tail experts per MoE block (empirical recorded hits first, then router bias DESC, tie: lower expertID),
         // then round-robin across the 28 MoE layers (`~42..43` next-hottest experts/layer = `1,200` slots)
         // so every layer gets balanced warm Tier-2 coverage before the first user token arrives!
         var candidatesByLayer: [[Int]] = []
         candidatesByLayer.reserveCapacity(V2Constants.moeBlockCount)
         for ord in 0..<V2Constants.moeBlockCount {
+            var ordered: [Int] = []
+            ordered.reserveCapacity(512 - V2Constants.hotExpertsPerLayer)
+            var used = Set<Int>()
+            if let emp = empiricalWarmByOrd?[ord] {
+                for rawID in emp {
+                    let eid = Int(rawID)
+                    if (0..<512).contains(eid), !pinnedSet.contains(ord * 512 + eid), used.insert(eid).inserted {
+                        ordered.append(eid)
+                    }
+                }
+            }
             let biases = routerBiasFloats[ord]
             var nonPinned: [(eid: Int, bias: Float)] = []
             nonPinned.reserveCapacity(512 - V2Constants.hotExpertsPerLayer)
-            for eid in 0..<512 where !pinnedSet.contains(ord * 512 + eid) {
+            for eid in 0..<512 where !pinnedSet.contains(ord * 512 + eid) && !used.contains(eid) {
                 let b = eid < biases.count ? biases[eid] : 0
                 nonPinned.append((eid, b))
             }
@@ -870,7 +897,8 @@ public enum V2ArtifactLoader {
                 if $0.bias != $1.bias { return $0.bias > $1.bias }
                 return $0.eid < $1.eid
             }
-            candidatesByLayer.append(nonPinned.map(\.eid))
+            ordered.append(contentsOf: nonPinned.map(\.eid))
+            candidatesByLayer.append(ordered)
         }
 
         var selected: [(moeOrdinal: Int, blockIndex: Int, expertID: Int, fileOffset: UInt64)] = []

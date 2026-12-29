@@ -3684,7 +3684,7 @@ static void *tb4_v2_ccw_helper_main(void *arg) {
     const uint8_t rank = ch->rank;
     const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
 
-    if (count <= 5U * (size_t)TB4_V2_FRAME_ELEMS) {
+    if (count <= 8U * (size_t)TB4_V2_FRAME_ELEMS) {
       /* 2-hop pipelined AllGather for small/medium `M = 2..8` (`<= 8` frames) */
       const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
       uint16_t *b_next = ch->peer_slices[1];
@@ -4272,7 +4272,7 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
     if (job == 0U) job = 1U;
     atomic_store_explicit(&ch->helper_job_seq, job, memory_order_release);
 
-    if (count <= 5U * (size_t)TB4_V2_FRAME_ELEMS) {
+    if (count <= 8U * (size_t)TB4_V2_FRAME_ELEMS) {
       const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
       const size_t frame_count = (count + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS;
       const uint64_t all_mask = (frame_count == 64U) ? ~0ULL : ((1ULL << frame_count) - 1ULL);

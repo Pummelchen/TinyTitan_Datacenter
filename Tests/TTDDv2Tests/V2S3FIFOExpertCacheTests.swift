@@ -320,6 +320,7 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         let traceQualified: Bool?
         let holdoutTokens: Int
         let blockIndices: [Int]
+        let calibrationHits: [[UInt32]]?
         let holdoutHits: [[UInt32]]
     }
 
@@ -365,29 +366,39 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
             moeBlockIndices: Self.moeBlocks,
             hotExpertSlots: hotExpertSlots
         )
-        // Warm Tier-2 POSIX (`1,200` slots) with ranks `97..139` per layer from the recorded holdout ranking
-        // matching `V2ArtifactLoader.loadNode(preloadTier2WarmExperts: true)`!
+        // Warm Tier-2 POSIX (`1,200` slots) round-robin (`42..43` slots/layer) from the recorded CALIBRATION ranking
+        // (strictly matching `V2ArtifactLoader.loadNode(preloadTier2WarmExperts: true)` without peeking at holdout!)
         let pinnedKeys: Set<Int> = Set(hotExpertSlots.map { $0.moeOrdinal * 512 + Int($0.expertID) })
-        var warmEpoch: UInt64 = 1
-        var preloaded = 0
-        for ord in 0..<Self.moeBlocks.count {
-            let ranked = (0..<512).sorted { a, b in
-                let ha = trace.holdoutHits[ord][a]
-                let hb = trace.holdoutHits[ord][b]
+        let calSource = (trace.calibrationHits?.count == Self.moeBlocks.count) ? trace.calibrationHits! : trace.holdoutHits
+        let rankedColdByOrd: [[Int]] = (0..<Self.moeBlocks.count).map { ord in
+            (0..<512).filter { !pinnedKeys.contains(ord * 512 + $0) }.sorted { a, b in
+                let ha = calSource[ord][a]
+                let hb = calSource[ord][b]
                 return ha != hb ? ha > hb : a < b
             }
-            for exp in ranked where !pinnedKeys.contains(ord * 512 + exp) {
-                if preloaded >= cache.tier2SlotCapacity { break }
-                _ = try cache.insertColdMiss(
-                    blockIdx: Self.moeBlocks[ord],
-                    expertID: exp,
-                    sliceData: nil,
-                    epoch: warmEpoch,
-                    activeGPUEpoch: warmEpoch &- 1
-                )
-                warmEpoch &+= 1
-                preloaded += 1
+        }
+        var warmEpoch: UInt64 = 1
+        var preloaded = 0
+        var rankCursor = 0
+        while preloaded < cache.tier2SlotCapacity {
+            var added = false
+            for ord in 0..<Self.moeBlocks.count where preloaded < cache.tier2SlotCapacity {
+                if rankCursor < rankedColdByOrd[ord].count {
+                    let exp = rankedColdByOrd[ord][rankCursor]
+                    _ = try cache.insertColdMiss(
+                        blockIdx: Self.moeBlocks[ord],
+                        expertID: exp,
+                        sliceData: nil,
+                        epoch: warmEpoch,
+                        activeGPUEpoch: warmEpoch &- 1
+                    )
+                    warmEpoch &+= 1
+                    preloaded += 1
+                    added = true
+                }
             }
+            if !added { break }
+            rankCursor += 1
         }
 
         func sampleEmpiricalTop10(ord: Int, rng: inout V2SplitMix64) -> [Int] {
@@ -424,9 +435,11 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         }
 
         for _ in 0..<stepsPerSession {
-            stepEpoch &+= 1
-            let activeGPU = stepEpoch &- 1
             for (ord, blk) in Self.moeBlocks.enumerated() {
+                stepEpoch &+= 1
+                // In V2 Macro-Block execution (`10` Macro-CBs x `4` blocks + `3`-layer AMX lookahead),
+                // at most 1 current Macro-CB + 3 lookahead layers (`<= 6` MoE layers) are concurrently in flight on GPU!
+                let activeGPU = stepEpoch > 4 ? (stepEpoch &- 4) : 1
                 for s in 0..<sessions {
                     if (rngs[s].next() % 100) < 15 {
                         stickyBySessionAndOrd[s][ord] = sampleEmpiricalTop10(ord: ord, rng: &rngs[s])
@@ -451,7 +464,6 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
                         }
                     }
                 }
-                stepEpoch &+= 1
             }
         }
         try cache.validateInvariants()

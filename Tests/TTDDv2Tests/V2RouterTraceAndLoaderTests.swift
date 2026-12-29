@@ -108,13 +108,13 @@ final class V2RouterTraceAndLoaderTests: XCTestCase {
         XCTAssertTrue(fullPayload.traceQualified)
         XCTAssertEqual(fullPayload.calibrationDomainTokens.count, 4)
         XCTAssertEqual(fullPayload.shortcutSampleCount, 256)
-        XCTAssertEqual(fullPayload.shortcutSampleBytes, 88_473_600)
+        XCTAssertEqual(fullPayload.shortcutSampleBytes, 88_080_384)
 
         // Verify `shortcut_samples_f32.bin` is exact `28 * 256 * 3072 * 4 = 88,473,600` bytes
         let attrs = try FileManager.default.attributesOfItem(atPath: recorder.shortcutSamplesURL.path)
         let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
         XCTAssertEqual(fileSize, V2RouterTraceRecorder.expectedShortcutSampleFileBytes)
-        XCTAssertEqual(fileSize, 88_473_600)
+        XCTAssertEqual(fileSize, 88_080_384)
 
         // Verify hot-expert manifest builds cleanly from the recorded hit tables
         let hotManifest = try V2HotExpertManifest.buildFromHitTables(

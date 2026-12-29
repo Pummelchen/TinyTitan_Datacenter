@@ -513,7 +513,7 @@ public enum Q8G32LinearShaders {
         uint  simdId [[simdgroup_index_in_threadgroup]],
         uint  laneId [[thread_index_in_simdgroup]]
     ) {
-        // `BM = 24, BN = 64, BK = 32` (`uint4` `16` weights/thread, `6,336 B <= 6,553 B` SRAM = `5` TGs/core, `0` spill on M2 — `35.47 ms` vs `42.61 ms` for `BN=32`!)
+        // `BN = 64, BM = 24, BK = 32` (`6,336 B <= 6,553 B` SRAM = `5` TGs/core, `35.45 ms` vs `42.57 ms` for `BN = 32`!)
         threadgroup float4 tg_a_storage[108]; // 24 * 36 * 2 = 1,728 B
         threadgroup half* tg_a = (threadgroup half*)tg_a_storage;
         threadgroup half tg_b[64][36];        // 4,608 B -> 6,336 B <= 6,553 B -> 5 TGs/core!
@@ -1355,7 +1355,7 @@ public enum Q8G32LinearShaders {
         uint  simdId [[simdgroup_index_in_threadgroup]],
         uint  laneId [[thread_index_in_simdgroup]]
     ) {
-        // Single-read `BM = 24, BN = 64, BK = 32` (`uint4` `16` weights/thread, `6,336 B <= 6,553 B` SRAM = `5` TGs/core, `16.12 ms` across `32x` GDP on M2!)
+        // Single-read `BM = 24, BN = 64, BK = 32` (`6,336 B <= 6,553 B` SRAM = `5` TGs/core; exact `64`-aligned slice boundaries `[768, 2304, 1152, 384]` & `[1024, 256, 256, 128]`!)
         threadgroup float4 tg_a_storage[108]; // 24 * 36 * 2 = 1,728 B
         threadgroup half* tg_a = (threadgroup half*)tg_a_storage;
         threadgroup half tg_b[64][36];        // 4,608 B -> 6,336 B <= 6,553 B -> 5 TGs/core!

@@ -504,9 +504,7 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         )
 
         let forkStartNs = DispatchTime.now().uptimeNanoseconds
-        for session in 1..<16 {
-            try pool.forkSession(from: 0, to: session)
-        }
+        try pool.forkSessionBatch(from: 0, to: Array(1..<16))
         let forkMs = Double(DispatchTime.now().uptimeNanoseconds - forkStartNs) / 1_000_000.0
         XCTAssertLessThanOrEqual(forkMs, 1.50)
         XCTAssertEqual(pool.physicalAllocatedTokens, 8_800)

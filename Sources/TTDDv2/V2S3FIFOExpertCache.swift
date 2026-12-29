@@ -525,6 +525,23 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         return total > 0 ? Double(hits) / Double(total) : 0.0
     }
 
+    /// Invalidates all Dynamic Tier-1 `IOGPU` resident keys (preserving Tier-2 POSIX `1,200` warm/cached slices intact!)
+    /// after `Profile 0` temporarily reuses the Dynamic Tier-1 `IOGPU` byte range for `816 KiB` lossless `MXFP4` staging.
+    public func invalidateDynamicTier1Slots() {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        for slot in 0..<dynamicTier1SlotCapacity {
+            let oldKey = Int(t1Key[slot])
+            if oldKey >= 0 && oldKey < keyToT1Slot.count && keyToT1Slot[oldKey] == Int16(slot) {
+                keyToT1Slot[oldKey] = -1
+            }
+            t1Key[slot] = -1
+            t1Freq[slot] = 0
+            t1PinnedEpoch[slot] = 0
+        }
+        t1ClockHand = 0
+    }
+
     public func resetTelemetry() {
         os_unfair_lock_lock(&lock)
         tier1PinnedHits = 0
@@ -675,26 +692,54 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             }
 
             if insertIntoMain {
-                // Ghost hits go to Main. Evict Main only; moving a Small entry here
-                // could accidentally fill the last Main slot needed by this insertion.
-                if let slot = try evictOneFromMainLocked(currentEpoch: currentEpoch) {
+                // Ghost hits go to Main. Evict Main only when Main is full; if Main has
+                // logical capacity (`mainQueue.count < mainQueueCapacity`) while physical
+                // slots are all sitting in Small, evict from Small to free a physical slot!
+                if mainQueue.count >= mainQueueCapacity {
+                    if let slot = try evictOneFromMainLocked(currentEpoch: currentEpoch) {
+                        return slot
+                    }
+                } else if let slot = try evictOneFromSmallLocked(currentEpoch: currentEpoch) {
                     return slot
                 }
             } else {
                 // Small eviction may promote a frequent entry to Main. If Main is full,
                 // that helper first evicts a Main entry and returns its physical slot.
+                // When `smallQueue.count == smallQueueCapacity` and `mainQueue.count < mainQueueCapacity`,
+                // promoting 1 entry to Main reduces `smallQueue.count` to `smallQueueCapacity - 1` so the
+                // next loop iteration pops one of `freeT2Slots`! If `freeT2Slots` is empty (`mainQueue` is also full),
+                // `evictOneFromSmallLocked` returns the evicted Main physical slot directly.
                 if let slot = try evictOneFromSmallLocked(currentEpoch: currentEpoch) {
+                    return slot
+                }
+                // After a Small->Main promotion (`evictOneFromSmallLocked` returned `nil`), check `freeT2Slots` immediately!
+                if smallQueue.count < smallQueueCapacity, let freeSlot = freeT2Slots.popLast() {
+                    return freeSlot
+                }
+                if smallQueue.isEmpty, let slot = try evictOneFromMainLocked(currentEpoch: currentEpoch) {
                     return slot
                 }
             }
 
-            if !destinationFull {
+            if !destinationFull && !freeT2Slots.isEmpty {
                 throw CacheError.cacheInvariant(
                     "T2 physical slots exhausted while destination queue has capacity"
                 )
             }
             // A frequency rotation or Small->Main promotion may have made progress;
             // retry a bounded number of times before failing closed.
+        }
+        // Final release valve: Tier-2 POSIX (`posixTier2Experts`) is NEVER accessed directly by GPU command buffers
+        // (GPU reads strictly from wired Dynamic Tier-1 `expertArenaBuffer`, which has its own `t1PinnedEpoch` protection).
+        // If every queued Tier-2 candidate was touched during the current multi-layer prefetch/step epoch (`t2PinnedEpoch == currentEpoch`),
+        // retry eviction once with `currentEpoch: 0` so a burst of >240 cold inserts in one step never deadlocks!
+        if currentEpoch > 0 {
+            if insertIntoMain {
+                if let slot = try evictOneFromMainLocked(currentEpoch: 0) { return slot }
+            } else {
+                if let slot = try evictOneFromSmallLocked(currentEpoch: 0) { return slot }
+                if smallQueue.count < smallQueueCapacity, let freeSlot = freeT2Slots.popLast() { return freeSlot }
+            }
         }
         throw CacheError.allTier2SlotsPinned(epoch: currentEpoch)
     }

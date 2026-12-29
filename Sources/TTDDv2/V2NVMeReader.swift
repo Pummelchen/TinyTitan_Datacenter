@@ -109,7 +109,7 @@ public final class V2NVMeReader: @unchecked Sendable {
     public private(set) var lastMeasuredGiBPerSecond: Double? = nil
     public private(set) var totalBytesRead: UInt64 = 0
 
-    public init(fileURL: URL, bounceWindowSlices: Int = 32, dmaAffinityTag: Int32 = 3) throws {
+    public init(fileURL: URL, bounceWindowSlices: Int = 16, dmaAffinityTag: Int32 = 3) throws {
         guard bounceWindowSlices >= 2,
               bounceWindowSlices <= Int.max / Hobbit2D32Layout.sliceBytes
         else {

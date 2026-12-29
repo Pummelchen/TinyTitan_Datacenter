@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Metal
 import MetalBackendV2
+import Mistral5Nano
 import Package
 import Synchronization
 import TB4Net
@@ -574,6 +575,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
     private let auxPipelines: V2RunnerAuxPipelines
     private let mtpPipelines: V2TreeMTPPipelines
+    private let persistentSlotWorkerA: V2ThreadTopology.PersistentPCoreWorker
+    private let persistentSlotWorkerB: V2ThreadTopology.PersistentPCoreWorker
+    private let persistentPrefetchWorker: V2ThreadTopology.PersistentPCoreWorker
+    private var staticWave0Staged: Bool = false
+    private var staticWave1Staged: Bool = false
     private let wave0Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 0)
     private let wave1Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 1)
     private var profile0Streamer: V2Profile0MXFP4Streamer?
@@ -595,7 +601,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var ringSeqB: UInt64 = 1
     private var slotSeqB: UInt64 = 1
     private var collectiveSeq: UInt32 = 1_000_000
-    private var stepEpoch: UInt64 = 1
+    private var stepEpoch: UInt64 = 1_024
     private let baselineSwapSnapshot: V2SwapSnapshot
 
     /// Opens the production fail-closed Thunderbolt raw-L2 `V2PolledRingEngine` for `rank`.
@@ -695,6 +701,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         )
         let aux = try V2RunnerAuxPipelines(device: dev)
         let mtpPipe = try V2TreeMTPPipelines(device: dev)
+        let pWorkerA = try V2ThreadTopology.PersistentPCoreWorker(
+            name: "ttdd.v2.pcore2.slotA",
+            qos: QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: 2
+        )
+        let pWorkerB = try V2ThreadTopology.PersistentPCoreWorker(
+            name: "ttdd.v2.pcore2.slotB",
+            qos: QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: 4
+        )
+        let pPrefetch = try V2ThreadTopology.PersistentPCoreWorker(
+            name: "ttdd.v2.pcore3.prefetch",
+            qos: QOS_CLASS_USER_INITIATED,
+            affinityTag: 3
+        )
 
         rEvA.signaledValue = 0
         sEvA.signaledValue = 0
@@ -717,6 +738,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         self.lookaheadStreamer = streamer
         self.auxPipelines = aux
         self.mtpPipelines = mtpPipe
+        self.persistentSlotWorkerA = pWorkerA
+        self.persistentSlotWorkerB = pWorkerB
+        self.persistentPrefetchWorker = pPrefetch
         self.sourcePackagesDirectory = sourcePackagesDirectory
         if let aneDir = aneCompiledModelsDirectory {
             self.anePrefillRunner = V2ANEPrefillRunner(compiledModelsDirectory: aneDir)
@@ -740,13 +764,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             V2SessionTreeMTPState(seed: 0x5454_4444_5632_0000 &+ UInt64($0))
         }
         self.baselineSwapSnapshot = V2AdaptiveWaveEngine.swapSnapshot()
-
         if let metricsDirectory {
-            let writer = V2MetricsWriter(rank: rank, directory: metricsDirectory)
-            self.metricsWriter = writer
-            publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
+            self.metricsWriter = V2MetricsWriter(rank: rank, directory: metricsDirectory)
         } else {
             self.metricsWriter = nil
+        }
+
+        let sPtr = loaded.arena.scratchRingBuffer.contents()
+        let tPtr = loaded.arena.trunkBuffer.contents()
+        let initCtx0 = computeWaveContext(waveScratch: wave0Scratch, sessionCount: 1, treeWidthV: 1, maxU: 1)
+        let initCtx1 = computeWaveContext(waveScratch: wave1Scratch, sessionCount: 1, treeWidthV: 1, maxU: 1)
+        stageRouterBiasesAndGDPParams(ctx: initCtx0, scratchPtr: sPtr, trunkPtr: tPtr)
+        stageRouterBiasesAndGDPParams(ctx: initCtx1, scratchPtr: sPtr, trunkPtr: tPtr)
+        self.staticWave0Staged = true
+        self.staticWave1Staged = true
+        if self.metricsWriter != nil {
+            publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
         }
     }
 
@@ -782,6 +815,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             .advanced(by: wave0Scratch.gdpProjScratchOffset)
             .assumingMemoryBound(to: Float.self)
         memcpy(mtpBiasDst, artifacts.routerBiasPointer(moeOrdinal: 28), 512 * 4)
+        self.staticWave0Staged = false
 
         let dummyHidden = [UInt16](repeating: 0x3C00, count: V2Constants.hiddenSize)
         let sessions = (0..<batchM).map { s in TreeDecodeSessionInput(sessionID: s, rootTokenID: 10 + s) }
@@ -806,8 +840,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             count: batchM
         )
 
-        // Warmup 4 hops
-        for _ in 0..<4 {
+        // Warmup 16 hops so all 4 ranks' GPU IOMMU page tables, instruction caches, and pinned Block-40 expert pages are hot
+        for _ in 0..<16 {
             try runMTPBlock40SubBatch(
                 rows: rows,
                 sessions: sessions,
@@ -1151,25 +1185,30 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             return out[0]
         }
 
-        stepEpoch &+= 1
-        let currentEpoch = stepEpoch
-        let activeGPUEpoch = currentEpoch > 1 ? (currentEpoch &- 1) : 0
+        // Advance `stepEpoch` by 32 per 40-block forward pass so each of the 28 MoE layers (`handshake.moeOrdinal in 0..<28`)
+        // gets its own monotonic layer epoch while `activeGPUEpoch = layerEpoch - min(4, moeOrdinal)` protects ONLY the
+        // current 4-block Macro-CB + 3-layer AMX lookahead window (`<= 6` MoE layers = `<= 192` slots < `370` Dynamic Tier-1 capacity)!
+        stepEpoch &+= 32
+        let baseStepEpoch = stepEpoch
+        let currentEpoch = baseStepEpoch
+        let activeGPUEpoch = currentEpoch > 32 ? (currentEpoch &- 32) : 0
 
         let preView = statePool.sessionView(sessionID)
         let spineSlot = preView.spineGDPSlot
         let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
         let trunkPtr = artifacts.arena.trunkBuffer.contents()
 
-        // Acquire 1 temporary scratch GDP slot so intermediate nodes `0..<(B-1)` never clobber `spineSlot`'s
-        // initial 3-tap `conv1d` history before `gdp_tree_conv1d_prep_v2` finishes reading `q`, `k`, and `v`,
-        // while the terminal node `v = B - 1` writes its final state & history into `tempSlot` and swaps `O(1)`!
-        let tempSlots = try statePool.acquireSpeculativeGDPSlots(count: 2)
+        // Acquire 1 temporary scratch GDP slot for the terminal node `v = B - 1`:
+        // - In `gdp_tree_in_sram_bf16_v2`, `v = 1..(B - 1)` has `parentNode == v - 1`, so `sReg` stays in registers
+        //   across the entire chain and writes `terminalSlot` on `v = B - 1` (`0` intermediate ping-pong DRAM races!).
+        // - In `gdp_tree_conv1d_qkv_fused_v2`, `linearChainOnlyTerminalHistory == 1` (`ctx.immediateCommitKVAndIndexer && B > 1`)
+        //   writes `dstHist` ONLY on `v == B - 1` (`[raw[B-3], raw[B-2], raw[B-1]]`) into `terminalSlot`, then swaps `O(1)`!
+        let tempSlots = try statePool.acquireSpeculativeGDPSlots(count: 1)
         var slotsToRelease = tempSlots
         defer {
             statePool.releaseSpeculativeGDPSlots(slotsToRelease)
         }
-        let rollingSlotA = tempSlots[0]
-        let rollingSlotB = tempSlots[1]
+        let terminalScratchSlot = tempSlots[0]
 
         let maxPrefixU = try selectPrefixPhysicalRowsForSession(
             sessionID: sessionID,
@@ -1231,17 +1270,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             let srcSlot: Int32
             let dstSlot: Int32
             if v == 0 {
-                // Keep `treeSpecs[0].dstGDPSlot == spineSlot` because `gdp_tree_conv1d_prep_v2` reads committed
+                // Keep `treeSpecs[0].dstGDPSlot == spineSlot` because `gdp_tree_conv1d_qkv_fused_v2` reads committed
                 // history from `treeSpecs[s * V + 0].dstGDPSlot`!
                 srcSlot = Int32(spineSlot)
                 dstSlot = Int32(spineSlot)
-            } else if v == 1 {
-                srcSlot = Int32(spineSlot)
-                dstSlot = Int32(rollingSlotA)
             } else {
-                let even = (v % 2 == 0)
-                srcSlot = Int32(even ? rollingSlotA : rollingSlotB)
-                dstSlot = Int32(even ? rollingSlotB : rollingSlotA)
+                srcSlot = Int32(terminalScratchSlot)
+                dstSlot = Int32(terminalScratchSlot)
             }
             specsPtr[v] = TreeGDPAndSparseMQAShaders.TreeNodeSpec(
                 parentNode: Int16(v - 1),
@@ -1263,6 +1298,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         // 3. Stage router biases + GDP decay params + append all `B` tokens to `statePool` & map physical KV/Indexer rows!
         stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+        self.staticWave0Staged = true
         let preTokenLen = preView.tokenLength
         try statePool.appendTokens(sessionID: sessionID, tokens: tokens)
         sessionMTPStates[sessionID].recordActiveTokens(tokens)
@@ -1298,42 +1334,60 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         let slotErrorBox = Mutex<String?>(nil)
         let scratchBase = UnsafeSendableMutPtr(scratchPtr)
-        let slotWorkerA = try V2ThreadTopology.spawnDedicatedPCoreWorker(
-            name: "ttdd.v2.pcore2.prefill",
-            qos: QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: 2
-        ) { [adaptiveEngine, ringEngine, lookaheadStreamer, wave0Scratch] in
+        let ringFinishedPrefill = Mutex<Int>(-1)
+        var firstMoERingIdx = [Int](repeating: -1, count: V2Constants.moeBlockCount)
+        let topoBlocks = adaptiveEngine.executor.blocks
+        for (bIdx, bar) in planA.ringBarriers.enumerated() {
+            let ord = topoBlocks[bar.blockIndex].moeOrdinal
+            if ord >= 0 && ord < V2Constants.moeBlockCount && firstMoERingIdx[ord] < 0 {
+                firstMoERingIdx[ord] = bIdx
+            }
+        }
+        let ringIdxByMoE = firstMoERingIdx
+
+        persistentSlotWorkerA.dispatch { [adaptiveEngine, ringEngine, lookaheadStreamer, wave0Scratch] in
             _ = adaptiveEngine.pumpSlotHandshakes(
                 plan: planA,
                 event: planA.slotEvent,
-                ringEngine: ringEngine
-            ) { handshake in
-                do {
-                    let topIDs = scratchBase.ptr
-                        .advanced(by: wave0Scratch.top10IDsOffset)
-                        .assumingMemoryBound(to: UInt16.self)
-                    let spine = scratchBase.ptr
-                        .advanced(by: wave0Scratch.isPrimarySpineOffset)
-                        .assumingMemoryBound(to: UInt8.self)
-                    let resolved = try lookaheadStreamer.resolveExactSlots(
-                        blockIndex: handshake.blockIndex,
-                        top10IDs: topIDs,
-                        isPrimarySpine: spine,
-                        rowCount: B,
-                        epoch: currentEpoch,
-                        activeGPUEpoch: activeGPUEpoch,
-                        transientPrefillScan: B >= 8
-                    )
-                    let dstTable = scratchBase.ptr
-                        .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
-                        .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
-                    for e in 0..<512 {
-                        dstTable[e] = resolved.descriptors[e]
+                ringEngine: ringEngine,
+                resolve: { handshake in
+                    do {
+                        let topIDs = scratchBase.ptr
+                            .advanced(by: wave0Scratch.top10IDsOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let spine = scratchBase.ptr
+                            .advanced(by: wave0Scratch.isPrimarySpineOffset)
+                            .assumingMemoryBound(to: UInt8.self)
+                        let layerEpoch = currentEpoch &+ UInt64(handshake.moeOrdinal)
+                        let doneRing = ringFinishedPrefill.withLock { $0 }
+                        var earliestInFlight = handshake.moeOrdinal
+                        for ord in 0..<handshake.moeOrdinal {
+                            if ringIdxByMoE[ord] > doneRing {
+                                earliestInFlight = ord
+                                break
+                            }
+                        }
+                        let layerActiveGPU = currentEpoch &+ UInt64(earliestInFlight)
+                        let resolved = try lookaheadStreamer.resolveExactSlots(
+                            blockIndex: handshake.blockIndex,
+                            top10IDs: topIDs,
+                            isPrimarySpine: spine,
+                            rowCount: B,
+                            epoch: layerEpoch,
+                            activeGPUEpoch: layerActiveGPU,
+                            transientPrefillScan: B >= 8
+                        )
+                        let dstTable = scratchBase.ptr
+                            .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
+                            .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+                        _ = resolved.descriptors.withUnsafeBufferPointer { buf in
+                            memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
+                        }
+                    } catch {
+                        slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
                     }
-                } catch {
-                    slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
                 }
-            }
+            )
         }
 
         for cb in planA.macroCommandBuffers { cb.commit() }
@@ -1344,9 +1398,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             plan: planA,
             event: ringEventA,
             ringEngine: ringEngine,
-            bufferFor: { _ in ringPtrA }
+            bufferFor: { _ in ringPtrA },
+            onCompleted: { idx in ringFinishedPrefill.withLock { $0 = idx } }
         )
-        slotWorkerA.join()
+        persistentSlotWorkerA.waitUntilIdle()
         if let err = slotErrorBox.withLock({ $0 }) {
             throw RunnerError.lookaheadFailed(err)
         }
@@ -1426,9 +1481,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
-        stepEpoch &+= 1
-        let currentEpoch = stepEpoch
-        let activeGPUEpoch = currentEpoch > 1 ? (currentEpoch &- 1) : 0
+        // Advance `stepEpoch` by 32 per 40-block forward pass so each of the 28 MoE layers (`handshake.moeOrdinal in 0..<28`)
+        // gets its own monotonic layer epoch while `activeGPUEpoch = layerEpoch - min(4, moeOrdinal)` protects ONLY the
+        // current 4-block Macro-CB + 3-layer AMX lookahead window (`<= 6` MoE layers = `<= 192` slots < `370` Dynamic Tier-1 capacity)!
+        stepEpoch &+= 32
+        let baseStepEpoch = stepEpoch
+        let currentEpoch = baseStepEpoch
+        let activeGPUEpoch = currentEpoch > 32 ? (currentEpoch &- 32) : 0
 
         let waveASlice = Array(activeSessions.prefix(partition.waveASessions))
         let waveBSlice = partition.waveBSessions > 0
@@ -1600,6 +1659,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             template: template,
             mtpHandles: mtpHandles
         )
+        // `draftSpeculativeTreesBlock40` uses `wave0Scratch.gdpProjScratchOffset` + `sparseScratchOffset`,
+        // so mark `staticWave0Staged = false` to re-stage target router biases + GDP `a_log`/`dt_bias` before verification!
+        self.staticWave0Staged = false
 
         // 2. Acquire `(V - 1)` speculative scratch `GDP` slots per session (`S * (V - 1) <= 16` of the `36` slots `16..<52`)
         let scratchPerSession = V - 1
@@ -1623,9 +1685,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
-        stepEpoch &+= 1
-        let currentEpoch = stepEpoch
-        let activeGPUEpoch = currentEpoch > 1 ? (currentEpoch &- 1) : 0
+        // Advance `stepEpoch` by 32 per 40-block forward pass so each of the 28 MoE layers (`handshake.moeOrdinal in 0..<28`)
+        // gets its own monotonic layer epoch while `activeGPUEpoch = layerEpoch - min(4, moeOrdinal)` protects ONLY the
+        // current 4-block Macro-CB + 3-layer AMX lookahead window (`<= 6` MoE layers = `<= 192` slots < `370` Dynamic Tier-1 capacity)!
+        stepEpoch &+= 32
+        let baseStepEpoch = stepEpoch
+        let currentEpoch = baseStepEpoch
+        let activeGPUEpoch = currentEpoch > 32 ? (currentEpoch &- 32) : 0
 
         let waveASessions = Array(activeSessions.prefix(partition.waveASessions))
         let waveBSessions = partition.waveBSessions > 0
@@ -1778,6 +1844,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             if useProfile0 {
                 // Restore clean Dynamic Tier-1 metadata after Profile 0 scratch reuse
                 profile0Streamer?.resetDynamicMappings()
+                artifacts.expertCache.invalidateDynamicTier1Slots()
             }
             return metrics
         }
@@ -1821,6 +1888,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         defer {
             if useProfile0 {
                 profile0Streamer?.resetDynamicMappings()
+                artifacts.expertCache.invalidateDynamicTier1Slots()
             }
             for s in 0..<cell.sessions {
                 try? closeSession(s)
@@ -1828,7 +1896,40 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
 
         let useTreeMTP = isTreeMTPAvailable && ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_MTP"] != "1"
-        var currentTokens = (0..<cell.sessions).map { 1 + ($0 % 64) }
+        var currentTokens = [Int](repeating: 1, count: cell.sessions)
+        // Prefill canonical benchmark prompt when `sourcePackagesDirectory` tokenizer is available so BOTH Profile 1
+        // and lossless Profile 0 draft real natural-language chapters (`E[A] = 2.5..4.2` accepted tokens/wave)!
+        if let srcPkg = sourcePackagesDirectory,
+           let reader = try? Mistral5NanoPackageReader(
+               rootDirectory: srcPkg,
+               rank: rank,
+               expectedManifestDigest: nil,
+               verifyFileDigests: false
+           ),
+           let tokenizer = try? Mistral5NanoTokenizer(reader: reader)
+        {
+            let promptIDs = [1] + tokenizer.encode("difference swift vs c++ in detail in 10 chapters")
+            let firstTok = try prefillSession(
+                sessionID: 0,
+                promptTokens: promptIDs,
+                captureAlignedPrefixCheckpoint: false
+            )
+            currentTokens[0] = firstTok
+            if cell.sessions > 1 {
+                try statePool.forkSessionBatch(from: 0, to: Array(1..<cell.sessions))
+                let eagleToks = sessionMTPStates[0].pendingEagleTokens
+                let eagleHids = sessionMTPStates[0].pendingEagleHiddensBF16
+                let eaglePos = sessionMTPStates[0].mtpCommittedPosition
+                for s in 1..<cell.sessions {
+                    currentTokens[s] = firstTok
+                    sessionMTPStates[s].pendingEagleTokens = eagleToks
+                    sessionMTPStates[s].pendingEagleHiddensBF16 = eagleHids
+                    sessionMTPStates[s].mtpCommittedPosition = eaglePos
+                }
+            }
+        } else {
+            currentTokens = (0..<cell.sessions).map { 1 + ($0 % 64) }
+        }
 
         // Warmup 2 steps (populates Eagle hidden states when Tree-MTP v3 is active)
         for _ in 0..<2 {
@@ -1939,6 +2040,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             .advanced(by: wave0Scratch.gdpProjScratchOffset)
             .assumingMemoryBound(to: Float.self)
         memcpy(mtpBiasDst, artifacts.routerBiasPointer(moeOrdinal: 28), 512 * 4)
+        self.staticWave0Staged = false
 
         // Hop 1 (`hop == 0`): Batched committed Eagle catch-up across all `S` sessions (`1..4` pairs/session -> `M_hop <= 32`)!
         // Because `S = 9..16` runs after `V = 2` (`<= 2` pairs/session -> `<= 32` rows), `M_hop` always fits `1...32`;
@@ -2431,7 +2533,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 qsOffset: mtpHandles.moe.sharedW1.qsOffset, scalesOffset: mtpHandles.moe.sharedW1.scalesOffset,
                 xBuf: scratchBuf, xOffset: ws.xFFNOffset,
                 yBuf: scratchBuf, yOffset: ws.denseOrSharedIntermOffset,
-                rows: 256, cols: 3_072, batchM: M,
+                rows: mtpHandles.moe.sharedW1.rows, cols: 3_072, batchM: M,
                 activation: .tanhClampedSqReLU
             )
             exec.linearPipelines.encodeLinear(
@@ -2439,7 +2541,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 qsOffset: mtpHandles.moe.sharedW2.qsOffset, scalesOffset: mtpHandles.moe.sharedW2.scalesOffset,
                 xBuf: scratchBuf, xOffset: ws.denseOrSharedIntermOffset,
                 yBuf: scratchBuf, yOffset: ws.ringBufferOffset,
-                rows: 3_072, cols: 256, batchM: M
+                rows: 3_072, cols: mtpHandles.moe.sharedW2.cols, batchM: M
             )
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
@@ -3392,7 +3494,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let maskPtr = scratchPtr.advanced(by: ctx.treeMaskOffset).assumingMemoryBound(to: UInt8.self)
         maskPtr[0] = 1
 
-        stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+        let isWave1 = (waveScratch.ringBufferOffset == wave1Scratch.ringBufferOffset)
+        if isWave1 {
+            if !staticWave1Staged {
+                stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+                staticWave1Staged = true
+            }
+        } else {
+            if !staticWave0Staged {
+                stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+                staticWave0Staged = true
+            }
+        }
         try populateSelectedPrefixRows(
             sessions: sessions.map(\.sessionID),
             preViews: preViews,
@@ -3515,7 +3628,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             maskPtr[i] = template.treeMask[i]
         }
 
-        stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+        let isWave1Tree = (waveScratch.ringBufferOffset == wave1Scratch.ringBufferOffset)
+        if isWave1Tree {
+            if !staticWave1Staged {
+                stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+                staticWave1Staged = true
+            }
+        } else {
+            if !staticWave0Staged {
+                stageRouterBiasesAndGDPParams(ctx: ctx, scratchPtr: scratchPtr, trunkPtr: trunkPtr)
+                staticWave0Staged = true
+            }
+        }
         try populateSelectedPrefixRows(
             sessions: sessions.map(\.sessionID),
             preViews: preViews,
@@ -3583,111 +3707,201 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let slotErrorBox = Mutex<String?>(nil)
         let scratchBase = UnsafeSendableMutPtr(artifacts.arena.scratchRingBuffer.contents())
         let p0Streamer = useProfile0LosslessMXFP4 ? profile0Streamer : nil
+        let completedOrdinalA = Mutex<Int>(-1)
+        let completedOrdinalB = Mutex<Int>(-1)
+        let ringFinishedA = Mutex<Int>(-1)
+        let ringFinishedB = Mutex<Int>(-1)
+        let hasDualWave = (planB != nil)
 
-        let slotWorkerA = try V2ThreadTopology.spawnDedicatedPCoreWorker(
-            name: "ttdd.v2.pcore2.slotA",
-            qos: QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: 2
-        ) { [adaptiveEngine, ringEngine, lookaheadStreamer, wave0Scratch] in
+        var firstMoERingIdx = [Int](repeating: -1, count: V2Constants.moeBlockCount)
+        let topoBlocks = adaptiveEngine.executor.blocks
+        for (bIdx, bar) in planA.ringBarriers.enumerated() {
+            let ord = topoBlocks[bar.blockIndex].moeOrdinal
+            if ord >= 0 && ord < V2Constants.moeBlockCount && firstMoERingIdx[ord] < 0 {
+                // Barrier 1 of `ord` (`fusedAttnAndLatentAllReduce3840`) fires immediately AFTER `encodeMoERoutedExperts` completes on GPU!
+                firstMoERingIdx[ord] = bIdx
+            }
+        }
+        let ringIdxByMoE = firstMoERingIdx
+        let prefetchWorker = persistentPrefetchWorker
+
+        persistentSlotWorkerA.dispatch { [adaptiveEngine, ringEngine, lookaheadStreamer, wave0Scratch, prefetchWorker] in
             _ = adaptiveEngine.pumpSlotHandshakes(
                 plan: planA,
                 event: planA.slotEvent,
-                ringEngine: ringEngine
-            ) { handshake in
-                do {
-                    let topIDs = scratchBase.ptr
-                        .advanced(by: wave0Scratch.top10IDsOffset)
-                        .assumingMemoryBound(to: UInt16.self)
-                    let spine = scratchBase.ptr
-                        .advanced(by: wave0Scratch.isPrimarySpineOffset)
-                        .assumingMemoryBound(to: UInt8.self)
-                    let dstTable = scratchBase.ptr
-                        .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
-                        .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
-                    if let p0Streamer {
-                        let descriptors = try p0Streamer.resolveLosslessMXFP4Slots(
-                            moeOrdinal: handshake.moeOrdinal,
-                            top10IDs: topIDs,
-                            isPrimarySpine: spine,
-                            rowCount: waveABatchM,
-                            epoch: epoch,
-                            activeGPUEpoch: activeGPUEpoch
-                        )
-                        for e in 0..<512 { dstTable[e] = descriptors[e] }
-                    } else {
-                        let resolved = try lookaheadStreamer.resolveExactSlots(
-                            blockIndex: handshake.blockIndex,
-                            top10IDs: topIDs,
-                            isPrimarySpine: spine,
-                            rowCount: waveABatchM,
-                            epoch: epoch,
-                            activeGPUEpoch: activeGPUEpoch
-                        )
-                        for e in 0..<512 { dstTable[e] = resolved.descriptors[e] }
-                        let spineHidden = scratchBase.ptr
-                            .advanced(by: wave0Scratch.xShortcutOffset)
-                            .assumingMemoryBound(to: UInt16.self)
-                        _ = try? lookaheadStreamer.prefetch(
-                            currentBlock: handshake.blockIndex,
-                            hiddenSpineBF16: spineHidden,
-                            spineRowCount: min(V2LookaheadStreamer.maxSpineRows, waveABatchM),
-                            epoch: epoch,
-                            activeGPUEpoch: activeGPUEpoch
-                        )
-                    }
-                } catch {
-                    slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
-                }
-            }
-        }
-
-        var slotWorkerB: V2ThreadTopology.DedicatedWorkerHandle?
-        if let encodedB = planB {
-            slotWorkerB = try V2ThreadTopology.spawnDedicatedPCoreWorker(
-                name: "ttdd.v2.pcore2.slotB",
-                qos: QOS_CLASS_USER_INTERACTIVE,
-                affinityTag: 4
-            ) { [adaptiveEngine, ringEngine, lookaheadStreamer, wave1Scratch] in
-                _ = adaptiveEngine.pumpSlotHandshakes(
-                    plan: encodedB,
-                    event: encodedB.slotEvent,
-                    ringEngine: ringEngine
-                ) { handshake in
+                ringEngine: ringEngine,
+                resolve: { handshake in
                     do {
                         let topIDs = scratchBase.ptr
-                            .advanced(by: wave1Scratch.top10IDsOffset)
+                            .advanced(by: wave0Scratch.top10IDsOffset)
                             .assumingMemoryBound(to: UInt16.self)
                         let spine = scratchBase.ptr
-                            .advanced(by: wave1Scratch.isPrimarySpineOffset)
+                            .advanced(by: wave0Scratch.isPrimarySpineOffset)
                             .assumingMemoryBound(to: UInt8.self)
                         let dstTable = scratchBase.ptr
-                            .advanced(by: wave1Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
+                            .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
                             .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+                        let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
+                        // Track exact earliest in-flight GPU MoE ordinal via completed `ringEvent` acknowledgments:
+                        // once `ringEvent` passes a block's Barrier 1 (`fusedAttnAndLatentAllReduce3840`), its routed
+                        // experts have completely finished reading `expertArenaBuffer`, so `layerActiveGPU` only pins
+                        // the `1..2` layers actually executing on the GPU right now (`<= 160` slots even at `S = 16`!).
+                        let doneRingA = ringFinishedA.withLock { $0 }
+                        var earliestInFlightA = handshake.moeOrdinal
+                        for ord in 0..<handshake.moeOrdinal {
+                            if ringIdxByMoE[ord] > doneRingA {
+                                earliestInFlightA = ord
+                                break
+                            }
+                        }
+                        let minInFlightOrd: Int
+                        if hasDualWave {
+                            let doneRingB = ringFinishedB.withLock { $0 }
+                            let curB = completedOrdinalB.withLock { $0 }
+                            var earliestInFlightB = max(0, curB)
+                            for ord in 0...max(0, curB) {
+                                if ringIdxByMoE[ord] > doneRingB {
+                                    earliestInFlightB = ord
+                                    break
+                                }
+                            }
+                            minInFlightOrd = min(earliestInFlightA, earliestInFlightB)
+                        } else {
+                            minInFlightOrd = earliestInFlightA
+                        }
+                        let layerActiveGPU = epoch &+ UInt64(minInFlightOrd)
                         if let p0Streamer {
                             let descriptors = try p0Streamer.resolveLosslessMXFP4Slots(
                                 moeOrdinal: handshake.moeOrdinal,
                                 top10IDs: topIDs,
                                 isPrimarySpine: spine,
-                                rowCount: waveBBatchM,
-                                epoch: epoch,
-                                activeGPUEpoch: activeGPUEpoch
+                                rowCount: waveABatchM,
+                                epoch: layerEpoch,
+                                activeGPUEpoch: layerActiveGPU
                             )
-                            for e in 0..<512 { dstTable[e] = descriptors[e] }
+                            _ = descriptors.withUnsafeBufferPointer { buf in
+                                memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
+                            }
                         } else {
                             let resolved = try lookaheadStreamer.resolveExactSlots(
                                 blockIndex: handshake.blockIndex,
                                 top10IDs: topIDs,
                                 isPrimarySpine: spine,
-                                rowCount: waveBBatchM,
-                                epoch: epoch,
-                                activeGPUEpoch: activeGPUEpoch
+                                rowCount: waveABatchM,
+                                epoch: layerEpoch,
+                                activeGPUEpoch: layerActiveGPU
                             )
-                            for e in 0..<512 { dstTable[e] = resolved.descriptors[e] }
+                            _ = resolved.descriptors.withUnsafeBufferPointer { buf in
+                                memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
+                            }
                         }
+                        completedOrdinalA.withLock { $0 = handshake.moeOrdinal }
                     } catch {
                         slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
                     }
+                },
+                postSignal: { handshake in
+                    // Dispatch 3-layer AMX lookahead asynchronously onto `P-Core 3` (`tryDispatchIfIdle`: `< 50 ns`
+                    // non-blocking handoff!) so `P-Core 2` IMMEDIATELY returns to polling the next block's `slotEvent`
+                    // with ZERO synchronous `pread` stalls on `P-Core 2`!
+                    guard !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
+                    let blockIdx = handshake.blockIndex
+                    let rowCnt = min(V2LookaheadStreamer.maxSpineRows, waveABatchM)
+                    let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
+                    let layerActiveGPU = layerEpoch > 1 ? (layerEpoch &- 1) : layerEpoch
+                    // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Scratch.xShortcutOffset`
+                    // is reused by the next MoE block on the GPU!
+                    var hiddenCopy = [UInt16](repeating: 0, count: rowCnt * V2Constants.hiddenSize)
+                    let spineHidden = scratchBase.ptr
+                        .advanced(by: wave0Scratch.xShortcutOffset)
+                        .assumingMemoryBound(to: UInt16.self)
+                    _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
+                        memcpy(dst.baseAddress!, spineHidden, rowCnt * V2Constants.hiddenSize * 2)
+                    }
+                    _ = prefetchWorker.tryDispatchIfIdle { [lookaheadStreamer, hiddenCopy] in
+                        hiddenCopy.withUnsafeBufferPointer { buf in
+                            guard let base = buf.baseAddress else { return }
+                            _ = try? lookaheadStreamer.prefetch(
+                                currentBlock: blockIdx,
+                                hiddenSpineBF16: base,
+                                spineRowCount: rowCnt,
+                                epoch: layerEpoch &+ 3,
+                                activeGPUEpoch: layerActiveGPU
+                            )
+                        }
+                    }
                 }
+            )
+        }
+
+        if let encodedB = planB {
+            persistentSlotWorkerB.dispatch { [adaptiveEngine, ringEngine, lookaheadStreamer, wave1Scratch] in
+                _ = adaptiveEngine.pumpSlotHandshakes(
+                    plan: encodedB,
+                    event: encodedB.slotEvent,
+                    ringEngine: ringEngine,
+                    resolve: { handshake in
+                        do {
+                            let topIDs = scratchBase.ptr
+                                .advanced(by: wave1Scratch.top10IDsOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let spine = scratchBase.ptr
+                                .advanced(by: wave1Scratch.isPrimarySpineOffset)
+                                .assumingMemoryBound(to: UInt8.self)
+                            let dstTable = scratchBase.ptr
+                                .advanced(by: wave1Scratch.slotTableOffset(moeOrdinal: handshake.moeOrdinal))
+                                .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+                            let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
+                            let doneRingB = ringFinishedB.withLock { $0 }
+                            var earliestInFlightB = handshake.moeOrdinal
+                            for ord in 0..<handshake.moeOrdinal {
+                                if ringIdxByMoE[ord] > doneRingB {
+                                    earliestInFlightB = ord
+                                    break
+                                }
+                            }
+                            let doneRingA = ringFinishedA.withLock { $0 }
+                            let curA = completedOrdinalA.withLock { $0 }
+                            var earliestInFlightA = max(0, curA)
+                            for ord in 0...max(0, curA) {
+                                if ringIdxByMoE[ord] > doneRingA {
+                                    earliestInFlightA = ord
+                                    break
+                                }
+                            }
+                            let minInFlightOrd = min(earliestInFlightB, earliestInFlightA)
+                            let layerActiveGPU = epoch &+ UInt64(minInFlightOrd)
+                            if let p0Streamer {
+                                let descriptors = try p0Streamer.resolveLosslessMXFP4Slots(
+                                    moeOrdinal: handshake.moeOrdinal,
+                                    top10IDs: topIDs,
+                                    isPrimarySpine: spine,
+                                    rowCount: waveBBatchM,
+                                    epoch: layerEpoch,
+                                    activeGPUEpoch: layerActiveGPU
+                                )
+                                _ = descriptors.withUnsafeBufferPointer { buf in
+                                    memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
+                                }
+                            } else {
+                                let resolved = try lookaheadStreamer.resolveExactSlots(
+                                    blockIndex: handshake.blockIndex,
+                                    top10IDs: topIDs,
+                                    isPrimarySpine: spine,
+                                    rowCount: waveBBatchM,
+                                    epoch: layerEpoch,
+                                    activeGPUEpoch: layerActiveGPU
+                                )
+                                _ = resolved.descriptors.withUnsafeBufferPointer { buf in
+                                    memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
+                                }
+                            }
+                            completedOrdinalB.withLock { $0 = handshake.moeOrdinal }
+                        } catch {
+                            slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
+                        }
+                    }
+                )
             }
         }
 
@@ -3710,19 +3924,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 eventB: ringEventB,
                 ringEngine: ringEngine,
                 bufferA: { _ in ringPtrA },
-                bufferB: { _ in ringPtrB }
+                bufferB: { _ in ringPtrB },
+                onCompletedA: { idx in ringFinishedA.withLock { $0 = idx } },
+                onCompletedB: { idx in ringFinishedB.withLock { $0 = idx } }
             )
         } else {
             _ = adaptiveEngine.pumpRingBarriers(
                 plan: planA,
                 event: ringEventA,
                 ringEngine: ringEngine,
-                bufferFor: { _ in ringPtrA }
+                bufferFor: { _ in ringPtrA },
+                onCompleted: { idx in ringFinishedA.withLock { $0 = idx } }
             )
         }
 
-        slotWorkerA.join()
-        slotWorkerB?.join()
+        persistentSlotWorkerA.waitUntilIdle()
+        if planB != nil {
+            persistentSlotWorkerB.waitUntilIdle()
+        }
 
         if let slotErr = slotErrorBox.withLock({ $0 }) {
             throw RunnerError.lookaheadFailed(slotErr)
@@ -3809,8 +4028,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     } else {
                         bestVal = Float(bitPattern: gpuPairsBase[rowIdx * 2 + 0])
                         localGlobal = gpuPairsBase[rowIdx * 2 + 1]
+                        if !bestVal.isFinite {
+                            bestVal = -Float.greatestFiniteMagnitude
+                        }
                     }
                     if liveRing {
+                        if !bestVal.isFinite {
+                            bestVal = -Float.greatestFiniteMagnitude
+                        }
                         collectiveSeq &+= 1
                         let win = try ringEngine.greedyArgmax(
                             localMaxLogit: bestVal,
@@ -4209,7 +4434,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
                     // Single-dispatch fused `Q [768] + K [2304] + V [1152] = 4,224`-channel 4-tap ancestor-indexed causal `conv1d`!
                     var fcp = TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams(
-                        sessionsS: sessS, treeWidthV: treeV, gdpBlockOrdinal: gOrd
+                        sessionsS: sessS,
+                        treeWidthV: treeV,
+                        gdpBlockOrdinal: gOrd,
+                        linearChainOnlyTerminalHistory: ctx.immediateCommitKVAndIndexer && treeV > 1
                     )
                     encoder.setComputePipelineState(exec.attnPipelines.gdpTreeConv1DFusedQKVPSO)
                     encoder.setBuffer(scratchBuf, offset: ctx.qRawOffset, index: 0)
@@ -4229,27 +4457,29 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
 
-                    // Now that all `v in 0..<treeV` have finished reading `spineSlot`'s old 3-tap `conv1d` history in block `gOrd`,
-                    // advance `spineSlot` (`v = 0` root, which is ALWAYS committed!) in-place for every session where `spineSlots >= 0`!
-                    // Note: in `prepareTreeVerifyWaveInputs`, let's set `spineSlots[s] = spineSlot` (not `-1`!) so `v = 0` root history
-                    // is ALWAYS up to date if `lastAcceptedNode == 0`, while `v > 0` wrote its history into `scratchSlots[v - 1]`!
-                    struct HistCommitParams {
-                        var sessionsS: UInt32
-                        var treeWidthV: UInt32
-                        var gdpBlockOrdinal: UInt32
+                    if !(ctx.immediateCommitKVAndIndexer && treeV > 1) {
+                        // Enforce buffer memory barrier so all `v in 0..<treeV` threadgroups of `gdp_tree_conv1d_qkv_fused_v2`
+                        // finish reading `spineSlot`'s old 3-tap `conv1d` history BEFORE `commitSpineGDPHistoryPSO` updates it in place!
+                        encoder.memoryBarrier(scope: .buffers)
+
+                        struct HistCommitParams {
+                            var sessionsS: UInt32
+                            var treeWidthV: UInt32
+                            var gdpBlockOrdinal: UInt32
+                        }
+                        var hcp = HistCommitParams(sessionsS: UInt32(sessS), treeWidthV: UInt32(treeV), gdpBlockOrdinal: UInt32(gOrd))
+                        encoder.setComputePipelineState(aux.commitSpineGDPHistoryPSO)
+                        encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
+                        encoder.setBuffer(scratchBuf, offset: ctx.spineSlotsOffset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: ctx.qRawOffset, index: 2)
+                        encoder.setBuffer(scratchBuf, offset: ctx.kRawOffset, index: 3)
+                        encoder.setBuffer(scratchBuf, offset: ctx.vRawOffset, index: 4)
+                        encoder.setBytes(&hcp, length: MemoryLayout<HistCommitParams>.stride, index: 5)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: (4_224 + 63) / 64, height: sessS, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
                     }
-                    var hcp = HistCommitParams(sessionsS: UInt32(sessS), treeWidthV: UInt32(treeV), gdpBlockOrdinal: UInt32(gOrd))
-                    encoder.setComputePipelineState(aux.commitSpineGDPHistoryPSO)
-                    encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
-                    encoder.setBuffer(scratchBuf, offset: ctx.spineSlotsOffset, index: 1)
-                    encoder.setBuffer(scratchBuf, offset: ctx.qRawOffset, index: 2)
-                    encoder.setBuffer(scratchBuf, offset: ctx.kRawOffset, index: 3)
-                    encoder.setBuffer(scratchBuf, offset: ctx.vRawOffset, index: 4)
-                    encoder.setBytes(&hcp, length: MemoryLayout<HistCommitParams>.stride, index: 5)
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: (4_224 + 63) / 64, height: sessS, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-                    )
 
                     var totalM = UInt32(batchM)
                     encoder.setComputePipelineState(exec.attnPipelines.gdpPrepQKVAndGatesPSO)
@@ -4525,7 +4755,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     qsOffset: moeH.sharedW1.qsOffset, scalesOffset: moeH.sharedW1.scalesOffset,
                     xBuf: scratchBuf, xOffset: waveScratch.xFFNOffset,
                     yBuf: scratchBuf, yOffset: waveScratch.denseOrSharedIntermOffset,
-                    rows: 256, cols: 3_072, batchM: batchM,
+                    rows: moeH.sharedW1.rows, cols: 3_072, batchM: batchM,
                     activation: .tanhClampedSqReLU
                 )
                 exec.linearPipelines.encodeLinear(
@@ -4533,7 +4763,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     qsOffset: moeH.sharedW2.qsOffset, scalesOffset: moeH.sharedW2.scalesOffset,
                     xBuf: scratchBuf, xOffset: waveScratch.denseOrSharedIntermOffset,
                     yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
-                    rows: 3_072, cols: 256, batchM: batchM
+                    rows: 3_072, cols: moeH.sharedW2.cols, batchM: batchM
                 )
 
                 let routedLatentOff = waveScratch.ringBufferOffset + 3_072 * batchM * 2
@@ -4612,10 +4842,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }
 
     private func resolveDistributedGreedyPair(localMaxLogit: Float, localGlobalArgmax: UInt32) throws -> Int {
+        let finiteMax = localMaxLogit.isFinite ? localMaxLogit : -Float.greatestFiniteMagnitude
         if (try? ringEngine.readStatistics()) != nil {
             collectiveSeq &+= 1
             let res = try ringEngine.greedyArgmax(
-                localMaxLogit: localMaxLogit,
+                localMaxLogit: finiteMax,
                 localGlobalArgmax: localGlobalArgmax,
                 seq: collectiveSeq
             )

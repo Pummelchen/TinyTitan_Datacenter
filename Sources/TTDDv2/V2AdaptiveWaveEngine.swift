@@ -271,6 +271,10 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
     public let rank: Int
     public let embeddingFileURL: URL?
     private let ring: V2PolledRingEngine?
+    private let embeddingFD: Int32
+    private let embedRowScratch: UnsafeMutablePointer<UInt8>
+    private let embedFloatScratch: UnsafeMutablePointer<Float>
+    private var embedScratchLock = os_unfair_lock_s()
 
     public init(
         device: MTLDevice,
@@ -286,6 +290,25 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         self.rank = rank
         self.embeddingFileURL = embeddingFileURL
         self.ring = ring
+        if let url = embeddingFileURL, FileManager.default.fileExists(atPath: url.path) {
+            let fd = open(url.path, O_RDONLY)
+            if fd >= 0 {
+                _ = fcntl(fd, F_NOCACHE, 1)
+            }
+            self.embeddingFD = fd
+        } else {
+            self.embeddingFD = -1
+        }
+        self.embedRowScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: V2Constants.q8EmbedRowBytes)
+        self.embedFloatScratch = UnsafeMutablePointer<Float>.allocate(capacity: V2Constants.hiddenSize)
+    }
+
+    deinit {
+        if embeddingFD >= 0 {
+            close(embeddingFD)
+        }
+        embedRowScratch.deallocate()
+        embedFloatScratch.deallocate()
     }
 
     public static func partition(activeSessions: Int) throws -> V2WavePartition {
@@ -370,12 +393,12 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         }
         if tokenID < V2Constants.top16KEmbedRows {
             guard let arena else { throw V2AdaptiveWaveError.missingArena }
-            let values = UnsafeMutablePointer<Float>.allocate(capacity: V2Constants.hiddenSize)
-            defer { values.deallocate() }
-            arena.dequantizeTop16KEmbedding(tokenID: tokenID, into: values)
+            os_unfair_lock_lock(&embedScratchLock)
+            arena.dequantizeTop16KEmbedding(tokenID: tokenID, into: embedFloatScratch)
             for column in 0..<V2Constants.hiddenSize {
-                output[column] = Self.f32ToBF16(values[column])
+                output[column] = Self.f32ToBF16(embedFloatScratch[column])
             }
+            os_unfair_lock_unlock(&embedScratchLock)
             return 0
         }
         guard let ring, let embeddingFileURL else {
@@ -385,17 +408,26 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         guard (0...3).contains(owner) else { throw V2AdaptiveWaveError.invalidToken(tokenID) }
         if rank == owner {
             let row = tokenID & 65_535
-            let fd = open(embeddingFileURL.path, O_RDONLY)
-            guard fd >= 0 else {
-                throw V2AdaptiveWaveError.ioFailed("open(\(embeddingFileURL.path)) errno=\(errno)")
+            let fd: Int32
+            let closeAfter: Bool
+            if embeddingFD >= 0 {
+                fd = embeddingFD
+                closeAfter = false
+            } else {
+                fd = open(embeddingFileURL.path, O_RDONLY)
+                guard fd >= 0 else {
+                    throw V2AdaptiveWaveError.ioFailed("open(\(embeddingFileURL.path)) errno=\(errno)")
+                }
+                _ = fcntl(fd, F_NOCACHE, 1)
+                closeAfter = true
             }
-            defer { close(fd) }
-            let rowBytes = UnsafeMutablePointer<UInt8>.allocate(capacity: V2Constants.q8EmbedRowBytes)
-            defer { rowBytes.deallocate() }
+            defer { if closeAfter { close(fd) } }
+            os_unfair_lock_lock(&embedScratchLock)
+            defer { os_unfair_lock_unlock(&embedScratchLock) }
             var done = 0
             while done < V2Constants.q8EmbedRowBytes {
                 let count = pread(
-                    fd, rowBytes.advanced(by: done), V2Constants.q8EmbedRowBytes - done,
+                    fd, embedRowScratch.advanced(by: done), V2Constants.q8EmbedRowBytes - done,
                     off_t(UInt64(row) * UInt64(V2Constants.q8EmbedRowBytes) + UInt64(done))
                 )
                 guard count > 0 else {
@@ -403,13 +435,11 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
                 }
                 done += count
             }
-            let values = UnsafeMutablePointer<Float>.allocate(capacity: V2Constants.hiddenSize)
-            defer { values.deallocate() }
             Q8G32Codec.dequantizeContiguousRow(
-                src: rowBytes, cols: V2Constants.hiddenSize, into: values
+                src: embedRowScratch, cols: V2Constants.hiddenSize, into: embedFloatScratch
             )
             for column in 0..<V2Constants.hiddenSize {
-                output[column] = Self.f32ToBF16(values[column])
+                output[column] = Self.f32ToBF16(embedFloatScratch[column])
             }
         }
         try ring.broadcastBF16(
@@ -462,38 +492,49 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         plan: V2MacroBlockExecutor.EncodedPassPlan,
         event: MTLSharedEvent,
         ringEngine: V2PolledRingEngine,
-        bufferFor: (V2MacroBlockExecutor.BarrierEventRecord) -> UnsafeMutablePointer<UInt16>
+        bufferFor: (V2MacroBlockExecutor.BarrierEventRecord) -> UnsafeMutablePointer<UInt16>,
+        onCompleted: ((Int) -> Void)? = nil
     ) -> Int {
-        for barrier in plan.ringBarriers {
+        for (idx, barrier) in plan.ringBarriers.enumerated() {
             ringEngine.pollAndAllReduceBF16(
                 event: event, waitVal: barrier.signalValue,
                 ptr: bufferFor(barrier), count: barrier.bf16ElementCount,
                 seq: UInt32(truncatingIfNeeded: barrier.signalValue)
             )
+            onCompleted?(idx)
         }
         return plan.ringBarriers.count
     }
 
-    /// Drives the early gateReady -> slotsReady handshakes in order.  The
-    /// resolver performs cache/DMA work before the release store wakes Metal.
+    /// Drives the early gateReady -> slotsReady handshakes in order.
+    /// `resolve` performs ONLY the urgent exact-slot cache/DMA work BEFORE the release store wakes Metal;
+    /// optional `postSignal` (e.g. 3-layer AMX lookahead prefetch) runs AFTER `event.signaledValue = waitVal + 1`
+    /// while the GPU is already executing `encodeMoERoutedExperts` + `AllReduce` + `SharedExperts` (`0` GPU stall!).
     @discardableResult
     public func pumpSlotHandshakes(
         plan: V2MacroBlockExecutor.EncodedPassPlan,
         event: MTLSharedEvent,
         ringEngine: V2PolledRingEngine,
-        resolve: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void
+        resolve: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void,
+        postSignal: ((V2MacroBlockExecutor.SlotHandshakeRecord) -> Void)? = nil
     ) -> Int {
         for handshake in plan.slotHandshakes {
             ringEngine.pollAndResolveEvent(
                 event: event, waitVal: handshake.signalValue,
                 resolve: { resolve(handshake) }
             )
+            postSignal?(handshake)
         }
         return plan.slotHandshakes.count
     }
 
-    /// Multiplexes two encoded waves on one P-Core 1.  Whichever event is ready
-    /// first is reduced; a finished wave no longer participates in selection.
+    /// Multiplexes two encoded waves on one P-Core 1 in deterministic lockstep order across all 4 ranks!
+    /// Why deterministic `2`-block-staggered round-robin (`A[0..3], B[0..3], A[4..7], B[4..7], ...`) is mandatory:
+    /// `pollEitherAndAllReduceBF16` depends on local GPU `MTLSharedEvent` race timing — if Rank 0 sees `eventA` ready 1 us
+    /// before `eventB` while Rank 2 sees `eventB` ready 1 us before `eventA`, Rank 0 enters `allreduce(seqA)` while Rank 2
+    /// enters `allreduce(seqB)` and deadlocks! Stepping in deterministic 4-barrier (`~2`-block) alternating chunks gives full
+    /// GPU Queue-A / Queue-B overlap (`Wave B` runs on GPU while `Wave A` is on the TB4 ring, and vice versa) with `100%`
+    /// 4-rank collective sequence determinism (`seqB` offset by `0x4000_0000` so Wave-A and Wave-B sequence numbers never collide!).
     public func pumpDualRingBarriers(
         planA: V2MacroBlockExecutor.EncodedPassPlan,
         eventA: MTLSharedEvent,
@@ -501,35 +542,45 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         eventB: MTLSharedEvent,
         ringEngine: V2PolledRingEngine,
         bufferA: (V2MacroBlockExecutor.BarrierEventRecord) -> UnsafeMutablePointer<UInt16>,
-        bufferB: (V2MacroBlockExecutor.BarrierEventRecord) -> UnsafeMutablePointer<UInt16>
+        bufferB: (V2MacroBlockExecutor.BarrierEventRecord) -> UnsafeMutablePointer<UInt16>,
+        onCompletedA: ((Int) -> Void)? = nil,
+        onCompletedB: ((Int) -> Void)? = nil
     ) {
+        let staggerChunk = 4 // ~2 transformer blocks per stagger slice
         var indexA = 0
         var indexB = 0
+        // Give Wave A a 4-barrier (~2-block) head start so Wave B's GPU compute overlaps Wave A's ring traffic!
+        let headStartA = min(staggerChunk, planA.ringBarriers.count)
+        while indexA < headStartA {
+            let a = planA.ringBarriers[indexA]
+            ringEngine.pollAndAllReduceBF16(
+                event: eventA, waitVal: a.signalValue, ptr: bufferA(a),
+                count: a.bf16ElementCount, seq: UInt32(truncatingIfNeeded: a.signalValue)
+            )
+            onCompletedA?(indexA)
+            indexA += 1
+        }
         while indexA < planA.ringBarriers.count || indexB < planB.ringBarriers.count {
-            if indexA < planA.ringBarriers.count && indexB < planB.ringBarriers.count {
-                let a = planA.ringBarriers[indexA]
+            let endB = min(indexB + staggerChunk, planB.ringBarriers.count)
+            while indexB < endB {
                 let b = planB.ringBarriers[indexB]
-                let selected = ringEngine.pollEitherAndAllReduceBF16(
-                    eventA: eventA, waitA: a.signalValue,
-                    ptrA: bufferA(a), countA: a.bf16ElementCount, seqA: UInt32(truncatingIfNeeded: a.signalValue),
-                    eventB: eventB, waitB: b.signalValue,
-                    ptrB: bufferB(b), countB: b.bf16ElementCount, seqB: UInt32(truncatingIfNeeded: b.signalValue)
+                let seqB = 0x4000_0000 | (UInt32(truncatingIfNeeded: b.signalValue) & 0x3FFF_FFFF)
+                ringEngine.pollAndAllReduceBF16(
+                    event: eventB, waitVal: b.signalValue, ptr: bufferB(b),
+                    count: b.bf16ElementCount, seq: seqB
                 )
-                if selected == 1 { indexA += 1 } else { indexB += 1 }
-            } else if indexA < planA.ringBarriers.count {
+                onCompletedB?(indexB)
+                indexB += 1
+            }
+            let endA = min(indexA + staggerChunk, planA.ringBarriers.count)
+            while indexA < endA {
                 let a = planA.ringBarriers[indexA]
                 ringEngine.pollAndAllReduceBF16(
                     event: eventA, waitVal: a.signalValue, ptr: bufferA(a),
                     count: a.bf16ElementCount, seq: UInt32(truncatingIfNeeded: a.signalValue)
                 )
+                onCompletedA?(indexA)
                 indexA += 1
-            } else {
-                let b = planB.ringBarriers[indexB]
-                ringEngine.pollAndAllReduceBF16(
-                    event: eventB, waitVal: b.signalValue, ptr: bufferB(b),
-                    count: b.bf16ElementCount, seq: UInt32(truncatingIfNeeded: b.signalValue)
-                )
-                indexB += 1
             }
         }
     }

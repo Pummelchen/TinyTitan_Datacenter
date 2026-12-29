@@ -69,11 +69,18 @@ public enum TreeGDPAndSparseMQAShaders {
         public var sessionsS: UInt32
         public var treeWidthV: UInt32
         public var gdpBlockOrdinal: UInt32
+        public var linearChainOnlyTerminalHistory: UInt32
 
-        public init(sessionsS: Int, treeWidthV: Int, gdpBlockOrdinal: Int) {
+        public init(
+            sessionsS: Int,
+            treeWidthV: Int,
+            gdpBlockOrdinal: Int,
+            linearChainOnlyTerminalHistory: Bool = false
+        ) {
             self.sessionsS = UInt32(sessionsS)
             self.treeWidthV = UInt32(treeWidthV)
             self.gdpBlockOrdinal = UInt32(gdpBlockOrdinal)
+            self.linearChainOnlyTerminalHistory = linearChainOnlyTerminalHistory ? 1 : 0
         }
     }
 
@@ -141,6 +148,7 @@ public enum TreeGDPAndSparseMQAShaders {
         uint sessionsS;
         uint treeWidthV;
         uint gdpBlockOrdinal;
+        uint linearChainOnlyTerminalHistory;
     };
 
     struct V2GDPTreeRolloutParams {
@@ -405,7 +413,7 @@ public enum TreeGDPAndSparseMQAShaders {
         for (uint v = 0u; v < p.treeWidthV; ++v) {
             const V2TreeNodeSpec spec = treeSpecs[s * p.treeWidthV + v];
             const uint m = s * p.treeWidthV + v;
-            if (int(spec.dstGDPSlot) == cachedSlot && int(v) != cachedNode) {
+            if (int(spec.dstGDPSlot) == cachedSlot && int(v) != cachedNode && !(int(spec.parentNode) == int(v) - 1)) {
                 cachedNode = -999;
                 cachedSlot = -1;
             }
@@ -418,7 +426,11 @@ public enum TreeGDPAndSparseMQAShaders {
                 for (uint r = 0u; r < 32u; ++r) {
                     sReg[r] = v2_bf16_to_f32(rootHead[(rowBase + r) * 64u + col]);
                 }
-            } else if (int(spec.parentNode) == cachedNode && int(spec.srcGDPSlot) == cachedSlot) {
+            } else if (int(spec.parentNode) == int(v) - 1) {
+                // `sReg[0..31]` ALREADY holds the exact BF16-rounded state of node `v - 1` (`0` DRAM/SRAM loads!).
+            } else if (int(spec.parentNode) == cachedNode) {
+                // `tg_checkpoint` is private threadgroup SRAM (`16 KiB`) holding `cachedNode`'s exact state
+                // regardless of whether `dstGDPSlot` in DRAM was overwritten!
                 for (uint r = 0u; r < 32u; ++r) {
                     sReg[r] = v2_bf16_to_f32(tg_checkpoint[rowBase + r][col]);
                 }
@@ -514,9 +526,9 @@ public enum TreeGDPAndSparseMQAShaders {
 
             if (v + 1u < p.treeWidthV) {
                 const V2TreeNodeSpec nextSpec = treeSpecs[s * p.treeWidthV + (v + 1u)];
-                const bool nextUsesCheckpoint = int(nextSpec.parentNode) == cachedNode
-                    && int(nextSpec.srcGDPSlot) == cachedSlot;
-                if (!nextUsesCheckpoint) {
+                const bool nextUsesRegistersOrCheckpoint = (int(nextSpec.parentNode) == int(v))
+                    || (int(nextSpec.parentNode) == cachedNode);
+                if (!nextUsesRegistersOrCheckpoint) {
                     threadgroup_barrier(mem_flags::mem_device);
                 }
             }
@@ -794,7 +806,7 @@ public enum TreeGDPAndSparseMQAShaders {
         silu.w = acc.w / (1.0f + exp(-acc.w));
         *(device ulong*)(outBase + curIdx) = v2_gdp_pack_bf16x4(silu);
 
-        if (v != 0u) {
+        if (v != 0u && (p.linearChainOnlyTerminalHistory == 0u || v + 1u == p.treeWidthV)) {
             device ushort* dstHist = gdpPoolBF16
                 + ulong(uint(spec.dstGDPSlot)) * V2_GDP_SLOT_USHORTS
                 + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
