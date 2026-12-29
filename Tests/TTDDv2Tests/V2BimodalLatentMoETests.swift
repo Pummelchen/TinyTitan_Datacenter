@@ -228,7 +228,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
                   let pairsBuf = device.makeBuffer(length: batchM * 10 * 4, options: .storageModeShared),
                   let effWtBuf = device.makeBuffer(length: batchM * 10 * 4, options: .storageModeShared),
                   let bucketsBuf = device.makeBuffer(length: maxBuckets * MemoryLayout<BimodalLatentMoEShaders.ActiveExpertBucket>.stride, options: .storageModeShared),
-                  let numActBuf = device.makeBuffer(length: 8, options: .storageModeShared),
+                  let numActBuf = device.makeBuffer(length: 32, options: .storageModeShared),
                   let intermBuf = device.makeBuffer(length: batchM * 10 * 1024 * 4, options: .storageModeShared),
                   let pairOutBuf = device.makeBuffer(length: batchM * 10 * 768 * 4, options: .storageModeShared),
                   let outBuf = device.makeBuffer(length: batchM * 768 * 2, options: .storageModeShared)
@@ -447,7 +447,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
                       let pairsBuf = device.makeBuffer(length: batchM * 10 * 4, options: .storageModeShared),
                       let effWtBuf = device.makeBuffer(length: batchM * 10 * 4, options: .storageModeShared),
                       let bucketsBuf = device.makeBuffer(length: maxBuckets * MemoryLayout<BimodalLatentMoEShaders.ActiveExpertBucket>.stride, options: .storageModeShared),
-                      let numActBuf = device.makeBuffer(length: 8, options: .storageModeShared),
+                      let numActBuf = device.makeBuffer(length: 32, options: .storageModeShared),
                       let intermBuf = device.makeBuffer(length: batchM * 10 * 1024 * 4, options: .storageModeShared),
                       let pairOutBuf = device.makeBuffer(length: batchM * 10 * 768 * 4, options: .storageModeShared),
                       let outBuf = device.makeBuffer(length: batchM * 768 * 2, options: .storageModeShared)
@@ -483,7 +483,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
                         enc.setBuffer(pairsBuf, offset: 0, index: 4)
                         enc.setBuffer(intermBuf, offset: 0, index: 5)
                         enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                        enc.dispatchThreadgroups(MTLSize(width: 16, height: maxBuckets, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        enc.dispatchThreadgroups(indirectBuffer: numActBuf, indirectBufferOffset: 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                         enc.setComputePipelineState(moePSO.w2PerPairPSO)
                         enc.setBuffer(realArena.expertArenaBuffer, offset: 0, index: 0)
@@ -494,7 +494,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
                         enc.setBuffer(effWtBuf, offset: 0, index: 5)
                         enc.setBuffer(pairOutBuf, offset: 0, index: 6)
                         enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                        enc.dispatchThreadgroups(MTLSize(width: 12, height: maxBuckets, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        enc.dispatchThreadgroups(indirectBuffer: numActBuf, indirectBufferOffset: 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                         enc.setComputePipelineState(moePSO.combineTop10PSO)
                         enc.setBuffer(pairOutBuf, offset: 0, index: 0)
@@ -573,7 +573,7 @@ final class V2BimodalLatentMoETests: XCTestCase {
               let pairsBuf = device.makeBuffer(bytes: pairs, length: pairs.count * 4, options: .storageModeShared),
               let effectiveBuf = device.makeBuffer(bytes: effectiveWeights, length: effectiveWeights.count * 4, options: .storageModeShared),
               let bucketsBuf = device.makeBuffer(length: 512 * MemoryLayout<BimodalLatentMoEShaders.ActiveExpertBucket>.stride, options: .storageModeShared),
-              let statusBuf = device.makeBuffer(length: 8, options: .storageModeShared)
+              let statusBuf = device.makeBuffer(length: 32, options: .storageModeShared)
         else {
             XCTFail("failed to allocate radix validation buffers")
             return

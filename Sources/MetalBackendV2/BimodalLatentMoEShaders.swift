@@ -279,6 +279,14 @@ public enum BimodalLatentMoEShaders {
         if (tid == 0u) {
             outNumActive[0] = numAct;
             outNumActive[1] = atomic_load_explicit(&tg_error, memory_order_relaxed);
+            // Also emit MTLDispatchThreadgroupsIndirectArguments for W1 `(16, numAct, 1)` at `[2..4]`
+            // and W2 `(12, numAct, 1)` at `[5..7]` so `dispatchThreadgroups(indirectBuffer:)` launches ZERO empty TGs!
+            outNumActive[2] = 16u;
+            outNumActive[3] = numAct;
+            outNumActive[4] = 1u;
+            outNumActive[5] = 12u;
+            outNumActive[6] = numAct;
+            outNumActive[7] = 1u;
         }
         // Reuse the histogram bins as one shared write cursor per count.
         // A per-expert cursor would make equal-count buckets collide.
@@ -853,74 +861,127 @@ public enum BimodalLatentMoEShaders {
         device const uchar* slice = expertArena + bucket.arenaByteOffset;
         device const half4* layerCBDev = allCodebooks + ulong(p.layerCodebookIndex) * 1024ul;
 
-        if (bucket.count <= 2u) {
-            threadgroup half4*  tg_cb = (threadgroup half4*)tg_raw;
-            threadgroup ushort* tg_z0 = (threadgroup ushort*)(tg_raw + 512u);
+        // Fast `count <= 4` Coalesced 8-Lane SIMD-Dot (`4` pairs in ONE pass, `12,288 B` SRAM = `2` TGs/core, `0` barriers in inner loop!):
+        if (bucket.count <= 4u) {
+            threadgroup ushort* tg_z0 = (threadgroup ushort*)tg_raw;
             threadgroup ushort* tg_z1 = tg_z0 + 768u;
-            if (bucket.format == 2u) {
-                for (uint i = tid; i < 1024u; i += 128u) tg_cb[i] = layerCBDev[i];
-            }
+            threadgroup ushort* tg_z2 = tg_z1 + 768u;
+            threadgroup ushort* tg_z3 = tg_z2 + 768u;
             const uint p0 = compactedPairs[bucket.startOffset];
             const uint p1 = (bucket.count > 1u) ? compactedPairs[bucket.startOffset + 1u] : p0;
+            const uint p2 = (bucket.count > 2u) ? compactedPairs[bucket.startOffset + 2u] : p0;
+            const uint p3 = (bucket.count > 3u) ? compactedPairs[bucket.startOffset + 3u] : p0;
             device const ushort* z0 = zLatentBF16 + ulong(p0 / 10u) * 768ul;
             device const ushort* z1 = zLatentBF16 + ulong(p1 / 10u) * 768ul;
+            device const ushort* z2 = zLatentBF16 + ulong(p2 / 10u) * 768ul;
+            device const ushort* z3 = zLatentBF16 + ulong(p3 / 10u) * 768ul;
             for (uint i = tid * 4u; i < 768u; i += 512u) {
                 *(threadgroup ulong*)(tg_z0 + i) = *(device const ulong*)(z0 + i);
                 if (bucket.count > 1u) *(threadgroup ulong*)(tg_z1 + i) = *(device const ulong*)(z1 + i);
+                if (bucket.count > 2u) *(threadgroup ulong*)(tg_z2 + i) = *(device const ulong*)(z2 + i);
+                if (bucket.count > 3u) *(threadgroup ulong*)(tg_z3 + i) = *(device const ulong*)(z3 + i);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const uint rowBase = tgid.x * 64u + simdId * 16u;
             if (rowBase >= 1024u) return;
-            const uint blkSub  = laneId >> 3u;
-            const uint inBlk   = laneId & 7u;
-            const uint byteOff = inBlk << 1u;
-            const uint colSub  = laneId << 2u;
+            const uint rowSub = laneId >> 3u;
+            const uint inRow  = laneId & 7u;
+            const uint blk0   = inRow * 3u;
 
-            for (uint rSub = 0u; rSub < 16u; rSub += 4u) {
-                const uint r0 = rowBase + rSub;
-                float2 a0 = float2(0.0f), a1 = float2(0.0f), a2 = float2(0.0f), a3 = float2(0.0f);
-                for (uint bBase = 0u; bBase < 24u; bBase += 4u) {
-                    const uint blk = bBase + blkSub;
-                    const uint c = (bBase << 5u) + colSub;
-                    float4 w0, w1, w2, w3;
-                    if (bucket.format == 1u) {
-                        device const uchar* bPtr0 = slice + r0 * 408u;
-                        device const uchar* bPtr1 = bPtr0 + 408u, *bPtr2 = bPtr1 + 408u, *bPtr3 = bPtr2 + 408u;
-                        const uint o = blk * 17u;
-                        w0 = v2_decode_mx4_fast(*(device const ushort*)(bPtr0 + o + byteOff), v2_e8m0_scale(bPtr0[o + 16u]));
-                        w1 = v2_decode_mx4_fast(*(device const ushort*)(bPtr1 + o + byteOff), v2_e8m0_scale(bPtr1[o + 16u]));
-                        w2 = v2_decode_mx4_fast(*(device const ushort*)(bPtr2 + o + byteOff), v2_e8m0_scale(bPtr2[o + 16u]));
-                        w3 = v2_decode_mx4_fast(*(device const ushort*)(bPtr3 + o + byteOff), v2_e8m0_scale(bPtr3[o + 16u]));
-                    } else {
-                        const uint k0 = r0 * 24u + blk;
-                        w0 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + (k0 + 0u) * 10u), inBlk)]) * v2_e8m0_scale(slice[491520u + k0 + 0u]);
-                        w1 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + (k0 + 24u) * 10u), inBlk)]) * v2_e8m0_scale(slice[491520u + k0 + 24u]);
-                        w2 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + (k0 + 48u) * 10u), inBlk)]) * v2_e8m0_scale(slice[491520u + k0 + 48u]);
-                        w3 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + (k0 + 72u) * 10u), inBlk)]) * v2_e8m0_scale(slice[491520u + k0 + 72u]);
+            if (bucket.format == 1u) {
+                for (uint rBase = 0u; rBase < 16u; rBase += 4u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float4 acc = float4(0.0f);
+                    if (r < 1024u) {
+                        device const uchar* rPtr = slice + ulong(r) * 408ul + ulong(blk0) * 17ul;
+                        for (uint s = 0u; s < 3u; ++s) {
+                            device const uchar* bp = rPtr + s * 17u;
+                            const float sc = v2_e8m0_scale(bp[16u]);
+                            const uint c0 = (blk0 + s) * 32u;
+                            for (uint g = 0u; g < 8u; g += 2u) {
+                                const uint pk32 = v2_load_u32_unaligned(bp + (g << 1u));
+                                const float4 wA = v2_decode_mx4_fast(ushort(pk32 & 0xFFFFu), sc);
+                                const float4 wB = v2_decode_mx4_fast(ushort(pk32 >> 16u), sc);
+                                const uint cSub = c0 + g * 4u;
+                                const float4 x0A = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z0 + cSub));
+                                const float4 x0B = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z0 + cSub + 4u));
+                                acc.x += dot(wA, x0A) + dot(wB, x0B);
+                                if (bucket.count > 1u) {
+                                    const float4 x1A = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z1 + cSub));
+                                    const float4 x1B = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z1 + cSub + 4u));
+                                    acc.y += dot(wA, x1A) + dot(wB, x1B);
+                                }
+                                if (bucket.count > 2u) {
+                                    const float4 x2A = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z2 + cSub));
+                                    const float4 x2B = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z2 + cSub + 4u));
+                                    acc.z += dot(wA, x2A) + dot(wB, x2B);
+                                }
+                                if (bucket.count > 3u) {
+                                    const float4 x3A = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z3 + cSub));
+                                    const float4 x3B = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z3 + cSub + 4u));
+                                    acc.w += dot(wA, x3A) + dot(wB, x3B);
+                                }
+                            }
+                        }
                     }
-                    const float4 x0 = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z0 + c));
-                    a0.x += dot(w0, x0); a1.x += dot(w1, x0); a2.x += dot(w2, x0); a3.x += dot(w3, x0);
-                    if (bucket.count > 1u) {
-                        const float4 x1 = v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z1 + c));
-                        a0.y += dot(w0, x1); a1.y += dot(w1, x1); a2.y += dot(w2, x1); a3.y += dot(w3, x1);
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 1024u) {
+                        intermOut[ulong(p0) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.x);
+                        if (bucket.count > 1u) intermOut[ulong(p1) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.y);
+                        if (bucket.count > 2u) intermOut[ulong(p2) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.z);
+                        if (bucket.count > 3u) intermOut[ulong(p3) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.w);
                     }
                 }
-                a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
-                if (laneId < 4u) {
-                    const uint r = r0 + laneId;
-                    float2 v2 = (laneId == 0u) ? a0 : ((laneId == 1u) ? a1 : ((laneId == 2u) ? a2 : a3));
-                    if (bucket.format == 2u) {
+            } else {
+                for (uint rBase = 0u; rBase < 16u; rBase += 4u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float4 acc = float4(0.0f);
+                    if (r < 1024u) {
+                        const uint kBase = r * 24u + blk0;
+                        for (uint s = 0u; s < 3u; ++s) {
+                            const uint kIdx = kBase + s;
+                            device const ushort* u = (device const ushort*)(slice + kIdx * 10u);
+                            const uint u0 = uint(u[0]) | (uint(u[1]) << 16u);
+                            const uint u1 = uint(u[2]) | (uint(u[3]) << 16u);
+                            const uint u2 = uint(u[4]);
+                            const float sc = v2_e8m0_scale(slice[491520u + kIdx]);
+                            const uint c0 = (blk0 + s) * 32u;
+                            const uint cIdx[8] = {
+                                (u0 >>  0u) & 1023u, (u0 >> 10u) & 1023u, (u0 >> 20u) & 1023u, ((u0 >> 30u) | (u1 << 2u)) & 1023u,
+                                (u1 >>  8u) & 1023u, (u1 >> 18u) & 1023u, ((u1 >> 28u) | (u2 << 4u)) & 1023u, (u2 >>  6u) & 1023u
+                            };
+                            for (uint g = 0u; g < 8u; ++g) {
+                                const float4 w = float4(layerCBDev[cIdx[g]]) * sc;
+                                const uint cSub = c0 + g * 4u;
+                                acc.x += dot(w, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z0 + cSub)));
+                                if (bucket.count > 1u) acc.y += dot(w, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z1 + cSub)));
+                                if (bucket.count > 2u) acc.z += dot(w, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z2 + cSub)));
+                                if (bucket.count > 3u) acc.w += dot(w, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z3 + cSub)));
+                            }
+                        }
+                    }
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 1024u) {
                         device const ushort* outPtr = (device const ushort*)(slice + 540672u + r * 4u);
                         if (outPtr[0] < 768u) {
+                            const uint oc = outPtr[0];
                             const float oDel = float(as_type<half>(outPtr[1]));
-                            v2.x += oDel * v2_bf16_to_f32(tg_z0[outPtr[0]]);
-                            if (bucket.count > 1u) v2.y += oDel * v2_bf16_to_f32(tg_z1[outPtr[0]]);
+                            acc.x += oDel * v2_bf16_to_f32(tg_z0[oc]);
+                            if (bucket.count > 1u) acc.y += oDel * v2_bf16_to_f32(tg_z1[oc]);
+                            if (bucket.count > 2u) acc.z += oDel * v2_bf16_to_f32(tg_z2[oc]);
+                            if (bucket.count > 3u) acc.w += oDel * v2_bf16_to_f32(tg_z3[oc]);
                         }
-                        v2 *= float(*(device const half*)(slice + 550912u + r * 2u));
+                        acc *= float(*(device const half*)(slice + 550912u + r * 2u));
+                        intermOut[ulong(p0) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.x);
+                        if (bucket.count > 1u) intermOut[ulong(p1) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.y);
+                        if (bucket.count > 2u) intermOut[ulong(p2) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.z);
+                        if (bucket.count > 3u) intermOut[ulong(p3) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.w);
                     }
-                    intermOut[ulong(p0) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(v2.x);
-                    if (bucket.count > 1u) intermOut[ulong(p1) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(v2.y);
                 }
             }
             return;
@@ -1055,79 +1116,121 @@ public enum BimodalLatentMoEShaders {
         device const uchar* slice = expertArena + bucket.arenaByteOffset;
         device const half4* layerCBDev = allCodebooks + ulong(p.layerCodebookIndex) * 1024ul;
 
-        if (bucket.count <= 2u) {
-            threadgroup half4* tg_cb = (threadgroup half4*)tg_raw;
-            threadgroup float* tg_h0 = (threadgroup float*)(tg_raw + 512u);
+        // Fast `count <= 4` Coalesced 8-Lane FP32 SIMD-Dot (`4` pairs in ONE pass, `16,384 B` SRAM = `4 x 1,024` FP32 activations, `2` TGs/core, `100%` FP32 intermediate exactness!):
+        if (bucket.count <= 4u) {
+            threadgroup float* tg_h0 = (threadgroup float*)tg_raw;
             threadgroup float* tg_h1 = tg_h0 + 1024u;
-            if (bucket.format == 2u) {
-                for (uint i = tid; i < 1024u; i += 128u) tg_cb[i] = layerCBDev[i];
-            }
+            threadgroup float* tg_h2 = tg_h1 + 1024u;
+            threadgroup float* tg_h3 = tg_h2 + 1024u;
             const uint p0 = compactedPairs[bucket.startOffset];
             const uint p1 = (bucket.count > 1u) ? compactedPairs[bucket.startOffset + 1u] : p0;
+            const uint p2 = (bucket.count > 2u) ? compactedPairs[bucket.startOffset + 2u] : p0;
+            const uint p3 = (bucket.count > 3u) ? compactedPairs[bucket.startOffset + 3u] : p0;
             device const float* h0 = intermIn + ulong(p0) * 1024ul;
             device const float* h1 = intermIn + ulong(p1) * 1024ul;
+            device const float* h2 = intermIn + ulong(p2) * 1024ul;
+            device const float* h3 = intermIn + ulong(p3) * 1024ul;
             for (uint i = tid * 4u; i < 1024u; i += 512u) {
                 *(threadgroup float4*)(tg_h0 + i) = *(device const float4*)(h0 + i);
                 if (bucket.count > 1u) *(threadgroup float4*)(tg_h1 + i) = *(device const float4*)(h1 + i);
+                if (bucket.count > 2u) *(threadgroup float4*)(tg_h2 + i) = *(device const float4*)(h2 + i);
+                if (bucket.count > 3u) *(threadgroup float4*)(tg_h3 + i) = *(device const float4*)(h3 + i);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             const uint rowBase = tgid.x * 64u + simdId * 16u;
             if (rowBase >= 768u) return;
-            const uint blkSub  = laneId >> 3u;
-            const uint inBlk   = laneId & 7u;
-            const uint byteOff = inBlk << 1u;
-            const uint colSub  = laneId << 2u;
+            const uint rowSub = laneId >> 3u;
+            const uint inRow  = laneId & 7u;
+            const uint blk0   = inRow * 4u;
 
-            for (uint rSub = 0u; rSub < 16u; rSub += 4u) {
-                const uint r0 = rowBase + rSub;
-                float2 a0 = float2(0.0f), a1 = float2(0.0f), a2 = float2(0.0f), a3 = float2(0.0f);
-                for (uint bBase = 0u; bBase < 32u; bBase += 4u) {
-                    const uint blk = bBase + blkSub;
-                    const uint c = (bBase << 5u) + colSub;
-                    float4 w0, w1, w2, w3;
-                    if (bucket.format == 1u) {
-                        device const uchar* bPtr0 = slice + 417792u + r0 * 544u;
-                        device const uchar* bPtr1 = bPtr0 + 544u, *bPtr2 = bPtr1 + 544u, *bPtr3 = bPtr2 + 544u;
-                        const uint o = blk * 17u;
-                        w0 = v2_decode_mx4_fast(*(device const ushort*)(bPtr0 + o + byteOff), v2_e8m0_scale(bPtr0[o + 16u]));
-                        w1 = v2_decode_mx4_fast(*(device const ushort*)(bPtr1 + o + byteOff), v2_e8m0_scale(bPtr1[o + 16u]));
-                        w2 = v2_decode_mx4_fast(*(device const ushort*)(bPtr2 + o + byteOff), v2_e8m0_scale(bPtr2[o + 16u]));
-                        w3 = v2_decode_mx4_fast(*(device const ushort*)(bPtr3 + o + byteOff), v2_e8m0_scale(bPtr3[o + 16u]));
-                    } else {
-                        const uint k0 = r0 * 32u + blk;
-                        w0 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + 245760u + (k0 + 0u) * 10u), inBlk)]) * v2_e8m0_scale(slice[516096u + k0 + 0u]);
-                        w1 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + 245760u + (k0 + 32u) * 10u), inBlk)]) * v2_e8m0_scale(slice[516096u + k0 + 32u]);
-                        w2 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + 245760u + (k0 + 64u) * 10u), inBlk)]) * v2_e8m0_scale(slice[516096u + k0 + 64u]);
-                        w3 = float4(tg_cb[v2_extract_hobbit_10bit((device const ushort*)(slice + 245760u + (k0 + 96u) * 10u), inBlk)]) * v2_e8m0_scale(slice[516096u + k0 + 96u]);
+            if (bucket.format == 1u) {
+                for (uint rBase = 0u; rBase < 16u; rBase += 4u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float4 acc = float4(0.0f);
+                    if (r < 768u) {
+                        device const uchar* rPtr = slice + 417792ul + ulong(r) * 544ul + ulong(blk0) * 17ul;
+                        for (uint s = 0u; s < 4u; ++s) {
+                            device const uchar* bp = rPtr + s * 17u;
+                            const float sc = v2_e8m0_scale(bp[16u]);
+                            const uint c0 = (blk0 + s) * 32u;
+                            for (uint g = 0u; g < 8u; g += 2u) {
+                                const uint pk32 = v2_load_u32_unaligned(bp + (g << 1u));
+                                const float4 wA = v2_decode_mx4_fast(ushort(pk32 & 0xFFFFu), sc);
+                                const float4 wB = v2_decode_mx4_fast(ushort(pk32 >> 16u), sc);
+                                const uint cSub = c0 + g * 4u;
+                                acc.x += dot(wA, *(threadgroup const float4*)(tg_h0 + cSub)) + dot(wB, *(threadgroup const float4*)(tg_h0 + cSub + 4u));
+                                if (bucket.count > 1u) acc.y += dot(wA, *(threadgroup const float4*)(tg_h1 + cSub)) + dot(wB, *(threadgroup const float4*)(tg_h1 + cSub + 4u));
+                                if (bucket.count > 2u) acc.z += dot(wA, *(threadgroup const float4*)(tg_h2 + cSub)) + dot(wB, *(threadgroup const float4*)(tg_h2 + cSub + 4u));
+                                if (bucket.count > 3u) acc.w += dot(wA, *(threadgroup const float4*)(tg_h3 + cSub)) + dot(wB, *(threadgroup const float4*)(tg_h3 + cSub + 4u));
+                            }
+                        }
                     }
-                    const float4 h0v = *(threadgroup const float4*)(tg_h0 + c);
-                    a0.x += dot(w0, h0v); a1.x += dot(w1, h0v); a2.x += dot(w2, h0v); a3.x += dot(w3, h0v);
-                    if (bucket.count > 1u) {
-                        const float4 h1v = *(threadgroup const float4*)(tg_h1 + c);
-                        a0.y += dot(w0, h1v); a1.y += dot(w1, h1v); a2.y += dot(w2, h1v); a3.y += dot(w3, h1v);
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 768u) {
+                        pairLatentOut[ulong(p0) * 768ul + ulong(r)] = acc.x * effectiveWts[p0];
+                        if (bucket.count > 1u) pairLatentOut[ulong(p1) * 768ul + ulong(r)] = acc.y * effectiveWts[p1];
+                        if (bucket.count > 2u) pairLatentOut[ulong(p2) * 768ul + ulong(r)] = acc.z * effectiveWts[p2];
+                        if (bucket.count > 3u) pairLatentOut[ulong(p3) * 768ul + ulong(r)] = acc.w * effectiveWts[p3];
                     }
                 }
-                a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
-                if (laneId < 4u) {
-                    const uint r = r0 + laneId;
-                    float2 v2 = (laneId == 0u) ? a0 : ((laneId == 1u) ? a1 : ((laneId == 2u) ? a2 : a3));
-                    if (bucket.format == 2u) {
+            } else {
+                for (uint rBase = 0u; rBase < 16u; rBase += 4u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float4 acc = float4(0.0f);
+                    if (r < 768u) {
+                        const uint kBase = r * 32u + blk0;
+                        for (uint s = 0u; s < 4u; ++s) {
+                            const uint kIdx = kBase + s;
+                            device const ushort* u = (device const ushort*)(slice + 245760u + kIdx * 10u);
+                            const uint u0 = uint(u[0]) | (uint(u[1]) << 16u);
+                            const uint u1 = uint(u[2]) | (uint(u[3]) << 16u);
+                            const uint u2 = uint(u[4]);
+                            const float sc = v2_e8m0_scale(slice[516096u + kIdx]);
+                            const uint c0 = (blk0 + s) * 32u;
+                            const uint cIdx[8] = {
+                                (u0 >>  0u) & 1023u, (u0 >> 10u) & 1023u, (u0 >> 20u) & 1023u, ((u0 >> 30u) | (u1 << 2u)) & 1023u,
+                                (u1 >>  8u) & 1023u, (u1 >> 18u) & 1023u, ((u1 >> 28u) | (u2 << 4u)) & 1023u, (u2 >>  6u) & 1023u
+                            };
+                            for (uint g = 0u; g < 8u; ++g) {
+                                const float4 w = float4(layerCBDev[cIdx[g]]) * sc;
+                                const uint cSub = c0 + g * 4u;
+                                acc.x += dot(w, *(threadgroup const float4*)(tg_h0 + cSub));
+                                if (bucket.count > 1u) acc.y += dot(w, *(threadgroup const float4*)(tg_h1 + cSub));
+                                if (bucket.count > 2u) acc.z += dot(w, *(threadgroup const float4*)(tg_h2 + cSub));
+                                if (bucket.count > 3u) acc.w += dot(w, *(threadgroup const float4*)(tg_h3 + cSub));
+                            }
+                        }
+                    }
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 768u) {
                         device const ushort* outPtr = (device const ushort*)(slice + 544768u + r * 8u);
                         if (outPtr[0] < 1024u) {
+                            const uint oc0 = outPtr[0];
                             const float d0 = float(as_type<half>(outPtr[1]));
-                            v2.x += d0 * tg_h0[outPtr[0]];
-                            if (bucket.count > 1u) v2.y += d0 * tg_h1[outPtr[0]];
+                            acc.x += d0 * tg_h0[oc0];
+                            if (bucket.count > 1u) acc.y += d0 * tg_h1[oc0];
+                            if (bucket.count > 2u) acc.z += d0 * tg_h2[oc0];
+                            if (bucket.count > 3u) acc.w += d0 * tg_h3[oc0];
                         }
                         if (outPtr[2] < 1024u) {
+                            const uint oc1 = outPtr[2];
                             const float d1 = float(as_type<half>(outPtr[3]));
-                            v2.x += d1 * tg_h0[outPtr[2]];
-                            if (bucket.count > 1u) v2.y += d1 * tg_h1[outPtr[2]];
+                            acc.x += d1 * tg_h0[oc1];
+                            if (bucket.count > 1u) acc.y += d1 * tg_h1[oc1];
+                            if (bucket.count > 2u) acc.z += d1 * tg_h2[oc1];
+                            if (bucket.count > 3u) acc.w += d1 * tg_h3[oc1];
                         }
-                        v2 *= float(*(device const half*)(slice + 552960u + r * 2u));
+                        acc *= float(*(device const half*)(slice + 552960u + r * 2u));
+                        pairLatentOut[ulong(p0) * 768ul + ulong(r)] = acc.x * effectiveWts[p0];
+                        if (bucket.count > 1u) pairLatentOut[ulong(p1) * 768ul + ulong(r)] = acc.y * effectiveWts[p1];
+                        if (bucket.count > 2u) pairLatentOut[ulong(p2) * 768ul + ulong(r)] = acc.z * effectiveWts[p2];
+                        if (bucket.count > 3u) pairLatentOut[ulong(p3) * 768ul + ulong(r)] = acc.w * effectiveWts[p3];
                     }
-                    pairLatentOut[ulong(p0) * 768ul + ulong(r)] = v2.x * effectiveWts[p0];
-                    if (bucket.count > 1u) pairLatentOut[ulong(p1) * 768ul + ulong(r)] = v2.y * effectiveWts[p1];
                 }
             }
             return;

@@ -626,7 +626,11 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
             expectedManifestDigest: nil,
             verifyFileDigests: false
         )
-        let expertsURL = reader.nodeDirectory.appendingPathComponent(reader.node.expertsFile.path)
+        let nodeDirectory = reader.rootURL.appendingPathComponent(reader.nodeName, isDirectory: true)
+        guard let firstExpertFile = reader.node.expertBlocks.first?.file else {
+            return nil
+        }
+        let expertsURL = nodeDirectory.appendingPathComponent(firstExpertFile)
         guard FileManager.default.fileExists(atPath: expertsURL.path) else {
             return nil
         }
@@ -634,7 +638,7 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
         guard rawFD >= 0 else { return nil }
         _ = fcntl(rawFD, F_NOCACHE, 1)
 
-        var blockMap: [Int: Mistral5NanoExpertBlockDescriptor] = [:]
+        var blockMap: [Int: Mistral5NanoExpertBlock] = [:]
         for desc in reader.node.expertBlocks {
             blockMap[desc.block] = desc
         }
@@ -645,13 +649,13 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
         for (ord, blkIdx) in artifacts.trunkLayout.moeBlockIndices.enumerated() {
             guard let desc = blockMap[blkIdx],
                   desc.recordCount == V2Constants.routedExpertsPerBlock,
-                  Int(desc.recordLength) == V2Constants.mxfp4SliceBytes
+                  Int(desc.recordBytes) == V2Constants.mxfp4SliceBytes
             else {
                 close(rawFD)
                 return nil
             }
             for e in 0..<V2Constants.routedExpertsPerBlock {
-                offsets[ord][e] = desc.fileOffset + UInt64(e) * desc.recordLength
+                offsets[ord][e] = desc.offset + UInt64(e) * desc.recordBytes
             }
         }
 

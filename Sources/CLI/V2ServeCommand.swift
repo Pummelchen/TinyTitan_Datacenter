@@ -1,6 +1,7 @@
 import Core
 import Darwin
 import Foundation
+import MetalBackend
 import Mistral5Nano
 import Package
 import Runtime
@@ -385,7 +386,7 @@ public enum V2ServeCommand {
             liveMetrics: liveMetrics
         )
 
-        let server = try OpenAIURLService.makeServer(
+        let server = OpenAIURLService.makeServer(
             host: options.host,
             port: options.port,
             adapter: urlAdapter,

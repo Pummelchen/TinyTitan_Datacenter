@@ -633,7 +633,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
 
-        let nvmeBefore = artifacts.nvmeReader.totalSlicesRead
+        let nvmeBytesBefore = artifacts.nvmeReader.totalBytesRead
         let t0 = V2Trace.continuousTimeMicroseconds()
         for _ in 0..<iterations {
             try runMTPBlock40SubBatch(
@@ -647,7 +647,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
         let elapsedUs = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
-        let nvmeDelta = Int(artifacts.nvmeReader.totalSlicesRead - nvmeBefore)
+        let nvmeDelta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(Hobbit2D32Layout.sliceBytes))
         return (elapsedUs, nvmeDelta)
     }
 
@@ -2096,18 +2096,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
             // Shortcut pre-norm -> down_proj + gate -> routerTopK10 -> 512/512 pinned HOBBIT experts -> `ringBufferOffset + 3072*M*2`
             encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.shortcutPreNorm.offset, yOff: ws.xShortcutOffset, batch: M)
-            var entryParams = Q8G32LinearShaders.ShortcutEntryParams(batchM: M)
-            enc.setComputePipelineState(exec.linearPipelines.shortcutDownAndGatePSO)
-            enc.setBuffer(scratchBuf, offset: ws.xShortcutOffset, index: 0)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.downProj.qsOffset, index: 1)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.downProj.scalesOffset, index: 2)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.gate.offset, index: 3)
-            enc.setBuffer(scratchBuf, offset: ws.zLatentOffset, index: 4)
-            enc.setBuffer(scratchBuf, offset: ws.gateLogitsOffset, index: 5)
-            enc.setBytes(&entryParams, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
-            enc.dispatchThreadgroups(
-                MTLSize(width: (768 + 512 + 7) / 8, height: M, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            exec.linearPipelines.encodeShortcutDownAndGate(
+                encoder: enc,
+                xScBuf: scratchBuf, xScOffset: ws.xShortcutOffset,
+                downWeightsBuf: trunkBuf, downQsOffset: mtpHandles.moe.downProj.qsOffset, downScalesOffset: mtpHandles.moe.downProj.scalesOffset,
+                gateBuf: trunkBuf, gateOffset: mtpHandles.moe.gate.offset,
+                zLatentBuf: scratchBuf, zLatentOffset: ws.zLatentOffset,
+                gateLogitsBuf: scratchBuf, gateLogitsOffset: ws.gateLogitsOffset,
+                batchM: M
             )
 
             var mU32 = UInt32(M)
@@ -2122,7 +2118,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
 
-            let maxBuckets = min(512, M * 10)
             enc.setComputePipelineState(exec.moePipelines.radixBucket512PSO)
             enc.setBuffer(scratchBuf, offset: ws.top10IDsOffset, index: 0)
             enc.setBuffer(scratchBuf, offset: ws.top10WeightsOffset, index: 1)
@@ -2148,7 +2143,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBuffer(scratchBuf, offset: ws.moeIntermOffset, index: 5)
             enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
             enc.dispatchThreadgroups(
-                MTLSize(width: 16, height: maxBuckets, depth: 1),
+                indirectBuffer: scratchBuf,
+                indirectBufferOffset: ws.numActiveOffset + 2 * 4,
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
 
@@ -2162,7 +2158,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.setBuffer(scratchBuf, offset: ws.moePairLatentOffset, index: 6)
             enc.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
             enc.dispatchThreadgroups(
-                MTLSize(width: 12, height: maxBuckets, depth: 1),
+                indirectBuffer: scratchBuf,
+                indirectBufferOffset: ws.numActiveOffset + 5 * 4,
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
 
@@ -2282,17 +2279,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
-            var exitParams = Q8G32LinearShaders.RoutedExitParams(batchM: M, rankIndex: rank)
-            enc.setComputePipelineState(exec.linearPipelines.routedNormShardedUpAddPSO)
-            enc.setBuffer(scratchBuf, offset: routedLatentOff, index: 0)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.latentNorm.offset, index: 1)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.upProjShard.qsOffset, index: 2)
-            enc.setBuffer(trunkBuf, offset: mtpHandles.moe.upProjShard.scalesOffset, index: 3)
-            enc.setBuffer(scratchBuf, offset: ws.ringBufferOffset, index: 4)
-            enc.setBytes(&exitParams, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
-            enc.dispatchThreadgroups(
-                MTLSize(width: 3_072 / 8, height: M, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            exec.linearPipelines.encodeRoutedNormShardedUpAdd(
+                encoder: enc,
+                routedLatentBuf: scratchBuf, routedLatentOffset: routedLatentOff,
+                latentNormBuf: trunkBuf, latentNormOffset: mtpHandles.moe.latentNorm.offset,
+                upWeightsBuf: trunkBuf, upQsOffset: mtpHandles.moe.upProjShard.qsOffset, upScalesOffset: mtpHandles.moe.upProjShard.scalesOffset,
+                sharedOutBuf: scratchBuf, sharedOutOffset: ws.ringBufferOffset,
+                batchM: M,
+                rankIndex: rank
             )
         }
         cb.encodeSignalEvent(ringEventA, value: rSeq)
@@ -4273,18 +4267,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
                 encodeWideRead(encoder, handles: shortWide, outputOffset: waveScratch.xShortcutOffset, batchM: batchM)
 
-                var entryParams = Q8G32LinearShaders.ShortcutEntryParams(batchM: batchM)
-                encoder.setComputePipelineState(exec.linearPipelines.shortcutDownAndGatePSO)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.xShortcutOffset, index: 0)
-                encoder.setBuffer(trunkBuf, offset: moeH.downProj.qsOffset, index: 1)
-                encoder.setBuffer(trunkBuf, offset: moeH.downProj.scalesOffset, index: 2)
-                encoder.setBuffer(trunkBuf, offset: moeH.gate.offset, index: 3)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.zLatentOffset, index: 4)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.gateLogitsOffset, index: 5)
-                encoder.setBytes(&entryParams, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: (768 + 512 + 7) / 8, height: batchM, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                exec.linearPipelines.encodeShortcutDownAndGate(
+                    encoder: encoder,
+                    xScBuf: scratchBuf, xScOffset: waveScratch.xShortcutOffset,
+                    downWeightsBuf: trunkBuf, downQsOffset: moeH.downProj.qsOffset, downScalesOffset: moeH.downProj.scalesOffset,
+                    gateBuf: trunkBuf, gateOffset: moeH.gate.offset,
+                    zLatentBuf: scratchBuf, zLatentOffset: waveScratch.zLatentOffset,
+                    gateLogitsBuf: scratchBuf, gateLogitsOffset: waveScratch.gateLogitsOffset,
+                    batchM: batchM
                 )
 
                 var mU32 = UInt32(batchM)
@@ -4300,7 +4290,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
             },
             encodeMoERoutedExperts: { blk, encoder, batchM in
-                let maxBuckets = min(512, batchM * 10)
                 var mU32 = UInt32(batchM)
                 encoder.setComputePipelineState(exec.moePipelines.radixBucket512PSO)
                 encoder.setBuffer(scratchBuf, offset: waveScratch.top10IDsOffset, index: 0)
@@ -4330,7 +4319,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 encoder.setBuffer(scratchBuf, offset: waveScratch.moeIntermOffset, index: 5)
                 encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
                 encoder.dispatchThreadgroups(
-                    MTLSize(width: 16, height: maxBuckets, depth: 1),
+                    indirectBuffer: scratchBuf,
+                    indirectBufferOffset: waveScratch.numActiveOffset + 2 * 4,
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                 )
 
@@ -4344,7 +4334,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 encoder.setBuffer(scratchBuf, offset: waveScratch.moePairLatentOffset, index: 6)
                 encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
                 encoder.dispatchThreadgroups(
-                    MTLSize(width: 12, height: maxBuckets, depth: 1),
+                    indirectBuffer: scratchBuf,
+                    indirectBufferOffset: waveScratch.numActiveOffset + 5 * 4,
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                 )
 
@@ -4382,17 +4373,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
 
                 let routedLatentOff = waveScratch.ringBufferOffset + 3_072 * batchM * 2
-                var exitParams = Q8G32LinearShaders.RoutedExitParams(batchM: batchM, rankIndex: localRank)
-                encoder.setComputePipelineState(exec.linearPipelines.routedNormShardedUpAddPSO)
-                encoder.setBuffer(scratchBuf, offset: routedLatentOff, index: 0)
-                encoder.setBuffer(trunkBuf, offset: moeH.latentNorm.offset, index: 1)
-                encoder.setBuffer(trunkBuf, offset: moeH.upProjShard.qsOffset, index: 2)
-                encoder.setBuffer(trunkBuf, offset: moeH.upProjShard.scalesOffset, index: 3)
-                encoder.setBuffer(scratchBuf, offset: waveScratch.ringBufferOffset, index: 4)
-                encoder.setBytes(&exitParams, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
-                encoder.dispatchThreadgroups(
-                    MTLSize(width: 3_072 / 8, height: batchM, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                exec.linearPipelines.encodeRoutedNormShardedUpAdd(
+                    encoder: encoder,
+                    routedLatentBuf: scratchBuf, routedLatentOffset: routedLatentOff,
+                    latentNormBuf: trunkBuf, latentNormOffset: moeH.latentNorm.offset,
+                    upWeightsBuf: trunkBuf, upQsOffset: moeH.upProjShard.qsOffset, upScalesOffset: moeH.upProjShard.scalesOffset,
+                    sharedOutBuf: scratchBuf, sharedOutOffset: waveScratch.ringBufferOffset,
+                    batchM: batchM,
+                    rankIndex: localRank
                 )
             },
             encodeFinalReadoutAndLMHead: { encoder, batchM in

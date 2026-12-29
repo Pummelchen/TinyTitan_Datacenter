@@ -405,18 +405,14 @@ final class V2Q8G32LinearKernelTests: XCTestCase {
                 XCTFail("command buffer creation failed")
                 return
             }
-            var scParams = Q8G32LinearShaders.ShortcutEntryParams(batchM: testM)
-            enc.setComputePipelineState(pipelines.shortcutDownAndGatePSO)
-            enc.setBuffer(xScBuf, offset: 0, index: 0)
-            enc.setBuffer(downBuf, offset: 0, index: 1)
-            enc.setBuffer(downBuf, offset: downQs.count, index: 2)
-            enc.setBuffer(gateBuf, offset: 0, index: 3)
-            enc.setBuffer(zBuf, offset: 0, index: 4)
-            enc.setBuffer(logitsBuf, offset: 0, index: 5)
-            enc.setBytes(&scParams, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
-            enc.dispatchThreadgroups(
-                MTLSize(width: (1_280 + 7) / 8, height: testM, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            pipelines.encodeShortcutDownAndGate(
+                encoder: enc,
+                xScBuf: xScBuf, xScOffset: 0,
+                downWeightsBuf: downBuf, downQsOffset: 0, downScalesOffset: downQs.count,
+                gateBuf: gateBuf, gateOffset: 0,
+                zLatentBuf: zBuf, zLatentOffset: 0,
+                gateLogitsBuf: logitsBuf, gateLogitsOffset: 0,
+                batchM: testM
             )
 
             var mU32 = UInt32(testM)

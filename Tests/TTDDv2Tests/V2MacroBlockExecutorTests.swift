@@ -549,19 +549,17 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                 },
                 encodeMoEShortcutAndGate: { _, encoder, m in
                     let oDown = nextSlabOffsets(rows: 768)
-                    var scParams = Q8G32LinearShaders.ShortcutEntryParams(batchM: m)
-                    encoder.setComputePipelineState(executor.linearPipelines.shortcutDownAndGatePSO)
-                    encoder.setBuffer(scratchRing, offset: ws.xShortcutOffset, index: 0)
-                    encoder.setBuffer(trunkSlab, offset: oDown.q, index: 1)
-                    encoder.setBuffer(trunkSlab, offset: oDown.s, index: 2)
-                    encoder.setBuffer(gateBuf, offset: 0, index: 3)
-                    encoder.setBuffer(scratchRing, offset: ws.zLatentOffset, index: 4)
-                    encoder.setBuffer(scratchRing, offset: ws.gateLogitsOffset, index: 5)
-                    encoder.setBytes(&scParams, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
-                    encoder.dispatchThreadgroups(MTLSize(width: (768 + 512 + 7) / 8, height: m, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    executor.linearPipelines.encodeShortcutDownAndGate(
+                        encoder: encoder,
+                        xScBuf: scratchRing, xScOffset: ws.xShortcutOffset,
+                        downWeightsBuf: trunkSlab, downQsOffset: oDown.q, downScalesOffset: oDown.s,
+                        gateBuf: gateBuf, gateOffset: 0,
+                        zLatentBuf: scratchRing, zLatentOffset: ws.zLatentOffset,
+                        gateLogitsBuf: scratchRing, gateLogitsOffset: ws.gateLogitsOffset,
+                        batchM: m
+                    )
                 },
                 encodeMoERoutedExperts: { blk, encoder, m in
-                    let uniquePool = (m <= 6) ? 15 : 36
                     var mU32 = UInt32(m)
                     encoder.setComputePipelineState(executor.moePipelines.radixBucket512PSO)
                     encoder.setBuffer(scratchRing, offset: ws.top10IDsOffset, index: 0)
@@ -584,7 +582,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                     encoder.setBuffer(scratchRing, offset: ws.compactedPairsOffset, index: 4)
                     encoder.setBuffer(scratchRing, offset: ws.moeIntermOffset, index: 5)
                     encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-                    encoder.dispatchThreadgroups(MTLSize(width: 16, height: uniquePool, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    encoder.dispatchThreadgroups(indirectBuffer: scratchRing, indirectBufferOffset: ws.numActiveOffset + 2 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                     encoder.setComputePipelineState(executor.moePipelines.w2PerPairPSO)
                     encoder.setBuffer(expertSlab, offset: 0, index: 0)
@@ -595,7 +593,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                     encoder.setBuffer(scratchRing, offset: ws.effectiveWeightsOffset, index: 5)
                     encoder.setBuffer(scratchRing, offset: ws.moePairLatentOffset, index: 6)
                     encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-                    encoder.dispatchThreadgroups(MTLSize(width: 12, height: uniquePool, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    encoder.dispatchThreadgroups(indirectBuffer: scratchRing, indirectBufferOffset: ws.numActiveOffset + 5 * 4, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                     let routedOff = ws.ringBufferOffset + 3_072 * m * 2
                     encoder.setComputePipelineState(executor.moePipelines.combineTop10PSO)

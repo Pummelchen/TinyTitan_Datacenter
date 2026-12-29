@@ -167,7 +167,7 @@ public final class V2RouterTraceRecorder: @unchecked Sendable {
         )
     }
 
-    public init(
+    public convenience init(
         outputDirectory: URL,
         geometry: Mistral5NanoModelGeometry,
         initialSplit: Split = .calibration,

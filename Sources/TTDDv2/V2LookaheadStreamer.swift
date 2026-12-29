@@ -2,6 +2,7 @@ import Accelerate
 import Darwin
 import Foundation
 import MetalBackendV2
+import TTDDMemoryBandwidth
 
 @_silgen_name("BNNSMatMulWorkspaceSize")
 private func bnnsMatMulWorkspaceSize(
@@ -151,6 +152,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     private let ioLock = NSLock()
     private var workspace: UnsafeMutableRawPointer?
     private var projectionBF16: UnsafeMutablePointer<UInt16>?
+    private var logitsScratch: UnsafeMutablePointer<Float>?
+    private var gateI8Tables: [UnsafeMutablePointer<Int8>] = []
+    private var gateScaleTables: [UnsafeMutablePointer<Float>] = []
+    private var xI8Scratch: UnsafeMutablePointer<Int8>?
+    private var xScaleScratch: UnsafeMutablePointer<Float>?
+    private let useQ8SDOTFastPath: Bool
     private var dmaWindow: UnsafeMutableRawPointer?
 
     private var lastLookaheadMicroseconds: Double = 0
@@ -180,37 +187,79 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         self.dma = dma
         self.customProject = project
         self.dmaWindowSlices = max(2, dmaWindowSlices)
+        self.useQ8SDOTFastPath = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_BNNS"] != "1"
 
         let projection = UnsafeMutablePointer<UInt16>.allocate(
             capacity: Self.maxSpineRows * Self.gateRows
         )
+        let logitsBuf = UnsafeMutablePointer<Float>.allocate(
+            capacity: Self.maxSpineRows * Self.gateRows
+        )
+        logitsBuf.initialize(repeating: 0, count: Self.maxSpineRows * Self.gateRows)
+        let xI8 = UnsafeMutablePointer<Int8>.allocate(
+            capacity: Self.maxSpineRows * Self.hiddenColumns
+        )
+        xI8.initialize(repeating: 0, count: Self.maxSpineRows * Self.hiddenColumns)
+        let xSc = UnsafeMutablePointer<Float>.allocate(capacity: Self.maxSpineRows)
+        xSc.initialize(repeating: 0, count: Self.maxSpineRows)
+
+        var q8Tables: [UnsafeMutablePointer<Int8>] = []
+        var scTables: [UnsafeMutablePointer<Float>] = []
+        var uniqueByBF16Ptr: [UnsafePointer<UInt16>: (UnsafeMutablePointer<Int8>, UnsafeMutablePointer<Float>)] = [:]
+        var allocatedQ8Pairs: [(UnsafeMutablePointer<Int8>, UnsafeMutablePointer<Float>)] = []
         var workspacePointer: UnsafeMutableRawPointer?
         var dmaPointer: UnsafeMutableRawPointer?
         do {
             if project == nil {
-                var a = Self.descriptor(
-                    data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
-                    columns: Self.hiddenColumns, rows: Self.maxSpineRows,
-                    stride1: Self.hiddenColumns
-                )
-                var b = Self.descriptor(
-                    data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
-                    columns: Self.hiddenColumns, rows: Self.gateRows,
-                    stride1: Self.hiddenColumns
-                )
-                var out = Self.descriptor(
-                    data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
-                    columns: Self.gateRows, rows: Self.maxSpineRows,
-                    stride1: Self.gateRows
-                )
-                let workspaceSize = bnnsMatMulWorkspaceSize(
-                    false, true, 1.0, &a, &b, &out, nil
-                )
-                guard workspaceSize >= 0 else {
-                    throw V2LookaheadError.projectionFailed(Int32(workspaceSize))
-                }
-                if workspaceSize > 0 {
-                    workspacePointer = .allocate(byteCount: workspaceSize, alignment: 64)
+                if self.useQ8SDOTFastPath {
+                    // Pre-quantize each unique BF16 gate matrix (`[512, 3072]`) into per-row INT8 (`1.5 MiB/unique layer`;
+                    // `42 MiB` unwired POSIX across all 28 layers, `12/12` top-12 recall, `33..55 us/layer` via ARMv8.4 `SDOT`!).
+                    // Deduplicating identical `gateBF16` pointers also avoids redundant work in unit tests.
+                    for gLayer in gateLayers {
+                        if let existing = uniqueByBF16Ptr[gLayer.gateBF16] {
+                            q8Tables.append(existing.0)
+                            scTables.append(existing.1)
+                        } else {
+                            let i8Ptr = UnsafeMutablePointer<Int8>.allocate(capacity: Self.gateRows * Self.hiddenColumns)
+                            let scPtr = UnsafeMutablePointer<Float>.allocate(capacity: Self.gateRows)
+                            ttdd_v2_quantize_bf16_to_q8_rows(
+                                gLayer.gateBF16,
+                                Int32(Self.gateRows),
+                                Int32(Self.hiddenColumns),
+                                i8Ptr,
+                                scPtr
+                            )
+                            allocatedQ8Pairs.append((i8Ptr, scPtr))
+                            uniqueByBF16Ptr[gLayer.gateBF16] = (i8Ptr, scPtr)
+                            q8Tables.append(i8Ptr)
+                            scTables.append(scPtr)
+                        }
+                    }
+                } else {
+                    var a = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.hiddenColumns, rows: Self.maxSpineRows,
+                        stride1: Self.hiddenColumns
+                    )
+                    var b = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.hiddenColumns, rows: Self.gateRows,
+                        stride1: Self.hiddenColumns
+                    )
+                    var out = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.gateRows, rows: Self.maxSpineRows,
+                        stride1: Self.gateRows
+                    )
+                    let workspaceSize = bnnsMatMulWorkspaceSize(
+                        false, true, 1.0, &a, &b, &out, nil
+                    )
+                    guard workspaceSize >= 0 else {
+                        throw V2LookaheadError.projectionFailed(Int32(workspaceSize))
+                    }
+                    if workspaceSize > 0 {
+                        workspacePointer = .allocate(byteCount: workspaceSize, alignment: 64)
+                    }
                 }
             }
             if dma != nil {
@@ -223,17 +272,40 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
         } catch {
             projection.deallocate()
+            logitsBuf.deallocate()
+            xI8.deallocate()
+            xSc.deallocate()
+            for pair in allocatedQ8Pairs {
+                pair.0.deallocate()
+                pair.1.deallocate()
+            }
             workspacePointer?.deallocate()
             dmaPointer?.deallocate()
             throw error
         }
         self.projectionBF16 = projection
+        self.logitsScratch = logitsBuf
+        self.xI8Scratch = xI8
+        self.xScaleScratch = xSc
+        self.gateI8Tables = q8Tables
+        self.gateScaleTables = scTables
         self.workspace = workspacePointer
         self.dmaWindow = dmaPointer
     }
 
     deinit {
         projectionBF16?.deallocate()
+        logitsScratch?.deallocate()
+        xI8Scratch?.deallocate()
+        xScaleScratch?.deallocate()
+        var freed: Set<UnsafeMutablePointer<Int8>> = []
+        for idx in gateI8Tables.indices {
+            let p = gateI8Tables[idx]
+            if freed.insert(p).inserted {
+                p.deallocate()
+                gateScaleTables[idx].deallocate()
+            }
+        }
         workspace?.deallocate()
         dmaWindow?.deallocate()
     }
@@ -289,9 +361,10 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         return result
     }
 
-    /// Runs the real BNNS BF16 `[S,3072] × [512,3072]^T` projection when no
-    /// test projector is supplied.  Workspace and output are allocated once.
+    /// Runs the real ARMv8.4 `SDOT` Q8 (`<= 50 us/layer`) or `BNNS` BF16 (`TTDD_V2_LOOKAHEAD_BNNS=1`)
+    /// `[S,3072] × [512,3072]^T` projection when no test projector is supplied.
     private func projectLogits(
+        targetOrdinal: Int,
         hidden: UnsafePointer<UInt16>,
         rowCount: Int,
         gate: V2LookaheadGateLayer,
@@ -299,6 +372,23 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     ) throws {
         if let customProject {
             customProject(hidden, rowCount, gate, output)
+            return
+        }
+        if useQ8SDOTFastPath,
+           targetOrdinal < gateI8Tables.count,
+           let xI8 = xI8Scratch,
+           let xSc = xScaleScratch
+        {
+            ttdd_v2_project_q8_gate_sdot(
+                gateI8Tables[targetOrdinal],
+                gateScaleTables[targetOrdinal],
+                gate.routerBias,
+                hidden,
+                Int32(rowCount),
+                xI8,
+                xSc,
+                output
+            )
             return
         }
         guard let workspace, let projectionBF16 else {
@@ -322,14 +412,21 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             columns: Self.gateRows, rows: rowCount,
             stride1: Self.gateRows
         )
-        let status = bnnsMatMul(false, true, 1.0, &a, &b, &out, workspace, nil)
+        var filterParams = BNNSFilterParameters()
+        filterParams.flags = BNNSFlags.useClientPointer.rawValue
+        filterParams.n_threads = 1
+        let status = withUnsafePointer(to: &filterParams) { fpPtr in
+            fpPtr.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<BNNSFilterParameters>.size) { _ in
+                bnnsMatMul(false, true, 1.0, &a, &b, &out, workspace, OpaquePointer(fpPtr))
+            }
+        }
         guard status == 0 else { throw V2LookaheadError.projectionFailed(status) }
         for row in 0..<rowCount {
+            let rowBase = row * Self.gateRows
             for column in 0..<Self.gateRows {
-                let index = row * Self.gateRows + column
-                let bits = projectionBF16[index]
+                let bits = projectionBF16[rowBase + column]
                 let value = Float(bitPattern: UInt32(bits) << 16)
-                output[index] = value + gate.routerBias[column]
+                output[rowBase + column] = value + gate.routerBias[column]
             }
         }
     }
@@ -354,13 +451,33 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 lookaheadMicroseconds: 0
             )
         }
-        let output = UnsafeMutablePointer<Float>.allocate(
-            capacity: spineRowCount * Self.gateRows
-        )
-        defer { output.deallocate() }
+
+        // Zero-heap-alloc in-place partial top-12 selection (`512 * 12` scalar register insertion instead of `Set<Int>` + `Array.contains`!).
+        var chosenMask = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        @inline(__always)
+        func markExpert(_ e: Int) {
+            let word = e >> 6
+            let bit = UInt64(1) << UInt64(e & 63)
+            switch word {
+            case 0: chosenMask.0 |= bit
+            case 1: chosenMask.1 |= bit
+            case 2: chosenMask.2 |= bit
+            case 3: chosenMask.3 |= bit
+            case 4: chosenMask.4 |= bit
+            case 5: chosenMask.5 |= bit
+            case 6: chosenMask.6 |= bit
+            default: chosenMask.7 |= bit
+            }
+        }
+
         projectionLock.lock()
+        guard let output = logitsScratch else {
+            projectionLock.unlock()
+            throw V2LookaheadError.projectionFailed(-2)
+        }
         do {
             try projectLogits(
+                targetOrdinal: target,
                 hidden: hiddenSpineBF16, rowCount: spineRowCount,
                 gate: gateLayers[target], output: output
             )
@@ -368,34 +485,64 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             projectionLock.unlock()
             throw error
         }
-        projectionLock.unlock()
 
-        var predicted = Set<Int>()
-        var selected = [Int](repeating: -1, count: Self.predictedExpertsPerRow)
-        for row in 0..<spineRowCount {
-            for i in selected.indices { selected[i] = -1 }
-            var selectedCount = 0
-            for _ in 0..<Self.predictedExpertsPerRow {
-                var best = -1
-                var bestScore = -Float.infinity
-                for expert in 0..<Self.gateRows where !selected.contains(expert) {
-                    let score = output[row * Self.gateRows + expert]
-                    if best < 0 || score > bestScore {
-                        best = expert
-                        bestScore = score
+        let kTop = Self.predictedExpertsPerRow // 12
+        var topVals = (
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity
+        )
+        var topIDs = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+
+        withUnsafeMutablePointer(to: &topVals) { vTuplePtr in
+            withUnsafeMutablePointer(to: &topIDs) { iTuplePtr in
+                let vals = UnsafeMutableRawPointer(vTuplePtr).assumingMemoryBound(to: Float.self)
+                let ids = UnsafeMutableRawPointer(iTuplePtr).assumingMemoryBound(to: Int.self)
+                for row in 0..<spineRowCount {
+                    for i in 0..<kTop {
+                        vals[i] = -Float.infinity
+                        ids[i] = -1
+                    }
+                    let rowPtr = output.advanced(by: row * Self.gateRows)
+                    for expert in 0..<Self.gateRows {
+                        let score = rowPtr[expert]
+                        if score > vals[kTop - 1] {
+                            var pos = kTop - 1
+                            while pos > 0 && score > vals[pos - 1] {
+                                vals[pos] = vals[pos - 1]
+                                ids[pos] = ids[pos - 1]
+                                pos -= 1
+                            }
+                            vals[pos] = score
+                            ids[pos] = expert
+                        }
+                    }
+                    for i in 0..<kTop where ids[i] >= 0 {
+                        markExpert(ids[i])
                     }
                 }
-                if best >= 0 {
-                    selected[selectedCount] = best
-                    selectedCount += 1
-                }
             }
-            predicted.formUnion(selected.prefix(selectedCount))
         }
-        let predictedIDs = predicted.sorted()
+        projectionLock.unlock()
+
+        var predictedIDs: [Int] = []
+        predictedIDs.reserveCapacity(min(Self.gateRows, spineRowCount * kTop))
+        let maskWords: [UInt64] = [
+            chosenMask.0, chosenMask.1, chosenMask.2, chosenMask.3,
+            chosenMask.4, chosenMask.5, chosenMask.6, chosenMask.7
+        ]
+        for (wIdx, var word) in maskWords.enumerated() {
+            while word != 0 {
+                let bit = word.trailingZeroBitCount
+                predictedIDs.append((wIdx << 6) + bit)
+                word &= word &- 1
+            }
+        }
+
         var cold: [Int] = []
+        cold.reserveCapacity(predictedIDs.count)
+        let block = moeBlockIndices[target]
         for expert in predictedIDs {
-            let block = moeBlockIndices[target]
             let residence = try cache?.residence(forBlock: block, expertID: expert) ?? .cold
             if residence == .cold { cold.append(expert) }
         }
