@@ -245,3 +245,17 @@ Logs (node1): `~/Downloads/TTDD/logs/v3_final_static.log`, `v3_final_real.log`, 
 - **Raw-L2 helper parallel mode (`TTDD_V2_RING_PARALLEL=1`)**: regressed full real probe to **882 ms S1** (helper/pause interaction); reverted/not used.
 - **M1 fused multi-MMA path** was the primary earlier S1 GPU regression; switching to GEMV fixed the bandwidth drop.
 - **MXFP4 32×32 tile prototype**: NO-GO (bit-exact PASS but only ~1.4–3.4% resident gain, no dispatch/barrier reduction, worse format stride/capacity; report under `V3/prototypes/mxfp4_tile/`).
+
+
+## 10. 2,048-token quality-gate investigation (2026-12-30, following session)
+
+- Added `V3QualityGateTests.testV3Holdout2048QualityGate` and a diagnostic subset path (`TTDD_V3_QUALITY_DIAG_COUNT`, diagnostic only; default remains 2,048).
+- Fixed `V2Profile0MXFP4Streamer` compatibility with `TTDD_V3_ALL_HOBBIT=1`: in all-HOBBIT arena mode manifest MXFP4 pinned offsets point at HOBBIT slice bytes, so Profile 0 previously read HOBBIT data as MXFP4 and produced NaN log-probabilities. Profile 0 now streams all lossless MXFP4 experts through its dynamic MXFP4 slots in all-HOBBIT mode.
+- **Result: quality gate FAILS (hard gate not passable in current format mix).** Clean four-node diagnostics (all four ranks identical, `swapouts_delta=0`):
+  - all-HOBBIT + prefetch + CPU shortcut/split, 128-token diagnostic: **`ppl Δ +15.86%`, greedy agreement `82.81%`** (thresholds `≤0.65%`, `≥98.0%`).
+  - default V3 pinned-MXFP4 + HOBBIT-tail arena, 128-token diagnostic: **`ppl Δ +6.96%`, greedy agreement `87.5%`**.
+  - baseline default flags, 32-token diagnostic: **`ppl Δ +4.60%`, greedy agreement `71.88%`**.
+  - Logs: `~/Downloads/TTDD/logs/v3_quality_diag128.log`, `v3_quality_diag128b.log`, `v3_quality_diag128_default.log`, `v3_qdiag32_*.log`, `v3_qdiag8.log`.
+- Per `TASK_PLAN.md` T2.1 stop/go rule, all-HOBBIT is **not allowed** for production quality until format/quality is fixed (variant G `2.75 bpw` / variant E `3.0 bpw` or Profile 0), and the 2,048-token quality gate remains open.
+- `V3FusedMultiParityTests` added: M=1 fused-multi GEMV is bit-exact with four separate `encodeLinear` calls (`diff=0/4608`, `maxAbs=0`), ruling out the M1 GEMV switch as the quality cause.
+- Timing status unchanged from section 9: static S1 63.8–64.9 ms / S4 84.16 ms; real all-HOBBIT S1 76.7–78.1 ms / S4 90.72 ms; timing targets still unmet.

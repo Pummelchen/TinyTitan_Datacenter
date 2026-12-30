@@ -3343,9 +3343,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     /// Runs the exact `2,048`-token teacher-forced quality gate comparing `Profile 0` (`100%` lossless `MXFP4`)
     /// against the default V2 bimodal `MXFP4 + HOBBIT-2D32` profile across all 4 TP ranks (`262,144` vocab).
     public func evaluateHoldoutQualityGate(
-        holdoutTokens: [Int]
+        holdoutTokens: [Int],
+        diagnosticTokenCount: Int? = nil
     ) throws -> V2QualityGateResult {
-        guard holdoutTokens.count == V2QualityGate.holdoutTokenCount + 1 else {
+        let evaluatedCount = diagnosticTokenCount ?? V2QualityGate.holdoutTokenCount
+        guard evaluatedCount > 0, holdoutTokens.count >= evaluatedCount + 1 else {
             throw V2QualityGateError.invalidHoldoutCount(holdoutTokens.count - 1)
         }
         guard profile0Streamer != nil else {
@@ -3361,8 +3363,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 profile0Streamer?.resetDynamicMappings()
             }
             var metrics: [(logProb: Double, greedyID: Int)] = []
-            metrics.reserveCapacity(V2QualityGate.holdoutTokenCount)
-            for pos in 0..<V2QualityGate.holdoutTokenCount {
+            metrics.reserveCapacity(evaluatedCount)
+            for pos in 0..<evaluatedCount {
                 let inTok = holdoutTokens[pos]
                 let targetTok = holdoutTokens[pos + 1]
                 stepLock.lock()
@@ -3377,6 +3379,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     targetTokenID: targetTok
                 )
                 stepLock.unlock()
+                if ProcessInfo.processInfo.environment["TTDD_V3_QUALITY_PROGRESS"] == "1",
+                   (pos % 128) == 0 {
+                    fputs("QUALPROG rank=\(rank) profile0=\(useProfile0) pos=\(pos)\n", stderr)
+                    fflush(stderr)
+                }
+                if ProcessInfo.processInfo.environment["TTDD_V3_QUALITY_PROGRESS"] == "1",
+                   !stats.logProb.isFinite {
+                    fputs("QUALBAD rank=\(rank) profile0=\(useProfile0) pos=\(pos) logProb=\(stats.logProb) greedy=\(stats.greedyID)\n", stderr)
+                    fflush(stderr)
+                }
                 metrics.append(stats)
             }
             if useProfile0 {
@@ -3390,8 +3402,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let ref = try collectTeacherForcedLogProbs(useProfile0: true)
         let cand = try collectTeacherForcedLogProbs(useProfile0: false)
         var samples: [V2QualityGateSample] = []
-        samples.reserveCapacity(V2QualityGate.holdoutTokenCount)
-        for i in 0..<V2QualityGate.holdoutTokenCount {
+        samples.reserveCapacity(evaluatedCount)
+        for i in 0..<evaluatedCount {
+            if ProcessInfo.processInfo.environment["TTDD_V3_QUALITY_DEBUG"] == "1", rank == 0, i < 8 {
+                fputs("QUALSAMPLE i=\(i) tok=\(holdoutTokens[i+1]) ref=(\(ref[i].logProb),\(ref[i].greedyID)) cand=(\(cand[i].logProb),\(cand[i].greedyID))\n", stderr)
+                fflush(stderr)
+            }
             samples.append(
                 V2QualityGateSample(
                     tokenID: holdoutTokens[i + 1],
@@ -3402,7 +3418,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
             )
         }
-        return try V2QualityGate.evaluate(samples)
+        return try V2QualityGate.evaluate(samples, expectedCount: evaluatedCount)
     }
 
     // MARK: - `V2QualificationBackend` Conformance (`V2-M4.4`)

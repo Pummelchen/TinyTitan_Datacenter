@@ -142,3 +142,14 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 | 512-token Tree-MTP vs K0 parity (all-HOBBIT + flags) | 61.1–61.6 s/rank PASS | — | `greedy_parity=true` all 4 ranks |
 | CPU parity tests | `V3CPUShortcutParityTests` PASS (M1/2/4 all diff 0); `V3CPUWideParityTests` PASS | — | node1 release build |
 | GPU spin on CPU-written shared flag microtest | deadlock (flag stayed 0) | — | CPU→GPU live buffer writes not visible to running kernel |
+
+
+## Quality-gate diagnostics (2026-12-30 later)
+
+| Config / diagnostic | Samples | ppl delta | greedy agreement | Result |
+|---|---:|---:|---:|---|
+| all-HOBBIT + prefetch + CPU shortcut/split | 128 | +15.86% | 81.25–82.81% | FAIL (≤0.65% / ≥98%) |
+| default pinned-MXFP4 + HOBBIT tail, fast flags | 128 | +6.96% | 87.5% | FAIL |
+| baseline default flags | 32 | +4.60% | 71.88% | FAIL |
+| all-HOBBIT baseline before Profile0 fix | 64-step attempted | non-finite log-prob | — | FAIL (Profile0 offset bug, fixed) |
+| Fused-multi M=1 vs separate linear parity | 4,608 rows | maxAbs 0 | 100% | PASS |

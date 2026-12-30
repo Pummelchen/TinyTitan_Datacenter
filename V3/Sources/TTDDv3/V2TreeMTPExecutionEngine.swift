@@ -789,8 +789,14 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
             repeating: [Int](repeating: -1, count: V2Constants.routedExpertsPerBlock),
             count: V2Constants.moeBlockCount
         )
-        for entry in artifacts.manifest.hotExpertSlots where entry.isMXFP4 {
-            pinnedMX[entry.moeOrdinal][Int(entry.expertID)] = Int(entry.arenaOffset)
+        if !V2MemoryArena.v3AllHobbit {
+            // In the all-HOBBIT arena profile the manifest MXFP4 offsets are not
+            // populated with MXFP4 bytes (the arena holds HOBBIT slices there).
+            // Profile 0 must stream every lossless MXFP4 expert through its dynamic
+            // MXFP4 slots instead of reading HOBBIT bytes as MXFP4.
+            for entry in artifacts.manifest.hotExpertSlots where entry.isMXFP4 {
+                pinnedMX[entry.moeOrdinal][Int(entry.expertID)] = Int(entry.arenaOffset)
+            }
         }
 
         let dynRegionBytes = artifacts.arena.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
