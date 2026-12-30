@@ -304,25 +304,102 @@ def load_baseline() -> Dict[str, Any]:
     return {}
 
 
+def _ratio(num, den, default=1.0, cap=None):
+    try:
+        num = float(num); den = float(den)
+    except Exception:
+        return default
+    if not (math.isfinite(num) and math.isfinite(den)):
+        return default
+    if den <= 0.0:
+        return default
+    r = num / den
+    if cap is not None:
+        r = max(0.0, min(cap, r))
+    return r
+
+
+def compute_cache_ratio(metrics: Dict[str, Any], baseline: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+    # Cache hit/miss budget sub-metrics from V3-T1.1 / V3-T1.2 telemetry.
+    components = {}
+    if baseline.get("baseline_cache_s4_hit_rate_pct") is not None:
+        hr = _ratio(metrics.get("cache_s4_hit_rate_pct"), baseline.get("baseline_cache_s4_hit_rate_pct"), 1.0, cap=2.0)
+        mr = _ratio(
+            (float(baseline.get("baseline_cache_s4_misses_per_token") or 0.0) + 0.1),
+            (float(metrics.get("cache_s4_misses_per_token") or 0.0) + 0.1),
+            1.0, cap=3.0,
+        )
+        nr = _ratio(
+            (float(baseline.get("baseline_cache_s4_nvme_mb_per_token") or 0.0) + 0.1),
+            (float(metrics.get("cache_s4_nvme_mb_per_token") or 0.0) + 0.1),
+            1.0, cap=3.0,
+        )
+        base_pref = baseline.get("baseline_cache_s4_prefetch_precision_pct")
+        pr = _ratio(metrics.get("cache_s4_prefetch_precision_pct"), base_pref, 1.0, cap=2.0) if base_pref else 1.0
+        components = {
+            "hit_rate_ratio": hr,
+            "misses_ratio": mr,
+            "nvme_bytes_ratio": nr,
+            "prefetch_precision_ratio": pr,
+        }
+        ratio = 0.40 * hr + 0.25 * mr + 0.25 * nr + 0.10 * pr
+        ratio = max(0.0, min(3.0, ratio))
+    else:
+        ratio = 1.0
+    return ratio, components
+
+
 def compute_score(metrics: Dict[str, Any], baseline: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
     decode = float(metrics.get("s1_tok_s") or 0.0)
     prefill = float(metrics.get("prefill_tok_s") or 0.0)
+    s4d = float(metrics.get("s4_distinct_tok_s") or 0.0)
+    tree1 = float(metrics.get("tree_mtp_single_tok_s") or 0.0)
+    tree4 = float(metrics.get("tree_mtp_four_tok_s") or 0.0)
     base_decode = float(baseline.get("baseline_decode_tok_s") or baseline.get("s1_tok_s") or 0.0)
     base_prefill = float(baseline.get("baseline_prefill_tok_s") or baseline.get("prefill_tok_s") or 0.0)
-    if base_decode > 0 and base_prefill > 0:
+    base_s4d = float(baseline.get("baseline_s4_distinct_tok_s") or 0.0)
+    base_tree1 = float(baseline.get("baseline_tree_mtp_single_tok_s") or 0.0)
+    base_tree4 = float(baseline.get("baseline_tree_mtp_four_tok_s") or 0.0)
+    cache_ratio, cache_components = compute_cache_ratio(metrics, baseline)
+    if base_decode > 0 and base_prefill > 0 and base_s4d > 0 and base_tree1 > 0 and base_tree4 > 0:
         decode_ratio = decode / base_decode
         prefill_ratio = prefill / base_prefill
-        score = 0.70 * decode_ratio + 0.30 * prefill_ratio
+        s4d_ratio = s4d / base_s4d
+        tree_ratio = 0.5 * (tree1 / base_tree1) + 0.5 * (tree4 / base_tree4)
+        # Preserve the original 0.70/0.30 single-stream core at 70% weight, add 10% each for the new tracker budgets.
+        score = (
+            0.49 * decode_ratio
+            + 0.21 * prefill_ratio
+            + 0.10 * s4d_ratio
+            + 0.10 * tree_ratio
+            + 0.10 * cache_ratio
+        )
     else:
         # Baseline calibration evaluation itself.
         score = 1.0
         decode_ratio = 1.0
         prefill_ratio = 1.0
+        s4d_ratio = 1.0
+        tree_ratio = 1.0
     return score, {
         "baseline_decode_tok_s": base_decode or None,
         "baseline_prefill_tok_s": base_prefill or None,
+        "baseline_s4_distinct_tok_s": base_s4d or None,
+        "baseline_tree_mtp_single_tok_s": base_tree1 or None,
+        "baseline_tree_mtp_four_tok_s": base_tree4 or None,
         "decode_ratio_vs_baseline": decode_ratio,
         "prefill_ratio_vs_baseline": prefill_ratio,
+        "s4_distinct_ratio_vs_baseline": s4d_ratio,
+        "tree_mtp_ratio_vs_baseline": tree_ratio,
+        "cache_ratio_vs_baseline": cache_ratio,
+        "cache_components": cache_components,
+        "weights": {
+            "decode_s1": 0.49,
+            "prefill": 0.21,
+            "s4_distinct": 0.10,
+            "tree_mtp": 0.10,
+            "cache_budgets": 0.10,
+        },
     }
 
 
@@ -338,6 +415,19 @@ def format_text_feedback(
         lines.append(f"Prefill tok/s: {metrics.get('prefill_tok_s'):.3f} (baseline {baseline.get('baseline_prefill_tok_s', 'n/a')})")
         lines.append(f"Decode tok/s S1: {metrics.get('s1_tok_s'):.3f} (baseline {baseline.get('baseline_decode_tok_s', 'n/a')})")
         lines.append(f"Decode tok/s S4 aggregate: {metrics.get('s4_tok_s'):.3f}")
+        lines.append(f"S4-distinct tok/s: {metrics.get('s4_distinct_tok_s'):.3f} (baseline {baseline.get('baseline_s4_distinct_tok_s', 'n/a')})")
+        lines.append(
+            f"Tree-MTP tok/s: single={metrics.get('tree_mtp_single_tok_s'):.3f} "
+            f"four-session={metrics.get('tree_mtp_four_tok_s'):.3f} "
+            f"(baseline {baseline.get('baseline_tree_mtp_single_tok_s', 'n/a')} / {baseline.get('baseline_tree_mtp_four_tok_s', 'n/a')})"
+        )
+        lines.append(
+            f"Cache S4: hit_rate={metrics.get('cache_s4_hit_rate_pct')}% "
+            f"misses/token={metrics.get('cache_s4_misses_per_token')} "
+            f"nvme_MB/token={metrics.get('cache_s4_nvme_mb_per_token')} "
+            f"prefetch_precision={metrics.get('cache_s4_prefetch_precision_pct')}% "
+            f"resolve_total_ms/token={metrics.get('cache_s4_resolve_total_ms_per_token')}"
+        )
         lines.append(f"S1 step ms: {metrics.get('s1_step_ms'):.3f} | S4 step ms: {metrics.get('s4_step_ms'):.3f}")
         lines.append(
             f"Latency p50/p95 ms: S1={metrics.get('s1_p50_ms')}/{metrics.get('s1_p95_ms')} | "
@@ -510,6 +600,22 @@ def main(program_path: Path, results_dir: Path) -> int:
         public: Dict[str, Any] = {
             "s1_tok_s": parsed.get("s1_tok_s"),
             "s4_tok_s": parsed.get("s4_tok_s"),
+            "s4_distinct_tok_s": parsed.get("s4_distinct_tok_s"),
+            "s4_distinct_step_ms": parsed.get("s4_distinct_step_ms"),
+            "tree_mtp_single_tok_s": parsed.get("tree_mtp_single_tok_s"),
+            "tree_mtp_single_step_ms": parsed.get("tree_mtp_single_step_ms"),
+            "tree_mtp_four_tok_s": parsed.get("tree_mtp_four_tok_s"),
+            "tree_mtp_four_step_ms": parsed.get("tree_mtp_four_step_ms"),
+            "cache_s1_hit_rate_pct": parsed.get("cache_s1_hit_rate_pct"),
+            "cache_s1_misses_per_token": parsed.get("cache_s1_misses_per_token"),
+            "cache_s1_nvme_mb_per_token": parsed.get("cache_s1_nvme_mb_per_token"),
+            "cache_s4_hit_rate_pct": parsed.get("cache_s4_hit_rate_pct"),
+            "cache_s4_misses_per_token": parsed.get("cache_s4_misses_per_token"),
+            "cache_s4_nvme_mb_per_token": parsed.get("cache_s4_nvme_mb_per_token"),
+            "cache_s4_prefetch_precision_pct": parsed.get("cache_s4_prefetch_precision_pct"),
+            "cache_s4_resolve_total_ms_per_token": parsed.get("cache_s4_resolve_total_ms_per_token"),
+            "cache_s4_resolve_dma_ms_per_token": parsed.get("cache_s4_resolve_dma_ms_per_token"),
+            "cache_s4_resolve_lookup_ms_per_token": parsed.get("cache_s4_resolve_lookup_ms_per_token"),
             "prefill_tok_s": parsed.get("prefill_tok_s"),
             "prefill_ms": parsed.get("prefill_ms"),
             "s1_step_ms": parsed.get("s1_step_ms"),

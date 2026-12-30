@@ -41,7 +41,9 @@ BASE_ENV = {
     "TTDD_V3_PROBE_S1_STEPS": "16",
     "TTDD_V3_PROBE_S4_STEPS": "8",
     "TTDD_V3_PROBE_DISTINCT_WARMUP": "4",
-    "TTDD_V3_PROBE_DISTINCT_STEPS": "4",
+    "TTDD_V3_PROBE_DISTINCT_STEPS": "8",
+    "TTDD_SHINKA_TREE_WARMUP": "2",
+    "TTDD_SHINKA_TREE_STEPS": "4",
     "TTDD_SHINKA_QUALITY_TOKENS": "16",
     "TTDD_V2_K0_PROFILE": "1",
 }
@@ -369,12 +371,25 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
                     "passed": tr.get("passed"),
                     "swapouts_delta": tr.get("swapouts_delta"),
                 }
+            elif task == "V3-SHINKA-TREE-MTP":
+                info[f"tree_mtp_s{tr.get('sessions')}"] = {
+                    "tok_s": tr.get("tok_s"),
+                    "step_ms": tr.get("step_ms"),
+                    "emitted": tr.get("emitted"),
+                    "accept_per_step": tr.get("accept_per_step"),
+                }
             elif tr.get("debug") == "exec_profile":
                 info.setdefault("profiles", []).append(tr)
+            elif tr.get("debug") == "k0_profile":
+                info.setdefault("k0_profiles", []).append(tr)
         per_rank[rank] = info
 
     def finite(v):
         return isinstance(v, (int, float)) and math.isfinite(float(v))
+
+    def safe_median(vals):
+        vals = [float(v) for v in vals if finite(v)]
+        return statistics.median(vals) if vals else float("nan")
 
     # Determinism: all four ranks must emit identical sequences.
     for key in ["seq_s1", "seq_s4"]:
@@ -397,11 +412,11 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
     for name, vals in [("s1_tok_s", s1_vals), ("s4_tok_s", s4_vals), ("prefill_tok_s", prefill_vals)]:
         if not all(finite(v) for v in vals):
             errors.append(f"missing/non-finite {name}")
-    s1 = statistics.median([v for v in s1_vals if finite(v)]) if any(finite(v) for v in s1_vals) else float("nan")
-    s4 = statistics.median([v for v in s4_vals if finite(v)]) if any(finite(v) for v in s4_vals) else float("nan")
-    prefill = statistics.median([v for v in prefill_vals if finite(v)]) if any(finite(v) for v in prefill_vals) else float("nan")
-    s1_step_ms = statistics.median([per_rank[r].get("s1_step_ms", float("nan")) for r in range(4) if finite(per_rank[r].get("s1_step_ms"))])
-    s4_step_ms = statistics.median([per_rank[r].get("s4_step_ms", float("nan")) for r in range(4) if finite(per_rank[r].get("s4_step_ms"))])
+    s1 = safe_median(s1_vals)
+    s4 = safe_median(s4_vals)
+    prefill = safe_median(prefill_vals)
+    s1_step_ms = safe_median([per_rank[r].get("s1_step_ms") for r in range(4)])
+    s4_step_ms = safe_median([per_rank[r].get("s4_step_ms") for r in range(4)])
 
     def _percentile(vals, p):
         if not vals:
@@ -427,6 +442,120 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
     s1_p95_ms = latency_p(1, 0.95)
     s4_p50_ms = latency_p(4, 0.50)
     s4_p95_ms = latency_p(4, 0.95)
+
+    # S4-distinct aggregate telemetry
+    s4_distinct_tok_s = safe_median([
+        (per_rank[r].get("distinct") or {}).get("s4_tok_s") for r in range(4)
+    ])
+    s4_distinct_step_ms = safe_median([
+        (per_rank[r].get("distinct") or {}).get("s4_step_ms") for r in range(4)
+    ])
+    if not finite(s4_distinct_tok_s):
+        errors.append("missing/non-finite S4-distinct tok/s")
+
+    # Tree-MTP single-session and four-session telemetry
+    tree1_tok_s = safe_median([
+        (per_rank[r].get("tree_mtp_s1") or {}).get("tok_s") for r in range(4)
+    ])
+    tree4_tok_s = safe_median([
+        (per_rank[r].get("tree_mtp_s4") or {}).get("tok_s") for r in range(4)
+    ])
+    tree1_step_ms = safe_median([
+        (per_rank[r].get("tree_mtp_s1") or {}).get("step_ms") for r in range(4)
+    ])
+    tree4_step_ms = safe_median([
+        (per_rank[r].get("tree_mtp_s4") or {}).get("step_ms") for r in range(4)
+    ])
+    if not finite(tree1_tok_s):
+        errors.append("missing/non-finite Tree-MTP single-session tok/s")
+    if not finite(tree4_tok_s):
+        errors.append("missing/non-finite Tree-MTP four-session tok/s")
+
+    # Cache hit/miss budgets from per-step k0_profile traces (V3-T1.1 / V3-T1.2)
+    def cache_stats_rank(rank: int, sessions: int):
+        traces = [p for p in per_rank[rank].get("k0_profiles", []) if p.get("sessions") == sessions]
+        if len(traces) < 2:
+            return None
+        # Cumulative cache hit/miss counters: derive per-step deltas between consecutive steps.
+        # nvme_bytes in k0_profile is already a per-step delta.
+        step_rows = []
+        for a, b in zip(traces[:-1], traces[1:]):
+            keys = ["t1_pinned_hits", "t1_dynamic_hits", "t2_hits", "nvme_misses"]
+            if not all(isinstance(a.get(k), (int, float)) and isinstance(b.get(k), (int, float)) for k in keys):
+                continue
+            d_pinned = max(0.0, float(b["t1_pinned_hits"]) - float(a["t1_pinned_hits"]))
+            d_dynamic = max(0.0, float(b["t1_dynamic_hits"]) - float(a["t1_dynamic_hits"]))
+            d_t2 = max(0.0, float(b["t2_hits"]) - float(a["t2_hits"]))
+            d_miss = max(0.0, float(b["nvme_misses"]) - float(a["nvme_misses"]))
+            nbytes = float(b.get("nvme_bytes") or 0.0)
+            step_rows.append((d_pinned + d_dynamic + d_t2, d_miss, nbytes))
+        if not step_rows:
+            return None
+        hits = statistics.mean(r[0] for r in step_rows)
+        misses = statistics.mean(r[1] for r in step_rows)
+        nvme_bytes = statistics.mean(r[2] for r in step_rows)
+        total = hits + misses
+        hit_rate = 100.0 * hits / total if total > 0 else float("nan")
+        return {
+            "hit_rate_pct": hit_rate,
+            "misses_per_token": misses / max(1, sessions),
+            "nvme_mb_per_token": nvme_bytes / max(1, sessions) / 1e6,
+            "hits_per_step": hits,
+            "misses_per_step": misses,
+        }
+
+    def cache_metric(sessions: int, key: str):
+        vals = []
+        for r in range(4):
+            st = cache_stats_rank(r, sessions)
+            if st and finite(st.get(key)):
+                vals.append(st[key])
+        return statistics.median(vals) if vals else None
+
+    s1_hit_rate = cache_metric(1, "hit_rate_pct")
+    s1_misses_per_token = cache_metric(1, "misses_per_token")
+    s1_nvme_mb_per_token = cache_metric(1, "nvme_mb_per_token")
+    s4_hit_rate = cache_metric(4, "hit_rate_pct")
+    s4_misses_per_token = cache_metric(4, "misses_per_token")
+    s4_nvme_mb_per_token = cache_metric(4, "nvme_mb_per_token")
+    if s4_hit_rate is None:
+        errors.append("missing cache hit/miss telemetry")
+
+    # Prefetch precision and resolve latency from cumulative exec_profile counters.
+    def prefetch_precision_rank(rank: int):
+        profs = per_rank[rank].get("profiles", [])
+        if len(profs) < 2:
+            return None
+        a, b = profs[0], profs[-1]
+        keys = ["cache_prefetch_t2_hits", "cache_prefetch_inserts"]
+        if not all(isinstance(a.get(k), (int, float)) and isinstance(b.get(k), (int, float)) for k in keys):
+            return None
+        hits = max(0.0, float(b["cache_prefetch_t2_hits"]) - float(a["cache_prefetch_t2_hits"]))
+        inserts = max(0.0, float(b["cache_prefetch_inserts"]) - float(a["cache_prefetch_inserts"]))
+        if inserts <= 0:
+            return 0.0
+        return 100.0 * min(1.0, hits / inserts)
+
+    def resolve_latency(sessions: int, field: str):
+        vals = []
+        for r in range(4):
+            profs = [p for p in per_rank[r].get("profiles", []) if p.get("waveA_m") == sessions]
+            diffs = []
+            for a, b in zip(profs[:-1], profs[1:]):
+                if isinstance(a.get(field), (int, float)) and isinstance(b.get(field), (int, float)):
+                    d = float(b[field]) - float(a[field])
+                    if d >= 0:
+                        diffs.append(d)
+            if diffs:
+                vals.append(statistics.median(diffs) / 1000.0 / max(1, sessions))
+        return statistics.median(vals) if vals else None
+
+    prefetch_precision_vals = [prefetch_precision_rank(r) for r in range(4)]
+    prefetch_precision_vals = [v for v in prefetch_precision_vals if v is not None]
+    s4_prefetch_precision = statistics.median(prefetch_precision_vals) if prefetch_precision_vals else None
+    s4_resolve_total_ms = resolve_latency(4, "resolve_total_us")
+    s4_resolve_dma_ms = resolve_latency(4, "resolve_dma_us")
+    s4_resolve_lookup_ms = resolve_latency(4, "resolve_lookup_us")
 
     # Quality gate aggregation
     q_ok = True
@@ -533,7 +662,23 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
         "s1_p95_ms": s1_p95_ms,
         "s4_p50_ms": s4_p50_ms,
         "s4_p95_ms": s4_p95_ms,
-        "prefill_ms": statistics.median([per_rank[r].get("prefill_ms", float("nan")) for r in range(4) if finite(per_rank[r].get("prefill_ms"))]) if any(finite(per_rank[r].get("prefill_ms")) for r in range(4)) else float("nan"),
+        "s4_distinct_tok_s": s4_distinct_tok_s,
+        "s4_distinct_step_ms": s4_distinct_step_ms,
+        "tree_mtp_single_tok_s": tree1_tok_s,
+        "tree_mtp_single_step_ms": tree1_step_ms,
+        "tree_mtp_four_tok_s": tree4_tok_s,
+        "tree_mtp_four_step_ms": tree4_step_ms,
+        "cache_s1_hit_rate_pct": s1_hit_rate,
+        "cache_s1_misses_per_token": s1_misses_per_token,
+        "cache_s1_nvme_mb_per_token": s1_nvme_mb_per_token,
+        "cache_s4_hit_rate_pct": s4_hit_rate,
+        "cache_s4_misses_per_token": s4_misses_per_token,
+        "cache_s4_nvme_mb_per_token": s4_nvme_mb_per_token,
+        "cache_s4_prefetch_precision_pct": s4_prefetch_precision,
+        "cache_s4_resolve_total_ms_per_token": s4_resolve_total_ms,
+        "cache_s4_resolve_dma_ms_per_token": s4_resolve_dma_ms,
+        "cache_s4_resolve_lookup_ms_per_token": s4_resolve_lookup_ms,
+        "prefill_ms": safe_median([per_rank[r].get("prefill_ms") for r in range(4)]),
         "quality_passed": q_ok,
         "quality": q_details,
         "peak_ram_kb": peak_ram_kb,
@@ -558,7 +703,7 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
         "bandwidth_util_pct": bw_s4,
         "golden_outputs": golden_outputs,
         "per_rank": {
-            str(r): {k: v for k, v in per_rank[r].items() if k not in ("profiles", "traces", "log_tail")}
+            str(r): {k: v for k, v in per_rank[r].items() if k not in ("profiles", "k0_profiles", "traces", "log_tail")}
             for r in range(4)
         },
         "wall_seconds": gate_result["wall_seconds"],

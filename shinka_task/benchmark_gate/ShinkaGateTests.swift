@@ -133,6 +133,66 @@ final class ShinkaGateTests: XCTestCase {
         ])
         for s in 0..<4 { try? runner.closeSession(s) }
 
+        // Tree-MTP speculative decode probes (single-session T2.2b + four-session T3.2).
+        func measureTree(sessions: Int, warmup: Int, steps: Int) throws -> (tokS: Double, stepMs: Double, emitted: Int) {
+            for s in 0..<sessions { try runner.openSession(s) }
+            defer { for s in 0..<sessions { try? runner.closeSession(s) } }
+            var cur = [Int](repeating: 1, count: sessions)
+            cur[0] = try runner.prefillSession(sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
+            if sessions > 1 {
+                try runner.statePool.forkSessionBatch(from: 0, to: Array(1..<sessions))
+                for s in 0..<sessions { cur[s] = cur[0] }
+            }
+            func treeStep() throws -> Int {
+                let inputs = (0..<sessions).map {
+                    V2DistributedModelRunner.TreeDecodeSessionInput(
+                        sessionID: $0,
+                        rootTokenID: cur[$0],
+                        sampling: V2SamplingParameters(temperature: 0)
+                    )
+                }
+                let out = try runner.stepDecodeTreeMTP(activeSessions: inputs)
+                for s in 0..<sessions { cur[s] = out.sessionResults[s].bonusToken }
+                return out.totalEmittedTokens
+            }
+            for _ in 0..<warmup { _ = try treeStep() }
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            var emitted = 0
+            for _ in 0..<steps { emitted += try treeStep() }
+            let el = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+            return (
+                Double(emitted) / (el / 1_000_000.0),
+                el / 1_000.0 / Double(max(1, steps)),
+                emitted
+            )
+        }
+        let treeWarm = Int(env["TTDD_SHINKA_TREE_WARMUP"] ?? "") ?? 2
+        let treeSteps = Int(env["TTDD_SHINKA_TREE_STEPS"] ?? "") ?? 4
+        let tree1 = try measureTree(sessions: 1, warmup: treeWarm, steps: treeSteps)
+        V2Trace.emit([
+            "task": "V3-SHINKA-TREE-MTP",
+            "rank": rank,
+            "sessions": 1,
+            "warmup": treeWarm,
+            "steps": treeSteps,
+            "emitted": tree1.emitted,
+            "tok_s": tree1.tokS,
+            "step_ms": tree1.stepMs,
+            "accept_per_step": Double(tree1.emitted) / Double(max(1, treeSteps))
+        ])
+        let tree4 = try measureTree(sessions: 4, warmup: treeWarm, steps: treeSteps)
+        V2Trace.emit([
+            "task": "V3-SHINKA-TREE-MTP",
+            "rank": rank,
+            "sessions": 4,
+            "warmup": treeWarm,
+            "steps": treeSteps,
+            "emitted": tree4.emitted,
+            "tok_s": tree4.tokS,
+            "step_ms": tree4.stepMs,
+            "accept_per_step": Double(tree4.emitted) / Double(max(1, treeSteps)) / 4.0
+        ])
+
         // Logit/perplexity drift gate against profile-0 reference on fixed held-out tokens.
         let qualityCount = Int(env["TTDD_SHINKA_QUALITY_TOKENS"] ?? "") ?? 16
         let holdout = try V2TestSupport.realHoldoutTokenSequence(

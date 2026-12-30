@@ -54,8 +54,8 @@ Physical platform facts (roofline charter, no architectural direction prescribed
 - 4x Apple M2 nodes, 8 GiB unified memory each; evaluator hard gate is peak process RSS <= 5.6 GB/node and zero macOS swapout delta. Exceeding stalls or disqualifies.
 - Raw-L2 Thunderbolt ring (EtherType 0x88B5; no TCP/UDP for tensor traffic). Nominal unified memory bandwidth ~100 GB/s per node.
 - Fixed workload: deterministic greedy inference; golden greedy token outputs, held-out logit/perplexity gate, and zero-swap gate are mandatory.
-- Evaluator reports prefill tok/s, single-stream decode tok/s (S1), 4-session aggregate decode tok/s (S4), compute % vs inter-node sync wait %, M2 memory-bandwidth utilization %, peak RSS per node.
-- Objective to maximize: combined_score = 0.70 * (decode_tok_s / baseline_decode_tok_s) + 0.30 * (prefill_tok_s / baseline_prefill_tok_s), baseline 1.000.
+- Evaluator reports prefill tok/s, single-stream decode tok/s (S1), 4-session shared/forked decode tok/s (S4), 4-session distinct-prompt decode tok/s (S4-distinct), Tree-MTP single/four-session tok/s, cache hit rate / misses per token / NVMe MB per token / prefetch precision / resolve latency, compute % vs inter-node sync wait %, M2 memory-bandwidth utilization %, peak RSS per node.
+- Objective to maximize: combined_score = 0.49*(decode_tok_s/baseline_decode_tok_s) + 0.21*(prefill_tok_s/baseline_prefill_tok_s) + 0.10*(s4_distinct_tok_s/baseline_s4_distinct_tok_s) + 0.10*(tree_mtp_tok_s/baseline_tree_mtp_tok_s) + 0.10*(cache_budget_ratio), baseline 1.000.
 No optimization idea or technique is prescribed; any valid restructuring within the mutable engine tree that compiles and passes correctness/hardware gates is allowed."""
 
 
@@ -143,6 +143,21 @@ def run_baseline_measurement(env: Dict[str, str]) -> Dict[str, Any]:
         "baseline_prefill_tok_s": float(metrics.get("prefill_tok_s")),
         "s1_tok_s": float(metrics.get("s1_tok_s")),
         "s4_tok_s": float(metrics.get("s4_tok_s")),
+        "s4_distinct_tok_s": float(metrics.get("s4_distinct_tok_s")),
+        "baseline_s4_distinct_tok_s": float(metrics.get("s4_distinct_tok_s")),
+        "baseline_tree_mtp_single_tok_s": float(metrics.get("tree_mtp_single_tok_s")),
+        "baseline_tree_mtp_four_tok_s": float(metrics.get("tree_mtp_four_tok_s")),
+        "tree_mtp_single_tok_s": float(metrics.get("tree_mtp_single_tok_s")),
+        "tree_mtp_four_tok_s": float(metrics.get("tree_mtp_four_tok_s")),
+        "baseline_cache_s4_hit_rate_pct": metrics.get("cache_s4_hit_rate_pct"),
+        "baseline_cache_s4_misses_per_token": metrics.get("cache_s4_misses_per_token"),
+        "baseline_cache_s4_nvme_mb_per_token": metrics.get("cache_s4_nvme_mb_per_token"),
+        "baseline_cache_s4_prefetch_precision_pct": metrics.get("cache_s4_prefetch_precision_pct"),
+        "cache_s4_hit_rate_pct": metrics.get("cache_s4_hit_rate_pct"),
+        "cache_s4_misses_per_token": metrics.get("cache_s4_misses_per_token"),
+        "cache_s4_nvme_mb_per_token": metrics.get("cache_s4_nvme_mb_per_token"),
+        "cache_s4_prefetch_precision_pct": metrics.get("cache_s4_prefetch_precision_pct"),
+        "cache_s4_resolve_total_ms_per_token": metrics.get("cache_s4_resolve_total_ms_per_token"),
         "prefill_tok_s": float(metrics.get("prefill_tok_s")),
         "prefill_ms": float(metrics.get("prefill_ms")),
         "s1_step_ms": float(metrics.get("s1_step_ms")),
@@ -158,6 +173,25 @@ def run_baseline_measurement(env: Dict[str, str]) -> Dict[str, Any]:
         "timestamp": time.time(),
     }
     BASELINE_PATH.write_text(json.dumps(baseline, indent=2))
+    # Refresh the golden fixed-suite reference from this baseline calibration run.
+    try:
+        golden = {
+            "note": "Golden fixed-suite greedy outputs and logit-gate reference regenerated from baseline calibration.",
+            "outputs": metrics.get("extra_data", {}).get("golden_outputs"),
+            "quality_reference": metrics.get("quality"),
+            "baseline_measured": {
+                k: baseline.get(k) for k in (
+                    "s1_tok_s", "s4_tok_s", "s4_distinct_tok_s", "prefill_tok_s",
+                    "tree_mtp_single_tok_s", "tree_mtp_four_tok_s",
+                    "cache_s4_hit_rate_pct", "cache_s4_misses_per_token",
+                    "cache_s4_nvme_mb_per_token", "cache_s4_prefetch_precision_pct",
+                    "cache_s4_resolve_total_ms_per_token", "max_peak_ram_kb",
+                )
+            },
+        }
+        GOLDEN_PATH.write_text(json.dumps(golden, indent=2))
+    except Exception as e:
+        log(f"warning: could not refresh golden reference: {e}")
     log(
         f"baseline measured: score={baseline['baseline_score']:.4f} "
         f"S1={baseline['s1_tok_s']:.2f} tok/s prefill={baseline['prefill_tok_s']:.2f} tok/s "
@@ -464,7 +498,14 @@ def write_report(
         f"| Speedup % | 0.00% | {speedup_pct:.2f}% |",
         f"| Decode tok/s (S1) | {baseline.get('s1_tok_s', 0):.3f} | {decode if decode is not None else 'n/a'} |",
         f"| Decode tok/s (S4 aggregate) | {baseline.get('s4_tok_s', 0):.3f} | {cur_metrics.get('s4_tok_s', 'n/a')} |",
+        f"| Decode tok/s (S4-distinct) | {baseline.get('s4_distinct_tok_s', 0):.3f} | {cur_metrics.get('s4_distinct_tok_s', 'n/a')} |",
+        f"| Tree-MTP single tok/s | {baseline.get('tree_mtp_single_tok_s', 0):.3f} | {cur_metrics.get('tree_mtp_single_tok_s', 'n/a')} |",
+        f"| Tree-MTP four-session tok/s | {baseline.get('tree_mtp_four_tok_s', 0):.3f} | {cur_metrics.get('tree_mtp_four_tok_s', 'n/a')} |",
         f"| Prefill tok/s | {baseline.get('prefill_tok_s', 0):.3f} | {prefill if prefill is not None else 'n/a'} |",
+        f"| Cache S4 hit rate % | {baseline.get('cache_s4_hit_rate_pct', 'n/a')} | {cur_metrics.get('cache_s4_hit_rate_pct', 'n/a')} |",
+        f"| Cache S4 misses/token | {baseline.get('cache_s4_misses_per_token', 'n/a')} | {cur_metrics.get('cache_s4_misses_per_token', 'n/a')} |",
+        f"| Cache S4 NVMe MB/token | {baseline.get('cache_s4_nvme_mb_per_token', 'n/a')} | {cur_metrics.get('cache_s4_nvme_mb_per_token', 'n/a')} |",
+        f"| Cache S4 prefetch precision % | {baseline.get('cache_s4_prefetch_precision_pct', 'n/a')} | {cur_metrics.get('cache_s4_prefetch_precision_pct', 'n/a')} |",
         f"| Peak Node RAM GB | {baseline.get('peak_ram_gb', 0):.3f} | {peak_ram if peak_ram is not None else 'n/a'} |",
         f"| Bandwidth Roofline % (100 GB/s/node) | {baseline.get('bw_util_pct', 0):.2f}% | {bw if bw is not None else 'n/a'} |",
         f"| Sync Wait % (S4) | {baseline.get('sync_wait_pct', 0):.2f}% | {sync_wait if sync_wait is not None else 'n/a'} |",
@@ -761,6 +802,11 @@ def main() -> int:
         "s1_tok_s": baseline["s1_tok_s"],
         "prefill_tok_s": baseline["prefill_tok_s"],
         "s4_tok_s": baseline["s4_tok_s"],
+        "s4_distinct_tok_s": baseline.get("s4_distinct_tok_s"),
+        "tree_mtp_single_tok_s": baseline.get("tree_mtp_single_tok_s"),
+        "tree_mtp_four_tok_s": baseline.get("tree_mtp_four_tok_s"),
+        "cache_s4_hit_rate_pct": baseline.get("cache_s4_hit_rate_pct"),
+        "cache_s4_misses_per_token": baseline.get("cache_s4_misses_per_token"),
         "sync_wait_pct": baseline["sync_wait_pct"],
         "bw_util_pct": baseline["bw_util_pct"],
         "peak_ram_gb": baseline["peak_ram_gb"],
