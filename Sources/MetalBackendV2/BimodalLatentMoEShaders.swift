@@ -4802,9 +4802,14 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         // Single coalesced dispatch handles BOTH MXFP4 and HOBBIT buckets (branch is per-bucket) and
         // mixes `count <= 2` scalar-dot + `count >= 3` MMA paths, instead of launching two
         // full indirect grids where half the threadgroups early-return on format mismatch.
-        encoder.setComputePipelineState(mtp ? dW1HobbitC12PSO : (useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO))
-        encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
-        encoder.setComputePipelineState(w1SqReLUPSO)
+        // Exact all-MXFP4 target layers have no HOBBIT buckets: skip the dead
+        // HOBBIT c12 indirect dispatch (56 early-return dispatches/token saved).
+        if !(forceGeneralTargetPath && !mtp) {
+            encoder.setComputePipelineState(mtp ? dW1HobbitC12PSO : (useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO))
+            encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
+        }
+        let exactMXFP4Fast = forceGeneralTargetPath && !mtp && params.batchM == 1
+        encoder.setComputePipelineState(exactMXFP4Fast ? w1MXFP4OnlyPSO : w1SqReLUPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
@@ -4815,9 +4820,11 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         encoder.setBuffer(effectiveWeightsBuf, offset: effectiveWeightsOffset, index: 5)
         encoder.setBuffer(pairLatentOutBuf, offset: pairLatentOutOffset, index: 6)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-        encoder.setComputePipelineState(mtp ? dW2HobbitC12PSO : (useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO))
-        encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
-        encoder.setComputePipelineState(w2PerPairPSO)
+        if !(forceGeneralTargetPath && !mtp) {
+            encoder.setComputePipelineState(mtp ? dW2HobbitC12PSO : (useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO))
+            encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
+        }
+        encoder.setComputePipelineState(exactMXFP4Fast ? w2MXFP4OnlyPSO : w2PerPairPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
     }
 
