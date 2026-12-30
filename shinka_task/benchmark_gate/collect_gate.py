@@ -50,7 +50,9 @@ BASE_ENV = {
 
 # Physical constants from shinka_handover.md
 M2_NODE_BANDWIDTH_GBS = 100.0
-PEAK_RAM_LIMIT_KB = 5_600_000  # ~5.6 GB per node non-swap ceiling
+# 6.00 GB/node (6 GiB, same display units as max_peak_ram_gb) non-swap ceiling
+# when the Tier-3 KV disk page cache is active.
+PEAK_RAM_LIMIT_KB = 6 * 1024 * 1024
 TRUNK_ALIGNED_BYTES = 1_297_499_392
 HOBBIT_SLICE_BYTES = 835_584  # all-MXFP4 exact mode
 
@@ -172,9 +174,12 @@ def _remote_run_script(rank: int, tag: str, timeout_s: int, env_extra: Dict[str,
     status = f"/tmp/shinka_{tag}_status{rank}"
     vm_before = f"/tmp/shinka_{tag}_vm_before{rank}.txt"
     vm_after = f"/tmp/shinka_{tag}_vm_after{rank}.txt"
+    kvok = f"/tmp/shinka_{tag}_kvok{rank}.txt"
+    kvfile = f"$HOME/Downloads/TTDD/run/v3-kv-rank{rank}/v3-kv-pages.bin"
     return f"""
 cd {REMOTE_ROOT}
-rm -f {log} {rss} {status} {vm_before} {vm_after}
+rm -f {log} {rss} {status} {vm_before} {vm_after} {kvok}
+if [ "${{TTDD_V3_KV_DISK:-1}}" != "0" ] && [ -f "{kvfile}" ]; then echo 1 > {kvok}; else echo 0 > {kvok}; fi
 vm_stat > {vm_before} 2>&1 || true
 rm -f {rss}
 ( while :; do
@@ -218,6 +223,7 @@ def _fetch_results(rank: int, tag: str) -> Dict[str, Any]:
         "status": f"/tmp/shinka_{tag}_status{rank}",
         "vm_before": f"/tmp/shinka_{tag}_vm_before{rank}.txt",
         "vm_after": f"/tmp/shinka_{tag}_vm_after{rank}.txt",
+        "kvok": f"/tmp/shinka_{tag}_kvok{rank}.txt",
     }
     cmd = "; ".join(
         f"echo '<<<{k}>>>'; cat {p} 2>/dev/null || true" for k, p in files.items()
@@ -251,6 +257,7 @@ def _fetch_results(rank: int, tag: str) -> Dict[str, Any]:
             pass
     out["rss_samples"] = rss_vals
     out["peak_rss_kb"] = max(rss_vals) if rss_vals else 0
+    out["kv_disk_ok"] = sections.get("kvok", "").strip() == "1"
     out["vm_before"] = parse_vm_stat(sections.get("vm_before", ""))
     out["vm_after"] = parse_vm_stat(sections.get("vm_after", ""))
     out["swapouts_delta_vmstat"] = (
@@ -333,6 +340,7 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
             "node": rr["node"],
             "exit_code": rr["exit_code"],
             "peak_rss_kb": rr["peak_rss_kb"],
+            "kv_disk_ok": rr.get("kv_disk_ok", False),
             "swapouts_delta_vmstat": rr["swapouts_delta_vmstat"],
             "traces": rr["traces"],
             "log_tail": rr["log_tail"],
@@ -585,12 +593,17 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
     swap_deltas_window = {
         i: gate_result["swapouts_delta_window"].get(NODES[i]) for i in range(4)
     }
-    ram_ok = max_peak_ram_kb <= PEAK_RAM_LIMIT_KB
+    kv_disk_flags = {rank: bool(per_rank[rank].get("kv_disk_ok")) for rank in range(4)}
+    kv_disk_ok = all(kv_disk_flags.values())
+    if not kv_disk_ok:
+        errors.append(f"Tier-3 KV disk cache page file unavailable/missing: {kv_disk_flags}")
+    # 6.00 GB/node ceiling applies only while the Tier-3 KV disk cache is working.
+    ram_ok = max_peak_ram_kb <= PEAK_RAM_LIMIT_KB and kv_disk_ok
     swap_ok = all((d is None or d <= 0) for d in swap_deltas_vmstat.values()) and all(
         (d is None or d <= 0) for d in swap_deltas_window.values()
     )
     if not ram_ok:
-        errors.append(f"peak RSS {max_peak_ram_kb} KB exceeds {PEAK_RAM_LIMIT_KB} KB")
+        errors.append(f"peak RSS {max_peak_ram_kb} KB exceeds {PEAK_RAM_LIMIT_KB} KB (6.00 GB/node, requires KV disk cache)")
     if not swap_ok:
         errors.append(f"swapout delta positive: vmstat={swap_deltas_vmstat} window={swap_deltas_window}")
 
@@ -686,6 +699,9 @@ def parse_gate_metrics(gate_result: Dict[str, Any]) -> Dict[str, Any]:
         "swapouts_delta_vmstat": swap_deltas_vmstat,
         "swapouts_delta_window": swap_deltas_window,
         "ram_ok": ram_ok,
+        "kv_disk_ok": kv_disk_ok,
+        "kv_disk_flags": kv_disk_flags,
+        "peak_ram_limit_kb": PEAK_RAM_LIMIT_KB,
         "swap_ok": swap_ok,
         "profiles": {
             "s1_sync_wait_pct": s1_sync_wait_pct,

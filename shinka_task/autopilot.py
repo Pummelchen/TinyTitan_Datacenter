@@ -51,7 +51,7 @@ TASK_SYS_MSG = """You are evolving the TTDD V3 distributed inference engine on a
 The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, Sources/MetalBackendV2/, Sources/TB4NetC/, Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent.
 
 Physical platform facts (roofline charter, no architectural direction prescribed):
-- 4x Apple M2 nodes, 8 GiB unified memory each; evaluator hard gate is peak process RSS <= 5.6 GB/node and zero macOS swapout delta. Exceeding stalls or disqualifies.
+- 4x Apple M2 nodes, 8 GiB unified memory each; evaluator hard gate is peak process RSS <= 6.00 GB/node (valid only when the Tier-3 KV disk page cache is active/working) and zero macOS swapout delta. Exceeding stalls or disqualifies.
 - Raw-L2 Thunderbolt ring (EtherType 0x88B5; no TCP/UDP for tensor traffic). Nominal unified memory bandwidth ~100 GB/s per node.
 - Fixed workload: deterministic greedy inference; golden greedy token outputs, held-out logit/perplexity gate, and zero-swap gate are mandatory.
 - Evaluator reports prefill tok/s, single-stream decode tok/s (S1), 4-session shared/forked decode tok/s (S4), 4-session distinct-prompt decode tok/s (S4-distinct), Tree-MTP single/four-session tok/s, cache hit rate / misses per token / NVMe MB per token / prefetch precision / resolve latency, compute % vs inter-node sync wait %, M2 memory-bandwidth utilization %, peak RSS per node.
@@ -525,7 +525,7 @@ def write_report(
             f"Run stopped at {now}. Reason: {stop_reason}.",
             f"Final best combined_score={cur_score:.4f} (speedup {speedup_pct:.2f}%), peak RSS={peak_ram} GB/node, "
             f"bandwidth roofline={bw}% of 100 GB/s/node, sync wait={sync_wait}%, rejected dead-ends={rejected}.",
-            "The physical bottleneck recorded by the evaluator telemetry is inter-node sync wait and memory-bandwidth utilization under the 5.6 GB/node zero-swap ceiling.",
+            "The physical bottleneck recorded by the evaluator telemetry is inter-node sync wait and memory-bandwidth utilization under the 6.00 GB/node zero-swap ceiling with the Tier-3 KV disk cache active.",
             "",
         ])
     REPORT_PATH.write_text("\n".join(lines))

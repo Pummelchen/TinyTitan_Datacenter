@@ -439,7 +439,8 @@ def format_text_feedback(
             f"Compute vs inter-node sync wait (S4): compute={metrics.get('compute_pct_s4')}% wait={metrics.get('sync_wait_pct_s4')}%"
         )
         lines.append(
-            f"Peak unified RSS KB per node: {metrics.get('peak_ram_kb')}; max={metrics.get('max_peak_ram_kb')} KB (limit {PEAK_RAM_LIMIT_KB})"
+            f"Peak unified RSS KB per node: {metrics.get('peak_ram_kb')}; max={metrics.get('max_peak_ram_kb')} KB "
+            f"(limit {PEAK_RAM_LIMIT_KB} KB = 6.00 GB/node, KV disk cache ok={metrics.get('kv_disk_ok')})"
         )
         lines.append(f"Swapout deltas node1..4: {metrics.get('swapouts_delta_vmstat')}; window={metrics.get('swapouts_delta_window')}")
         lines.append(f"Golden greedy outputs matched: {metrics.get('golden_matched')}; quality gate passed: {metrics.get('quality_passed')}")
@@ -634,6 +635,10 @@ def main(program_path: Path, results_dir: Path) -> int:
             "peak_ram_kb": peak_ram_kb,
             "max_peak_ram_kb": parsed.get("max_peak_ram_kb"),
             "max_peak_ram_gb": (parsed.get("max_peak_ram_kb") or 0) / 1024.0 / 1024.0,
+            "peak_ram_limit_kb": PEAK_RAM_LIMIT_KB,
+            "peak_ram_limit_gb": PEAK_RAM_LIMIT_KB / 1024.0 / 1024.0,
+            "kv_disk_ok": parsed.get("kv_disk_ok"),
+            "kv_disk_flags": parsed.get("kv_disk_flags"),
             "swapouts_delta_vmstat": parsed.get("swapouts_delta_vmstat"),
             "swapouts_delta_window": parsed.get("swapouts_delta_window"),
         }
