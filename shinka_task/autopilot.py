@@ -33,11 +33,14 @@ STATUS_PATH = RESULTS_DIR / "live_status.json"
 WEBUI_PID_PATH = TASK_DIR / "webui.pid"
 WEBUI_LOG_PATH = LOG_DIR / "shinka_visualize.log"
 LOCAL_LLM_BASE_URL = "http://127.0.0.1:8888/v1"
+SHIM_LLM_BASE_URL = "http://127.0.0.1:8899/v1"
+SHIM_CONTEXT_MAX_TOKENS = "256000"
+CONTEXT_PROXY_PID_PATH = TASK_DIR / "context_proxy.pid"
 LOCAL_LLM_MODEL_ID = "dendriteholdings/Ingot-VIII-35B"
 EMBED_PORT = 8765
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 EMBED_MODEL_ID = f"local/bge-small-en-v1.5@{LOCAL_LLM_BASE_URL}"
-LOCAL_MODEL_SPEC = f"local/{LOCAL_LLM_MODEL_ID}@{LOCAL_LLM_BASE_URL}"
+LOCAL_MODEL_SPEC = f"local/{LOCAL_LLM_MODEL_ID}@{SHIM_LLM_BASE_URL}"
 FLASH_MODEL = LOCAL_MODEL_SPEC
 LLM_REASONING = FLASH_MODEL
 LLM_FAST = FLASH_MODEL
@@ -84,6 +87,42 @@ def load_env() -> Dict[str, str]:
                 env[k.strip()] = v.strip()
                 os.environ.setdefault(k.strip(), v.strip())
     return env
+
+
+def ensure_context_proxy(env: Dict[str, str]) -> None:
+    """Start/verify the 256K context-fitting shim in front of the local LLM endpoint."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8899/health", timeout=3) as r:
+            if r.status == 200:
+                return
+    except Exception:
+        pass
+    log("starting 256K context-fitting proxy on 127.0.0.1:8899")
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    out = (LOG_DIR / "context_proxy.log").open("a")
+    proxy_env = env.copy()
+    proxy_env["SHINKA_CONTEXT_MAX_TOKENS"] = SHIM_CONTEXT_MAX_TOKENS
+    proxy_env["LOCAL_LLM_UPSTREAM_URL"] = LOCAL_LLM_BASE_URL
+    proxy_env["LOCAL_LLM_API_KEY"] = env.get("LOCAL_LLM_API_KEY") or env.get("LOCAL_OPENAI_API_KEY", "")
+    proc = subprocess.Popen(
+        [str(VENV_PY), str(TASK_DIR / "context_proxy.py"), "--port", "8899"],
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        env=proxy_env,
+        start_new_session=True,
+    )
+    CONTEXT_PROXY_PID_PATH.write_text(str(proc.pid))
+    for _ in range(30):
+        time.sleep(0.5)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8899/health", timeout=2) as r:
+                if r.status == 200:
+                    log(f"context proxy live pid={proc.pid} max_tokens={SHIM_CONTEXT_MAX_TOKENS}")
+                    return
+        except Exception:
+            continue
+    raise RuntimeError("context proxy failed to start on 127.0.0.1:8899")
 
 
 def ensure_embed_server() -> None:
@@ -793,7 +832,10 @@ def main() -> int:
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_TRIES", "3")
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_VALUE", "5")
     env.setdefault("SHINKA_LLM_MAX_RETRIES", "1")
+    env.setdefault("SHINKA_LLM_TIMEOUT", "7200")
+    env.setdefault("SHINKA_LLM_BACKOFF_MAX_TIME", "7200")
     ensure_embed_server()
+    ensure_context_proxy(env)
 
     baseline = load_baseline()
     tuning = compute_tuning(baseline)
