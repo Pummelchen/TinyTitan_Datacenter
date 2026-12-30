@@ -1,0 +1,116 @@
+{
+  "note": "Golden fixed-suite greedy outputs and logit-gate reference produced on 4x M2 nodes from branch shinka-baseline.",
+  "outputs": {
+    "seq_s1": [
+      1274,
+      1633,
+      1320,
+      20711,
+      1320,
+      1032,
+      1585,
+      74912,
+      1266,
+      1832,
+      1032,
+      1049,
+      1046,
+      30167,
+      1376,
+      60816
+    ],
+    "seq_s4": [
+      1274,
+      1633,
+      1320,
+      20711,
+      1320,
+      1032,
+      1585,
+      74912
+    ],
+    "distinct_seqs": [
+      [
+        1377,
+        14117,
+        80276,
+        13279
+      ],
+      [
+        84423,
+        1360,
+        93462,
+        71422
+      ],
+      [
+        2473,
+        1320,
+        20711,
+        1320
+      ],
+      [
+        14134,
+        8848,
+        220799,
+        90513
+      ]
+    ]
+  },
+  "quality_reference": {
+    "0": {
+      "holdout_tokens": 16,
+      "ppl_delta_pct": 0,
+      "greedy_agreement_pct": 100,
+      "passed": true,
+      "swapouts_delta": 0
+    },
+    "1": {
+      "holdout_tokens": 16,
+      "ppl_delta_pct": 0,
+      "greedy_agreement_pct": 100,
+      "passed": true,
+      "swapouts_delta": 0
+    },
+    "2": {
+      "holdout_tokens": 16,
+      "ppl_delta_pct": 0,
+      "greedy_agreement_pct": 100,
+      "passed": true,
+      "swapouts_delta": 0
+    },
+    "3": {
+      "holdout_tokens": 16,
+      "ppl_delta_pct": 0,
+      "greedy_agreement_pct": 100,
+      "passed": true,
+      "swapouts_delta": 0
+    }
+  },
+  "baseline_measured_smoke": {
+    "s1_tok_s": 15.13,
+    "s4_tok_s": 40.75,
+    "prefill_tok_s": 10.337643084784224,
+    "prefill_ms": 1160.8089791564942,
+    "s1_step_ms": 66.09,
+    "s4_step_ms": 98.15,
+    "max_peak_ram_kb": 5246096,
+    "peak_ram_kb": {
+      "0": 5240752,
+      "1": 5245360,
+      "2": 5232368,
+      "3": 5246096
+    },
+    "bandwidth_util_pct": 16.38134430353953,
+    "profile_breakdown": {
+      "s1_sync_wait_pct": 60.038662663853856,
+      "s4_sync_wait_pct": 62.85278694980678,
+      "s1_compute_pct": 39.961337336146144,
+      "s4_compute_pct": 37.14721305019322,
+      "s4_ring_collective_us": 21110.270782470703,
+      "s4_ring_poll_own_us": 40579.73960876465,
+      "s4_ring_poll_wait_us": 0.0,
+      "s1_ring_collective_us": 18349.687454223633,
+      "s1_ring_poll_own_us": 21329.864700317383
+    }
+  }
+}

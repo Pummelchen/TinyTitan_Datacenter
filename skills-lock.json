@@ -1,0 +1,33 @@
+{
+  "skills": {
+    "shinka-convert": {
+      "commit": "c0eeef7d873c42d8bbbe558b01b0aa52fadeefa7",
+      "computedHash": "35efc5db42a6f46b2c148b70e27d13a4b31b4da8eba8852f1a9257bd64c0f6c6",
+      "skillPath": "skills/shinka-convert/SKILL.md",
+      "source": "SakanaAI/ShinkaEvolve",
+      "sourceType": "github"
+    },
+    "shinka-inspect": {
+      "commit": "c0eeef7d873c42d8bbbe558b01b0aa52fadeefa7",
+      "computedHash": "6deaaf71b9b841ea8d7539b2dd5d5b0464ea2c7cfc9419b2d86ca249ec764b94",
+      "skillPath": "skills/shinka-inspect/SKILL.md",
+      "source": "SakanaAI/ShinkaEvolve",
+      "sourceType": "github"
+    },
+    "shinka-run": {
+      "commit": "c0eeef7d873c42d8bbbe558b01b0aa52fadeefa7",
+      "computedHash": "be56b5d92c1c685e9448e0d36704c84546b1303eb0aeead51f6835f66396e09a",
+      "skillPath": "skills/shinka-run/SKILL.md",
+      "source": "SakanaAI/ShinkaEvolve",
+      "sourceType": "github"
+    },
+    "shinka-setup": {
+      "commit": "c0eeef7d873c42d8bbbe558b01b0aa52fadeefa7",
+      "computedHash": "d10eb56de2b62a1bcbe816a79fbdf35327959238bd950ec35ad3cd9ff8803a0f",
+      "skillPath": "skills/shinka-setup/SKILL.md",
+      "source": "SakanaAI/ShinkaEvolve",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
