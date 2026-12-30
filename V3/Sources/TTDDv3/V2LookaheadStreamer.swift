@@ -662,9 +662,15 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         else {
             throw V2LookaheadError.invalidRoute("invalid MoE block or row count")
         }
+        // Exact all-MXFP4 mode is the lossless parity/quality path: every tree row
+        // (including off-spine branch nodes) must resolve its true top-10 experts.
+        // Skipping a cold off-spine expert renormalizes that row's weights and makes
+        // Tree-MTP target logits diverge from K0 (and from run to run depending on
+        // cache/prefetch state). Load cold experts for all rows in exact mode.
+        let requireAllRows = V3ExactMXFP4Runtime.enabled
         var requiresSpine: [Int: Bool] = [:]
         for row in 0..<rowCount {
-            let spine = isPrimarySpine[row] != 0
+            let spine = (isPrimarySpine[row] != 0) || requireAllRows
             for slot in 0..<10 {
                 let expert = Int(top10IDs[row * 10 + slot])
                 guard (0..<512).contains(expert) else {

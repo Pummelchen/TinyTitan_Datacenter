@@ -664,7 +664,11 @@ public enum TreeGDPAndSparseMQAShaders {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (chunk == 0u) {
+        // Process tree/current rows in the LAST split-K chunk so the unioned reduction
+        // order is: all prefix rows in order, then tree rows in order. This matches K0
+        // sequential decode (where accepted ancestor rows become the tail of the prefix
+        // list before the current tree row), eliminating M=1 vs M=6 softmax-order drift.
+        if (chunk == p.splitKChunks - 1u) {
             for (uint v_k = 0u; v_k < p.treeWidthV; ++v_k) {
                 const bool mask0 = treeMask[vBase * p.treeWidthV + v_k] != 0u;
                 const bool mask1 = hasQ1 && treeMask[(vBase + 1u) * p.treeWidthV + v_k] != 0u;
@@ -677,17 +681,89 @@ public enum TreeGDPAndSparseMQAShaders {
                 device const ulong* tv = (device const ulong*)(treeVBF16 + tkSlot);
                 const float4 va = v2_bf16x4_to_f32(tv[0]);
                 const float4 vb = v2_bf16x4_to_f32(tv[1]);
+                const bool needQ8 = (mask0 && v_k < vBase)
+                    || (mask1 && v_k < vBase + 1u)
+                    || (mask2 && v_k < vBase + 2u);
+                float4 kaQ = ka, kbQ = kb, vaQ = va, vbQ = vb;
+                // For ancestor tree rows, replicate the exact `q8Group64` quantize + BF16-round
+                // path used when K/V rows live in the Tier-1 prefix pool. Self rows stay raw BF16
+                // (matching K0's current-token raw tree row) so M=6 tree verification matches K0
+                // sequential decode for the same accepted path.
+                if (needQ8) {
+                    #define V3_TREE_Q8_LOCAL(TA, TB, OMIN, OMAX) \
+                        { \
+                            const float lmin = fmin(fmin(fmin((TA).x, (TA).y), fmin((TA).z, (TA).w)), \
+                                                   fmin(fmin((TB).x, (TB).y), fmin((TB).z, (TB).w))); \
+                            const float lmax = fmax(fmax(fmax((TA).x, (TA).y), fmax((TA).z, (TA).w)), \
+                                                   fmax(fmax((TB).x, (TB).y), fmax((TB).z, (TB).w))); \
+                            OMIN = fmin(OMIN, lmin); OMAX = fmax(OMAX, lmax); \
+                        }
+                    float kmin = INFINITY, kmax = -INFINITY;
+                    V3_TREE_Q8_LOCAL(ka, kb, kmin, kmax)
+                    float vmin = INFINITY, vmax = -INFINITY;
+                    V3_TREE_Q8_LOCAL(va, vb, vmin, vmax)
+                    #undef V3_TREE_Q8_LOCAL
+                    kmin = fmin(kmin, simd_shuffle_xor(kmin, 1u)); kmax = fmax(kmax, simd_shuffle_xor(kmax, 1u));
+                    kmin = fmin(kmin, simd_shuffle_xor(kmin, 2u)); kmax = fmax(kmax, simd_shuffle_xor(kmax, 2u));
+                    kmin = fmin(kmin, simd_shuffle_xor(kmin, 4u)); kmax = fmax(kmax, simd_shuffle_xor(kmax, 4u));
+                    vmin = fmin(vmin, simd_shuffle_xor(vmin, 1u)); vmax = fmax(vmax, simd_shuffle_xor(vmax, 1u));
+                    vmin = fmin(vmin, simd_shuffle_xor(vmin, 2u)); vmax = fmax(vmax, simd_shuffle_xor(vmax, 2u));
+                    vmin = fmin(vmin, simd_shuffle_xor(vmin, 4u)); vmax = fmax(vmax, simd_shuffle_xor(vmax, 4u));
+                    const ushort kBB = v2_f32_to_bf16_rne(kmin);
+                    const float kBF = v2_bf16_to_f32(kBB);
+                    const ushort kSB = (kmax > kBF) ? v2_f32_to_bf16_rne((kmax - kBF) * (1.0f / 255.0f)) : 0u;
+                    const float kSF = v2_bf16_to_f32(kSB);
+                    const float kInv = (kSF > 0.0f) ? (1.0f / kSF) : 0.0f;
+                    const ushort vBB = v2_f32_to_bf16_rne(vmin);
+                    const float vBF = v2_bf16_to_f32(vBB);
+                    const ushort vSB = (vmax > vBF) ? v2_f32_to_bf16_rne((vmax - vBF) * (1.0f / 255.0f)) : 0u;
+                    const float vSF = v2_bf16_to_f32(vSB);
+                    const float vInv = (vSF > 0.0f) ? (1.0f / vSF) : 0.0f;
+                    #define V3_TREE_Q8_ROUND(V, SF, INV, BF) \
+                        (float(uchar((SF > 0.0f) ? clamp(rint(((V) - (BF)) * (INV)), 0.0f, 255.0f) : 0.0f)) * (SF) + (BF))
+                    kaQ = v2_bf16x4_to_f32(v2_gdp_pack_bf16x4(float4(
+                        V3_TREE_Q8_ROUND(ka.x, kSF, kInv, kBF), V3_TREE_Q8_ROUND(ka.y, kSF, kInv, kBF),
+                        V3_TREE_Q8_ROUND(ka.z, kSF, kInv, kBF), V3_TREE_Q8_ROUND(ka.w, kSF, kInv, kBF))));
+                    kbQ = v2_bf16x4_to_f32(v2_gdp_pack_bf16x4(float4(
+                        V3_TREE_Q8_ROUND(kb.x, kSF, kInv, kBF), V3_TREE_Q8_ROUND(kb.y, kSF, kInv, kBF),
+                        V3_TREE_Q8_ROUND(kb.z, kSF, kInv, kBF), V3_TREE_Q8_ROUND(kb.w, kSF, kInv, kBF))));
+                    vaQ = v2_bf16x4_to_f32(v2_gdp_pack_bf16x4(float4(
+                        V3_TREE_Q8_ROUND(va.x, vSF, vInv, vBF), V3_TREE_Q8_ROUND(va.y, vSF, vInv, vBF),
+                        V3_TREE_Q8_ROUND(va.z, vSF, vInv, vBF), V3_TREE_Q8_ROUND(va.w, vSF, vInv, vBF))));
+                    vbQ = v2_bf16x4_to_f32(v2_gdp_pack_bf16x4(float4(
+                        V3_TREE_Q8_ROUND(vb.x, vSF, vInv, vBF), V3_TREE_Q8_ROUND(vb.y, vSF, vInv, vBF),
+                        V3_TREE_Q8_ROUND(vb.z, vSF, vInv, vBF), V3_TREE_Q8_ROUND(vb.w, vSF, vInv, vBF))));
+                    #undef V3_TREE_Q8_ROUND
+                }
                 if (mask0) {
-                    const float sc0 = simd_sum(v2_mqa_dot8(q00a, q00b, ka, kb)) * p.scale;
-                    V2_MQA_UPDATE(sc0, m0, s0, a00, a01, va, vb)
+                    const bool self0 = (v_k == vBase);
+                    if (self0) {
+                        const float sc0 = simd_sum(v2_mqa_dot8(q00a, q00b, ka, kb)) * p.scale;
+                        V2_MQA_UPDATE(sc0, m0, s0, a00, a01, va, vb)
+                    } else {
+                        const float sc0 = simd_sum(v2_mqa_dot8(q00a, q00b, kaQ, kbQ)) * p.scale;
+                        V2_MQA_UPDATE(sc0, m0, s0, a00, a01, vaQ, vbQ)
+                    }
                 }
                 if (mask1) {
-                    const float sc1 = simd_sum(v2_mqa_dot8(q10a, q10b, ka, kb)) * p.scale;
-                    V2_MQA_UPDATE(sc1, m1, s1, a10, a11, va, vb)
+                    const bool self1 = (v_k == vBase + 1u);
+                    if (self1) {
+                        const float sc1 = simd_sum(v2_mqa_dot8(q10a, q10b, ka, kb)) * p.scale;
+                        V2_MQA_UPDATE(sc1, m1, s1, a10, a11, va, vb)
+                    } else {
+                        const float sc1 = simd_sum(v2_mqa_dot8(q10a, q10b, kaQ, kbQ)) * p.scale;
+                        V2_MQA_UPDATE(sc1, m1, s1, a10, a11, vaQ, vbQ)
+                    }
                 }
                 if (mask2) {
-                    const float sc2 = simd_sum(v2_mqa_dot8(q20a, q20b, ka, kb)) * p.scale;
-                    V2_MQA_UPDATE(sc2, m2, s2, a20, a21, va, vb)
+                    const bool self2 = (v_k == vBase + 2u);
+                    if (self2) {
+                        const float sc2 = simd_sum(v2_mqa_dot8(q20a, q20b, ka, kb)) * p.scale;
+                        V2_MQA_UPDATE(sc2, m2, s2, a20, a21, va, vb)
+                    } else {
+                        const float sc2 = simd_sum(v2_mqa_dot8(q20a, q20b, kaQ, kbQ)) * p.scale;
+                        V2_MQA_UPDATE(sc2, m2, s2, a20, a21, vaQ, vbQ)
+                    }
                 }
             }
         }

@@ -272,7 +272,10 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         self.wideReadPSO = try device.makeComputePipelineState(function: rFn)
         self.wideWriteInPlacePSO = try device.makeComputePipelineState(function: wFn)
         self.wideWriteReadPSO = try device.makeComputePipelineState(function: wrFn)
-        self.linearPipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+        self.linearPipelines = try Q8G32LinearPipelines(
+            shaderLibrary: shaderLib,
+            forceGEMVAllM: V3ExactMXFP4Runtime.enabled
+        )
         self.moePipelines = try BimodalLatentMoEPipelines(
             shaderLibrary: shaderLib,
             dShaderLibrary: dShaderLib,
