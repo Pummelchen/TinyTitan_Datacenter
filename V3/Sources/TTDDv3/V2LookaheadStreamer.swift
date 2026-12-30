@@ -139,11 +139,25 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     public static let hiddenColumns = 3_072
     public static let gateRows = 512
     public static let maxSpineRows = 16
-    public static let predictedExpertsPerRow: Int = {
+    private static let predictedExpertsPerRowOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
             return v
         }
+        return nil
+    }()
+    public static let predictedExpertsPerRow: Int = {
+        if let v = predictedExpertsPerRowOverride { return v }
         return V3ExactMXFP4Runtime.enabled ? 10 : 12
+    }()
+    /// Distinct multi-row (S4) sessions have 4x the expert footprint; over-fetching
+    /// 10 predictions/row/layer saturates NVMe (measured 227 ms/step). Default
+    /// exact-mode multi-row prefetch to 4 experts/row (measured 192 ms/step).
+    private static let predictedExpertsPerRowMulti: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK_MULTI"], let v = Int(raw), v >= 1, v <= 64 {
+            return min(12, v)
+        }
+        if let v = predictedExpertsPerRowOverride { return min(12, v) }
+        return V3ExactMXFP4Runtime.enabled ? 4 : predictedExpertsPerRow
     }()
     private static let lookaheadDepthOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_DEPTH"], let v = Int(raw), v >= 1, v <= 12 {
@@ -531,7 +545,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             throw error
         }
 
-        let kTop = Self.predictedExpertsPerRow // 12
+        let kTop = spineRowCount <= 1 ? Self.predictedExpertsPerRow : Self.predictedExpertsPerRowMulti
         var topVals = (
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
