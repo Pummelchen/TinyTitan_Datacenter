@@ -449,9 +449,19 @@ def main(program_path: Path, results_dir: Path) -> int:
         gate_result = None
         parsed = None
         stage_log("BENCHMARK", f"start tag={tag} hard_timeout={timeout_s}s baseline_cycle={baseline_cycle:.1f}s")
+        gate_deadline = time.time() + timeout_s
         try:
             gate_result = cg.run_fixed_gate(tag, timeout_s)
             parsed = cg.parse_gate_metrics(gate_result)
+            # Known intermittent raw-L2 startup failure on this hardware: one clean retry within the same wall budget.
+            if any("raw-L2" in str(e) for e in (parsed.get("errors") or [])) and time.time() < gate_deadline - 30:
+                stage_log("BENCHMARK", "raw-L2 failure detected; cleanup + single retry within hard timeout budget")
+                cg.kill_sweep()
+                time.sleep(2)
+                retry_budget = max(30, int(gate_deadline - time.time()))
+                tag_retry = tag + "_retry"
+                gate_result = cg.run_fixed_gate(tag_retry, retry_budget)
+                parsed = cg.parse_gate_metrics(gate_result)
             stage_log("BENCHMARK", f"done wall={gate_result.get('wall_seconds',0):.1f}s errors={len(parsed.get('errors') or [])}")
         except Exception as e:
             parsed = {"errors": [f"gate exception: {e}"]}
