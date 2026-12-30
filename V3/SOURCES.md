@@ -53,3 +53,9 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `V3/Tests/TTDDv3Tests/` — V3 hardware probes and gates: `V3PackerGateTests`, `V3PerformanceProbeTests`, `V3WideFusionParityTests`, plus the copied/renamed V2 regression tests.
 - `V3/RESULTS.md` — measured status (packer gate PASS on all four nodes; K0 performance targets open with measured root cause).
 - Shared supporting edits: `Sources/MetalBackendV2/V2ShaderLibrary.swift` (added verified fused wide write/read kernel; not enabled in production path), `Sources/TB4NetC/TB4NetMessageChannel.c` (longer helper pause sleep while parked for single-frame K0 steps).
+
+## All-HOBBIT runtime mode (2026-12-30)
+
+- `V2MemoryArena.v3AllHobbit` (`TTDD_V3_ALL_HOBBIT=1`) selects an all-HOBBIT expert arena profile: no pinned MXFP4 region, one adaptive Tier-1 pool of **3,794 HOBBIT slots** (baseline, exact fit with 512 MTP slots in the unchanged `2,287.625 MiB` expert arena; `+241` shifted) plus the unchanged 1,200-slot POSIX Tier-2 warm pool.
+- `V2MemoryArena.resolveAllHobbitExpertSource` resolves `models/mistral5nano-v3/nodeN/experts_v3.bin` (fallback `experts_tail_v2.bin`; optional `TTDD_V3_EXPERTS_FILE` override). All HOBBIT warm seeds and NVMe exact/preload reads use this all-HOBBIT source with `key * 557,056` offsets.
+- The arena seeds all 2,688 manifest hot experts as canonical HOBBIT slices into adaptive Tier-1 slots `0..<2688`; `V2S3FIFOExpertCache` indexes them adaptively (evictable, no pinned MXFP4 lock) and leaves 1,106 dynamic slots plus 1,200 T2 slots.

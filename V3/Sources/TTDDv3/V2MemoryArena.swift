@@ -14,6 +14,26 @@ import Metal
 /// 3. Once `isSealed == true`, any call to `allocateGPU(...)` fails immediately via `preconditionFailure`.
 public final class V2MemoryArena: @unchecked Sendable {
     public static let pageSize: Int = 16_384
+    /// Opt-in V3 all-HOBBIT runtime mode (`TTDD_V3_ALL_HOBBIT=1`):
+    /// no pinned MXFP4 region; the whole expert arena is one adaptive
+    /// HOBBIT Tier-1 pool (`3,794` baseline / `4,035` shifted slots) plus
+    /// the unchanged `512` MTP HOBBIT slots.
+    public static let v3AllHobbit = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT"] == "1"
+    public static let v3AllHobbitAdaptiveTier1Slots: Int = 3_794
+    /// Unused scratch headroom (single-wave block-wait path) for ring-ready
+    /// tagged publish words: starts after wave0/wave1 scratch end (~65.34 MiB)
+    /// and ends well before the MTP lm-head slot region (~80.1 MiB).
+    public static let v3RingPublishOffset: Int = scratchRingBytes - 40 * 1_024 * 1_024
+    public static let v3AllHobbitSeedMode = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT_SEEDS"] ?? "warm"
+    public static func allHobbitSeedEntries(
+        from hot: [V2NodeManifest.HotExpertSlotEntry]
+    ) -> [V2NodeManifest.HotExpertSlotEntry] {
+        switch v3AllHobbitSeedMode {
+        case "0", "none": return []
+        case "all": return hot
+        default: return hot.filter { !$0.isMXFP4 } // legacy warm HOBBIT set (1,216 across all layers)
+        }
+    }
 
     // Exact 4 IOGPU MTLBuffers (sum = 4,227,891,200 B = 4,032.03125 MiB)
     public static let trunkBytes: Int       = 1_335_885_824 // 1,274.000 MiB (.storageModeShared)
@@ -50,8 +70,20 @@ public final class V2MemoryArena: @unchecked Sendable {
             }
         }
 
+        public var adaptiveTier1HobbitSlots: Int {
+            if V2MemoryArena.v3AllHobbit {
+                return V2MemoryArena.v3AllHobbitAdaptiveTier1Slots + (self == .shifted4160 ? 241 : 0)
+            }
+            return V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots
+        }
+
         public var expertArenaBytes: Int {
-            V2Constants.arenaHeaderBytes
+            if V2MemoryArena.v3AllHobbit {
+                return V2Constants.arenaHeaderBytes
+                    + (adaptiveTier1HobbitSlots + V2Constants.pinnedMTPHobbitSlots)
+                    * V2Constants.hobbitSliceBytes
+            }
+            return V2Constants.arenaHeaderBytes
                 + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
                 + (V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots + V2Constants.pinnedMTPHobbitSlots)
                 * V2Constants.hobbitSliceBytes
@@ -154,11 +186,11 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// `pinnedWarmHobbitOffset` are coalesced with the dynamic pool into one
     /// runtime-managed LRU/S3-FIFO region (`1,586` baseline / `1,827` shifted).
     public var adaptiveTier1HobbitSlots: Int {
-        V2Constants.pinnedWarmHobbitSlots + profile.dynamicTier1HobbitSlots
+        profile.adaptiveTier1HobbitSlots
     }
-    public static let adaptiveTier1Offset: Int = pinnedWarmHobbitOffset
+    public static let adaptiveTier1Offset: Int = v3AllHobbit ? V2Constants.arenaHeaderBytes : pinnedWarmHobbitOffset
     public var pinnedMTPHobbitBufferOffset: Int {
-        Self.dynamicTier1Offset + profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+        Self.adaptiveTier1Offset + profile.adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
     }
 
     public private(set) var isSealed: Bool = false
@@ -243,8 +275,18 @@ public final class V2MemoryArena: @unchecked Sendable {
         Self.touchPages(pT2K, byteCount: Self.posixTier2KVBytes)
         Self.touchPages(pTop16, byteCount: Self.posixTop16KEmbedBytes)
 
+        let mtpHobbitOffset = Self.adaptiveTier1Offset + profile.adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
+        let seededTier1Slots = Self.v3AllHobbit
+            ? Self.allHobbitSeedEntries(from: manifest?.hotExpertSlots ?? []).count
+            : V2Constants.pinnedWarmHobbitSlots
+
         // Populate V2ArenaHeader (64 KiB)
-        Self.writeArenaHeader(into: experts.contents(), dynamicSlots: profile.dynamicTier1HobbitSlots)
+        Self.writeArenaHeader(
+            into: experts.contents(),
+            dynamicSlots: Self.v3AllHobbit ? profile.adaptiveTier1HobbitSlots : profile.dynamicTier1HobbitSlots,
+            mxfp4Slots: Self.v3AllHobbit ? 0 : V2Constants.pinnedMXFP4Slots,
+            warmSlots: Self.v3AllHobbit ? 0 : V2Constants.pinnedWarmHobbitSlots
+        )
 
         // Load packed V2 artifacts if a node directory was provided
         if let dir = v2NodeDirectory, let manifest {
@@ -255,7 +297,7 @@ public final class V2MemoryArena: @unchecked Sendable {
                     trunkPtr: trunk.contents(),
                     expertsPtr: experts.contents(),
                     top16KPtr: pTop16,
-                    mtpHobbitOffset: Self.dynamicTier1Offset + profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+                    mtpHobbitOffset: mtpHobbitOffset
                 )
                 self.trunkLoadedBytes = loaded.trunkBytes
                 self.codebooksOffsetInTrunk = loaded.codebooksOffset
@@ -287,10 +329,12 @@ public final class V2MemoryArena: @unchecked Sendable {
         rSet.commit()
         self.residencySet = rSet
 
+        let freeTier1Start = Self.adaptiveTier1Offset + seededTier1Slots * V2Constants.hobbitSliceBytes
+        let freeTier1Bytes = max(0, profile.adaptiveTier1HobbitSlots - seededTier1Slots) * V2Constants.hobbitSliceBytes
         memset(
-            experts.contents().advanced(by: Self.dynamicTier1Offset),
+            experts.contents().advanced(by: freeTier1Start),
             0,
-            profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
+            freeTier1Bytes
         )
         memset(stateKV.contents(), 0, Self.stateAndKVBytes)
         memset(scratch.contents(), 0, Self.scratchRingBytes)
@@ -302,9 +346,8 @@ public final class V2MemoryArena: @unchecked Sendable {
             if let blit = warmCB.makeBlitCommandEncoder() {
                 blit.fill(buffer: scratch, range: 0..<Self.scratchRingBytes, value: 0)
                 blit.fill(buffer: stateKV, range: 0..<Self.stateAndKVBytes, value: 0)
-                let dynLen = profile.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
-                if dynLen > 0 {
-                    blit.fill(buffer: experts, range: Self.dynamicTier1Offset..<(Self.dynamicTier1Offset + dynLen), value: 0)
+                if freeTier1Bytes > 0 {
+                    blit.fill(buffer: experts, range: freeTier1Start..<(freeTier1Start + freeTier1Bytes), value: 0)
                 }
                 // Touch 4-byte strides into `trunk` and `experts` via 16-byte self-copies into `scratch` to pre-fault read PTEs!
                 let pageStride = 16 * 1_024 * 1_024
@@ -439,13 +482,18 @@ public final class V2MemoryArena: @unchecked Sendable {
         }
     }
 
-    private static func writeArenaHeader(into base: UnsafeMutableRawPointer, dynamicSlots: Int = V2Constants.dynamicTier1HobbitSlots) {
+    private static func writeArenaHeader(
+        into base: UnsafeMutableRawPointer,
+        dynamicSlots: Int = V2Constants.dynamicTier1HobbitSlots,
+        mxfp4Slots: Int = V2Constants.pinnedMXFP4Slots,
+        warmSlots: Int = V2Constants.pinnedWarmHobbitSlots
+    ) {
         memset(base, 0, V2Constants.arenaHeaderBytes)
         let u32 = base.assumingMemoryBound(to: UInt32.self)
         u32[0] = 0x3256_5241 // "ARV2"
         u32[1] = 1
-        u32[2] = UInt32(V2Constants.pinnedMXFP4Slots)
-        u32[3] = UInt32(V2Constants.pinnedWarmHobbitSlots)
+        u32[2] = UInt32(mxfp4Slots)
+        u32[3] = UInt32(warmSlots)
         u32[4] = UInt32(dynamicSlots)
         u32[5] = UInt32(V2Constants.pinnedMTPHobbitSlots)
         let crc = Hobbit2D32Layout.crc32(base.assumingMemoryBound(to: UInt8.self), count: 24)
@@ -519,6 +567,22 @@ public final class V2MemoryArena: @unchecked Sendable {
         return manifest
     }
 
+    public static func resolveAllHobbitExpertSource(nodeDir: URL) -> URL {
+        if let env = ProcessInfo.processInfo.environment["TTDD_V3_EXPERTS_FILE"], !env.isEmpty {
+            return URL(fileURLWithPath: env)
+        }
+        let siblingModels = nodeDir
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("mistral5nano-v3", isDirectory: true)
+            .appendingPathComponent(nodeDir.lastPathComponent, isDirectory: true)
+        let candidate = siblingModels.appendingPathComponent("experts_v3.bin")
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        return nodeDir.appendingPathComponent("experts_tail_v2.bin")
+    }
+
     private static func populateFromArtifacts(
         nodeDir: URL,
         manifest: V2NodeManifest,
@@ -546,27 +610,59 @@ public final class V2MemoryArena: @unchecked Sendable {
             throw ArenaError.artifactLoadFailed("unexpected codebooks4d_v2.bin size \(cbBytes)")
         }
 
-        // 2. Load `experts_hot_v2.bin` slices into their exact `arenaOffset` slots (`MXFP4` region + warm `HOBBIT` region)
-        let hotURL = nodeDir.appendingPathComponent("experts_hot_v2.bin")
-        let hotFD = open(hotURL.path, O_RDONLY)
-        guard hotFD >= 0 else {
-            throw ArenaError.artifactLoadFailed("cannot open \(hotURL.path)")
-        }
-        defer { close(hotFD) }
-        guard fcntl(hotFD, F_NOCACHE, 1) != -1 else {
-            throw ArenaError.artifactLoadFailed("fcntl(F_NOCACHE) failed for \(hotURL.path) errno=\(errno)")
-        }
-
-        for entry in manifest.hotExpertSlots {
-            guard Int(entry.arenaOffset) + entry.byteCount <= Self.dynamicTier1Offset else {
-                throw ArenaError.artifactLoadFailed("hot expert arenaOffset out of pinned bounds")
+        // 2. Expert hot/warm seeding.
+        if V2MemoryArena.v3AllHobbit {
+            // All-HOBBIT mode: seed every manifest hot expert (both former MXFP4
+            // and warm HOBBIT keys) as canonical HOBBIT slices into sequential
+            // adaptive Tier-1 slots from the deduplicated `experts_v3.bin`
+            // (fallback: V2 all-HOBBIT tail; both use key * 557,056 layout).
+            let sourceURL = Self.resolveAllHobbitExpertSource(nodeDir: nodeDir)
+            let srcFD = open(sourceURL.path, O_RDONLY)
+            guard srcFD >= 0 else {
+                throw ArenaError.artifactLoadFailed("cannot open \(sourceURL.path)")
             }
-            try preadFull(
-                fd: hotFD,
-                into: expertsPtr.advanced(by: Int(entry.arenaOffset)),
-                byteCount: entry.byteCount,
-                offset: entry.fileOffset
-            )
+            defer { close(srcFD) }
+            guard fcntl(srcFD, F_NOCACHE, 1) != -1 else {
+                throw ArenaError.artifactLoadFailed("fcntl(F_NOCACHE) failed for \(sourceURL.path) errno=\(errno)")
+            }
+            var seedSlot = 0
+            for entry in Self.allHobbitSeedEntries(from: manifest.hotExpertSlots) {
+                let key = entry.moeOrdinal * V2Constants.routedExpertsPerBlock + Int(entry.expertID)
+                let dst = expertsPtr.advanced(by: Self.adaptiveTier1Offset + seedSlot * V2Constants.hobbitSliceBytes)
+                try preadFull(
+                    fd: srcFD,
+                    into: dst,
+                    byteCount: V2Constants.hobbitSliceBytes,
+                    offset: UInt64(key) * UInt64(V2Constants.hobbitSliceBytes)
+                )
+                seedSlot += 1
+            }
+            guard seedSlot <= V2MemoryArena.v3AllHobbitAdaptiveTier1Slots else {
+                throw ArenaError.artifactLoadFailed("all-HOBBIT warm seed exceeds adaptive Tier-1 slots")
+            }
+        } else {
+            // V2 baseline: load `experts_hot_v2.bin` slices into their exact `arenaOffset` slots.
+            let hotURL = nodeDir.appendingPathComponent("experts_hot_v2.bin")
+            let hotFD = open(hotURL.path, O_RDONLY)
+            guard hotFD >= 0 else {
+                throw ArenaError.artifactLoadFailed("cannot open \(hotURL.path)")
+            }
+            defer { close(hotFD) }
+            guard fcntl(hotFD, F_NOCACHE, 1) != -1 else {
+                throw ArenaError.artifactLoadFailed("fcntl(F_NOCACHE) failed for \(hotURL.path) errno=\(errno)")
+            }
+
+            for entry in manifest.hotExpertSlots {
+                guard Int(entry.arenaOffset) + entry.byteCount <= Self.dynamicTier1Offset else {
+                    throw ArenaError.artifactLoadFailed("hot expert arenaOffset out of pinned bounds")
+                }
+                try preadFull(
+                    fd: hotFD,
+                    into: expertsPtr.advanced(by: Int(entry.arenaOffset)),
+                    byteCount: entry.byteCount,
+                    offset: entry.fileOffset
+                )
+            }
         }
 
         // 3. Load all `512` `mtp_experts_v2.bin` into `mtpHobbitOffset`

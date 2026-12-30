@@ -44,9 +44,12 @@ final class V3PerformanceProbeTests: XCTestCase {
                 cur = try runner.stepDecodeK0(activeSessions: (0..<sessions).map { ($0, cur[$0]) })
             }
             let t0 = V2Trace.continuousTimeMicroseconds()
+            var seq: [Int] = []
             for _ in 0..<steps {
                 cur = try runner.stepDecodeK0(activeSessions: (0..<sessions).map { ($0, cur[$0]) })
+                seq.append(cur[0])
             }
+            V2Trace.emit(["task": "V3-PROBE-SEQ", "rank": rank, "sessions": sessions, "seq": seq])
             let el = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
             return (Double(sessions * steps) / (el / 1_000_000.0), el / 1_000.0 / Double(steps))
         }

@@ -113,3 +113,14 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 | Real adaptive cache exact reads, block wait + flag sync | 155.15 ms (6.45 tok/s) | 188.47 ms (21.22 tok/s) |
 | GPU→CPU shared flag visibility test (`V3-GPU-FLAG`) | seen_before_completion=true, 588 µs including cold launch | — |
 | Real-cache per-step NVMe bytes / misses (rank 0 log) | 32–94 MB/token; cumulative misses +70–120/step | exceeds ≤15 MB & ≤30 gates |
+
+## Tagged publish / all-HOBBIT measurements (2026-12-30 later)
+
+| Experiment | S1 | S4 | Notes |
+|---|---:|---:|---|
+| Ring+slot flag sync real cache | 114.1 ms (8.76 tok/s) | 129.3 ms (30.93 tok/s) | Sequence exact vs baseline |
+| Ring+slot flag sync static/bypass mock | 63.3 ms (15.79) | 72.3 ms (55.29) | — |
+| Ring+slot flag sync static/bypass real | 100.5 ms (9.95) | 117.7 ms (33.99) | — |
+| Profiled static real | 93.7 ms (10.67) | 118.8 ms (33.68) | ring_collective 13.3 ms, pump 87 ms |
+| All-HOBBIT no prefetch | 162.9 ms (6.14) | 189.1 ms (21.15) | 45–64 misses, 25–38 MB/token |
+| All-HOBBIT prefetch | 106.5 ms (9.39) | 128.4 ms (31.16) | 34–54 misses, 14–30 MB/token |

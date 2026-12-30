@@ -116,7 +116,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         profile: V2MemoryArena.ArenaProfile? = nil
     ) {
         let effectiveProfile = arena?.profile ?? profile ?? .baseline4032
-        let dynCap = V2Constants.pinnedWarmHobbitSlots + effectiveProfile.dynamicTier1HobbitSlots
+        let dynCap = effectiveProfile.adaptiveTier1HobbitSlots
         let t2Cap = effectiveProfile.tier2PosixExpertSlots
         let sCap = max(1, t2Cap / 5) // exact 20% Small FIFO (`240` at `1,200`, `191` at `959`)
         let mCap = t2Cap - sCap      // exact 80% Main FIFO  (`960` at `1,200`, `768` at `959`)
@@ -149,7 +149,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             precondition(entry.arenaOffset <= UInt64(Int.max),
                          "pinned hot slot arenaOffset does not fit Int")
             let arenaOffset = Int(entry.arenaOffset)
-            if entry.isMXFP4 {
+            if entry.isMXFP4 && !V2MemoryArena.v3AllHobbit {
                 pOff[key] = arenaOffset
                 pFmt[key] = .mxfp4
             }
@@ -166,11 +166,21 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         // Seed the adaptive T1 pool with the 1,216 preloaded warm HOBBIT slices
         // (they were physically loaded into `adaptiveTier1Offset` by the arena).
         var seeded = 0
-        for entry in hotExpertSlots where !entry.isMXFP4 {
+        let seedEntries = V2MemoryArena.v3AllHobbit
+            ? V2MemoryArena.allHobbitSeedEntries(from: hotExpertSlots)
+            : hotExpertSlots
+        for entry in seedEntries {
+            if !V2MemoryArena.v3AllHobbit && entry.isMXFP4 { continue }
             let key = entry.moeOrdinal * V2Constants.routedExpertsPerBlock + Int(entry.expertID)
-            let rel = Int(entry.arenaOffset) - V2MemoryArena.adaptiveTier1Offset
-            precondition(rel >= 0 && rel % V2Constants.hobbitSliceBytes == 0, "invalid V3 HOBBIT hot arena offset")
-            let slot = rel / V2Constants.hobbitSliceBytes
+            let slot: Int
+            if V2MemoryArena.v3AllHobbit {
+                // Arena seeded every manifest hot expert sequentially as HOBBIT.
+                slot = seeded
+            } else {
+                let rel = Int(entry.arenaOffset) - V2MemoryArena.adaptiveTier1Offset
+                precondition(rel >= 0 && rel % V2Constants.hobbitSliceBytes == 0, "invalid V3 HOBBIT hot arena offset")
+                slot = rel / V2Constants.hobbitSliceBytes
+            }
             precondition(slot >= 0 && slot < dynCap, "V3 HOBBIT hot slot out of adaptive T1 bounds")
             precondition(t1Key[slot] < 0, "duplicate V3 HOBBIT hot slot")
             t1Key[slot] = Int32(key)
@@ -179,7 +189,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             keyToT1Slot[key] = Int16(slot)
             seeded += 1
         }
-        precondition(seeded == V2Constants.pinnedWarmHobbitSlots, "expected 1,216 V3 warm HOBBIT slots")
+        let expectedSeed = V2MemoryArena.v3AllHobbit ? seedEntries.count : V2Constants.pinnedWarmHobbitSlots
+        precondition(seeded == expectedSeed, "unexpected V3 warm HOBBIT seed count \(seeded) != \(expectedSeed)")
         self.t2Key = [Int32](repeating: -1, count: t2Cap)
         self.t2Freq = [UInt8](repeating: 0, count: t2Cap)
         self.t2PinnedEpoch = [UInt64](repeating: 0, count: t2Cap)

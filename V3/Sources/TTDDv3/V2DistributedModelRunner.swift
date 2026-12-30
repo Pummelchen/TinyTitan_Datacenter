@@ -37,6 +37,8 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
     let prefetchReadPSO: MTLComputePipelineState
     let storeFlagPSO: MTLComputePipelineState
     let waitFlagPSO: MTLComputePipelineState
+    let publishTop10PSO: MTLComputePipelineState
+    let publishRingPSO: MTLComputePipelineState
     let clockBurnPSO: MTLComputePipelineState
 
     private static let mslSource: String = """
@@ -466,6 +468,44 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         atomic_store_explicit(&flags[idx], value, memory_order_relaxed);
     }
 
+    kernel void v2_aux_publish_top10(
+        device const ushort* src [[buffer(0)]],
+        device atomic_uint* dst [[buffer(1)]],
+        constant uint& batchM [[buffer(2)]],
+        constant uint& tag [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        const uint m = tid;
+        if (m >= batchM) return;
+        uint chunks[4] = {0u, 0u, 0u, 0u};
+        for (uint k = 0u; k < 10u; ++k) {
+            const uint id = uint(src[m * 10u + k]) & 511u;
+            const uint bit = k * 9u;
+            for (uint b = 0u; b < 9u; ++b) {
+                if (((id >> b) & 1u) != 0u) {
+                    const uint pos = bit + b;
+                    chunks[pos / 24u] |= (1u << (pos % 24u));
+                }
+            }
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+            atomic_store_explicit(&dst[m * 4u + j], (tag & 0xFFu) | (chunks[j] << 8u), memory_order_relaxed);
+        }
+    }
+
+    kernel void v2_aux_publish_ring(
+        device const ushort* src [[buffer(0)]],
+        device atomic_uint* dst [[buffer(1)]],
+        constant uint& wordCount [[buffer(2)]],
+        constant uint& tag [[buffer(3)]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        for (uint i = tid; i < wordCount; i += 32u) {
+            const uint v = uint(src[i]);
+            atomic_store_explicit(&dst[i], tag | v, memory_order_relaxed);
+        }
+    }
+
     kernel void v2_aux_wait_flag(
         device const atomic_uint* flags [[buffer(0)]],
         constant uint&            idx [[buffer(1)]],
@@ -535,6 +575,8 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         self.prefetchReadPSO = try makePSO("v2_aux_prefetch_uint4")
         self.storeFlagPSO = try makePSO("v2_aux_store_flag")
         self.waitFlagPSO = try makePSO("v2_aux_wait_flag")
+        self.publishTop10PSO = try makePSO("v2_aux_publish_top10")
+        self.publishRingPSO = try makePSO("v2_aux_publish_ring")
         self.clockBurnPSO = try makePSO("v2_aux_clock_burn")
     }
 }
@@ -885,6 +927,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3SplitCB = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_CB"] == "1"
     private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] == "1"
     private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] == "1"
+    private static let v3RingFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_RING_FLAG_SYNC"] == "1"
     private static let v3FlagDebug = ProcessInfo.processInfo.environment["TTDD_V3_FLAG_DEBUG"] == "1"
     private static let v3PumpSleepUs: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_PUMP_SLEEP_US"], let v = UInt32(raw) {
@@ -6160,7 +6203,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             context: waveAPrep,
             computeAllLogits: true,
             k0Profiler: k0Profiler,
-            enableSlotFlagSync: Self.v3SlotFlagSync && waveBPrep == nil && !Self.v3SplitCB
+            enableSlotFlagSync: Self.v3SlotFlagSync && waveBPrep == nil && !Self.v3SplitCB,
+            enableRingFlagSync: Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB
         )
         let maskA = Self.v3CallbackMask
         let callbacksA: V2MacroBlockExecutor.BlockComputeCallbacks = maskA == 0x3f
@@ -6275,6 +6319,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         let topIDs = scratchBase.ptr
                             .advanced(by: wave0Local.top10IDsOffset)
                             .assumingMemoryBound(to: UInt16.self)
+                        if Self.v3FlagDebug {
+                            let ids = (0..<10).map { topIDs[$0] }
+                            fputs("DBGTOP rank=\(self.rank) epoch=\(epoch) ord=\(handshake.moeOrdinal) ids=\(ids)\n", stderr); fflush(stderr)
+                        }
                         let spine = scratchBase.ptr
                             .advanced(by: wave0Local.isPrimarySpineOffset)
                             .assumingMemoryBound(to: UInt8.self)
@@ -6636,16 +6684,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                     let w1: Double
                     if Self.v3SlotFlagSync {
-                        let flags = artifacts.arena.scratchRingBuffer.contents()
-                            .advanced(by: V2MemoryArena.scratchRingBytes - 2_048)
+                        let pubPtr = artifacts.arena.scratchRingBuffer.contents()
+                            .advanced(by: V2MemoryArena.scratchRingBytes - 2_048 + 1_024)
                             .assumingMemoryBound(to: UInt32.self)
-                        let want = UInt32(truncatingIfNeeded: hs.signalValue)
-                        if Self.v3FlagDebug {
-                            fputs("FLAGDBG wait ord=\(hs.moeOrdinal) want=\(want)\n", stderr); fflush(stderr)
-                        }
+                        let topPtr = scratchBase.ptr
+                            .advanced(by: wave0Local.top10IDsOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let tag = UInt32(truncatingIfNeeded: hs.signalValue) & 0xFF
+                        let pubWords = waveABatchM * 4
                         var spins: UInt64 = 0
                         let flagDeadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
-                        while tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8) < want {
+                        while true {
+                            var allReady = true
+                            for w in 0..<pubWords {
+                                if (tb4V2FlagLoadAcquire(pubPtr + w) & 0xFF) != tag {
+                                    allReady = false
+                                    break
+                                }
+                            }
+                            if allReady { break }
                             spins &+= 1
                             if Self.v3PumpSleepUs > 0 {
                                 if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
@@ -6653,13 +6710,26 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 V2PolledRingEngine.pollYield()
                             }
                             if (spins & 0xFFF) == 0, V2Trace.continuousTimeMicroseconds() > flagDeadline {
-                                let got = tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8)
-                                throw RunnerError.gpuExecutionFailed("slot flag timeout ord=\(hs.moeOrdinal) want=\(want) got=\(got)")
+                                let got = tb4V2FlagLoadAcquire(pubPtr)
+                                throw RunnerError.gpuExecutionFailed("slot publish tag timeout ord=\(hs.moeOrdinal) tag=\(tag) got=\(got & 0xFF)")
                             }
                         }
                         w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
-                        if Self.v3FlagDebug {
-                            fputs("FLAGDBG got ord=\(hs.moeOrdinal) val=\(tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8))\n", stderr); fflush(stderr)
+                        for m in 0..<waveABatchM {
+                            var chunks = [UInt32](repeating: 0, count: 4)
+                            for j in 0..<4 {
+                                chunks[j] = tb4V2FlagLoadAcquire(pubPtr + m * 4 + j) >> 8
+                            }
+                            for k in 0..<10 {
+                                var val: UInt32 = 0
+                                for b in 0..<9 {
+                                    let pos = k * 9 + b
+                                    if ((chunks[pos / 24] >> UInt32(pos % 24)) & 1) != 0 {
+                                        val |= (1 << UInt32(b))
+                                    }
+                                }
+                                topPtr[m * 10 + k] = UInt16(val)
+                            }
                         }
                         tb4V2FenceAcquire()
                         let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
@@ -6703,20 +6773,66 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 case .ring(let ri):
                     let bar = ringBarriersA[ri]
                     let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
-                    if !ringEventA.wait(untilSignaledValue: bar.signalValue, timeoutMS: 5_000) {
-                        throw RunnerError.gpuExecutionFailed("ringEvent blocking wait timeout at signal \(bar.signalValue)")
-                    }
-                    let w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
-                    if Self.v3MockRing {
+                    let w1: Double
+                    if Self.v3RingFlagSync {
+                        let pubPtr = artifacts.arena.scratchRingBuffer.contents()
+                            .advanced(by: V2MemoryArena.v3RingPublishOffset)
+                            .assumingMemoryBound(to: UInt32.self)
+                        let count = bar.bf16ElementCount
+                        let tag16 = UInt32(truncatingIfNeeded: bar.signalValue) & 0xFFFF
+                        var spins: UInt64 = 0
+                        let deadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
+                        while true {
+                            var allReady = true
+                            for i in 0..<count {
+                                if (tb4V2FlagLoadAcquire(pubPtr + i) >> 16) != tag16 {
+                                    allReady = false
+                                    break
+                                }
+                            }
+                            if allReady { break }
+                            spins &+= 1
+                            if Self.v3PumpSleepUs > 0 {
+                                if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
+                            } else if (spins & 7) == 0 {
+                                V2PolledRingEngine.pollYield()
+                            }
+                            if (spins & 0xFFF) == 0, V2Trace.continuousTimeMicroseconds() > deadline {
+                                let got = tb4V2FlagLoadAcquire(pubPtr)
+                                throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tag16) got=\(got >> 16)")
+                            }
+                        }
+                        w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        tb4V2FenceAcquire()
+                        for i in 0..<count {
+                            ringPtrA[i] = UInt16(truncatingIfNeeded: tb4V2FlagLoadAcquire(pubPtr + i) & 0xFFFF)
+                        }
+                        if Self.v3MockRing {
+                            tb4V2FenceRelease()
+                        } else {
+                            ringEngine.allReduceOnlyBF16(
+                                ptr: ringPtrA,
+                                count: count,
+                                seq: UInt32(truncatingIfNeeded: bar.signalValue)
+                            )
+                        }
                         ringEventA.signaledValue = bar.waitValue
                     } else {
-                        ringEngine.pollAndAllReduceBF16(
-                            event: ringEventA,
-                            waitVal: bar.signalValue,
-                            ptr: ringPtrA,
-                            count: bar.bf16ElementCount,
-                            seq: UInt32(truncatingIfNeeded: bar.signalValue)
-                        )
+                        if !ringEventA.wait(untilSignaledValue: bar.signalValue, timeoutMS: 5_000) {
+                            throw RunnerError.gpuExecutionFailed("ringEvent blocking wait timeout at signal \(bar.signalValue)")
+                        }
+                        w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        if Self.v3MockRing {
+                            ringEventA.signaledValue = bar.waitValue
+                        } else {
+                            ringEngine.pollAndAllReduceBF16(
+                                event: ringEventA,
+                                waitVal: bar.signalValue,
+                                ptr: ringPtrA,
+                                count: bar.bf16ElementCount,
+                                seq: UInt32(truncatingIfNeeded: bar.signalValue)
+                            )
+                        }
                     }
                     ringFinishedA.withLock { $0 = ringIdxA }
                     if Self.k0ProfileEnabled {
@@ -6765,6 +6881,42 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     if slotReady {
                         let evT0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                         if Self.v3SlotFlagSync {
+                            let pubPtr = artifacts.arena.scratchRingBuffer.contents()
+                                .advanced(by: V2MemoryArena.scratchRingBytes - 2_048 + 1_024)
+                                .assumingMemoryBound(to: UInt32.self)
+                            let topPtr = scratchBase.ptr
+                                .advanced(by: wave0Local.top10IDsOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let tag = UInt32(truncatingIfNeeded: hs.signalValue) & 0xFF
+                            let pubWords = waveABatchM * 4
+                            var spins: UInt64 = 0
+                            let deadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
+                            while true {
+                                var allReady = true
+                                for w in 0..<pubWords {
+                                    if (tb4V2FlagLoadAcquire(pubPtr + w) & 0xFF) != tag {
+                                        allReady = false; break
+                                    }
+                                }
+                                if allReady { break }
+                                spins &+= 1
+                                if (spins & 7) == 0 { V2PolledRingEngine.pollYield() }
+                                if (spins & 0xFFF) == 0, V2Trace.continuousTimeMicroseconds() > deadline {
+                                    throw RunnerError.gpuExecutionFailed("slot publish tag timeout ord=\(hs.moeOrdinal)")
+                                }
+                            }
+                            for m in 0..<waveABatchM {
+                                var chunks = [UInt32](repeating: 0, count: 4)
+                                for j in 0..<4 { chunks[j] = tb4V2FlagLoadAcquire(pubPtr + m * 4 + j) >> 8 }
+                                for k in 0..<10 {
+                                    var val: UInt32 = 0
+                                    for b in 0..<9 {
+                                        let pos = k * 9 + b
+                                        if ((chunks[pos / 24] >> UInt32(pos % 24)) & 1) != 0 { val |= (1 << UInt32(b)) }
+                                    }
+                                    topPtr[m * 10 + k] = UInt16(val)
+                                }
+                            }
                             tb4V2FenceAcquire()
                             let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                             resolveSlotA(hs)
@@ -7338,7 +7490,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         context ctx: PreparedWaveContext,
         computeAllLogits: Bool,
         k0Profiler: MTPFineProfiler? = nil,
-        enableSlotFlagSync: Bool = false
+        enableSlotFlagSync: Bool = false,
+        enableRingFlagSync: Bool = false
     ) -> V2MacroBlockExecutor.BlockComputeCallbacks {
         let trunkBuf = artifacts.arena.trunkBuffer
         let expertsBuf = artifacts.arena.expertArenaBuffer
@@ -7897,22 +8050,35 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
                 k0Profiler?.mark(encoder, "final.39.end")
             },
-            encodeSlotReadyFlag: enableSlotFlagSync ? { cb, blk, slotSignal in
+            encodeSlotReadyFlag: enableSlotFlagSync ? { enc, blk, slotSignal, batchM in
                 if V2DistributedModelRunner.v3FlagDebug {
                     fputs("FLAGDBG encode ord=\(blk.moeOrdinal) sig=\(slotSignal)\n", stderr); fflush(stderr)
                 }
-                guard let enc = cb.makeComputeCommandEncoder() else { return }
-                var flagIdx = UInt32(blk.moeOrdinal * 8)
-                var flagVal = UInt32(truncatingIfNeeded: slotSignal)
-                enc.setComputePipelineState(aux.storeFlagPSO)
-                enc.setBuffer(scratchBuf, offset: V2MemoryArena.scratchRingBytes - 2_048, index: 0)
-                enc.setBytes(&flagIdx, length: 4, index: 1)
-                enc.setBytes(&flagVal, length: 4, index: 2)
+                let pubBase = V2MemoryArena.scratchRingBytes - 2_048 + 1_024
+                var bm = UInt32(batchM)
+                var tag = UInt32(truncatingIfNeeded: slotSignal) & 0xFF
+                enc.setComputePipelineState(aux.publishTop10PSO)
+                enc.setBuffer(scratchBuf, offset: waveScratch.top10IDsOffset, index: 0)
+                enc.setBuffer(scratchBuf, offset: pubBase, index: 1)
+                enc.setBytes(&bm, length: 4, index: 2)
+                enc.setBytes(&tag, length: 4, index: 3)
                 enc.dispatchThreadgroups(
                     MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
                 )
-                enc.endEncoding()
+            } : nil,
+            encodeRingReadyPublish: enableRingFlagSync ? { enc, elementCount, seq in
+                var words = UInt32(elementCount)
+                var tag = (UInt32(truncatingIfNeeded: seq) & 0xFFFF) << 16
+                enc.setComputePipelineState(aux.publishRingPSO)
+                enc.setBuffer(scratchBuf, offset: waveScratch.ringBufferOffset, index: 0)
+                enc.setBuffer(scratchBuf, offset: V2MemoryArena.v3RingPublishOffset, index: 1)
+                enc.setBytes(&words, length: 4, index: 2)
+                enc.setBytes(&tag, length: 4, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
             } : nil
         )
     }

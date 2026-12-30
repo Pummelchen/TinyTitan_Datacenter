@@ -269,7 +269,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         public let encodeMoERoutedExperts: (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void
         public let encodeMoESharedAndShardedUp: (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void
         public let encodeFinalReadoutAndLMHead: (_ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void
-        public let encodeSlotReadyFlag: ((_ commandBuffer: MTLCommandBuffer, _ block: BlockKindDescriptor, _ slotSignal: UInt64) -> Void)?
+        public let encodeSlotReadyFlag: ((_ encoder: MTLComputeCommandEncoder, _ block: BlockKindDescriptor, _ slotSignal: UInt64, _ batchM: Int) -> Void)?
+        public let encodeRingReadyPublish: ((_ encoder: MTLComputeCommandEncoder, _ elementCount: Int, _ seq: UInt64) -> Void)?
 
         public init(
             encodeAttention: @escaping (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void,
@@ -278,7 +279,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             encodeMoERoutedExperts: @escaping (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void,
             encodeMoESharedAndShardedUp: @escaping (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void,
             encodeFinalReadoutAndLMHead: @escaping (_ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void,
-            encodeSlotReadyFlag: ((_ commandBuffer: MTLCommandBuffer, _ block: BlockKindDescriptor, _ slotSignal: UInt64) -> Void)? = nil
+            encodeSlotReadyFlag: ((_ encoder: MTLComputeCommandEncoder, _ block: BlockKindDescriptor, _ slotSignal: UInt64, _ batchM: Int) -> Void)? = nil,
+            encodeRingReadyPublish: ((_ encoder: MTLComputeCommandEncoder, _ elementCount: Int, _ seq: UInt64) -> Void)? = nil
         ) {
             self.encodeAttention = encodeAttention
             self.encodeDenseFFN = encodeDenseFFN
@@ -287,6 +289,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             self.encodeMoESharedAndShardedUp = encodeMoESharedAndShardedUp
             self.encodeFinalReadoutAndLMHead = encodeFinalReadoutAndLMHead
             self.encodeSlotReadyFlag = encodeSlotReadyFlag
+            self.encodeRingReadyPublish = encodeRingReadyPublish
         }
     }
 
@@ -357,6 +360,42 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             encoder.endEncoding()
         }
 
+        func finishRingBarrier(
+            _ cb: MTLCommandBuffer,
+            blockIndex: Int,
+            kind: BarrierEventRecord.Kind,
+            elementCount: Int,
+            _ body: (MTLComputeCommandEncoder) -> Void
+        ) throws {
+            if ringSyncGate {
+                if let publish = callbacks.encodeRingReadyPublish {
+                    try withEncoder(cb) { encoder in
+                        body(encoder)
+                        encoder.memoryBarrier(scope: .buffers)
+                        publish(encoder, elementCount, rSeq)
+                    }
+                    encodeWait(cb, ringEvent, rSeq &+ 1)
+                } else {
+                    try withEncoder(cb) { encoder in body(encoder) }
+                    cb.encodeSignalEvent(ringEvent, value: rSeq)
+                    encodeWait(cb, ringEvent, rSeq &+ 1)
+                }
+                ringBarriers.append(
+                    BarrierEventRecord(
+                        blockIndex: blockIndex,
+                        kind: kind,
+                        signalValue: rSeq,
+                        waitValue: rSeq &+ 1,
+                        bf16ElementCount: elementCount
+                    )
+                )
+                rSeq &+= 2
+            } else {
+                try withEncoder(cb) { encoder in body(encoder) }
+            }
+            if ringSync { ringOrdinal += 1 }
+        }
+
         var rSeq = initialRingSeq
         var sSeq = initialSlotSeq
         var macroCBs: [MTLCommandBuffer] = []
@@ -385,67 +424,31 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 switch blk.ffn {
                 case .dense:
                     // Dense Block (`0, 1, 38, 39`): 2 ring barriers (`[3072, M]` attn + `[3072, M]` dense FFN)
-                    try withEncoder(cb) { encoder in callbacks.encodeAttention(blk, encoder, batchM) }
-                    if ringSyncGate {
-                        cb.encodeSignalEvent(ringEvent, value: rSeq)
-                        encodeWait(cb, ringEvent, rSeq &+ 1)
-                        ringBarriers.append(
-                            BarrierEventRecord(
-                                blockIndex: blk.blockIndex,
-                                kind: .attnAllReduce3072,
-                                signalValue: rSeq,
-                                waitValue: rSeq &+ 1,
-                                bf16ElementCount: 3_072 * batchM
-                            )
-                        )
-                        rSeq &+= 2
+                    try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .attnAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                        callbacks.encodeAttention(blk, encoder, batchM)
                     }
-                    if ringSync { ringOrdinal += 1 }
-
-                    try withEncoder(cb) { encoder in callbacks.encodeDenseFFN(blk, encoder, batchM) }
-                    if ringSyncGate {
-                        cb.encodeSignalEvent(ringEvent, value: rSeq)
-                        encodeWait(cb, ringEvent, rSeq &+ 1)
-                        ringBarriers.append(
-                            BarrierEventRecord(
-                                blockIndex: blk.blockIndex,
-                                kind: .ffnOrMoEAllReduce3072,
-                                signalValue: rSeq,
-                                waitValue: rSeq &+ 1,
-                                bf16ElementCount: 3_072 * batchM
-                            )
-                        )
-                        rSeq &+= 2
+                    try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .ffnOrMoEAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                        callbacks.encodeDenseFFN(blk, encoder, batchM)
                     }
-                    if ringSync { ringOrdinal += 1 }
 
                 case .none:
                     // Attention-only Block (`2, 6, 11, 16, 21, 26, 31, 35`): 1 ring barrier (`[3072, M]` attn), 0 FFN, 0 slotEvent!
-                    try withEncoder(cb) { encoder in callbacks.encodeAttention(blk, encoder, batchM) }
-                    if ringSyncGate {
-                        cb.encodeSignalEvent(ringEvent, value: rSeq)
-                        encodeWait(cb, ringEvent, rSeq &+ 1)
-                        ringBarriers.append(
-                            BarrierEventRecord(
-                                blockIndex: blk.blockIndex,
-                                kind: .attnAllReduce3072,
-                                signalValue: rSeq,
-                                waitValue: rSeq &+ 1,
-                                bf16ElementCount: 3_072 * batchM
-                            )
-                        )
-                        rSeq &+= 2
+                    try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .attnAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                        callbacks.encodeAttention(blk, encoder, batchM)
                     }
-                    if ringSync { ringOrdinal += 1 }
 
                 case .moe:
                     // Parallel Shortcut-MoE Block (`28` blocks): 1 early `slotEvent` handshake + 2 ring barriers (`[3840, M]` + `[3072, M]`)!
                     // Sub-step A: pre-attention shortcut wideRead + down_proj + gate -> signal `slotEvent = sSeq`
-                    try withEncoder(cb) { encoder in callbacks.encodeMoEShortcutAndGate(blk, encoder, batchM) }
-                    if slotSync {
-                        if let encodeFlag = callbacks.encodeSlotReadyFlag {
-                            encodeFlag(cb, blk, sSeq)
-                        } else {
+                    if slotSync, let encodeFlag = callbacks.encodeSlotReadyFlag {
+                        try withEncoder(cb) { encoder in
+                            callbacks.encodeMoEShortcutAndGate(blk, encoder, batchM)
+                            encoder.memoryBarrier(scope: .buffers)
+                            encodeFlag(encoder, blk, sSeq, batchM)
+                        }
+                    } else {
+                        try withEncoder(cb) { encoder in callbacks.encodeMoEShortcutAndGate(blk, encoder, batchM) }
+                        if slotSync {
                             cb.encodeSignalEvent(slotEvent, value: sSeq)
                         }
                     }
@@ -467,42 +470,15 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                         sSeq &+= 2
                     }
 
-                    try withEncoder(cb) { encoder in callbacks.encodeMoERoutedExperts(blk, encoder, batchM) }
-
                     // Sub-step D: Barrier 1 — Fused `[3840, M]` AllReduce (`attnOut [3072, M]` + `routedLatent [768, M]`, `0` extra latent barrier!)
-                    if ringSyncGate {
-                        cb.encodeSignalEvent(ringEvent, value: rSeq)
-                        encodeWait(cb, ringEvent, rSeq &+ 1)
-                        ringBarriers.append(
-                            BarrierEventRecord(
-                                blockIndex: blk.blockIndex,
-                                kind: .fusedAttnAndLatentAllReduce3840,
-                                signalValue: rSeq,
-                                waitValue: rSeq &+ 1,
-                                bf16ElementCount: 3_840 * batchM
-                            )
-                        )
-                        rSeq &+= 2
+                    try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .fusedAttnAndLatentAllReduce3840, elementCount: 3_840 * batchM) { encoder in
+                        callbacks.encodeMoERoutedExperts(blk, encoder, batchM)
                     }
-                    if ringSync { ringOrdinal += 1 }
 
                     // Sub-step E: wideWrite(attn) -> post-attn x_ffn -> Shared Expert + Full-768 RMSNorm Sharded Up-Proj -> Barrier 2 `[3072, M]`!
-                    try withEncoder(cb) { encoder in callbacks.encodeMoESharedAndShardedUp(blk, encoder, batchM) }
-                    if ringSyncGate {
-                        cb.encodeSignalEvent(ringEvent, value: rSeq)
-                        encodeWait(cb, ringEvent, rSeq &+ 1)
-                        ringBarriers.append(
-                            BarrierEventRecord(
-                                blockIndex: blk.blockIndex,
-                                kind: .ffnOrMoEAllReduce3072,
-                                signalValue: rSeq,
-                                waitValue: rSeq &+ 1,
-                                bf16ElementCount: 3_072 * batchM
-                            )
-                        )
-                        rSeq &+= 2
+                    try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .ffnOrMoEAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                        callbacks.encodeMoESharedAndShardedUp(blk, encoder, batchM)
                     }
-                    if ringSync { ringOrdinal += 1 }
                 }
             }
 

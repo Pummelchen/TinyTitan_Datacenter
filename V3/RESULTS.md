@@ -161,3 +161,43 @@ Key observations:
 ### GPU utilization note (V1 80–85% observation)
 
 The pre-ack and slot-only runs show the GPU can execute the full 40-block callback stream in **~44–45 ms S1 / ~50 ms S4** when waits are satisfied. The gap to targets is therefore not raw GPU arithmetic alone: it is (a) ~31–60 ms of ring-barrier stall/restart overhead and (b) ~51–69 ms of exposed synchronous expert I/O due to the unproven ≥92% cache hit rate. To keep all four SoCs saturated at 25+/90+ we need both: hide/reduce ring sync cost via fewer/fused kernel stages and CPU NEON offload of small per-block ops (wide residual write/read, decay/beta, router top-k, sparse prep/compact), and fix cache residency/prefetch so slot resolution never blocks the GPU.
+
+## 9. Next NEON/CPU offload plan (not yet implemented)
+
+After the slot-flag handshake, the remaining S1 budget over the ~44 ms GPU floor is dominated by the 72 ring barriers (~31 ms mock / ~60 ms real incl. collective+skew) and by 32–94 MB/token of exposed NVMe reads from the undersized cache. All-HOBBIT runtime mode (`TTDD_V3_ALL_HOBBIT=1`) is implemented locally (pending build/measurement after the parity gate): it converts the 1,472 pinned MXFP4 slots + warm pool into a 3,794-slot adaptive HOBBIT Tier-1 pool with 1,200 T2 slots, wired to `models/mistral5nano-v3/nodeN/experts_v3.bin` (fallback V2 tail, exact all-HOBBIT size check). Once that hit-rate gate is measured, the next kernel step is CPU NEON asm offload/fusion for tiny per-block ops (wide write/read, decay/beta, router top-k, sparse prep/compact) so GPU segments contain fewer dispatches and CPU cores work during ring wait windows; no NEON asm speedup is claimed yet.
+
+## 10. Ring-ready tagged publish + slot top10 tagged publish + all-HOBBIT runtime (2026-12-30)
+
+### Correctness fix for slot flag sync
+
+The first slot-flag implementation read `top10IDs` directly from the shared scratch buffer after a GPU flag store and produced divergent sequences on the 512-token parity gate (`greedy_parity=false` on all four ranks) because GPU writes to normal buffers are not host-visible at that point. The fix keeps the fast flag path but publishes each row's top-10 IDs as tagged atomic words into a scratch publishing region (`32-bit = 8-bit tag | 24-bit chunk`, four words per row, tag = slot signal & 0xFF); the CPU polls tags until all words carry the current tag, decodes IDs, then resolves slots. Sequence parity vs baseline over the fast probe now matches exactly (`[234383, 1338, 75925, 1933, 1067, 1633, 8848, 60816]` for both baseline and flags). Full 512-token parity rerun remains required after subsequent changes.
+
+### Ring-ready tagged publish (`TTDD_V3_RING_FLAG_SYNC=1`)
+
+Each ring barrier now publishes its BF16 partial buffer as tagged 32-bit atomic words (`tag16 | bf16` one word per element, 128-bit-free 32-bit word per element) in the unused scratch headroom (`scratchRingBytes - 40 MiB`); the GPU omits the ring `encodeSignalEvent`, and the CPU polls word tags, copies the values into the ring buffer, performs raw-L2 allreduce, and releases the GPU by setting the ring wait value. This removes the CPU blocking event wake from the ring barrier path while preserving exact sequence parity.
+
+| Configuration (fast probe, static descriptors/bypass unless noted) | S1 step | S1 tok/s | S4 step | S4 tok/s |
+|---|---:|---:|---:|---:|
+| Slot flag sync only (no ring flag) — real cache | 174.8 ms | 5.72 | 182.4 ms | 21.93 |
+| Ring+slot flag sync — real cache | **114.1 ms** | **8.76** | **129.3 ms** | **30.93** |
+| Ring+slot flag sync — mock ring, static/bypass | 63.3 ms | 15.79 | 72.3 ms | 55.29 |
+| Ring+slot flag sync — real ring, static/bypass | 100.5 ms | 9.95 | 117.7 ms | 33.99 |
+| Ring+slot flag sync — real ring, static/bypass, profiled | 93.7 ms | 10.67 | 118.8 ms | 33.68 |
+| All-HOBBIT runtime, ring+slot flags, exact reads (no prefetch) | 162.9 ms | 6.14 | 189.1 ms | 21.15 |
+| All-HOBBIT runtime, ring+slot flags, lookahead prefetch enabled (`TTDD_V2_DISABLE_PREFETCH=0`) | **106.5 ms** | **9.39** | **128.4 ms** | **31.16** |
+
+Profiled real-ring static/bypass run: `pump_us=87.0 ms`, `ring_collective_us=13.3 ms` (close to the isolated 11 ms raw-L2 floor), `ring_poll_wait_us=0`, `tail_wait_us=6.0 ms`. Ring flag sync reduced ring overhead substantially; the remaining gap is GPU compute floor ~44 ms + ring publish/wait/collective ~20–30 ms + cache/NVMe exposure (~15–60 ms depending on prefetch and hit rate).
+
+### All-HOBBIT runtime measurements and cache gate
+
+All-HOBBIT runtime (`TTDD_V3_ALL_HOBBIT=1`) wires `models/mistral5nano-v3/nodeN/experts_v3.bin` (7,985,954,816 B, exact all-HOBBIT size validated) and configures 3,794 adaptive HOBBIT Tier-1 slots + 1,200 T2 slots. K0 outputs differ from V2 MXFP4 baseline as expected for the format change (quality gate still needs to prove ≤0.65% ppl / ≥98% greedy).
+
+- Exact-read (`prefetch` disabled): **~45–64 cold misses/token**, **25–38 MB NVMe/token**, S1 ~163 ms.
+- With lookahead prefetch enabled (`TTDD_V2_DISABLE_PREFETCH=0`): **34–54 misses/token** (many now prefetch-served), **14–30 MB/token**, S1 **106.5 ms (9.39 tok/s)**, S4 **128.4 ms (31.16 tok/s)**. Still above the mandatory cache gates (≤30 misses/token, ≤15 MB/token, ≥92% hit).
+- Seeding variations (`TTDD_V3_ALL_HOBBIT_SEEDS=0|warm|all`): `all` (2,688 hot seeds) was best; `0` and `warm` were worse during the short 12-step probe. Longer 512-token convergence and a genuinely adaptive/CLOCK-LFU prompt-shielding policy remain to be measured/implemented.
+
+### Current blocker priority
+
+1. Expert cache misses/I/O still ~2× over gates; need adaptive policy/prompt shielding/longer convergence measurement.
+2. GPU compute floor ~44 ms S1 / ~50 ms S4 plus ring publish/wait/collective overhead ~20–30 ms keeps S1 >100 ms vs ≤45 ms; requires kernel fusion + CPU NEON offload/pruning of per-block kernel dispatch chains.
+3. 512-token parity rerun and 2,048-token quality gate remain open.

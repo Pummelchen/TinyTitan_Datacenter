@@ -524,7 +524,24 @@ public enum V2ArtifactLoader {
             mtpBiases = [Float](repeating: 0, count: 512)
         }
 
-        let expertsTailURL = nodeDir.appendingPathComponent("experts_tail_v2.bin")
+        let expertsTailURL: URL
+        if V2MemoryArena.v3AllHobbit {
+            let source = V2MemoryArena.resolveAllHobbitExpertSource(nodeDir: nodeDir)
+            let expectedAllHobbitBytes = UInt64(V2Constants.totalTargetExperts)
+                * UInt64(V2Constants.hobbitSliceBytes)
+            let values = try? source.resourceValues(forKeys: [.fileSizeKey])
+            let actualBytes = UInt64(values?.fileSize ?? 0)
+            guard actualBytes == expectedAllHobbitBytes else {
+                throw LoaderError.fileSizeMismatch(
+                    file: source.path,
+                    expected: expectedAllHobbitBytes,
+                    actual: actualBytes
+                )
+            }
+            expertsTailURL = source
+        } else {
+            expertsTailURL = nodeDir.appendingPathComponent("experts_tail_v2.bin")
+        }
         let embedShardURL = nodeDir.appendingPathComponent("embed_v2.bin")
         let nvmeReader = try V2NVMeReader(
             fileURL: expertsTailURL,
