@@ -268,3 +268,17 @@ Logs (node1): `~/Downloads/TTDD/logs/v3_final_static.log`, `v3_final_real.log`, 
 - Profile-0 fallback is now runtime-selectable with `TTDD_V3_PROFILE0=1` (`stepDecodeK0` routes through `V2Profile0MXFP4Streamer`). Because the quality gate compares against Profile 0, this is the lossless fallback policy if G/E fail; however on the four-node probe it runs at **S1 173–184 ms (5.43–5.78 tok/s)**, **S4 244 ms (16.38–16.39 tok/s aggregate)** — far below the K0 timing targets (requires variant G/E codec for quality + speed).
 - `TTDD_V2_M4_FUSED_MMA_LE4=1` diagnostic switch added to compare the old M=1 MMA fused path vs the new GEMV path; on a 32-token diagnostic it changed only the noisy small-sample estimate (`ppl Δ +1.75%` vs `+4.60%`), confirming the quality failure is dominated by the Variant-D HOBBIT codec, not the M1 GEMV switch.
 - **Quality policy status:** T2.1 hard gate is **FAIL**; all-HOBBIT is disallowed; next required implementation is Variant G (`2.75 bpw`, `606,208 B`) / Variant E (`3.0 bpw`, `655,360 B`) codec+shader+arena support, or accepting Profile 0 with its ~5.7 tok/s S1 speed.
+
+## 12. Variant G/E codec/layout foundation (2026-12-30 later)
+
+Started the T2.1 format-policy fallback implementation:
+
+- Added `HobbitVariantLayout` (`V3/Sources/TTDDv3/V2Formats.swift`) parameterizing Variant D/G/E layouts:
+  - D: 10-bit indices, 1,024 centroids, 8,192 B/layer codebook, `557,056 B` slice (unchanged default)
+  - G: 11-bit indices, 2,048 centroids, 16,384 B/layer codebook, `606,208 B` slice
+  - E: 12-bit indices, 4,096 centroids, 32,768 B/layer codebook, `655,360 B` slice
+  - All offsets (w1/w2 indices, scales, outliers, gains, header/CRC, padding) parameterized; D offsets/sizes remain byte-identical.
+- Added generic little-endian `8 x 10/11/12-bit` pack/unpack plus variant-aware `trainLayerCodebook4D`, `encodeExpertSlice`, `decodeReference`, and `Hobbit2D32Packer.trainAndEncodeBlockExperts`.
+- Added `V3HobbitVariantTests`: layout/slice-size checks PASS for D/G/E, generic pack/unpack round-trips PASS (with D 10-bit bytes matching legacy `pack8x10Bit`), and synthetic G/E encode→CRC→decode PASS.
+- Existing `V2PackagerCodecTests` (D 10-bit every-position/round-trip, real Expert #250 encode/decode/CRC) still PASS.
+- **Still pending:** V3 directory/packer output generation of G/E slices, Metal shader decode branches for 11/12-bit indices + 2K/4K codebooks (E codebook is 32 KiB and needs a non-SRAM/global or tiled decode strategy), expert arena/cache slot-size/profile wiring, runtime selection, and full 2,048-token quality + timing + 512 parity gates.

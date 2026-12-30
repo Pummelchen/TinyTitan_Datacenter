@@ -76,3 +76,11 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `TTDD_V3_PROFILE0=1` runtime fallback in `V2DistributedModelRunner.stepDecodeK0` routes single-session K0 decode through `V2Profile0MXFP4Streamer` (lossless MXFP4 reference path).
 - `V3/Tests/TTDDv3Tests/V3QualityGateTests.swift` runs the four-rank holdout gate (diagnostic subset via `TTDD_V3_QUALITY_DIAG_COUNT`; default 2048); `V3FusedMultiParityTests.swift` verifies M1 fused-multi GEMV bit parity.
 - `V2Profile0MXFP4Streamer` now disables manifest pinned-MXFP4 offsets in all-HOBBIT arena mode so Profile 0 streams lossless MXFP4 instead of reading HOBBIT bytes.
+
+## Variant G/E codec foundation (in progress)
+
+- `V3/Sources/TTDDv3/V2Formats.swift`: `HobbitVariantLayout.d/.g/.e` (slice bytes `557,056` / `606,208` / `655,360`, centroids `1,024` / `2,048` / `4,096`, index bits `10` / `11` / `12`, all offsets computed).
+- `V3/Sources/TTDDv3/V2Codecs.swift`: generic `pack8Indices` / `unpack8Indices`, parameterized `trainLayerCodebook4D(centroidCount:)`, `encodeExpertSlice(variant:)`, `decodeReference(variant:)`; default remains Variant D.
+- `V3/Sources/TTDDv3Packer/Hobbit2D32Codec.swift`: packer entry accepts `variant:` and passes codebook/slice sizes through.
+- `V3/Tests/TTDDv3Tests/V3HobbitVariantTests.swift`: layout, pack/unpack, and synthetic G/E encode/decode tests.
+- Pending: shader decode, artifact writer/directory for G/E, arena/cache profiles, runtime env selection, quality/timing gates.

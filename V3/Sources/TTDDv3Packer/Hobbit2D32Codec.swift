@@ -15,7 +15,8 @@ public enum Hobbit2D32Packer {
         blockFileOffset: UInt64,
         expertCount: Int = V2Constants.routedExpertsPerBlock,
         histogramStride: Int = 1,
-        iterations: Int = 12
+        iterations: Int = 12,
+        variant: HobbitVariantLayout = .d
     ) throws -> (codebookFP16: [UInt16], slices: [[UInt8]]) {
         guard (1...V2Constants.routedExpertsPerBlock).contains(expertCount),
               histogramStride > 0,
@@ -43,7 +44,8 @@ public enum Hobbit2D32Packer {
 
         let (codebookFP16, binMap) = Hobbit2D32Codec.trainLayerCodebook4D(
             histogram: hist,
-            iterations: iterations
+            iterations: iterations,
+            centroidCount: variant.centroidCount
         )
 
         final class ResultCollector: @unchecked Sendable {
@@ -88,14 +90,15 @@ public enum Hobbit2D32Packer {
                             collector.fail(V2PackerError.ioFailure("short pread encoding expert \(e)"))
                             return
                         }
-                        var outSlice = [UInt8](repeating: 0, count: Hobbit2D32Layout.sliceBytes)
+                        var outSlice = [UInt8](repeating: 0, count: variant.sliceBytes)
                         localRec.withUnsafeBufferPointer { rBuf in
                             outSlice.withUnsafeMutableBufferPointer { oBuf in
                                 Hobbit2D32Codec.encodeExpertSlice(
                                     mxfp4Record: rBuf,
                                     codebookFP16: cView,
                                     binToCentroid: mView,
-                                    into: oBuf
+                                    into: oBuf,
+                                    variant: variant
                                 )
                             }
                         }

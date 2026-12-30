@@ -117,6 +117,105 @@ public enum Hobbit2D32Layout {
     }
 }
 
+/// Parameterized `HOBBIT-2D32` variant layout (`V2-M0.0` bake-off variants G/E fallback).
+/// Variant D remains the locked default (`10-bit`, `1,024` centroids, `557,056 B` slice).
+/// Variant G: `11-bit`, `2,048` centroids, `606,208 B`; Variant E: `12-bit`, `4,096`, `655,360 B`.
+public struct HobbitVariantLayout: Equatable, Sendable {
+    public let name: String
+    public let centroidCount: Int
+    public let indexBits: Int
+    public let packedBlockBytes: Int
+    public let sliceBytes: Int
+    public let codebookLayerBytes: Int
+
+    public let blockCount: Int
+    public let w1IndicesOffset: Int
+    public let w1IndicesBytes: Int
+    public let w2IndicesOffset: Int
+    public let w2IndicesBytes: Int
+    public let w1ScalesOffset: Int
+    public let w1ScalesBytes: Int
+    public let w2ScalesOffset: Int
+    public let w2ScalesBytes: Int
+    public let w1OutliersOffset: Int
+    public let w1OutliersPerRow: Int
+    public let w1OutliersBytes: Int
+    public let w2OutliersOffset: Int
+    public let w2OutliersPerRow: Int
+    public let w2OutliersBytes: Int
+    public let w1GainsOffset: Int
+    public let w1GainsBytes: Int
+    public let w2GainsOffset: Int
+    public let w2GainsBytes: Int
+    public let reservedCodebookOffset: Int
+    public let reservedCodebookBytes: Int
+    public let headerOffset: Int
+    public let paddingBytes: Int
+
+    public init(name: String, centroidCount: Int, indexBits: Int) {
+        precondition((10...12).contains(indexBits))
+        precondition(centroidCount == (1 << indexBits))
+        self.name = name
+        self.centroidCount = centroidCount
+        self.indexBits = indexBits
+        let packed = (8 * indexBits + 7) / 8
+        self.packedBlockBytes = packed
+        let blocks = Hobbit2D32Layout.w1BlockCount // == w2BlockCount == 24,576
+        self.blockCount = blocks
+        let idxBytes = blocks * packed
+        let scalesBytes = blocks
+        var cur = 0
+        func take(_ n: Int) -> Int { let o = cur; cur += n; return o }
+        self.w1IndicesOffset = take(idxBytes)
+        self.w1IndicesBytes = idxBytes
+        self.w2IndicesOffset = take(idxBytes)
+        self.w2IndicesBytes = idxBytes
+        self.w1ScalesOffset = take(scalesBytes)
+        self.w1ScalesBytes = scalesBytes
+        self.w2ScalesOffset = take(scalesBytes)
+        self.w2ScalesBytes = scalesBytes
+        self.w1OutliersOffset = take(4_096)
+        self.w1OutliersPerRow = 1
+        self.w1OutliersBytes = 4_096
+        self.w2OutliersOffset = take(6_144)
+        self.w2OutliersPerRow = 2
+        self.w2OutliersBytes = 6_144
+        self.w1GainsOffset = take(2_048)
+        self.w1GainsBytes = 2_048
+        self.w2GainsOffset = take(1_536)
+        self.w2GainsBytes = 1_536
+        self.reservedCodebookOffset = take(128)
+        self.reservedCodebookBytes = 128
+        self.headerOffset = take(12)
+        self.paddingBytes = V2Constants.alignUp(cur, to: 16_384) - cur
+        self.sliceBytes = cur + paddingBytes
+        self.codebookLayerBytes = centroidCount * 4 * 2
+    }
+
+    public static let d = HobbitVariantLayout(name: "D", centroidCount: 1_024, indexBits: 10)
+    public static let g = HobbitVariantLayout(name: "G", centroidCount: 2_048, indexBits: 11)
+    public static let e = HobbitVariantLayout(name: "E", centroidCount: 4_096, indexBits: 12)
+
+    public static func named(_ raw: String?) -> HobbitVariantLayout? {
+        switch (raw ?? "D").uppercased() {
+        case "D": return .d
+        case "G": return .g
+        case "E": return .e
+        default: return nil
+        }
+    }
+}
+
+/// Shared HOBBIT `"HB2D"` header/CRC constants across all variants.
+extension HobbitVariantLayout {
+    public static let magic: UInt32 = Hobbit2D32Layout.magic
+    public static let version: UInt32 = Hobbit2D32Layout.version
+
+    public static func crc32(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        Hobbit2D32Layout.crc32(ptr, count: count)
+    }
+}
+
 // MARK: - V2-M0.1 Hot Expert Manifest Schema
 
 public struct V2HotExpertManifest: Codable, Equatable, Sendable {

@@ -286,6 +286,49 @@ public enum Hobbit2D32Codec {
         }
     }
 
+    /// Generic little-endian `8 x indexBits` packer (`bits = 10/11/12` -> 10/11/12 bytes).
+    @inline(__always)
+    public static func pack8Indices(_ indices: UnsafePointer<UInt16>, bits: Int, into dst: UnsafeMutablePointer<UInt8>) {
+        precondition((10...12).contains(bits))
+        var acc: UInt64 = 0
+        var accBits = 0
+        var outIdx = 0
+        let mask: UInt64 = (1 << UInt64(bits)) - 1
+        for g in 0..<8 {
+            acc |= (UInt64(indices[g]) & mask) << UInt64(accBits)
+            accBits += bits
+            while accBits >= 8 {
+                dst[outIdx] = UInt8(truncatingIfNeeded: acc)
+                outIdx += 1
+                acc >>= 8
+                accBits -= 8
+            }
+        }
+        if accBits > 0 {
+            dst[outIdx] = UInt8(truncatingIfNeeded: acc)
+        }
+    }
+
+    /// Generic little-endian `8 x indexBits` unpacker matching `pack8Indices`.
+    @inline(__always)
+    public static func unpack8Indices(_ src: UnsafePointer<UInt8>, bits: Int, into outIndices: UnsafeMutablePointer<UInt16>) {
+        precondition((10...12).contains(bits))
+        let mask: UInt32 = (1 << UInt32(bits)) - 1
+        let totalBytes = (8 * bits + 7) / 8
+        var buf = [UInt8](repeating: 0, count: totalBytes + 2)
+        for i in 0..<totalBytes { buf[i] = src[i] }
+        for g in 0..<8 {
+            let bit = bits * g
+            let byte = bit >> 3
+            let sh = bit & 7
+            let lo = UInt32(buf[byte])
+            let mid = UInt32(buf[byte + 1])
+            let hi = UInt32(buf[byte + 2])
+            let v = (lo | (mid << 8) | (hi << 16)) >> UInt32(sh)
+            outIndices[g] = UInt16(v & mask)
+        }
+    }
+
     /// Accumulates `s^2`-weighted 4D E2M1 tuple counts from one `835,584 B` MXFP4 expert record into `hist[65_536]`.
     public static func accumulateLayerHistogram(
         mxfp4Record: UnsafeBufferPointer<UInt8>,
@@ -316,10 +359,12 @@ public enum Hobbit2D32Codec {
     /// returning `(codebookFP16: [UInt16] (count 4,096 = 1,024 x half4), binToCentroid: [UInt16] (count 65,536))`.
     public static func trainLayerCodebook4D(
         histogram: [Double],
-        iterations: Int = 12
+        iterations: Int = 12,
+        centroidCount: Int = V2Constants.codebook4DCentroids
     ) -> (codebookFP16: [UInt16], binToCentroid: [UInt16]) {
         precondition(histogram.count == 65_536)
-        let K = V2Constants.codebook4DCentroids // 1,024
+        precondition(centroidCount > 0 && centroidCount <= 65_536)
+        let K = centroidCount
         let pts = Self.points4D
 
         // The initializer uses all 65,536 bins, including zero-weight bins.  Filtering to active
@@ -451,22 +496,24 @@ public enum Hobbit2D32Codec {
         mxfp4Record: UnsafeBufferPointer<UInt8>,
         codebookFP16: UnsafeBufferPointer<UInt16>,
         binToCentroid: UnsafeBufferPointer<UInt16>,
-        into dstSlice: UnsafeMutableBufferPointer<UInt8>
+        into dstSlice: UnsafeMutableBufferPointer<UInt8>,
+        variant: HobbitVariantLayout = .d
     ) {
+        let layout = variant
         precondition(mxfp4Record.count == V2Constants.mxfp4SliceBytes)
-        precondition(codebookFP16.count == V2Constants.codebook4DCentroids * 4)
+        precondition(codebookFP16.count == layout.centroidCount * 4)
         precondition(binToCentroid.count == 65_536)
-        precondition(dstSlice.count == Hobbit2D32Layout.sliceBytes)
+        precondition(dstSlice.count == layout.sliceBytes)
 
         let dst = dstSlice.baseAddress!
-        memset(dst, 0, Hobbit2D32Layout.sliceBytes)
+        memset(dst, 0, layout.sliceBytes)
 
         let src = mxfp4Record.baseAddress!
         let cPtr = codebookFP16.baseAddress!
         let mPtr = binToCentroid.baseAddress!
 
         // Pre-widen rounded FP16 centroids to Float32 for fast inner loop
-        var cF32 = [Float](repeating: 0, count: V2Constants.codebook4DCentroids * 4)
+        var cF32 = [Float](repeating: 0, count: layout.centroidCount * 4)
         for i in 0..<cF32.count {
             cF32[i] = Float(Float16(bitPattern: cPtr[i]))
         }
@@ -525,7 +572,7 @@ public enum Hobbit2D32Codec {
                         rowHat[col0 + 3] = cF32[k * 4 + 3] * s
                     }
                     groupIdx.withUnsafeBufferPointer { gBuf in
-                        pack8x10Bit(gBuf.baseAddress!, into: indicesBase.advanced(by: blkIdx * 10))
+                        pack8Indices(gBuf.baseAddress!, bits: layout.indexBits, into: indicesBase.advanced(by: blkIdx * layout.packedBlockBytes))
                     }
                 }
 
@@ -573,10 +620,10 @@ public enum Hobbit2D32Codec {
             rows: Hobbit2D32Layout.w1Rows,
             cols: Hobbit2D32Layout.w1Cols,
             outliersPerRow: Hobbit2D32Layout.w1OutliersPerRow,
-            indicesDstOffset: Hobbit2D32Layout.w1IndicesOffset,
-            scalesDstOffset: Hobbit2D32Layout.w1ScalesOffset,
-            outliersDstOffset: Hobbit2D32Layout.w1OutliersOffset,
-            gainsDstOffset: Hobbit2D32Layout.w1GainsOffset
+            indicesDstOffset: layout.w1IndicesOffset,
+            scalesDstOffset: layout.w1ScalesOffset,
+            outliersDstOffset: layout.w1OutliersOffset,
+            gainsDstOffset: layout.w1GainsOffset
         )
 
         encodeMatrix(
@@ -584,17 +631,17 @@ public enum Hobbit2D32Codec {
             rows: Hobbit2D32Layout.w2Rows,
             cols: Hobbit2D32Layout.w2Cols,
             outliersPerRow: Hobbit2D32Layout.w2OutliersPerRow,
-            indicesDstOffset: Hobbit2D32Layout.w2IndicesOffset,
-            scalesDstOffset: Hobbit2D32Layout.w2ScalesOffset,
-            outliersDstOffset: Hobbit2D32Layout.w2OutliersOffset,
-            gainsDstOffset: Hobbit2D32Layout.w2GainsOffset
+            indicesDstOffset: layout.w2IndicesOffset,
+            scalesDstOffset: layout.w2ScalesOffset,
+            outliersDstOffset: layout.w2OutliersOffset,
+            gainsDstOffset: layout.w2GainsOffset
         )
 
-        // Write `"HB2D"` header + IEEE CRC32 over `0 ..< 554,624`
-        let crc = Hobbit2D32Layout.crc32(dst, count: Hobbit2D32Layout.headerOffset)
-        let hdrPtr = UnsafeMutableRawPointer(dst.advanced(by: Hobbit2D32Layout.headerOffset)).assumingMemoryBound(to: UInt32.self)
-        hdrPtr[0] = Hobbit2D32Layout.magic.littleEndian
-        hdrPtr[1] = Hobbit2D32Layout.version.littleEndian
+        // Write `"HB2D"` header + IEEE CRC32 over `0 ..< headerOffset`
+        let crc = HobbitVariantLayout.crc32(dst, count: layout.headerOffset)
+        let hdrPtr = UnsafeMutableRawPointer(dst.advanced(by: layout.headerOffset)).assumingMemoryBound(to: UInt32.self)
+        hdrPtr[0] = HobbitVariantLayout.magic.littleEndian
+        hdrPtr[1] = HobbitVariantLayout.version.littleEndian
         hdrPtr[2] = crc.littleEndian
     }
 
@@ -602,31 +649,33 @@ public enum Hobbit2D32Codec {
     public static func decodeReference(
         slice: UnsafeBufferPointer<UInt8>,
         codebookFP16: UnsafeBufferPointer<UInt16>,
-        verifyCRC: Bool = true
+        verifyCRC: Bool = true,
+        variant: HobbitVariantLayout = .d
     ) throws -> (w1: [Float], w2: [Float]) {
-        guard slice.count == Hobbit2D32Layout.sliceBytes else {
+        let layout = variant
+        guard slice.count == layout.sliceBytes else {
             throw NSError(domain: "Hobbit2D32Codec", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid slice size \(slice.count)"])
         }
-        guard codebookFP16.count == V2Constants.codebook4DCentroids * 4 else {
+        guard codebookFP16.count == layout.centroidCount * 4 else {
             throw NSError(domain: "Hobbit2D32Codec", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid codebook count \(codebookFP16.count)"])
         }
         let base = slice.baseAddress!
-        let hdrPtr = UnsafeRawPointer(base.advanced(by: Hobbit2D32Layout.headerOffset)).assumingMemoryBound(to: UInt32.self)
+        let hdrPtr = UnsafeRawPointer(base.advanced(by: layout.headerOffset)).assumingMemoryBound(to: UInt32.self)
         let magic = UInt32(littleEndian: hdrPtr[0])
         let version = UInt32(littleEndian: hdrPtr[1])
         let expectedCRC = UInt32(littleEndian: hdrPtr[2])
-        guard magic == Hobbit2D32Layout.magic, version == Hobbit2D32Layout.version else {
+        guard magic == HobbitVariantLayout.magic, version == HobbitVariantLayout.version else {
             throw NSError(domain: "Hobbit2D32Codec", code: 3, userInfo: [NSLocalizedDescriptionKey: "invalid HB2D header magic/version"])
         }
         if verifyCRC {
-            let actualCRC = Hobbit2D32Layout.crc32(base, count: Hobbit2D32Layout.headerOffset)
+            let actualCRC = HobbitVariantLayout.crc32(base, count: layout.headerOffset)
             guard actualCRC == expectedCRC else {
                 throw NSError(domain: "Hobbit2D32Codec", code: 4, userInfo: [NSLocalizedDescriptionKey: "HB2D CRC32 mismatch"])
             }
         }
 
         let cPtr = codebookFP16.baseAddress!
-        var cF32 = [Float](repeating: 0, count: V2Constants.codebook4DCentroids * 4)
+        var cF32 = [Float](repeating: 0, count: layout.centroidCount * 4)
         for i in 0..<cF32.count {
             cF32[i] = Float(Float16(bitPattern: UInt16(littleEndian: cPtr[i])))
             guard cF32[i].isFinite else {
@@ -668,7 +717,7 @@ public enum Hobbit2D32Codec {
                         )
                     }
                     unpacked.withUnsafeMutableBufferPointer { uBuf in
-                        unpack8x10Bit(indicesBase.advanced(by: blkIdx * 10), into: uBuf.baseAddress!)
+                        unpack8Indices(indicesBase.advanced(by: blkIdx * layout.packedBlockBytes), bits: layout.indexBits, into: uBuf.baseAddress!)
                     }
                     for g in 0..<8 {
                         let k = Int(unpacked[g])
@@ -727,19 +776,19 @@ public enum Hobbit2D32Codec {
             rows: Hobbit2D32Layout.w1Rows,
             cols: Hobbit2D32Layout.w1Cols,
             outliersPerRow: Hobbit2D32Layout.w1OutliersPerRow,
-            indicesOffset: Hobbit2D32Layout.w1IndicesOffset,
-            scalesOffset: Hobbit2D32Layout.w1ScalesOffset,
-            outliersOffset: Hobbit2D32Layout.w1OutliersOffset,
-            gainsOffset: Hobbit2D32Layout.w1GainsOffset
+            indicesOffset: layout.w1IndicesOffset,
+            scalesOffset: layout.w1ScalesOffset,
+            outliersOffset: layout.w1OutliersOffset,
+            gainsOffset: layout.w1GainsOffset
         )
         let w2 = try decodeMatrix(
             rows: Hobbit2D32Layout.w2Rows,
             cols: Hobbit2D32Layout.w2Cols,
             outliersPerRow: Hobbit2D32Layout.w2OutliersPerRow,
-            indicesOffset: Hobbit2D32Layout.w2IndicesOffset,
-            scalesOffset: Hobbit2D32Layout.w2ScalesOffset,
-            outliersOffset: Hobbit2D32Layout.w2OutliersOffset,
-            gainsOffset: Hobbit2D32Layout.w2GainsOffset
+            indicesOffset: layout.w2IndicesOffset,
+            scalesOffset: layout.w2ScalesOffset,
+            outliersOffset: layout.w2OutliersOffset,
+            gainsOffset: layout.w2GainsOffset
         )
         return (w1, w2)
     }
