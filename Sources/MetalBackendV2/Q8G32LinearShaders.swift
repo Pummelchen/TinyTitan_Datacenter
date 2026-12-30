@@ -292,6 +292,75 @@ public enum Q8G32LinearShaders {
     }
 
     // ------------------------------------------------------------------------
+    // 1b. M=1-specialized GEMV: same arithmetic order as q8_g32_gemv_m1_to_4
+    //     but 2 KiB `tg_x` (instead of 8 KiB) for higher occupancy.
+    // ------------------------------------------------------------------------
+    kernel void q8_g32_gemv_m1(
+        device const char*          qs       [[buffer(0)]],
+        device const half*          dScales  [[buffer(1)]],
+        device const ushort*        xBF16    [[buffer(2)]],
+        device ushort*              yBF16    [[buffer(3)]],
+        constant V2Q8LinearParams&  p        [[buffer(4)]],
+        uint3 tgid   [[threadgroup_position_in_grid]],
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]],
+        uint  laneId [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup float tg_x[512];
+        const uint cols = p.cols;
+        const uint groups = cols >> 5u;
+        if (tgid.y != 0u) return;
+        const uint row = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
+        const uint lane16 = laneId & 15u;
+        float acc0 = 0.0f;
+
+        for (uint tileBase = 0u; tileBase < cols; tileBase += 512u) {
+            const uint kSpan = min(512u, cols - tileBase);
+            const uint col = tid << 2u;
+            if (col + 4u <= kSpan) {
+                const ulong packed = *(device const ulong*)(xBF16 + ulong(tileBase + col));
+                *(threadgroup float4*)(&tg_x[col]) = v2_bf16x4_to_f32(packed);
+            } else {
+                for (uint j = 0u; j < 4u; ++j) {
+                    float v = 0.0f;
+                    if (col + j < kSpan) v = v2_bf16_to_f32(xBF16[ulong(tileBase + col + j)]);
+                    tg_x[col + j] = v;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint safeRow = (row < p.rows) ? row : 0u;
+            for (uint sub = 0u; sub < 512u; sub += 256u) {
+                const uint qcol = tileBase + sub + lane16 * 16u;
+                const uint safeCol = (qcol < cols) ? qcol : 0u;
+                const bool valid = (row < p.rows) && (qcol < cols);
+                uint4 raw = uint4(0u);
+                float scale = 0.0f;
+                if (valid) {
+                    raw = *(device const uint4*)(qs + ulong(safeRow) * ulong(cols) + ulong(safeCol));
+                    scale = float(dScales[ulong(safeRow) * ulong(groups) + ulong(safeCol >> 5u)]);
+                }
+                acc0 = fma(v2_dot16_q8(raw, &tg_x[sub + lane16 * 16u]), scale, acc0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (ushort off = 8u; off >= 1u; off >>= 1u) {
+            acc0 += simd_shuffle_xor(acc0, off);
+        }
+        if (lane16 == 0u && row < p.rows) {
+            float v = acc0;
+            const ulong dstIdx = ulong(row);
+            if (p.activationMode == 1u) {
+                v = v2_nemo_sqrelu(v);
+            } else if (p.activationMode == 2u) {
+                v += v2_bf16_to_f32(yBF16[dstIdx]);
+            }
+            yBF16[dstIdx] = v2_f32_to_bf16_rne(v);
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // 2. High-Occupancy Double-Buffered / Register-Prefetched `BN=64` MMA (`M=5..32`)
     //    Why `BN=64, BK=32` (`4 KiB` `tg_b` + `1..2 KiB` `tg_a` = `5.5..6.5 KiB` SRAM = `5` TGs/core!)
     //    beats `BN=32, BK=64` (`9.7 KiB` SRAM = `3` TGs/core, `0%` DRAM/MMA overlap):
@@ -2234,6 +2303,60 @@ public enum Q8G32LinearShaders {
         }
     }
 
+    kernel void q8_g32_multi4_gemv_m1(
+        device const uchar*          weightsBase [[buffer(0)]],
+        device const ushort*         xBF16       [[buffer(1)]],
+        device uchar*                outBase     [[buffer(2)]],
+        constant V2Q8Multi4Params&   p           [[buffer(3)]],
+        uint3 tgid   [[threadgroup_position_in_grid]],
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]],
+        uint  laneId [[thread_index_in_simdgroup]]
+    ) {
+        threadgroup float tg_x[512];
+        const uint cols = p.cols;
+        const uint groups = cols >> 5u;
+        if (tgid.y != 0u) return;
+        const uint vRow = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
+        const uint lane16 = laneId & 15u;
+        uint localRow = 0u, matRows = 0u;
+        ulong qsOff = 0ul, scOff = 0ul, outOff = 0ul;
+        const bool validRow = (vRow < p.totalRows);
+        if (validRow) {
+            v2_resolve_multi4_row(vRow, p, localRow, matRows, qsOff, scOff, outOff);
+        }
+        device const char* qsRow = (device const char*)(weightsBase + qsOff) + ulong(localRow) * ulong(cols);
+        device const half* scRow = (device const half*)(weightsBase + scOff) + ulong(localRow) * ulong(groups);
+        float acc0 = 0.0f;
+        for (uint tileBase = 0u; tileBase < cols; tileBase += 512u) {
+            const uint kSpan = min(512u, cols - tileBase);
+            const uint col = tid << 2u;
+            if (col + 4u <= kSpan) {
+                const ulong packed = *(device const ulong*)(xBF16 + ulong(tileBase + col));
+                *(threadgroup float4*)(&tg_x[col]) = v2_bf16x4_to_f32(packed);
+            } else {
+                *(threadgroup float4*)(&tg_x[col]) = float4(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint sub = 0u; sub < 512u; sub += 256u) {
+                const uint qcol = tileBase + sub + lane16 * 16u;
+                if (validRow && qcol < cols) {
+                    const uint4 raw = *(device const uint4*)(qsRow + qcol);
+                    const float scale = float(scRow[qcol >> 5u]);
+                    acc0 = fma(v2_dot16_q8(raw, &tg_x[sub + lane16 * 16u]), scale, acc0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (ushort off = 8u; off >= 1u; off >>= 1u) {
+            acc0 += simd_shuffle_xor(acc0, off);
+        }
+        if (lane16 == 0u && validRow) {
+            device ushort* yPtr = (device ushort*)(outBase + outOff);
+            yPtr[ulong(localRow)] = v2_f32_to_bf16_rne(acc0);
+        }
+    }
+
     kernel void q8_g32_multi4_mma_m4(
         device const uchar*          weightsBase [[buffer(0)]],
         device const ushort*         xBF16       [[buffer(1)]],
@@ -2881,6 +3004,7 @@ public enum Q8G32LinearShaders {
 
 /// Precompiled compute pipeline state bundle for `V2-M2.1`.
 public final class Q8G32LinearPipelines: @unchecked Sendable {
+    public let gemvM1PSO: MTLComputePipelineState
     public let gemvM1To4PSO: MTLComputePipelineState
     public let mmaM1To4PSO: MTLComputePipelineState
     public let mmaM1To4BK128PSO: MTLComputePipelineState
@@ -2896,6 +3020,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let mmaM17To24PSO: MTLComputePipelineState
     public let mmaM17To24CoalescedPSO: MTLComputePipelineState
     public let mmaSmallN16PSO: MTLComputePipelineState
+    public let multi4GemvM1PSO: MTLComputePipelineState
     public let multi4GemvPSO: MTLComputePipelineState
     public let multi4MMAPSO: MTLComputePipelineState
     public let multi4MMAM4PSO: MTLComputePipelineState
@@ -2957,6 +3082,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         let mmaMid16PSO = try makePSO("q8_g32_mma_m9_to_16")
         let mmaMediumPSO = try makePSO("q8_g32_mma_m17_to_24")
         let mmaMediumCoalPSO = try makePSO("q8_g32_mma_m17_to_24_coalesced")
+        self.gemvM1PSO = try makePSO("q8_g32_gemv_m1")
         self.gemvM1To4PSO = try makePSO("q8_g32_gemv_m1_to_4")
         self.mmaM1To4PSO = try makePSO("q8_g32_mma_m1_to_4")
         self.mmaM1To4BK128PSO = try makePSO("q8_g32_mma_m1_to_4_bk128")
@@ -2972,6 +3098,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         self.mmaM17To24PSO = mmaMediumPSO
         self.mmaM17To24CoalescedPSO = mmaMediumCoalPSO
         self.mmaSmallN16PSO = try makePSO("q8_g32_mma_small_n16")
+        self.multi4GemvM1PSO = try makePSO("q8_g32_multi4_gemv_m1")
         self.multi4GemvPSO = try makePSO("q8_g32_multi4_gemv_m1_to_4")
         self.multi4MMAPSO = try makePSO("q8_g32_multi4_mma")
         self.multi4MMAM4PSO = try makePSO("q8_g32_multi4_mma_m4")
@@ -3073,6 +3200,42 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 encoder: encoder, weightsBuf: weightsBuf, qsOffset: s.qsOffset, scalesOffset: s.scalesOffset,
                 xBuf: xBuf, xOffset: xOffset, yBuf: yBuf, yOffset: s.yOffset,
                 rows: s.rows, cols: cols, batchM: batchM
+            )
+            return
+        }
+        if batchM == 1 {
+            var ends = [UInt32](repeating: 0, count: 4)
+            var qOff = [UInt64](repeating: 0, count: 4)
+            var sOff = [UInt64](repeating: 0, count: 4)
+            var oOff = [UInt64](repeating: 0, count: 4)
+            var running: UInt32 = 0
+            for i in 0..<4 {
+                if i < slices.count {
+                    running += UInt32(slices[i].rows)
+                    ends[i] = running
+                    qOff[i] = UInt64(slices[i].qsOffset)
+                    sOff[i] = UInt64(slices[i].scalesOffset)
+                    oOff[i] = UInt64(slices[i].yOffset)
+                } else {
+                    ends[i] = running
+                }
+            }
+            var mp = Q8G32LinearShaders.Multi4LinearParams(
+                cols: UInt32(cols), batchM: 1, totalRows: running,
+                count: UInt32(slices.count),
+                rowEnd0: ends[0], rowEnd1: ends[1], rowEnd2: ends[2], rowEnd3: ends[3],
+                qsOff0: qOff[0], qsOff1: qOff[1], qsOff2: qOff[2], qsOff3: qOff[3],
+                scOff0: sOff[0], scOff1: sOff[1], scOff2: sOff[2], scOff3: sOff[3],
+                outOff0: oOff[0], outOff1: oOff[1], outOff2: oOff[2], outOff3: oOff[3]
+            )
+            encoder.setBuffer(weightsBuf, offset: 0, index: 0)
+            encoder.setBuffer(xBuf, offset: xOffset, index: 1)
+            encoder.setBuffer(yBuf, offset: 0, index: 2)
+            encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
+            encoder.setComputePipelineState(multi4GemvM1PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (Int(running) + 7) / 8, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
             return
         }
@@ -3244,6 +3407,14 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(yBuf, offset: yOffset, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
 
+        if batchM == 1 {
+            encoder.setComputePipelineState(gemvM1PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (rows + 7) / 8, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
         if forceGEMVAllM && batchM > 4 {
             encoder.setComputePipelineState(gemvM1To4PSO)
             encoder.dispatchThreadgroups(
