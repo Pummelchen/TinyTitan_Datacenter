@@ -1,0 +1,74 @@
+# V3 component measurements (fresh 4-node, 2026-12-30)
+
+All measurements were run with release binaries on `node1`–`node4`, sequential per-node workloads, no concurrent compilers or tests. Logs on node1: `~/Downloads/TTDD/logs/v3_timings_*.log` and `v3_ring_timing.log`.
+
+## Q8_G32 trunk linear workload (`V2-M2.1`)
+
+| Node | M=4 GEMV | GB/s | M=6 MMA | GB/s | M=20 MMA | GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| node1 | 14.69 ms | 70.35 | 16.18 ms | 63.87 | 35.47 ms | 29.14 |
+| node2 | 14.80 ms | 69.85 | 16.15 ms | 64.01 | 35.48 ms | 29.13 |
+| node3 | 14.75 ms | 70.06 | 16.17 ms | 63.93 | 35.51 ms | 29.11 |
+| node4 | 14.71 ms | 70.27 | 16.19 ms | 63.86 | 35.50 ms | 29.11 |
+
+## 28-layer HOBBIT/Bimodal MoE (`V2-M2.2`, resident arena)
+
+| Node | M=6 | M=20 | radix M=6 / M=20 |
+|---|---:|---:|---:|
+| node1 | 19.72 ms | 44.75 ms | 15.02 / 9.20 µs |
+| node2 | 21.57 ms | 43.92 ms | 15.12 / 9.28 µs |
+| node3 | 21.69 ms | 44.48 ms | 15.27 / 9.20 µs |
+| node4 | 21.70 ms | 43.98 ms | 15.50 / 9.25 µs |
+
+## Integrated 40-block Macro-CB (`V2-M2.4`, 10 CBs / 72 ring barriers / 28 slot handshakes)
+
+| Node | M=6 | M=20 |
+|---|---:|---:|
+| node1 | 52.22 ms | 106.27 ms |
+| node2 | 52.59 ms | 106.51 ms |
+| node3 | 52.25 ms | 106.39 ms |
+| node4 | 52.20 ms | 106.34 ms |
+
+## NVMe F_NOCACHE two-reader 544 KiB throughput (`V2-M0.3`, 4,096 slices)
+
+| Node | Isolated | p50 | Concurrent | p50 | GPU copy pressure |
+|---|---:|---:|---:|---:|---:|
+| node1 | 1.571 GiB/s | 0.643 ms | 1.578 GiB/s | 0.639 ms | 85.49 GiB/s |
+| node2 | 1.575 GiB/s | 0.641 ms | 1.585 GiB/s | 0.637 ms | 85.40 GiB/s |
+| node3 | 1.540 GiB/s | 0.643 ms | 1.532 GiB/s | 0.639 ms | 85.43 GiB/s |
+| node4 | 1.568 GiB/s | 0.643 ms | 1.576 GiB/s | 0.641 ms | 85.86 GiB/s |
+
+## Raw-L2 polled ring (`V2-M3.1`, 10,004 collectives, 0 errors)
+
+| Rank | M=1 allreduce | M=6 allreduce | M=20 allreduce | event sync |
+|---|---:|---:|---:|---:|
+| 0 | 107.75 µs | 142.97 µs | 261.42 µs | 222.42 µs |
+| 1 | 107.72 µs | 142.97 µs | 261.39 µs | 228.38 µs |
+| 2 | 107.72 µs | 142.97 µs | 261.45 µs | 162.00 µs |
+| 3 | 107.74 µs | 142.96 µs | 261.46 µs | 163.04 µs |
+
+## Packing arithmetic (measured/verified model files)
+
+- `experts_tail_v2.bin` per node: `7,985,954,816 B` = 14,336 HOBBIT slices × `557,056 B`.
+- `experts_hot_v2.bin` per node: `1,907,359,744 B` = 1,472 MXFP4 × `835,584 B` + 1,216 HOBBIT × `557,056 B`.
+- Duplicated total per node: `9,893,314,560 B` = `9.214 GiB`.
+- Deduplicated V3 set: `1,472 × 835,584 + 12,864 × 557,056 = 8,395,948,032 B` = `7.819 GiB/node` (saves `1.39 GiB/node`).
+- All-HOBBIT V3 alternative: `14,336 × 557,056 = 7,985,954,816 B` = `7.438 GiB/node`.
+- MTP expert slices: `512 × 557,056 = 285,212,672 B` = `272 MiB/node`.
+
+## V1 measured production baseline (reference)
+
+From `docs/redesign/2026-12-25-nano-cold-decode-quality-ladder-kv-compression.md` and `2026-12-20-mistral5nano-theoretical-decode-ceiling.md`:
+
+- 0% lossless cold single-session decode: **12.14 tok/s** (`80.24 ms/token`: ~39.66 ms GPU + ~40.6 ms ring/exposed NVMe); warm ~14–17 tok/s.
+- V1 cold generation at L1=2,208 slices: ~6,016 cold SSD slices over 256 tokens (~23.5/token), ~92% effective expert hit rate.
+- V1 1%–5% quality ladder: 13.80–17.76 tok/s cold; multi-stream aggregate 15.08→23.78 tok/s across 1–4 staggered streams.
+
+## V2 failure profile (reference)
+
+Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
+
+- S1 step ~258–364 ms, canonical `pump_us` 265–337 ms.
+- `ring_poll_wait_us` 173–220 ms; `ring_collective_us` 69–117 ms; `slot_resolve_us` 26–46 ms.
+- NVMe traffic 49–145 MB/step, 47–87 expert misses/step, hit rate ~80% with static top-96 pinning.
+- `M4_FUSED_MMA=0` worsened K0 to 481–800 ms/step.
