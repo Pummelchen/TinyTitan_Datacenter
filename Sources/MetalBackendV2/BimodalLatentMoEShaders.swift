@@ -888,6 +888,69 @@ public enum BimodalLatentMoEShaders {
         threadgroup float4 tg_raw[1024]; // Exact 16,384 B -> 2 TGs/core (`8` warps/core), `0` spill!
         device const uchar* slice = expertArena + bucket.arenaByteOffset;
         device const half4* layerCBDev = allCodebooks + ulong(p.layerCodebookIndex) * 1024ul;
+        // Exact-MXFP4 M>4 parity path: process assignments in pairs using the same FP32
+        // per-row arithmetic order as the M<=2 path (K0 M=1), avoiding half-MMA rounding drift
+        // between K0 M=1 and Tree-MTP target verification M=6.
+        if (bucket.format == 1u && p.batchM > 4u) {
+            threadgroup half2*  tg_mxLut = (threadgroup half2*)tg_raw;
+            threadgroup ushort* tg_z0    = ((threadgroup ushort*)tg_raw) + 4096u;
+            threadgroup ushort* tg_z1    = tg_z0 + 768u;
+            for (uint i = tid; i < 256u; i += 128u) {
+                tg_mxLut[i] = half2(half(v2_e2m1_nibble(i & 15u)), half(v2_e2m1_nibble(i >> 4u)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint rowBase = tgid.x * 64u + simdId * 16u;
+            if (rowBase >= 1024u) return;
+            const uint rowSub = laneId >> 4u;
+            const uint inRow  = laneId & 15u;
+            const uint blkSub = inRow >> 1u;
+            const uint half16 = inRow & 1u;
+            for (uint pairBase = 0u; pairBase < bucket.count; pairBase += 2u) {
+                const uint cnt = min(2u, bucket.count - pairBase);
+                const uint p0 = compactedPairs[bucket.startOffset + pairBase];
+                const uint p1 = (cnt > 1u) ? compactedPairs[bucket.startOffset + pairBase + 1u] : p0;
+                device const ushort* z0 = zLatentBF16 + ulong(p0 / 10u) * 768ul;
+                device const ushort* z1 = zLatentBF16 + ulong(p1 / 10u) * 768ul;
+                for (uint i = tid * 4u; i < 768u; i += 512u) {
+                    *(threadgroup ulong*)(tg_z0 + i) = *(device const ulong*)(z0 + i);
+                    if (cnt > 1u) *(threadgroup ulong*)(tg_z1 + i) = *(device const ulong*)(z1 + i);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint rBase = 0u; rBase < 16u; rBase += 2u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float2 acc = float2(0.0f);
+                    if (r < 1024u) {
+                        device const uchar* rPtr = slice + ulong(r) * 408ul;
+                        for (uint bBase = 0u; bBase < 24u; bBase += 8u) {
+                            const uint blk = bBase + blkSub;
+                            device const uchar* bp = rPtr + blk * 17u;
+                            const float sc = v2_e8m0_scale(bp[16u]);
+                            device const uchar* nb = bp + half16 * 8u;
+                            const uint cSub = blk * 32u + half16 * 16u;
+                            float2 raw = float2(0.0f);
+                            for (uint b = 0u; b < 8u; b += 2u) {
+                                const float4 u4 = float4(float2(tg_mxLut[nb[b]]), float2(tg_mxLut[nb[b + 1u]]));
+                                const uint cCol = cSub + b * 2u;
+                                raw.x += dot(u4, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z0 + cCol)));
+                                if (cnt > 1u) raw.y += dot(u4, v2_bf16x4_to_f32(*(threadgroup const ulong*)(tg_z1 + cCol)));
+                            }
+                            acc = fma(raw, float2(sc), acc);
+                        }
+                    }
+                    acc += simd_shuffle_xor(acc, 8u);
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 1024u) {
+                        intermOut[ulong(p0) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.x);
+                        if (cnt > 1u) intermOut[ulong(p1) * 1024ul + ulong(r)] = v2_moe_nemo_sqrelu(acc.y);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            return;
+        }
+
 
         // Zero-Spill M2 G14G `count <= 2` (`<= 28` VGPRs, `1` `float2` accumulator + `1.0 KiB` SRAM Byte-LUT for MXFP4 / `8.0 KiB` SRAM Codebook for HOBBIT!):
         //   - Notice at `M = 1`, `100%` of buckets have `count == 1` (`<= 2`), and at `M = 6` / `M = 20`, `70%+` of buckets have `count <= 2`!
@@ -1235,6 +1298,66 @@ public enum BimodalLatentMoEShaders {
         threadgroup float4 tg_raw[1024]; // Exact 16,384 B -> 2 TGs/core (`8` warps/core), `0` spill!
         device const uchar* slice = expertArena + bucket.arenaByteOffset;
         device const half4* layerCBDev = allCodebooks + ulong(p.layerCodebookIndex) * 1024ul;
+        // Exact-MXFP4 M>4 parity path: pair-loop FP32 intermediate/accumulation matching
+        // the M<=2 arithmetic order used by K0 M=1.
+        if (bucket.format == 1u && p.batchM > 4u) {
+            threadgroup half2* tg_mxLut = (threadgroup half2*)tg_raw;
+            threadgroup float* tg_h0    = ((threadgroup float*)tg_raw) + 256u;
+            threadgroup float* tg_h1    = tg_h0 + 1024u;
+            for (uint i = tid; i < 256u; i += 128u) {
+                tg_mxLut[i] = half2(half(v2_e2m1_nibble(i & 15u)), half(v2_e2m1_nibble(i >> 4u)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint rowBase = tgid.x * 64u + simdId * 16u;
+            if (rowBase >= 768u) return;
+            const uint rowSub = laneId >> 4u;
+            const uint inRow  = laneId & 15u;
+            const uint blkSub = inRow >> 1u;
+            const uint half16 = inRow & 1u;
+            for (uint pairBase = 0u; pairBase < bucket.count; pairBase += 2u) {
+                const uint cnt = min(2u, bucket.count - pairBase);
+                const uint p0 = compactedPairs[bucket.startOffset + pairBase];
+                const uint p1 = (cnt > 1u) ? compactedPairs[bucket.startOffset + pairBase + 1u] : p0;
+                for (uint i = tid * 4u; i < 1024u; i += 512u) {
+                    *(threadgroup float4*)(tg_h0 + i) = *(device const float4*)(intermIn + ulong(p0) * 1024ul + ulong(i));
+                    if (cnt > 1u) *(threadgroup float4*)(tg_h1 + i) = *(device const float4*)(intermIn + ulong(p1) * 1024ul + ulong(i));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint rBase = 0u; rBase < 16u; rBase += 2u) {
+                    const uint r = rowBase + rBase + rowSub;
+                    float2 acc = float2(0.0f);
+                    if (r < 768u) {
+                        device const uchar* rPtr = slice + 417792ul + ulong(r) * 544ul;
+                        for (uint bBase = 0u; bBase < 32u; bBase += 8u) {
+                            const uint blk = bBase + blkSub;
+                            device const uchar* bp = rPtr + blk * 17u;
+                            const float sc = v2_e8m0_scale(bp[16u]);
+                            device const uchar* nb = bp + half16 * 8u;
+                            const uint cSub = blk * 32u + half16 * 16u;
+                            float2 raw = float2(0.0f);
+                            for (uint b = 0u; b < 8u; b += 2u) {
+                                const float4 u4 = float4(float2(tg_mxLut[nb[b]]), float2(tg_mxLut[nb[b + 1u]]));
+                                const uint cCol = cSub + b * 2u;
+                                raw.x += dot(u4, *(threadgroup const float4*)(tg_h0 + cCol));
+                                if (cnt > 1u) raw.y += dot(u4, *(threadgroup const float4*)(tg_h1 + cCol));
+                            }
+                            acc = fma(raw, float2(sc), acc);
+                        }
+                    }
+                    acc += simd_shuffle_xor(acc, 8u);
+                    acc += simd_shuffle_xor(acc, 4u);
+                    acc += simd_shuffle_xor(acc, 2u);
+                    acc += simd_shuffle_xor(acc, 1u);
+                    if (inRow == 0u && r < 768u) {
+                        pairLatentOut[ulong(p0) * 768ul + ulong(r)] = acc.x * effectiveWts[p0];
+                        if (cnt > 1u) pairLatentOut[ulong(p1) * 768ul + ulong(r)] = acc.y * effectiveWts[p1];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            return;
+        }
+
 
         // Zero-Spill M2 G14G `count <= 2` (`<= 28` VGPRs, `1` `float2` accumulator + `1.0 KiB` SRAM Byte-LUT for MXFP4 / `8.0 KiB` SRAM Codebook for HOBBIT!):
         //   - Plus `count == 3..4` `MXFP4` (`100%` exact FP32 intermediate for `testMXFP4HeavyBucketPreservesFP32Intermediate`!)

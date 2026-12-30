@@ -2914,6 +2914,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let useShortcutGEMV: Bool
     public let useM4BK64Acc2: Bool
     public let useM4BK64I2: Bool
+    public let forceGEMVAllM: Bool
     public let shortcutDownAndGatePSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAPSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAM4PSO: MTLComputePipelineState
@@ -2935,9 +2936,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         }
     }
 
-    public init(shaderLibrary: V2ShaderLibrary) throws {
+    public init(shaderLibrary: V2ShaderLibrary, forceGEMVAllM: Bool = false) throws {
         let dev = shaderLibrary.device
         let lib = shaderLibrary.library
+        self.forceGEMVAllM = forceGEMVAllM
 
         func makePSO(_ name: String) throws -> MTLComputePipelineState {
             guard let fn = lib.makeFunction(name: name) else {
@@ -3016,6 +3018,14 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(gateLogitsBuf, offset: gateLogitsOffset, index: 5)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.ShortcutEntryParams>.stride, index: 6)
         let totalRows = 768 + 512
+        if forceGEMVAllM && batchM > 4 {
+            encoder.setComputePipelineState(shortcutDownAndGatePSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (totalRows + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
         if useShortcutGEMV && batchM == 4 {
             encoder.setComputePipelineState(shortcutDownAndGatePSO)
             encoder.dispatchThreadgroups(
@@ -3066,6 +3076,43 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             )
             return
         }
+        if forceGEMVAllM && batchM > 4 {
+            var ends = [UInt32](repeating: 0, count: 4)
+            var qOff = [UInt64](repeating: 0, count: 4)
+            var sOff = [UInt64](repeating: 0, count: 4)
+            var oOff = [UInt64](repeating: 0, count: 4)
+            var running: UInt32 = 0
+            for i in 0..<4 {
+                if i < slices.count {
+                    running += UInt32(slices[i].rows)
+                    ends[i] = running
+                    qOff[i] = UInt64(slices[i].qsOffset)
+                    sOff[i] = UInt64(slices[i].scalesOffset)
+                    oOff[i] = UInt64(slices[i].yOffset)
+                } else {
+                    ends[i] = running
+                }
+            }
+            var mp = Q8G32LinearShaders.Multi4LinearParams(
+                cols: UInt32(cols), batchM: UInt32(batchM), totalRows: running,
+                count: UInt32(slices.count),
+                rowEnd0: ends[0], rowEnd1: ends[1], rowEnd2: ends[2], rowEnd3: ends[3],
+                qsOff0: qOff[0], qsOff1: qOff[1], qsOff2: qOff[2], qsOff3: qOff[3],
+                scOff0: sOff[0], scOff1: sOff[1], scOff2: sOff[2], scOff3: sOff[3],
+                outOff0: oOff[0], outOff1: oOff[1], outOff2: oOff[2], outOff3: oOff[3]
+            )
+            encoder.setBuffer(weightsBuf, offset: 0, index: 0)
+            encoder.setBuffer(xBuf, offset: xOffset, index: 1)
+            encoder.setBuffer(yBuf, offset: 0, index: 2)
+            encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
+            encoder.setComputePipelineState(multi4GemvPSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (Int(running) + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
+
         // `q8_g32_multi4_mma` (`BN=64`) requires each slice's rows to be a multiple of 64 when `batchM > 4` (`768, 2304, 1152, 384, 1024, 256, 128` ALL are!)
         if batchM > 4 && slices.contains(where: { $0.rows % 64 != 0 }) {
             for s in slices {
@@ -3154,7 +3201,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(upWeightsBuf, offset: upScalesOffset, index: 3)
         encoder.setBuffer(sharedOutBuf, offset: sharedOutOffset, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
-        if batchM <= 3 {
+        if batchM <= 3 || (forceGEMVAllM && batchM > 4) {
             encoder.setComputePipelineState(routedNormShardedUpAddPSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: 3_072 / 8, height: (batchM + 3) / 4, depth: 1),
@@ -3197,6 +3244,14 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(yBuf, offset: yOffset, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
 
+        if forceGEMVAllM && batchM > 4 {
+            encoder.setComputePipelineState(gemvM1To4PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (rows + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
         // Measured on M2: for `M = 4` the `mma_m5_to_8` kernel reaches ~60+ GB/s on
         // `rows >= 3072` shapes (`lm_head`, `mtp_linear`, `wo`, `shared_w2`) while the
         // 8-row GEMV remains faster on small-row shapes (`rows <= 2048`, e.g. `sharedW1`)
