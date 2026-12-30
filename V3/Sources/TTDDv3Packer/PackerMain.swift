@@ -18,6 +18,9 @@ struct PackerMain {
         var mode: String?
         var inputV2: String?
         var allHobbit = false
+        var variantName: String?
+        var sourceModel: String?
+        var verifyEverySlice = false
         var modelRoot: String?
         var hotPath: String?
         var outPath: String?
@@ -51,6 +54,17 @@ struct PackerMain {
                 i += 2
             case "--all-hobbit":
                 allHobbit = true
+                i += 1
+            case "--variant":
+                guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --variant") }
+                variantName = arguments[i + 1]
+                i += 2
+            case "--source-model":
+                guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --source-model") }
+                sourceModel = arguments[i + 1]
+                i += 2
+            case "--verify-slices":
+                verifyEverySlice = true
                 i += 1
             case "--trace":
                 guard i + 1 < arguments.count else { throw V2PackerError.invalidArguments("missing value for --trace") }
@@ -171,8 +185,26 @@ struct PackerMain {
                 allHobbit: allHobbit
             )
 
+        case "repack-v2-variant":
+            guard let inputV2, let outPath, let sourceModel, let variantName,
+                  let variant = HobbitVariantLayout.named(variantName), variant.name != "D"
+            else {
+                throw V2PackerError.invalidArguments(
+                    "--mode repack-v2-variant requires --input-v2, --source-model, --out, and --variant G|E"
+                )
+            }
+            let rank = try rankOverride ?? detectLocalRank(modelRoot: URL(fileURLWithPath: sourceModel))
+            _ = try V3VariantWriter.writeVariant(
+                sourceModelRoot: URL(fileURLWithPath: sourceModel),
+                inputV2RootOrNode: URL(fileURLWithPath: inputV2),
+                outputRoot: URL(fileURLWithPath: outPath),
+                rank: rank,
+                variant: variant,
+                verifyEverySlice: verifyEverySlice
+            )
+
         default:
-            throw V2PackerError.invalidArguments("unsupported --mode '\(mode)' (expected profile-hot or pack)")
+            throw V2PackerError.invalidArguments("unsupported --mode '\(mode)' (expected profile-hot, pack, repack-v2, or repack-v2-variant)")
         }
     }
 
@@ -196,6 +228,7 @@ struct PackerMain {
           ttdd-pack-v3 --mode profile-hot --model-root <mistral5nano-fast> --trace <v1-router-trace.json> --out <top96_experts_per_layer.json>
           ttdd-pack-v3 --mode pack --model-root <mistral5nano-fast> --hot <top96_experts_per_layer.json> --out <mistral5nano-v2> [--rank 0..3] [--samples <shortcut_samples_f32.bin>]
           ttdd-pack-v3 --mode repack-v2 --input-v2 <mistral5nano-v2> --out <mistral5nano-v3> [--rank 0..3] [--all-hobbit]
+          ttdd-pack-v3 --mode repack-v2-variant --source-model <mistral5nano-fast> --input-v2 <mistral5nano-v2> --out <mistral5nano-v3g> --variant G|E [--rank 0..3] [--verify-slices]
 
         profile-hot requires a real v1 router trace (schemaVersion 2).  The legacy built-in
         approximate model propagation is diagnostic only and cannot satisfy V2-M0.1.

@@ -84,3 +84,5 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `V3/Sources/TTDDv3Packer/Hobbit2D32Codec.swift`: packer entry accepts `variant:` and passes codebook/slice sizes through.
 - `V3/Tests/TTDDv3Tests/V3HobbitVariantTests.swift`: layout, pack/unpack, and synthetic G/E encode/decode tests.
 - Pending: shader decode, artifact writer/directory for G/E, arena/cache profiles, runtime env selection, quality/timing gates.
+
+- `V3/Sources/TTDDv3Packer/V3VariantWriter.swift` + `PackerMain.swift` (`repack-v2-variant`): emits variant-G/E `experts_v3.bin`, `expert_directory_v3.bin` (format code 2=G, 3=E), `codebooks4d_v3.bin` (`28×variant codebook + 8,192 B MTP D`), and `manifest_v3.json`; optional `--verify-slices` checks real decoded cosine. node1 Variant-G pack succeeded in `94.15 s` (`8,690,597,888 B` experts).

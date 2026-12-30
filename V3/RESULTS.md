@@ -282,3 +282,15 @@ Started the T2.1 format-policy fallback implementation:
 - Added `V3HobbitVariantTests`: layout/slice-size checks PASS for D/G/E, generic pack/unpack round-trips PASS (with D 10-bit bytes matching legacy `pack8x10Bit`), and synthetic G/E encode→CRC→decode PASS.
 - Existing `V2PackagerCodecTests` (D 10-bit every-position/round-trip, real Expert #250 encode/decode/CRC) still PASS.
 - **Still pending:** V3 directory/packer output generation of G/E slices, Metal shader decode branches for 11/12-bit indices + 2K/4K codebooks (E codebook is 32 KiB and needs a non-SRAM/global or tiled decode strategy), expert arena/cache slot-size/profile wiring, runtime selection, and full 2,048-token quality + timing + 512 parity gates.
+
+## 13. Variant-G artifact writer + node1 pack (2026-12-30 later)
+
+- Added `V3VariantWriter` (`V3/Sources/TTDDv3Packer/V3VariantWriter.swift`) and CLI route:
+  `ttdd-pack-v3 --mode repack-v2-variant --source-model models/mistral5nano-fast --input-v2 models/mistral5nano-v2 --out models/mistral5nano-v3g --variant G|E --rank R [--verify-slices]`.
+  It trains the per-layer variant codebook, encodes all 14,336 slices from source `experts.bin`, appends the unchanged 29th Variant-D MTP codebook, writes the 24-byte directory + `manifest_v3.json`, and optionally verifies decoded weight cosine on real slices.
+- Packed **Variant G on node1** (`--variant G --rank 0 --verify-slices`) successfully:
+  - `slice_bytes=606208`, `expert_bytes=8,690,597,888` (`14,336 × 606,208`), `codebook_bytes=466,944` (`28×16,384 + 8,192` MTP D), directory `344,064 B`.
+  - `codebook_sha256=6559c3ca927a529e8ece7a96fabccefe9d4f965833be142851fd05b788805eb9`, `expert_sha256=bcd7fda23e4791c9804ea287cc80d46ed9ba9930a0a5c0a01d44b1c859794d12`.
+  - `verified_slices=448` (every 32nd slice) all passed decoded weight cosine `>=0.96`; `elapsed_s=94.15`, pack-time gate `PASS`.
+  - Output: `~/Downloads/TTDD/models/mistral5nano-v3g/node1/{experts_v3.bin,codebooks4d_v3.bin,expert_directory_v3.bin,manifest_v3.json}`; log `~/Downloads/TTDD/logs/v3_pack_g_node1.log`.
+- Still pending: Variant G/E Metal decode kernels (`11/12-bit` + 2K/4K codebook; E needs global/tiled codebook strategy), arena/cache slot-size profiles for `606,208`/`655,360` bytes, manifest_v3/runtime wiring (loader reads manifest_v3 + codebooks4d_v3 + variant slice stride), packing nodes 2–4, and quality/timing/parity gates.
