@@ -163,6 +163,68 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         ])
     }
 
+    func testTier3DiskKVSpillPromotionAndFull16SessionCapacity() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-v3-kv-disk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pool = V2RadixCoWStatePool(arena: nil, kvDiskDirectory: tempDir)
+        XCTAssertTrue(pool.diskEnabled)
+        XCTAssertNotNil(pool.diskFilePath)
+        let fileSize = try FileManager.default.attributesOfItem(
+            atPath: pool.diskFilePath!
+        )[.size] as? NSNumber
+        XCTAssertEqual(
+            fileSize?.intValue,
+            V2RadixCoWStatePool.tier3MaxPages * V2RadixCoWStatePool.tier3PageStrideBytes
+        )
+
+        // Sixteen concurrent 4K sessions fill all 1,024 wired indexer blocks (65,536 tokens).
+        // T1 (308) + T2 q8 (359) cover 667 pages; the remaining 357 pages must spill
+        // to the F_NOCACHE Tier-3 file instead of exhausting RAM pages.
+        for session in 0..<16 {
+            try pool.openSession(session)
+            let unique = (0..<4_096).map { (session * 5_000 + $0) & 65_535 }
+            try pool.appendTokens(sessionID: session, tokens: unique)
+        }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 65_536)
+        XCTAssertGreaterThan(pool.kvSSDSpills, 0)
+        XCTAssertGreaterThan(pool.tier3DiskPages, 0)
+        XCTAssertEqual(pool.tier2Q4Compactions, 0)
+        try pool.validateInvariants()
+
+        let view = pool.sessionView(0)
+        let bindings = try pool.describeLogicalPages(view.logicalPageIDs)
+        guard let diskBinding = bindings.first(where: {
+            if case .tier3Disk(_, _) = $0.location { return true }
+            return false
+        }) else {
+            XCTFail("expected at least one Tier-3 disk KV page")
+            return
+        }
+        let promotionsBefore = pool.tier3Loads
+        let readsBefore = pool.kvSSDReads
+        let promoted = try pool.ensurePagesInTier1IOGPU(
+            logicalPageIDs: [diskBinding.logicalPageID],
+            epoch: 1,
+            activeGPUEpoch: 0
+        )
+        XCTAssertEqual(promoted.count, 1)
+        XCTAssertEqual(pool.tier3Loads, promotionsBefore + 1)
+        XCTAssertEqual(pool.kvSSDReads, readsBefore + 1)
+        let after = try pool.describeLogicalPages([diskBinding.logicalPageID])
+        if case .tier1IOGPU = after[0].location {
+            // expected
+        } else {
+            XCTFail("disk page did not promote into Tier-1 IOGPU")
+        }
+        try pool.validateInvariants()
+
+        for session in 0..<16 { try pool.closeSession(session) }
+        XCTAssertEqual(pool.physicalAllocatedTokens, 0)
+        XCTAssertEqual(pool.tier3DiskPages, 0)
+        try pool.validateInvariants()
+    }
+
     func testSessionGDPAndCheckpointBounds() throws {
         let pool = V2RadixCoWStatePool(arena: nil)
         XCTAssertThrowsError(try pool.appendTokens(sessionID: 0, tokens: [1]))
@@ -391,6 +453,93 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         try otherPool.closeSession(0)
         try pool.validateInvariants()
         try otherPool.validateInvariants()
+    }
+
+    /// Physical arena Tier-3 disk spill + promotion round-trip: fill every Tier-2
+    /// POSIX q8 page with a byte pattern, force one spill, promote it back into
+    /// Tier-1 IOGPU, and verify the bytes survived the F_NOCACHE round trip.
+    func testPhysicalArenaTier3DiskKVSpillRoundTrip() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V2_HARDWARE"] == "1" else {
+            throw XCTSkip("set TTDD_V2_HARDWARE=1 with production v1 paused to run physical Tier-3 KV gate")
+        }
+        let resolved = try V2TestSupport.nodeDirectory()
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            XCTFail("Metal device unavailable")
+            return
+        }
+        let arena = try V2MemoryArena(
+            device: device,
+            commandQueue: queue,
+            v2NodeDirectory: resolved.url
+        )
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ttdd-v3-kv-physical-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let pool = V2RadixCoWStatePool(arena: arena, kvDiskDirectory: tempDir)
+        XCTAssertTrue(pool.diskEnabled)
+        try pool.openSession(0)
+        defer { try? pool.closeSession(0) }
+
+        // 667 full pages exactly fill T1 (308) + T2 q8 (359), leaving zero disk pages.
+        let initialTokenCount = 667 * V2RadixCoWStatePool.kvPageTokens
+        try pool.appendTokens(
+            sessionID: 0,
+            tokens: (0..<initialTokenCount).map { $0 & 65_535 }
+        )
+        XCTAssertEqual(pool.tier3DiskPages, 0)
+        let bindings = try pool.describeLogicalPages(pool.sessionView(0).logicalPageIDs)
+        let posixBase = arena.posixTier2KV
+        var marked = 0
+        for binding in bindings {
+            if case .tier2PosixQ8(let start) = binding.location {
+                memset(posixBase.advanced(by: start * V2Constants.pageSize), 0xA5, 64)
+                marked += 1
+            }
+        }
+        XCTAssertEqual(marked, V2RadixCoWStatePool.tier2InitialQ8Pages)
+
+        // Append one new page to trigger a T1 demotion + oldest-T2 spill to disk.
+        try pool.appendTokens(
+            sessionID: 0,
+            tokens: Array(initialTokenCount..<(initialTokenCount + 64))
+        )
+        XCTAssertGreaterThan(pool.kvSSDSpills, 0)
+        XCTAssertGreaterThan(pool.tier3DiskPages, 0)
+        let all = try pool.describeLogicalPages(pool.sessionView(0).logicalPageIDs)
+        guard let diskBinding = all.first(where: {
+            if case .tier3Disk(_, _) = $0.location { return true }
+            return false
+        }) else {
+            XCTFail("expected one Tier-3 disk page after overflow append")
+            return
+        }
+        _ = try pool.ensurePagesInTier1IOGPU(
+            logicalPageIDs: [diskBinding.logicalPageID],
+            epoch: 1,
+            activeGPUEpoch: 0
+        )
+        let restored = try pool.describeLogicalPages([diskBinding.logicalPageID])
+        guard case .tier1IOGPU(let slot) = restored[0].location else {
+            XCTFail("disk page did not promote to Tier-1 IOGPU")
+            return
+        }
+        let pagePtr = arena.stateAndKVBuffer.contents().advanced(
+            by: V2RadixCoWStatePool.tier1KVPoolOffset
+                + slot * V2RadixCoWStatePool.q8KVPageBytes
+        )
+        for offset in 0..<64 {
+            XCTAssertEqual(pagePtr.load(fromByteOffset: offset, as: UInt8.self), 0xA5)
+        }
+        try pool.validateInvariants()
+        V2Trace.emit([
+            "task": "V2-M1.3",
+            "gate": "physical_tier3_disk_kv_roundtrip",
+            "node": resolved.label,
+            "rank": resolved.manifest.rank,
+            "kv_ssd_spills": pool.kvSSDSpills,
+            "kv_ssd_reads": pool.kvSSDReads,
+            "tier3_loads": pool.tier3Loads
+        ])
     }
 
     /// Byte-for-byte comparison against the production native affine codecs.

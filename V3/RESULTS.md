@@ -365,3 +365,10 @@ Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAI
 - Added `q8_g32_gemv_m1` (2 KiB `tg_x` vs 8 KiB) and `q8_g32_multi4_gemv_m1` (same arithmetic order as the M=1..4 kernels) and dispatched them for `batchM == 1` in `encodeLinear` / `encodeFusedMultiLinear`.
 - Result: S1 fast-flag probe improved from 72.61–72.62 ms to **69.51–69.52 ms (14.38–14.39 tok/s)**; 80-token exact Tree-MTP parity PASS. S4 fork probe ~90.48–90.53 ms; S4-distinct unchanged (~189 ms; cache/DMA bound).
 - CPU-shortcut still beneficial with new kernels (`CPU_SHORTCUT=0`: S1 72.63 ms / S4 95.21 ms), so the CPU shortcut path stays enabled.
+
+### Tier-3 disk KV cache + cache audit (2026-12-30)
+- Added `V3/CACHE_AUDIT.md` audit of v1 disk caches and implemented a lossless Tier-3 `F_NOCACHE` KV page tier in `V2RadixCoWStatePool`.
+- Unit suite: `V2RadixCoWStatePoolTests` 15 executed, 1 hardware skipped, 0 failures; new 16-session 65,536-token test spilled 357 pages with zero q4 compactions and promoted a disk page back into Tier-1.
+- Hardware test (`TTDD_V2_HARDWARE=1` on node1): `testPhysicalArenaTier3DiskKVSpillRoundTrip` PASS (`kv_ssd_spills=2`, `kv_ssd_reads=1`, `tier3_loads=1`), byte pattern survived the disk round trip.
+- Four-node 80-token exact Tree-MTP parity PASS; S1/S4 fork probe 69.25 ms / 90.96 ms (all ranks), swap usage unchanged on all four nodes (before = after) and sparse `run/v3-kv-rankN/v3-kv-pages.bin` created.
+- Two-worker async ring/slot pump experiment (`TTDD_V3_ASYNC_PUMP=1`) was reverted: S1 68.28 ms vs 67.92 ms, S4 fork 94.54 ms vs 90.09 ms; CPU contention offset the overlap.

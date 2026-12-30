@@ -1115,7 +1115,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             resolvedRing = try Self.openProductionTB4Ring(rank: rankEnum)
         }
 
-        let pool = V2RadixCoWStatePool(arena: loaded.arena)
+        let kvDiskEnvironment = ProcessInfo.processInfo.environment
+        let kvDiskDirectory: URL? = {
+            if kvDiskEnvironment["TTDD_V3_KV_DISK"] == "0" { return nil }
+            if let raw = kvDiskEnvironment["TTDD_V3_KV_DISK_DIR"], !raw.isEmpty {
+                return URL(fileURLWithPath: raw, isDirectory: true)
+            }
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/run/v3-kv-rank\(rank)")
+        }()
+        let pool = V2RadixCoWStatePool(
+            arena: loaded.arena,
+            kvDiskDirectory: kvDiskDirectory
+        )
         let mtpPoolPtr = loaded.arena.stateAndKVBuffer.contents()
             .advanced(by: V2RadixCoWStatePool.mtpKVPoolOffset)
         let mtpKVStore = V2SlidingSinkMTPKV(

@@ -1,0 +1,87 @@
+# TTDD v1 cache audit for V3 and Tier-3 disk KV cache
+
+Date: 2026-12-30
+
+Sources inspected: `V3/V1/Sources/Core/TTDDCacheStore.swift`,
+`V3/V1/Sources/Core/TTDDExpertHotness.swift`,
+`V3/V1/Sources/Mistral5Nano/NanoPrefixCachePersistence.swift`,
+`V3/V1/Sources/Mistral5Nano/NanoSparseKVStore.swift`,
+`V3/V1/Sources/Mistral5Nano/NanoExpertResidency.swift`, and
+`legacy/pre-redesign/sources/TinyTitan/Infrastructure/Streaming/*`.
+
+## Which v1 caches are useful for V3
+
+| # | v1 cache | What v1 does | V3 today | Recommendation |
+|---:|---|---|---|---|
+| 1 | `prefix_snapshot` | Self-contained `TTDDPX03` checksummed snapshot (GDP, wide residual, cursor/MTP, short-context sparse KV) stored as a SQLite-indexed blob; SSD-only, lockstep restore, TTL/pin | `V2RadixCoWStatePool` keeps up to 5 GDP checkpoints and shared Radix-CoW KV pages **in RAM**; `V2OpenAIServingAdapter` pins the system prefix before serving; lost on restart | **P0 add.** Serialize a bounded V3 snapshot (GDP slot + referenced KV pages + indexer rows + wide state + Eagle/MTP cursor) into `TTDDCacheStore` (already linked via `Core`). Use rank-0 lockstep decision, SHA-256 + atomic replace, disk-only payloads, and keep the 8 GB zero-swap footprint unchanged |
+| 2 | `prefix_trie` | Block checkpoints at deterministic 2048-token boundaries, SSD-only, longest-prefix lookup; dropped from RAM after restore | No persistent block trie; only live in-memory checkpoints | **P1 add** on the same serializer as #1. Keep checkpoints SSD-only and bounded (V3 snapshot ≈ 4 MiB GDP + ~278 KiB per 64-token KV page; e.g. 2K tokens ≈ 15 MiB). Avoid retaining checkpoints in RAM |
+| 3 | `expert_warm` | Stores resident expert IDs per MoE block as snapshot metadata; on restore queues up to 32 prefetches | No prefix-associated expert warm list | **P1 add with #1/#2.** Use as a *prefetch hint* into the existing Tier-2 POSIX cache (not a correctness dependency); all ranks have the same routed top-10 but may differ in local residency, so use a lockstep/rank-0 list or union |
+| 4 | `expert_hotness` | `TTDDExpertHotness` (in `Core`) flat 64x512 decayed score table, 30-minute half-life, async SQLite flush every 60 s, seeds top-64/block | Exact T1 currently seeds 0 fixed experts/layer; no persisted hotness | **P1 add, A/B first.** Reuse `Core.TTDDExpertHotness`; record routed top-10 per MoE block and use persisted hotness to bias background T2 prefetch or a small capped T1 seed. Do **not** eagerly pin a large fixed T1 seed set: fixed exact seeds measured worse on S1; keep parity/zero-swap gates and allow opt-out |
+| 5 | `tokenization` | Rank-0 RAM LRU ahead of SQLite; exact prompt/template/tool-segment token IDs keyed by runtime identity | `V2ServeCommand` has no persistent tokenization cache | **P2 port** (HTTP/TTFT only; does not change decode step). Keep full chat-wire prompts RAM-only, bind key to model/binary/tokenizer/V3 profile fingerprint |
+| 6 | `grammar` | Compiled XGrammar grammar + stop IDs persisted by canonical constraint + vocabulary hash | Adapter accepts an external `DistributedTokenMaskSource`; no grammar cache | **P2 port** for constrained serving only (rank-0 compile/load cost). Not relevant to unconstrained S1/S4 |
+| 7 | `quantized_weights` | Caches rebuilt 2.2 GiB trunk slab as a validated blob to cut boot 9.6 s → 6.6 s | V3 packs/loads `trunk_v2.bin` directly into the sealed arena; no re-quantization/rebuild step | **Low priority / do not port now.** It was a boot-time cache for v1's slab builder, not a decode cache; profile V3 startup first |
+| 8 | `exact_response` | Deterministic greedy response tokens/stopped/usage; coalesces identical in-flight misses; billing cache-read/write zeroed on replay | No response cache | **Low/P2 port** only with strict gating (temperature 0 unless explicitly opted in, no attachments/constraints/logprobs, seed normalized) and correct billing; not an S1/S4 timing lever |
+| 9 | `tool_catalog` | Normalized OpenAI tool catalog JSON by canonical sorted tools + fingerprint | No tool catalog cache | **Low/P2 port** for HTTP prompt build; no decode-path benefit |
+
+### v1 disk/IO cache mechanisms also worth reusing
+
+- **Already matched in V3:** `F_NOCACHE` + `F_RDAHEAD=0` NVMe reads, LBA-sorted batches, LBA-sorted lookahead prefetch, unwired POSIX Tier-2 expert victim cache (`V2S3FIFOExpertCache` 800 q8 slots = 637.5 MiB), and S3-FIFO/Clock-LFU admission. No need to port `POSIXExpertVictimCache` or `LookaheadStager` again.
+- **Recommended next:** V1's parallel expert readers saturate at **4 threads** (measured 3.92 GiB/s vs 2.43 GiB/s at 1 thread). V3 `V2NVMeReader` currently has **2** persistent workers (plus a single-request fast path). S4-distinct multi-miss batches move ~125 MB/step at ~1.5 GiB/s, so a 4-worker/2-bounce-window A/B is a promising cold-miss improvement; keep zero-swap and LBA-sort semantics.
+- **Not recommended without a new A/B:** v1's `MetalExpertReader` (`MTLIOFileHandle`) was explicitly experimental and production stayed on `F_NOCACHE` pread; `F_RDADVISE` is of little value on the `F_NOCACHE` path.
+
+## Implemented: V3 Tier-3 SSD KV page cache
+
+`V3/Sources/TTDDv3/V2RadixCoWStatePool.swift` now has a third KV tier after
+Tier-1 `IOGPU` and Tier-2 POSIX RAM:
+
+- `PhysicalKVLocation.tier3Disk(slot:isQ4:)` and a fixed-stride `F_NOCACHE`
+  file `v3-kv-pages.bin` (`1,024` slots x `278,528 B` q8 pages = `285 MiB`
+  sparse per rank), default directory
+  `~/Downloads/TTDD/run/v3-kv-rank<N>/`.
+  Disable with `TTDD_V3_KV_DISK=0`; override with `TTDD_V3_KV_DISK_DIR`.
+- **Tier-1 (`IOGPU`, 308 pages = 19,712 tokens)** stays the exact GPU working
+  set. **Tier-2 (`POSIX`, 359 q8 pages = 22,976 tokens; default profile adds
+  one q4 page)** remains the zero-SSD hot/warm victim tier. **Tier-3** activates
+  only after T1+T2 q8 pages are full: the oldest cold full Tier-2 page is
+  written to the `F_NOCACHE` file and its RAM range is reused, preserving
+  lossless q8 content (no q4 quality loss while disk slots remain). When a
+  selected logical page is on Tier-3, `ensurePagesInTier1IOGPU` reads it back
+  into a Tier-1 slot and frees the disk slot.
+- Capacity with the wired 65,536-token indexer: all **1,024 logical pages =
+  65,536 physical tokens** are now representable across many sessions (e.g.
+  16 x 4,096 tokens or 4 x 16,384 tokens), up from 42,752 default / 63,168 q4
+  RAM-only tokens. CoW page sharing, prefix checkpoints, refcounts, and
+  `validateInvariants` include the disk tier; partial tail pages stay in RAM.
+- Telemetry: `kvSSDSpills`, `kvSSDReads`, `tier3Loads`, `tier3DiskPages`,
+  `diskEnabled`, `diskFilePath`, plus `validateInvariants` checks free/used
+  disk-slot accounting.
+
+### Limits / next steps
+
+- `V2RadixCoWStatePool.maxContextTokens = 1,048,576` is the MTP position
+  bound; sparse KV/indexer residency is still capped at **65,536 tokens total**
+  (1,024 wired indexer blocks). Reaching 1M sparse KV requires a v1-style
+  DCP-sharded KV/indexer layout (or disk-backed q8 indexer keys) in addition to
+  this page spill; indexer keys are **not** spilled here because every decode
+  step scores all historical tokens.
+- Spill/promotion is synchronous in the pool lock for first correctness. Add
+  async prefetch/parallel cold-page prread and consider reducing the 95.5 MiB
+  POSIX T2 KV allocation once disk spill is measured on long sessions; keep T2
+  default for zero-SSD short/medium context.
+- All requests that exceed T1+T2 now read cold pages from SSD on demand; this
+  is a RAM-capacity/zero-swap path, not a free speedup for ≤42.7K-token
+  sessions.
+
+## Verification
+
+- `V2RadixCoWStatePoolTests`: 15 tests passed, 1 skipped hardware gate
+  (`testPhysicalArenaTier3DiskKVSpillRoundTrip` run separately with
+  `TTDD_V2_HARDWARE=1`, passed: 2 spills, 1 disk read/promotion, byte-pattern
+  round trip through the real `V2MemoryArena`).
+- New unit test `testTier3DiskKVSpillPromotionAndFull16SessionCapacity`:
+  16 sessions x 4,096 tokens = 65,536 tokens -> 357 disk pages, zero q4
+  compactions, promotion returns a Tier-1 page, all disk slots reclaimed on close.
+- 80-token exact Tree-MTP greedy parity on node1-node4: PASS.
+- S1/S4 fork probe unchanged within noise (S1 69.25 ms, S4 90.96 ms), swap
+  usage delta 0 on all four nodes; disk file created on all nodes at
+  `run/v3-kv-rankN/v3-kv-pages.bin`.

@@ -63,6 +63,10 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     public static let tier2DefaultMaxPages: Int = 360 // 359 q8 + one q4 in the final 9 address pages
     public static let tier2AllQ4MaxPages: Int = tier2AddressPageCount / tier2Q4AddressPages // 679
     public static let tier2MaxLogicalPages: Int = tier2AllQ4MaxPages
+    /// Tier-3 SSD page pool: at most one fixed-stride q8 page per wired indexer
+    /// block (`1,024` pages = `65,536` tokens = `285 MiB` sparse per-rank file).
+    public static let tier3MaxPages: Int = maxPagesPerSession
+    public static let tier3PageStrideBytes: Int = q8KVPageBytes
     public static let maxRAMKVTokensDefault: Int = (tier1KVPages + tier2DefaultMaxPages) * kvPageTokens // 42,752
     public static let maxRAMKVTokensQ4: Int = (tier1KVPages + tier2AllQ4MaxPages) * kvPageTokens // 63,168
     // Legacy split constants retained for source compatibility; the allocator does not use them.
@@ -88,6 +92,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         case missingGDSPrefixCheckpoint(UInt64)
         case gdpCheckpointInUse(Int)
         case invalidCheckpointRestore(String)
+        case diskIOFailure(String)
 
         public var description: String {
             switch self {
@@ -108,6 +113,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             case .missingGDSPrefixCheckpoint(let hash): return "no GDP checkpoint exists for exact prefix hash \(hash)"
             case .gdpCheckpointInUse(let slot): return "GDP checkpoint slot \(slot) is still retained"
             case .invalidCheckpointRestore(let message): return "invalid token-prefix checkpoint restore: \(message)"
+            case .diskIOFailure(let message): return "KV disk-tier I/O failed: \(message)"
             }
         }
     }
@@ -116,6 +122,9 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         case tier1IOGPU(slot: Int) // logical T1 page slot
         case tier2PosixQ8(slot: Int) // 16-KiB address-page start; q8 spans 17
         case tier2PosixQ4(slot: Int) // 16-KiB address-page start; q4 spans 9
+        /// Cold `F_NOCACHE` SSD page (lossless q8 or compacted q4); third tier keeps
+        /// RAM bounded when many/long sessions exceed the 42.7K/63.2K in-RAM pages.
+        case tier3Disk(slot: Int, isQ4: Bool)
     }
 
     private struct LogicalPageMeta {
@@ -266,6 +275,8 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     private let posixTier2KVBase: UnsafeMutableRawPointer?
     // Raw arena pointers must not outlive their backing allocation.
     private let retainedArena: V2MemoryArena?
+    private let diskFD: Int32
+    private let diskFileURL: URL?
 
     private var lock = os_unfair_lock_s()
     private var accessTick: UInt64 = 1
@@ -285,6 +296,8 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     private var tier2FreeRanges: [(start: Int, count: Int)] = []
     private var tier2Q8PageCount: Int = 0
     private var tier2Q4PageCount: Int = 0
+    private var freeTier3Slots: [Int]
+    private var tier3DiskPageCount: Int = 0
     private var freeIndexerBlocks: [Int] // 1,024 blocks of 64 tokens = 65,536 wired FP8/q8 indexer tokens
 
     // Sessions (0..<16)
@@ -314,8 +327,18 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     public private(set) var indexerSSDReads: UInt64 = 0
     public private(set) var tier2Promotions: UInt64 = 0
     public private(set) var tier2Q4Compactions: UInt64 = 0
+    public private(set) var kvSSDSpills: UInt64 = 0
+    public private(set) var tier3Loads: UInt64 = 0
 
-    public init(arena: V2MemoryArena? = nil) {
+    public var diskEnabled: Bool { diskFD >= 0 }
+    public var diskFilePath: String? { diskFileURL?.path }
+    public var tier3DiskPages: Int {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return tier3DiskPageCount
+    }
+
+    public init(arena: V2MemoryArena? = nil, kvDiskDirectory: URL? = nil) {
         precondition(
             Self.gdpPoolOffset + Self.gdpPoolBytes <= V2MemoryArena.stateAndKVBytes,
             "stateAndKVBuffer sub-allocations exceed 368.00 MiB"
@@ -328,7 +351,36 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         self.stateAndKVBase = arena?.stateAndKVBuffer.contents()
         self.posixTier2KVBase = arena?.posixTier2KV
         self.retainedArena = arena
+        var openedDiskFD: Int32 = -1
+        var openedDiskURL: URL? = nil
+        if let directory = kvDiskDirectory {
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true
+                )
+                let url = directory.appendingPathComponent("v3-kv-pages.bin")
+                let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+                if fd >= 0 {
+                    _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+                    let fileBytes = off_t(Self.tier3MaxPages * Self.tier3PageStrideBytes)
+                    if Darwin.ftruncate(fd, fileBytes) == 0 {
+                        openedDiskFD = fd
+                        openedDiskURL = url
+                    } else {
+                        Darwin.close(fd)
+                    }
+                }
+            } catch {
+                openedDiskFD = -1
+                openedDiskURL = nil
+            }
+        }
+        self.diskFD = openedDiskFD
+        self.diskFileURL = openedDiskURL
 
+        self.freeTier3Slots = openedDiskFD >= 0
+            ? Array((0..<Self.tier3MaxPages).reversed())
+            : []
         self.freeTier1Slots = Array((0..<Self.tier1KVPages).reversed())
         self.tier1SlotOwner = [Int](repeating: -1, count: Self.tier1KVPages)
         self.tier1PinEpoch = [UInt64](repeating: 0, count: Self.tier1KVPages)
@@ -344,6 +396,12 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         self.sessionPartialTokens = [[Int]](repeating: [], count: Self.maxSessions)
         self.sessionSpineSlots = Array(0..<Self.maxSessions)
         self.freeSpecGDPSlots = Array((Self.gdpSessionSpineSlots..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).reversed())
+    }
+
+    deinit {
+        if diskFD >= 0 {
+            Darwin.close(diskFD)
+        }
     }
 
     // MARK: - Circular Sliding-Sink MTP Block-40 KV Mapping (`2.80 MiB` Cap Forever)
@@ -926,6 +984,24 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 }
                 freeTier2RangeLocked(t2Q4Slot, count: Self.tier2Q4AddressPages)
                 tier2Q4PageCount -= 1
+            case .tier3Disk(let t3Slot, let isQ4):
+                let dstPtr = stateAndKVBase?.advanced(
+                    by: Self.tier1KVPoolOffset + dstT1 * Self.q8KVPageBytes
+                )
+                guard loadDiskPageLocked(slot: t3Slot, isQ4: isQ4, into: dstPtr) else {
+                    freeTier1Slots.append(dstT1)
+                    throw StatePoolError.diskIOFailure(
+                        "read page \(pid) slot \(t3Slot) errno \(errno)"
+                    )
+                }
+                guard !freeTier3Slots.contains(t3Slot),
+                      freeTier3Slots.count < Self.tier3MaxPages else {
+                    throw StatePoolError.stateInvariant("Tier-3 disk slot \(t3Slot) already free")
+                }
+                freeTier3Slots.append(t3Slot)
+                tier3DiskPageCount -= 1
+                tier3Loads &+= 1
+                kvSSDReads &+= 1
             }
             meta.location = .tier1IOGPU(slot: dstT1)
             meta.lastAccessTick = accessTick
@@ -1062,6 +1138,8 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         var usedT2Ranges: [Range<Int>] = []
         var liveQ8 = 0
         var liveQ4 = 0
+        var liveDisk = 0
+        var liveDiskSlots: Set<Int> = []
         var liveT1Slots: Set<Int> = []
         for (pid, optionalMeta) in pages.enumerated() {
             guard let meta = optionalMeta else {
@@ -1111,10 +1189,36 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 }
                 usedT2Ranges.append(range)
                 liveQ4 += 1
+            case .tier3Disk(let slot, _):
+                guard slot >= 0 && slot < Self.tier3MaxPages,
+                      liveDiskSlots.insert(slot).inserted else {
+                    throw StatePoolError.stateInvariant("Tier-3 disk slot mismatch for page \(pid)")
+                }
+                liveDisk += 1
             }
         }
         guard liveQ8 == tier2Q8PageCount, liveQ4 == tier2Q4PageCount else {
             throw StatePoolError.stateInvariant("Tier-2 logical page counters mismatch")
+        }
+        guard liveDisk == tier3DiskPageCount else {
+            throw StatePoolError.stateInvariant("Tier-3 disk page counter mismatch")
+        }
+        var freeDisk: Set<Int> = []
+        for slot in freeTier3Slots {
+            guard slot >= 0 && slot < Self.tier3MaxPages,
+                  freeDisk.insert(slot).inserted,
+                  !liveDiskSlots.contains(slot) else {
+                throw StatePoolError.stateInvariant("invalid free Tier-3 disk slot \(slot)")
+            }
+        }
+        if diskEnabled {
+            guard freeDisk.count + liveDisk == Self.tier3MaxPages else {
+                throw StatePoolError.stateInvariant("Tier-3 disk slot accounting mismatch")
+            }
+        } else {
+            guard freeTier3Slots.isEmpty && liveDisk == 0 else {
+                throw StatePoolError.stateInvariant("Tier-3 disk slots active while disk disabled")
+            }
         }
         var freeT1: Set<Int> = []
         for slot in freeTier1Slots {
@@ -1443,6 +1547,13 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 if let posixBase = posixTier2KVBase {
                     Self.unpackQ4PageToQ8(srcQ4: posixBase.advanced(by: srcQ4 * V2Constants.pageSize), dstQ8: dstPtr)
                 }
+            case .tier3Disk(let srcSlot, let isQ4):
+                guard loadDiskPageLocked(slot: srcSlot, isQ4: isQ4, into: dstPtr) else {
+                    throw StatePoolError.diskIOFailure(
+                        "clone read page \(sourcePageID) slot \(srcSlot) errno \(errno)"
+                    )
+                }
+                kvSSDReads &+= 1
             }
             // Copy wired q8 DSA Indexer rows for the cloned partial page.
             let rowChunk = Self.kvPageTokens * Self.indexerRowBytes
@@ -1487,6 +1598,34 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 throw StatePoolError.corruptSessionState(anyVictim.pid)
             }
             return anyVictim.slot
+        }
+
+        // Disk tier: when in-RAM q8 ranges are exhausted, spill the oldest cold full
+        // Tier-2 page to `F_NOCACHE` SSD to keep the victim in hot RAM (lossless q8).
+        if diskEnabled {
+            if spillOldestTier2PageToDiskLocked(
+                excluding: pinned, activePages: activePages
+            ), let q8Start = allocateTier2RangeLocked(count: Self.tier2Q8AddressPages) {
+                guard demoteTier1VictimLocked(
+                    slot: anyVictim.slot,
+                    pid: anyVictim.pid,
+                    location: .tier2PosixQ8(slot: q8Start)
+                ) else {
+                    freeTier2RangeLocked(q8Start, count: Self.tier2Q8AddressPages)
+                    throw StatePoolError.corruptSessionState(anyVictim.pid)
+                }
+                return anyVictim.slot
+            }
+            if let coldVictim = selectTier1VictimLocked(
+                excluding: pinned,
+                epoch: epoch,
+                activeGPUEpoch: activeGPUEpoch,
+                activePages: activePages,
+                coldOnly: true
+            ), coldVictim.pid >= 0,
+               spillTier1VictimToDiskLocked(slot: coldVictim.slot, pid: coldVictim.pid) {
+                return coldVictim.slot
+            }
         }
 
         // If q8 space is exhausted, only a cold full interior page may be q4-demoted.
@@ -1565,7 +1704,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             }
             tier2Q4PageCount += 1
             tier2Q4Compactions &+= 1
-        case .tier1IOGPU(_):
+        case .tier1IOGPU(_), .tier3Disk(_, _):
             return false
         }
         var updated = meta
@@ -1573,6 +1712,164 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         pages[pid] = updated
         tier1SlotOwner[slot] = -1
         tier1PinEpoch[slot] = 0
+        return true
+    }
+
+    // MARK: - Tier-3 F_NOCACHE Disk KV Page Store
+
+    private func diskWritePageLocked(
+        slot: Int,
+        source: UnsafeRawPointer?,
+        byteCount: Int
+    ) -> Bool {
+        guard diskFD >= 0, slot >= 0, slot < Self.tier3MaxPages else { return false }
+        let offset = off_t(slot * Self.tier3PageStrideBytes)
+        func writeAll(_ base: UnsafeRawPointer) -> Bool {
+            var done = 0
+            while done < byteCount {
+                let n = Darwin.pwrite(
+                    diskFD, base.advanced(by: done), byteCount - done, offset + off_t(done)
+                )
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                done += n
+            }
+            return true
+        }
+        if let source { return writeAll(source) }
+        let zeros = [UInt8](repeating: 0, count: byteCount)
+        return zeros.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            return writeAll(base)
+        }
+    }
+
+    private func diskReadPageLocked(
+        slot: Int,
+        into destination: UnsafeMutableRawPointer?,
+        byteCount: Int
+    ) -> Bool {
+        guard diskFD >= 0, slot >= 0, slot < Self.tier3MaxPages else { return false }
+        let offset = off_t(slot * Self.tier3PageStrideBytes)
+        func readAll(_ base: UnsafeMutableRawPointer) -> Bool {
+            var done = 0
+            while done < byteCount {
+                let n = Darwin.pread(
+                    diskFD, base.advanced(by: done), byteCount - done, offset + off_t(done)
+                )
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                done += n
+            }
+            return true
+        }
+        if let destination { return readAll(destination) }
+        var scratch = [UInt8](repeating: 0, count: byteCount)
+        return scratch.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            return readAll(base)
+        }
+    }
+
+    private func loadDiskPageLocked(
+        slot: Int,
+        isQ4: Bool,
+        into destination: UnsafeMutableRawPointer?
+    ) -> Bool {
+        if isQ4 {
+            let q4Bytes = Self.q4KVPageBytes
+            var temp = [UInt64](repeating: 0, count: (q4Bytes + 7) / 8)
+            let ok = temp.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                return diskReadPageLocked(slot: slot, into: base, byteCount: q4Bytes)
+            }
+            guard ok else { return false }
+            if let destination {
+                temp.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        Self.unpackQ4PageToQ8(srcQ4: base, dstQ8: destination)
+                    }
+                }
+            }
+            return true
+        }
+        return diskReadPageLocked(slot: slot, into: destination, byteCount: Self.q8KVPageBytes)
+    }
+
+    private func spillOldestTier2PageToDiskLocked(
+        excluding pinned: Set<Int>,
+        activePages: Set<Int>
+    ) -> Bool {
+        guard diskEnabled, let diskSlot = freeTier3Slots.popLast() else { return false }
+        var bestPid = -1
+        var bestTick = UInt64.max
+        for (pid, optionalMeta) in pages.enumerated() {
+            guard let meta = optionalMeta,
+                  meta.refCount > 0,
+                  meta.tokenFill == Self.kvPageTokens,
+                  !pinned.contains(pid),
+                  !activePages.contains(pid),
+                  case .tier2PosixQ8(_) = meta.location else { continue }
+            if meta.lastAccessTick < bestTick {
+                bestTick = meta.lastAccessTick
+                bestPid = pid
+            }
+        }
+        guard bestPid >= 0,
+              let meta = pages[bestPid],
+              case .tier2PosixQ8(let start) = meta.location else {
+            freeTier3Slots.append(diskSlot)
+            return false
+        }
+        let srcPtr = posixTier2KVBase?.advanced(by: start * V2Constants.pageSize)
+        guard diskWritePageLocked(
+            slot: diskSlot, source: srcPtr, byteCount: Self.q8KVPageBytes
+        ) else {
+            freeTier3Slots.append(diskSlot)
+            return false
+        }
+        freeTier2RangeLocked(start, count: Self.tier2Q8AddressPages)
+        tier2Q8PageCount -= 1
+        var updated = meta
+        updated.location = .tier3Disk(slot: diskSlot, isQ4: false)
+        pages[bestPid] = updated
+        tier3DiskPageCount += 1
+        kvSSDSpills &+= 1
+        return true
+    }
+
+    private func spillTier1VictimToDiskLocked(slot: Int, pid: Int) -> Bool {
+        guard diskEnabled, let diskSlot = freeTier3Slots.popLast() else { return false }
+        guard let meta = pages[pid],
+              meta.refCount > 0,
+              meta.tokenFill == Self.kvPageTokens,
+              case .tier1IOGPU(let ownerSlot) = meta.location,
+              ownerSlot == slot else {
+            freeTier3Slots.append(diskSlot)
+            return false
+        }
+        let srcPtr = stateAndKVBase?.advanced(
+            by: Self.tier1KVPoolOffset + slot * Self.q8KVPageBytes
+        )
+        guard diskWritePageLocked(
+            slot: diskSlot, source: srcPtr, byteCount: Self.q8KVPageBytes
+        ) else {
+            freeTier3Slots.append(diskSlot)
+            return false
+        }
+        var updated = meta
+        updated.location = .tier3Disk(slot: diskSlot, isQ4: false)
+        pages[pid] = updated
+        tier1SlotOwner[slot] = -1
+        tier1PinEpoch[slot] = 0
+        tier3DiskPageCount += 1
+        kvSSDSpills &+= 1
         return true
     }
 
@@ -1783,6 +2080,13 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         case .tier2PosixQ4(let slot):
             freeTier2RangeLocked(slot, count: Self.tier2Q4AddressPages)
             tier2Q4PageCount -= 1
+        case .tier3Disk(let slot, _):
+            guard slot >= 0 && slot < Self.tier3MaxPages,
+                  !freeTier3Slots.contains(slot) else {
+                throw StatePoolError.invalidPageID(pid)
+            }
+            freeTier3Slots.append(slot)
+            tier3DiskPageCount -= 1
         }
         freeIndexerBlocks.append(meta.indexerBaseSlot)
         pages[pid] = nil

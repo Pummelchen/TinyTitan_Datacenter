@@ -114,3 +114,10 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 
 - `Sources/MetalBackendV2/Q8G32LinearShaders.swift`: `q8_g32_gemv_m1` and `q8_g32_multi4_gemv_m1` use 2 KiB `tg_x` SRAM instead of 8 KiB while preserving the exact M=1 dot/reduction order; `encodeLinear` and `encodeFusedMultiLinear` dispatch them for `batchM == 1`.
 - `V2DistributedModelRunner`: callback-mask wrapper preserves slot/ring flag callbacks and split-MoE shared/up callbacks for diagnostic stage profiling (default `mask == 0x3f` returns raw callbacks unchanged).
+
+## Cache audit + Tier-3 disk KV cache (2026-12-30)
+
+- `V3/CACHE_AUDIT.md` records the v1 → V3 cache audit (prefix snapshot/trie, expert warm/hotness, tokenization, grammar, weights/response/tool caches, and NVMe reader concurrency) and the Tier-3 SSD KV design.
+- `V3/Sources/TTDDv3/V2RadixCoWStatePool.swift`: added `PhysicalKVLocation.tier3Disk(slot:isQ4:)` with a fixed-stride `F_NOCACHE` page file (`v3-kv-pages.bin`, 1,024 q8 slots), `kvDiskDirectory` init parameter, spill of oldest cold Tier-2 q8 page on q8 range exhaustion, `pread` promotion back into Tier-1 in `ensurePagesInTier1IOGPU`, CoW clone/free/invariant accounting, and telemetry `kvSSDSpills`/`kvSSDReads`/`tier3Loads`/`tier3DiskPages`.
+- `V2DistributedModelRunner` enables the disk tier by default at `~/Downloads/TTDD/run/v3-kv-rank<rank>` (`TTDD_V3_KV_DISK=0` disables, `TTDD_V3_KV_DISK_DIR` overrides).
+- Tests: `V3/Tests/TTDDv3Tests/V3RadixCoWStatePoolTests.swift` adds the 16-session/65,536-token spill-and-promotion unit test and the physical-arena byte-pattern round-trip hardware test.
