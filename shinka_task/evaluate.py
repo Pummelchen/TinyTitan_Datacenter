@@ -392,6 +392,25 @@ def main(program_path: Path, results_dir: Path) -> int:
         if trivial:
             error = f"structural novelty gate rejected candidate: {reason}"
             metrics["error"] = error
+            stage_log("SCORE", f"status=rejected reason={error}")
+            metrics["text_feedback"] = format_text_feedback(metrics, baseline, {}, "rejected")
+            safe_write_results(results_dir, _json_clean(metrics), False, error)
+            return 0
+        # Fast structural sanity gate: reject truncated/mangled full rewrites before touching build cache.
+        base_bytes = sum(len(v.encode("utf-8")) for v in baseline_files.values())
+        cand_bytes = sum(len(v.encode("utf-8")) for v in files.values())
+        deleted_files = [p for p in baseline_files if p not in files]
+        if cand_bytes < max(256_000, int(0.5 * base_bytes)):
+            error = f"structural sanity gate rejected candidate: genome size collapse ({cand_bytes} B < 50% of {base_bytes} B baseline)"
+            metrics["error"] = error
+            stage_log("SCORE", f"status=rejected reason={error}")
+            metrics["text_feedback"] = format_text_feedback(metrics, baseline, {}, "rejected")
+            safe_write_results(results_dir, _json_clean(metrics), False, error)
+            return 0
+        if len(deleted_files) > max(3, int(0.2 * len(baseline_files))):
+            error = f"structural sanity gate rejected candidate: excessive file deletion ({len(deleted_files)} of {len(baseline_files)} files)"
+            metrics["error"] = error
+            stage_log("SCORE", f"status=rejected reason={error}")
             metrics["text_feedback"] = format_text_feedback(metrics, baseline, {}, "rejected")
             safe_write_results(results_dir, _json_clean(metrics), False, error)
             return 0
