@@ -1,6 +1,27 @@
 # TTDD V3 — Detailed Task Plan with Timing Targets
 
-Status: planning document, 2026-12-30. Targets below are measured-baseline-derived and must be proven by the listed hardware gates before moving to the next phase. See `DESIGN.md` and `MEASUREMENTS.md` for the measured basis, and `RESULTS.md` for implemented V3 gates/measurements (V3-T0.1 packer PASS on all four nodes; K0 performance targets remain open).
+Status: planning document, 2026-12-30. Performance targets below are logged as open; feature-complete baseline coding is the active priority per user direction. Targets must be proven by the listed hardware gates before performance sign-off. See `DESIGN.md` and `MEASUREMENTS.md` for the measured basis, and `RESULTS.md` for implemented V3 gates/measurements (V3-T0.1 packer PASS on all four nodes; K0 performance targets remain open).
+
+
+## Open performance targets — logged 2026-12-30 (baseline engine work paused on these)
+
+These are the unmet timing gates tracked separately from feature completeness. The current priority is finishing all planned V3 features/caches; performance optimization resumes afterward. Current measured baseline: **S1 65.86 ms / 15.18 tok/s**, **S4 fork 88.57 ms / 45.16 tok/s**, **S4-distinct 176.69 ms / 22.64 tok/s**, **Tree-MTP single-session probe 5.84 tok/s**, with full 2,048-token quality gate PASS (`0% ppl`, `100% greedy`, `0 swap`).
+
+| Gate / task | Target | Current measured | Status |
+|---|---:|---:|---|
+| V3-T1.3 single-session K0 mandatory | ≤45 ms / ≥22.0 tok/s | 65.86 ms / 15.18 tok/s (best 65.53 ms / 15.26) | **UNMET** |
+| V3-T1.3 single-session K0 stretch | ≤40 ms / ≥25.0 tok/s | 65.86 ms / 15.18 tok/s | **UNMET** |
+| V3-T3.1 S4 shared/fork mandatory | ≤67 ms / ≥60.0 tok/s | 88.57 ms / 45.16 tok/s | **UNMET** |
+| V3-T3.1 S4 shared/fork stretch | ≤57 ms / ≥70.0 tok/s | 88.57 ms / 45.16 tok/s | **UNMET** |
+| V3-T3.1 S4 divergent mandatory | ≤89 ms / ≥45.0 tok/s | 176.69 ms / 22.64 tok/s | **UNMET** |
+| V3-T3.1 S4 divergent stretch | ≤73 ms / ≥55.0 tok/s | 176.69 ms / 22.64 tok/s | **UNMET** |
+| V3-T3.2 S4 MTP/Tree mandatory/stretch | ≥80 / ≥90 tok/s | not achieved; single Tree probe 5.84 tok/s | **UNMET** |
+| V3-T1.2 async miss/prefetch | exposed I/O ≤8 ms; warm bytes ≤15 MB/tok; precision ≥70% | S4-distinct ~54–71 ms DMA + ~3–6 ms lookup; S1 ~20–23 ms DMA, ~25 MB/tok; prefetch precision below target | **UNMET** |
+| V3-T1.4 component budgets (S1) | GPU ≤28 ms; ring ≤10 ms; slot resolve ≤8 ms; overhead ≤4 ms | mock-static GPU/CPU floor ~34 ms; 100 ring barriers ~17–19 ms collective + GPU wait; slot resolve ~13–25 ms | **UNMET** |
+| V3-T3.0/T1.4 component budgets (S4) | GPU ≤40 ms; ring ≤12 ms; exposed I/O ≤10–25 ms; overhead ≤4 ms | mock-static S4 floor ~58.5 ms; CPU ring/collective ~18–34 ms; cold DMA ~54–71 ms | **UNMET** |
+| V3-T4.0 prefill/TTFT | cold canonical ≤1.93 s (stretch ≤1.5 s); warm prefix ≤280 ms (stretch ≤250 ms) | not yet freshly four-node qualified for V3 engine | **OPEN / NOT QUALIFIED** |
+| V3-T1.1 cache hit/miss gates | hit ≥92%; misses ≤30 slices/token; slot resolve ≤8 ms | exact T1+T2 capacity 3,329/14,336 slices; S4-distinct ~110–150 misses/step | **UNMET** |
+| V3-T4.2 soak | 1,800 s 16-session zero-swap soak, p99 poll jitter ≤35 µs | not executed | **OPEN / NOT QUALIFIED** |
 
 ## 0. Program-level targets
 
