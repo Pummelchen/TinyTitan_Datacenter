@@ -79,8 +79,10 @@ public final class V2ShaderLibrary: @unchecked Sendable {
             const float r = v2_bf16_to_f32(v2_f32_to_bf16_rne(mix));
             sum = fma(r, r, sum);
         }
-        sum = simd_sum(sum);
-        const float inv = rsqrt(sum * (1.0f / 3072.0f) + eps);
+        for (ushort off = 16u; off >= 1u; off >>= 1u) {
+            sum += simd_shuffle_xor(sum, off);
+        }
+        const float inv = 1.0f / precise::sqrt(sum * (1.0f / 3072.0f) + eps);
         for (uint col = lane; col < 3072u; col += 32u) {
             float mix = 0.0f;
             for (uint s = 0u; s < 3u; ++s) {
@@ -189,12 +191,16 @@ public final class V2ShaderLibrary: @unchecked Sendable {
                     sum1 = fma(r1, r1, sum1);
                 }
             }
-            sum0 = simd_sum(sum0);
-            const float inv0 = rsqrt(sum0 * (1.0f / 3072.0f) + eps);
+            for (ushort off = 16u; off >= 1u; off >>= 1u) {
+                sum0 += simd_shuffle_xor(sum0, off);
+            }
+            const float inv0 = 1.0f / precise::sqrt(sum0 * (1.0f / 3072.0f) + eps);
             float inv1 = 0.0f;
             if (hasSecondRead != 0u) {
-                sum1 = simd_sum(sum1);
-                inv1 = rsqrt(sum1 * (1.0f / 3072.0f) + eps);
+                for (ushort off = 16u; off >= 1u; off >>= 1u) {
+                    sum1 += simd_shuffle_xor(sum1, off);
+                }
+                inv1 = 1.0f / precise::sqrt(sum1 * (1.0f / 3072.0f) + eps);
             }
             for (uint col = tid; col < 3072u; col += 32u) {
                 float mix0 = 0.0f;

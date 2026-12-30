@@ -145,6 +145,48 @@ public enum Q8G32LinearShaders {
              + dot(float4(q2), x2) + dot(float4(q3), x3);
     }
 
+    // Deterministic sequential-FMA reductions for the shortcut kernel so the
+    // CPU/NEON shortcut path can be bit-exact with the Metal M<=4 GEMV kernel.
+    inline float v2_shortcut_dot16_q8(uint4 raw, threadgroup const float* x) {
+        const char4 q0 = as_type<char4>(raw.x);
+        const char4 q1 = as_type<char4>(raw.y);
+        const char4 q2 = as_type<char4>(raw.z);
+        const char4 q3 = as_type<char4>(raw.w);
+        const float4 x0 = *(threadgroup const float4*)(x + 0u);
+        const float4 x1 = *(threadgroup const float4*)(x + 4u);
+        const float4 x2 = *(threadgroup const float4*)(x + 8u);
+        const float4 x3 = *(threadgroup const float4*)(x + 12u);
+        const float4 p0 = float4(q0) * x0;
+        const float4 p1 = float4(q1) * x1;
+        const float4 p2 = float4(q2) * x2;
+        const float4 p3 = float4(q3) * x3;
+        const float s0 = (p0.x + p0.y) + (p0.z + p0.w);
+        const float s1 = (p1.x + p1.y) + (p1.z + p1.w);
+        const float s2 = (p2.x + p2.y) + (p2.z + p2.w);
+        const float s3 = (p3.x + p3.y) + (p3.z + p3.w);
+        return (s0 + s1) + (s2 + s3);
+    }
+
+    inline float v2_shortcut_dot16_bf16(device const ushort* w, threadgroup const float* x) {
+        const float4 w0 = v2_bf16x4_to_f32(*(device const ulong*)(w + 0));
+        const float4 w1 = v2_bf16x4_to_f32(*(device const ulong*)(w + 4));
+        const float4 w2 = v2_bf16x4_to_f32(*(device const ulong*)(w + 8));
+        const float4 w3 = v2_bf16x4_to_f32(*(device const ulong*)(w + 12));
+        const float4 x0 = *(threadgroup const float4*)(x + 0u);
+        const float4 x1 = *(threadgroup const float4*)(x + 4u);
+        const float4 x2 = *(threadgroup const float4*)(x + 8u);
+        const float4 x3 = *(threadgroup const float4*)(x + 12u);
+        const float4 p0 = w0 * x0;
+        const float4 p1 = w1 * x1;
+        const float4 p2 = w2 * x2;
+        const float4 p3 = w3 * x3;
+        const float s0 = (p0.x + p0.y) + (p0.z + p0.w);
+        const float s1 = (p1.x + p1.y) + (p1.z + p1.w);
+        const float s2 = (p2.x + p2.y) + (p2.z + p2.w);
+        const float s3 = (p3.x + p3.y) + (p3.z + p3.w);
+        return (s0 + s1) + (s2 + s3);
+    }
+
     // ------------------------------------------------------------------------
     // 1. q8_g32_gemv_m1_to_4: eight output rows/TG, two rows/SG, 16 lanes/row.
     //    X is staged as FP32 in 512-column tiles (8 KiB/TG). Each lane loads
@@ -1644,20 +1686,16 @@ public enum Q8G32LinearShaders {
                     if (row < p.latentRows) {
                         const uint4 raw = *(device const uint4*)(downQs + ulong(row) * ulong(cols) + ulong(col));
                         const float scale = float(downScales[ulong(row) * ulong(groups) + ulong(col >> 5u)]);
-                        if (M > 0u) acc0 = fma(v2_dot16_q8(raw, &tg_x[0][sub + lane16 * 16u]), scale, acc0);
-                        if (M > 1u) acc1 = fma(v2_dot16_q8(raw, &tg_x[1][sub + lane16 * 16u]), scale, acc1);
-                        if (M > 2u) acc2 = fma(v2_dot16_q8(raw, &tg_x[2][sub + lane16 * 16u]), scale, acc2);
-                        if (M > 3u) acc3 = fma(v2_dot16_q8(raw, &tg_x[3][sub + lane16 * 16u]), scale, acc3);
+                        if (M > 0u) acc0 = fma(v2_shortcut_dot16_q8(raw, &tg_x[0][sub + lane16 * 16u]), scale, acc0);
+                        if (M > 1u) acc1 = fma(v2_shortcut_dot16_q8(raw, &tg_x[1][sub + lane16 * 16u]), scale, acc1);
+                        if (M > 2u) acc2 = fma(v2_shortcut_dot16_q8(raw, &tg_x[2][sub + lane16 * 16u]), scale, acc2);
+                        if (M > 3u) acc3 = fma(v2_shortcut_dot16_q8(raw, &tg_x[3][sub + lane16 * 16u]), scale, acc3);
                     } else {
                         const uint gRow = row - p.latentRows;
-                        device const ulong* gp = (device const ulong*)(gateBF16 + ulong(gRow) * ulong(cols) + ulong(col));
-                        const float4 w0 = v2_bf16x4_to_f32(gp[0]);
-                        const float4 w1 = v2_bf16x4_to_f32(gp[1]);
-                        const float4 w2 = v2_bf16x4_to_f32(gp[2]);
-                        const float4 w3 = v2_bf16x4_to_f32(gp[3]);
+                        device const ushort* gp = gateBF16 + ulong(gRow) * ulong(cols) + ulong(col);
                         for (uint m = 0u; m < M; ++m) {
-                            threadgroup const float4* xp = (threadgroup const float4*)(&tg_x[m][sub + lane16 * 16u]);
-                            const float d = dot(w0, xp[0]) + dot(w1, xp[1]) + dot(w2, xp[2]) + dot(w3, xp[3]);
+                            threadgroup const float* xp = &tg_x[m][sub + lane16 * 16u];
+                            const float d = v2_shortcut_dot16_bf16(gp, xp);
                             if (m == 0u) acc0 += d;
                             else if (m == 1u) acc1 += d;
                             else if (m == 2u) acc2 += d;
@@ -3068,13 +3106,13 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(xBuf, offset: xOffset, index: 1)
         encoder.setBuffer(yBuf, offset: 0, index: 2)
         encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
-        if useM4FusedBK128 && batchM <= 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
+        if useM4FusedBK128 && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4BK128PSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-        } else if useFusedM4MMA && batchM <= 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
+        } else if useFusedM4MMA && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4PSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),

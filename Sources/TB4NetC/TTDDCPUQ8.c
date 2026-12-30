@@ -700,3 +700,323 @@ void ttdd_cpu_q8_gemv_m4_sdot_pre3(const char *qs, const uint16_t *scales,
   (void)rows; (void)cols; (void)M; (void)out_stride;
 #endif
 }
+
+/* CPU NEON/vectorized equivalents of V2 wide-residual kernels
+ * (`v2_wide_write_inplace_bf16` and `v2_wide_read_norm_bf16`).
+ * Bit-exact float operation order matches the Metal kernels (BF16 round-to-
+ * nearest-even at the same points, fmaf for the fused multiply-add, and the
+ * 32-lane XOR reduction tree for RMSNorm). */
+void ttdd_cpu_wide_write_inplace_bf16(
+    uint16_t *streams,
+    const uint16_t *update,
+    const uint16_t *write_logit,
+    const uint16_t *retention_logit,
+    int tokens,
+    float max_forget);
+void ttdd_cpu_wide_read_norm_bf16(
+    const uint16_t *streams,
+    const uint16_t *read_logit,
+    const uint16_t *norm_weight,
+    uint16_t *output,
+    int tokens,
+    float eps);
+
+void ttdd_cpu_wide_write_inplace_bf16(
+    uint16_t *streams,
+    const uint16_t *update,
+    const uint16_t *write_logit,
+    const uint16_t *retention_logit,
+    int tokens,
+    float max_forget) {
+#if defined(__aarch64__)
+  if (streams == NULL || update == NULL || write_logit == NULL ||
+      retention_logit == NULL || tokens <= 0) {
+    return;
+  }
+  float wf[3], rf[3];
+  for (int s = 0; s < 3; ++s) {
+    const float wl = ttdd_bf16_to_f32(write_logit[s]);
+    const float rl = ttdd_bf16_to_f32(retention_logit[s]);
+    wf[s] = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(2.0f / (1.0f + expf(-wl))));
+    rf[s] = ttdd_bf16_to_f32(
+        ttdd_f32_to_bf16_rne(1.0f - max_forget / (1.0f + expf(rl))));
+  }
+  for (int m = 0; m < tokens; ++m) {
+    const uint16_t *upd = update + (size_t)m * 3072u;
+    uint16_t *base = streams + (size_t)m * 3u * 3072u;
+    int col = 0;
+    for (; col + 4 <= 3072; col += 4) {
+      uint16x4_t vu = vld1_u16(upd + col);
+      uint32x4_t ui = vshlq_n_u32(vmovl_u16(vu), 16);
+      float32x4_t uf = vreinterpretq_f32_u32(ui);
+      for (int s = 0; s < 3; ++s) {
+        uint16_t *sp = base + (size_t)s * 3072u + col;
+        uint16x4_t vo = vld1_u16(sp);
+        uint32x4_t oi = vshlq_n_u32(vmovl_u16(vo), 16);
+        float32x4_t of = vreinterpretq_f32_u32(oi);
+        float32x4_t term = vmulq_f32(of, vdupq_n_f32(rf[s]));
+        float32x4_t res = vfmaq_f32(term, uf, vdupq_n_f32(wf[s]));
+        uint32x4_t bits = vreinterpretq_u32_f32(res);
+        /* finite BF16 RNE: (bits + 0x7FFF + lsb) >> 16 */
+        uint32x4_t lsb = vandq_u32(vshrq_n_u32(bits, 16), vdupq_n_u32(1u));
+        uint32x4_t rounded = vaddq_u32(
+            vaddq_u32(bits, vdupq_n_u32(0x7FFFu)), lsb);
+        uint16x4_t out = vmovn_u32(vshrq_n_u32(rounded, 16));
+        vst1_u16(sp, out);
+      }
+    }
+    for (; col < 3072; ++col) {
+      const float uVal = ttdd_bf16_to_f32(upd[col]);
+      for (int s = 0; s < 3; ++s) {
+        uint16_t *slot = base + (size_t)s * 3072u + col;
+        const float oldVal = ttdd_bf16_to_f32(*slot);
+        *slot = ttdd_f32_to_bf16_rne(fmaf(uVal, wf[s], oldVal * rf[s]));
+      }
+    }
+  }
+#else
+  (void)streams; (void)update; (void)write_logit; (void)retention_logit;
+  (void)tokens; (void)max_forget;
+#endif
+}
+
+void ttdd_cpu_wide_read_norm_bf16(
+    const uint16_t *streams,
+    const uint16_t *read_logit,
+    const uint16_t *norm_weight,
+    uint16_t *output,
+    int tokens,
+    float eps) {
+#if defined(__aarch64__)
+  if (streams == NULL || read_logit == NULL || norm_weight == NULL ||
+      output == NULL || tokens <= 0) {
+    return;
+  }
+  float factors[3];
+  for (int s = 0; s < 3; ++s) {
+    const float logit = ttdd_bf16_to_f32(read_logit[s]);
+    factors[s] = ttdd_bf16_to_f32(
+        ttdd_f32_to_bf16_rne(1.0f / (1.0f + expf(-logit))));
+  }
+  float weightF[3072];
+  for (int c = 0; c < 3072; ++c) weightF[c] = ttdd_bf16_to_f32(norm_weight[c]);
+  for (int m = 0; m < tokens; ++m) {
+    const uint16_t *base = streams + (size_t)m * 3u * 3072u;
+    uint16_t *out = output + (size_t)m * 3072u;
+    float laneSum[32];
+    for (int l = 0; l < 32; ++l) {
+      float sum = 0.0f;
+      for (int col = l; col < 3072; col += 32) {
+        float mix = 0.0f;
+        for (int s = 0; s < 3; ++s) {
+          mix = fmaf(factors[s], ttdd_bf16_to_f32(base[(size_t)s * 3072u + (size_t)col]), mix);
+        }
+        const float r = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(mix));
+        sum = fmaf(r, r, sum);
+      }
+      laneSum[l] = sum;
+    }
+    for (int off = 16; off >= 1; off >>= 1) {
+      for (int i = 0; i < off; ++i) laneSum[i] = laneSum[i] + laneSum[i + off];
+    }
+    const float inv = 1.0f / sqrtf(laneSum[0] * (1.0f / 3072.0f) + eps);
+    for (int col = 0; col < 3072; ++col) {
+      float mix = 0.0f;
+      for (int s = 0; s < 3; ++s) {
+        mix = fmaf(factors[s], ttdd_bf16_to_f32(base[(size_t)s * 3072u + (size_t)col]), mix);
+      }
+      const float r = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(mix));
+      out[col] = ttdd_f32_to_bf16_rne((r * inv) * weightF[col]);
+    }
+  }
+#else
+  (void)streams; (void)read_logit; (void)norm_weight; (void)output;
+  (void)tokens; (void)eps;
+#endif
+}
+
+void ttdd_cpu_shortcut_down_gate_rows(
+    const uint16_t *x_sc_bf16,
+    const int8_t *down_qs,
+    const uint16_t *down_scales_half,
+    const uint16_t *gate_bf16,
+    uint16_t *z_latent_bf16,
+    float *gate_logits,
+    int M,
+    int latent_rows,
+    int gate_rows,
+    int cols,
+    int row_start,
+    int row_end);
+void ttdd_cpu_router_topk10(
+    const float *gate_logits,
+    const float *biases,
+    uint16_t *top10_ids,
+    float *top10_wts,
+    int M);
+
+#if defined(__aarch64__)
+static inline void ttdd_shortcut_q8_to_f4(int8x16_t qv, float32x4_t out[4]) {
+  int16x8_t qlo = vmovl_s8(vget_low_s8(qv));
+  int16x8_t qhi = vmovl_s8(vget_high_s8(qv));
+  out[0] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(qlo)));
+  out[1] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(qlo)));
+  out[2] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(qhi)));
+  out[3] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(qhi)));
+}
+static inline void ttdd_shortcut_bf16_to_f4(const uint16_t *w, float32x4_t out[4]) {
+  uint16x4_t u0 = vld1_u16(w + 0);
+  uint16x4_t u1 = vld1_u16(w + 4);
+  uint16x4_t u2 = vld1_u16(w + 8);
+  uint16x4_t u3 = vld1_u16(w + 12);
+  out[0] = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(u0), 16));
+  out[1] = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(u1), 16));
+  out[2] = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(u2), 16));
+  out[3] = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(u3), 16));
+}
+static inline float ttdd_shortcut_dotf4(const float32x4_t w[4], const float *x) {
+  const float s0 = vaddvq_f32(vmulq_f32(w[0], vld1q_f32(x + 0)));
+  const float s1 = vaddvq_f32(vmulq_f32(w[1], vld1q_f32(x + 4)));
+  const float s2 = vaddvq_f32(vmulq_f32(w[2], vld1q_f32(x + 8)));
+  const float s3 = vaddvq_f32(vmulq_f32(w[3], vld1q_f32(x + 12)));
+  return (s0 + s1) + (s2 + s3);
+}
+#endif
+
+void ttdd_cpu_shortcut_down_gate_rows(
+    const uint16_t *x_sc_bf16,
+    const int8_t *down_qs,
+    const uint16_t *down_scales_half,
+    const uint16_t *gate_bf16,
+    uint16_t *z_latent_bf16,
+    float *gate_logits,
+    int M,
+    int latent_rows,
+    int gate_rows,
+    int cols,
+    int row_start,
+    int row_end) {
+#if defined(__aarch64__)
+  if (x_sc_bf16 == NULL || down_qs == NULL || down_scales_half == NULL ||
+      gate_bf16 == NULL || z_latent_bf16 == NULL || gate_logits == NULL ||
+      M <= 0 || M > 4 || latent_rows <= 0 || gate_rows <= 0 ||
+      cols <= 0 || cols > 3072 || (cols & 31) != 0 ||
+      row_start < 0 || row_end > latent_rows + gate_rows || row_start >= row_end) {
+    return;
+  }
+  const int groups = cols >> 5;
+  const int total_rows = latent_rows + gate_rows;
+  float xf[4][3072];
+  for (int m = 0; m < M; ++m) {
+    const uint16_t *xr = x_sc_bf16 + (size_t)m * (size_t)cols;
+    for (int c = 0; c < cols; ++c) xf[m][c] = ttdd_bf16_to_f32(xr[c]);
+  }
+  for (int row = row_start; row < row_end; ++row) {
+    if (row >= total_rows) break;
+    float acc[4][16] = {{0}};
+    if (row < latent_rows) {
+      const int8_t *qr = down_qs + (size_t)row * (size_t)cols;
+      const uint16_t *sr = down_scales_half + (size_t)row * (size_t)groups;
+      for (int tileBase = 0; tileBase < cols; tileBase += 512) {
+        for (int sub = 0; sub < 512; sub += 256) {
+          const int base = tileBase + sub;
+          for (int l = 0; l < 16; ++l) {
+            const int col = base + l * 16;
+            if (col + 16 <= cols) {
+              const float sc = ttdd_f16_to_f32(sr[col >> 5]);
+              float32x4_t w[4];
+              ttdd_shortcut_q8_to_f4(vld1q_s8(qr + col), w);
+              for (int m = 0; m < M; ++m) {
+                const float dot = ttdd_shortcut_dotf4(w, &xf[m][col]);
+                acc[m][l] = fmaf(dot, sc, acc[m][l]);
+              }
+            }
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) {
+        for (int off = 8; off >= 1; off >>= 1) {
+          for (int i = 0; i < off; ++i) acc[m][i] = acc[m][i] + acc[m][i + off];
+        }
+        z_latent_bf16[(size_t)m * (size_t)latent_rows + (size_t)row] =
+            ttdd_f32_to_bf16_rne(acc[m][0]);
+      }
+    } else {
+      const int grow = row - latent_rows;
+      const uint16_t *gr = gate_bf16 + (size_t)grow * (size_t)cols;
+      for (int tileBase = 0; tileBase < cols; tileBase += 512) {
+        for (int sub = 0; sub < 512; sub += 256) {
+          const int base = tileBase + sub;
+          for (int l = 0; l < 16; ++l) {
+            const int col = base + l * 16;
+            if (col + 16 <= cols) {
+              float32x4_t w[4];
+              ttdd_shortcut_bf16_to_f4(gr + col, w);
+              for (int m = 0; m < M; ++m) {
+                const float dot = ttdd_shortcut_dotf4(w, &xf[m][col]);
+                acc[m][l] = acc[m][l] + dot;
+              }
+            }
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) {
+        for (int off = 8; off >= 1; off >>= 1) {
+          for (int i = 0; i < off; ++i) acc[m][i] = acc[m][i] + acc[m][i + off];
+        }
+        gate_logits[(size_t)m * (size_t)gate_rows + (size_t)grow] = acc[m][0];
+      }
+    }
+  }
+#else
+  (void)x_sc_bf16; (void)down_qs; (void)down_scales_half; (void)gate_bf16;
+  (void)z_latent_bf16; (void)gate_logits; (void)M; (void)latent_rows;
+  (void)gate_rows; (void)cols; (void)row_start; (void)row_end;
+#endif
+}
+
+void ttdd_cpu_router_topk10(
+    const float *gate_logits,
+    const float *biases,
+    uint16_t *top10_ids,
+    float *top10_wts,
+    int M) {
+  if (gate_logits == NULL || biases == NULL || top10_ids == NULL ||
+      top10_wts == NULL || M <= 0 || M > 4) {
+    return;
+  }
+  for (int m = 0; m < M; ++m) {
+    const float *lRow = gate_logits + (size_t)m * 512u;
+    float keys[512];
+    for (int e = 0; e < 512; ++e) {
+      const float s = 1.0f / (1.0f + expf(-lRow[e]));
+      float k = s + biases[e];
+      if (isnan(k)) k = INFINITY;
+      keys[e] = k;
+    }
+    unsigned char used[512];
+    memset(used, 0, sizeof(used));
+    float sum = 0.0f;
+    for (int k = 0; k < 10; ++k) {
+      float bestVal = -INFINITY;
+      int bestIdx = 512;
+      for (int e = 0; e < 512; ++e) {
+        if (used[e]) continue;
+        const float v = keys[e];
+        if (v > bestVal || (v == bestVal && e < bestIdx)) {
+          bestVal = v;
+          bestIdx = e;
+        }
+      }
+      used[bestIdx] = 1;
+      const float raw = 1.0f / (1.0f + expf(-lRow[bestIdx]));
+      top10_ids[(size_t)m * 10u + (size_t)k] = (uint16_t)bestIdx;
+      top10_wts[(size_t)m * 10u + (size_t)k] = raw;
+      sum += raw;
+    }
+    const float inv = 3.16f / fmaxf(sum, 1e-20f);
+    for (int k = 0; k < 10; ++k) {
+      top10_wts[(size_t)m * 10u + (size_t)k] *= inv;
+    }
+  }
+}

@@ -1,0 +1,65 @@
+DEVICE name=Apple M2 unified=true maxThreadgroup=MTLSize(width: 1024, height: 1024, depth: 1024) recommendedMaxWorkingSet=4697620480
+STRUCT ActiveExpertBucket size=24 stride=24 MoEDispatchParams size=12
+ARTIFACT rawBytes=835584 tileBytes=835584 sameSize=true
+METAL_LIBRARY_COMPILE_MS=1.5
+PSO baseline_w1 maxTotalThreads=1024 baseline_w2=384 tile_w1=896 tile_w2=448
+PREAD_PASS format=raw qd=1 pass=0 min_us=30.88 p50_us=149.12 p95_us=217.04 mean_us=143.79 gbps=5.810 bad=0
+PREAD_PASS format=raw qd=2 pass=0 min_us=40.08 p50_us=265.46 p95_us=335.46 mean_us=253.67 gbps=6.329 bad=0
+PREAD_PASS format=raw qd=4 pass=0 min_us=241.71 p50_us=496.08 p95_us=603.58 mean_us=459.08 gbps=6.701 bad=0
+PREAD_PASS format=tile qd=1 pass=0 min_us=28.96 p50_us=141.88 p95_us=171.46 mean_us=130.44 gbps=6.405 bad=0
+PREAD_PASS format=tile qd=2 pass=0 min_us=33.58 p50_us=174.00 p95_us=219.54 mean_us=165.89 gbps=9.482 bad=0
+PREAD_PASS format=tile qd=4 pass=0 min_us=118.33 p50_us=266.17 p95_us=323.79 mean_us=245.14 gbps=12.496 bad=0
+PREAD_PASS format=tile qd=1 pass=1 min_us=21.46 p50_us=100.62 p95_us=117.38 mean_us=88.85 gbps=9.402 bad=0
+PREAD_PASS format=tile qd=2 pass=1 min_us=32.08 p50_us=125.71 p95_us=180.08 mean_us=121.26 gbps=12.999 bad=0
+PREAD_PASS format=tile qd=4 pass=1 min_us=104.67 p50_us=230.92 p95_us=264.00 mean_us=211.72 gbps=14.384 bad=0
+PREAD_PASS format=raw qd=1 pass=1 min_us=21.79 p50_us=88.17 p95_us=109.50 mean_us=77.75 gbps=10.744 bad=0
+PREAD_PASS format=raw qd=2 pass=1 min_us=31.17 p50_us=107.92 p95_us=175.38 mean_us=105.11 gbps=14.844 bad=0
+PREAD_PASS format=raw qd=4 pass=1 min_us=69.88 p50_us=179.08 p95_us=228.38 mean_us=170.77 gbps=17.566 bad=0
+PREAD_PASS format=raw qd=1 pass=2 min_us=21.00 p50_us=70.29 p95_us=85.38 mean_us=62.88 gbps=13.284 bad=0
+PREAD_PASS format=raw qd=2 pass=2 min_us=30.17 p50_us=89.58 p95_us=139.29 mean_us=91.30 gbps=16.936 bad=0
+PREAD_PASS format=raw qd=4 pass=2 min_us=80.71 p50_us=178.79 p95_us=240.50 mean_us=170.39 gbps=17.468 bad=0
+PREAD_PASS format=tile qd=1 pass=2 min_us=22.62 p50_us=67.04 p95_us=94.33 mean_us=64.55 gbps=12.939 bad=0
+PREAD_PASS format=tile qd=2 pass=2 min_us=30.58 p50_us=95.00 p95_us=143.92 mean_us=93.72 gbps=16.522 bad=0
+PREAD_PASS format=tile qd=4 pass=2 min_us=72.92 p50_us=179.71 p95_us=221.38 mean_us=168.49 gbps=17.883 bad=0
+PREAD_SUMMARY key=raw.qd1 median_p50_us=88.17 median_gbps=10.744 bad=0 passes=3
+PREAD_SUMMARY key=raw.qd2 median_p50_us=107.92 median_gbps=14.844 bad=0 passes=3
+PREAD_SUMMARY key=raw.qd4 median_p50_us=179.08 median_gbps=17.468 bad=0 passes=3
+PREAD_SUMMARY key=tile.qd1 median_p50_us=100.62 median_gbps=9.402 bad=0 passes=3
+PREAD_SUMMARY key=tile.qd2 median_p50_us=125.71 median_gbps=12.999 bad=0 passes=3
+PREAD_SUMMARY key=tile.qd4 median_p50_us=230.92 median_gbps=14.384 bad=0 passes=3
+VERIFY M=1 bit_exact=true interm_first_diff=-1 out_first_diff=-1 nonzero_interm=515 nonzero_out=768
+RESIDENT M=1 mode=single path=baseline min_us=75.87 p50_us=79.13 median_us=79.13 p95_us=81.08 mean_us=78.48 gbps_weights=10.560 wall_p50_us=281.58 dispatches=2
+RESIDENT M=1 mode=single path=tile min_us=73.13 p50_us=75.25 median_us=75.25 p95_us=76.17 mean_us=75.06 gbps_weights=11.104 wall_p50_us=275.75 dispatches=2 speedup_p50=1.051
+RESIDENT M=1 mode=batched50 path=baseline min_us=33.40 p50_us=43.83 median_us=43.83 p95_us=52.61 mean_us=42.77 gbps_weights=19.063 dispatches=2
+RESIDENT M=1 mode=batched50 path=tile min_us=32.06 p50_us=42.38 median_us=42.38 p95_us=54.79 mean_us=43.04 gbps_weights=19.715 dispatches=2 speedup_p50=1.034
+STREAM M=1 mode=seq_qd1 path=baseline min_us=282.04 p50_us=289.54 median_us=289.54 p95_us=297.04 mean_us=289.50 gbps=2.886 bad=0 dispatches=2
+STREAM M=1 mode=seq_qd1 path=tile min_us=284.00 p50_us=302.50 median_us=302.50 p95_us=313.21 mean_us=302.52 gbps=2.762 bad=0 dispatches=2 speedup_p50=0.957
+STREAM M=1 mode=overlap_qd4 path=baseline min_us=248.67 p50_us=261.17 median_us=261.17 p95_us=275.33 mean_us=262.30 gbps=3.128 bad=0 avg_slice_us=267.15 dispatches=2
+STREAM M=1 mode=overlap_qd4 path=tile min_us=255.38 p50_us=280.54 median_us=280.54 p95_us=291.92 mean_us=276.91 gbps=2.969 bad=0 avg_slice_us=281.46 dispatches=2 speedup_p50=0.931
+VERIFY M=4 bit_exact=true interm_first_diff=-1 out_first_diff=-1 nonzero_interm=1277 nonzero_out=3072
+RESIDENT M=4 mode=single path=baseline min_us=130.38 p50_us=133.96 median_us=133.96 p95_us=134.21 mean_us=133.64 gbps_weights=6.238 wall_p50_us=390.92 dispatches=2
+RESIDENT M=4 mode=single path=tile min_us=128.25 p50_us=131.17 median_us=131.17 p95_us=131.50 mean_us=130.97 gbps_weights=6.370 wall_p50_us=380.79 dispatches=2 speedup_p50=1.021
+RESIDENT M=4 mode=batched50 path=baseline min_us=108.74 p50_us=110.03 median_us=110.03 p95_us=110.06 mean_us=109.83 gbps_weights=7.594 dispatches=2
+RESIDENT M=4 mode=batched50 path=tile min_us=106.06 p50_us=106.60 median_us=106.60 p95_us=106.75 mean_us=106.53 gbps_weights=7.839 dispatches=2 speedup_p50=1.032
+STREAM M=4 mode=seq_qd1 path=baseline min_us=473.25 p50_us=483.75 median_us=483.75 p95_us=488.46 mean_us=483.27 gbps=1.729 bad=0 dispatches=2
+STREAM M=4 mode=seq_qd1 path=tile min_us=450.25 p50_us=484.46 median_us=484.46 p95_us=496.92 mean_us=479.08 gbps=1.744 bad=0 dispatches=2 speedup_p50=0.999
+STREAM M=4 mode=overlap_qd4 path=baseline min_us=405.17 p50_us=421.58 median_us=421.58 p95_us=435.29 mean_us=425.34 gbps=1.934 bad=0 avg_slice_us=432.03 dispatches=2
+STREAM M=4 mode=overlap_qd4 path=tile min_us=404.04 p50_us=417.46 median_us=417.46 p95_us=448.50 mean_us=421.74 gbps=1.943 bad=0 avg_slice_us=430.07 dispatches=2 speedup_p50=1.010
+VERIFY M=6 bit_exact=true interm_first_diff=-1 out_first_diff=-1 nonzero_interm=1933 nonzero_out=4608
+RESIDENT M=6 mode=single path=baseline min_us=114.88 p50_us=116.21 median_us=116.21 p95_us=116.54 mean_us=116.20 gbps_weights=7.190 wall_p50_us=362.83 dispatches=2
+RESIDENT M=6 mode=single path=tile min_us=114.37 p50_us=119.58 median_us=119.58 p95_us=119.88 mean_us=119.55 gbps_weights=6.987 wall_p50_us=374.92 dispatches=2 speedup_p50=0.972
+RESIDENT M=6 mode=batched50 path=baseline min_us=100.20 p50_us=100.84 median_us=100.84 p95_us=100.88 mean_us=100.75 gbps_weights=8.286 dispatches=2
+RESIDENT M=6 mode=batched50 path=tile min_us=99.15 p50_us=99.47 median_us=99.47 p95_us=100.04 mean_us=99.62 gbps_weights=8.400 dispatches=2 speedup_p50=1.014
+STREAM M=6 mode=seq_qd1 path=baseline min_us=403.08 p50_us=428.25 median_us=428.25 p95_us=456.54 mean_us=428.40 gbps=1.950 bad=0 dispatches=2
+STREAM M=6 mode=seq_qd1 path=tile min_us=385.21 p50_us=412.29 median_us=412.29 p95_us=418.17 mean_us=407.71 gbps=2.049 bad=0 dispatches=2 speedup_p50=1.039
+STREAM M=6 mode=overlap_qd4 path=baseline min_us=354.83 p50_us=377.92 median_us=377.92 p95_us=391.12 mean_us=377.10 gbps=2.184 bad=0 avg_slice_us=382.54 dispatches=2
+STREAM M=6 mode=overlap_qd4 path=tile min_us=358.12 p50_us=373.17 median_us=373.17 p95_us=403.25 mean_us=379.11 gbps=2.174 bad=0 avg_slice_us=384.38 dispatches=2 speedup_p50=1.013
+VERIFY M=20 bit_exact=true interm_first_diff=-1 out_first_diff=-1 nonzero_interm=6489 nonzero_out=15360
+RESIDENT M=20 mode=single path=baseline min_us=218.46 p50_us=222.63 median_us=222.63 p95_us=224.25 mean_us=222.49 gbps_weights=3.753 wall_p50_us=466.75 dispatches=2
+RESIDENT M=20 mode=single path=tile min_us=219.50 p50_us=226.88 median_us=226.88 p95_us=228.00 mean_us=226.20 gbps_weights=3.683 wall_p50_us=474.42 dispatches=2 speedup_p50=0.981
+RESIDENT M=20 mode=batched50 path=baseline min_us=210.15 p50_us=210.93 median_us=210.93 p95_us=211.01 mean_us=210.70 gbps_weights=3.962 dispatches=2
+RESIDENT M=20 mode=batched50 path=tile min_us=201.83 p50_us=204.76 median_us=204.76 p95_us=204.79 mean_us=204.09 gbps_weights=4.081 dispatches=2 speedup_p50=1.030
+STREAM M=20 mode=seq_qd1 path=baseline min_us=492.58 p50_us=514.96 median_us=514.96 p95_us=519.62 mean_us=512.76 gbps=1.630 bad=0 dispatches=2
+STREAM M=20 mode=seq_qd1 path=tile min_us=487.08 p50_us=509.71 median_us=509.71 p95_us=526.04 mean_us=511.11 gbps=1.635 bad=0 dispatches=2 speedup_p50=1.010
+STREAM M=20 mode=overlap_qd4 path=baseline min_us=462.04 p50_us=480.62 median_us=480.62 p95_us=496.79 mean_us=487.44 gbps=1.695 bad=0 avg_slice_us=492.98 dispatches=2
+STREAM M=20 mode=overlap_qd4 path=tile min_us=461.29 p50_us=479.04 median_us=479.04 p95_us=487.67 mean_us=477.09 gbps=1.733 bad=0 avg_slice_us=482.29 dispatches=2 speedup_p50=1.003

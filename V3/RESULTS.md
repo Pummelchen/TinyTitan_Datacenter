@@ -201,3 +201,47 @@ All-HOBBIT runtime (`TTDD_V3_ALL_HOBBIT=1`) wires `models/mistral5nano-v3/nodeN/
 1. Expert cache misses/I/O still ~2× over gates; need adaptive policy/prompt shielding/longer convergence measurement.
 2. GPU compute floor ~44 ms S1 / ~50 ms S4 plus ring publish/wait/collective overhead ~20–30 ms keeps S1 >100 ms vs ≤45 ms; requires kernel fusion + CPU NEON offload/pruning of per-block kernel dispatch chains.
 3. 512-token parity rerun and 2,048-token quality gate remain open.
+
+
+## 9. V3 fast-path optimization session (2026-12-30, later)
+
+All numbers below are clean four-node runs on `node1`–`node4` (release build on `node1`, no concurrent compiler/test; shared-build sync only before measurement). **Targets are still not met** (S1 target ≥22.0 tok/s / ≤45 ms; S4 target ≥60.0 tok/s / ≤67 ms).
+
+### Implemented V3 optimizations
+
+1. **M=1..3 fused-multi Q8 uses the GEMV path instead of the M=4 MMA path** (`Sources/MetalBackendV2/Q8G32LinearShaders.swift`): `encodeFusedMultiLinear` previously dispatched `multi4MMAM4PSO` for every `batchM <= 4`, including M=1. Restricting the M4 fused-MMA branches to `batchM == 4` lets M=1..3 use `multi4GemvPSO`. Attention-only no-sync probe dropped from **23.8 ms** to **12.4–15.9 ms** (S1, noisy masked runs; S4 unchanged). This changes floating-point reduction order on M=1, so V3 greedy token traces were re-recorded (see below).
+2. **CPU NEON shortcut/gate/router offload** (`TTDDCPUQ8.c`, `V2DistributedModelRunner.swift`, `V2MacroBlockExecutor.swift`): M1–M4 shortcut down-projection, BF16 gate, and router top-10 run on 4 CPU threads concurrently with GPU attention when `TTDD_V3_CPU_SHORTCUT=1`. NEON dot16 matches the GPU pairwise `dot(float4)` ordering via `vaddvq_f32` and reuses weight loads across M tokens; `V3CPUShortcutParityTests` PASS (M=1/2/4: `zDiff=logitDiff=idDiff=wtDiff=0`). Measured gain: **~4–8 ms S1, ~6 ms S4**; token traces are identical to the GPU-shortcut trace for the tested probes.
+3. **Split MoE attention/latent synchronization** (`TTDD_V3_SPLIT_MOE=1`): MoE block barrier 1 is split into an attention `[3072,M]` barrier published immediately after attention (allreduce overlaps GPU routed experts) and a latent `[768,M]` barrier published after routed experts. Shared expert W1/W2 runs on GPU while the latent allreduce completes; then `routedNormShardedUpAdd` runs in a separate encoder after the latent event. This increases ring collectives from 72 to 100 per token but hides attention+latent latency behind routed/shared GPU work. Separate publish buffer (`v3RingPublishOffset + 1 MiB`) prevents attention/latent publish overwrite; tagged publish words are polled per word (`(word >> 16) == tag`) rather than trusting a single flag word, because GPU shared-buffer stores can become host-visible out of order.
+4. **Separate CPU reduce buffer for CPU-wide/split path** (`v3RingPublishOffset + 2 MiB`): decoded ring partials and CPU wide-residual writes use this CPU-owned scratch region instead of overwriting the GPU `ringBufferOffset` region while GPU routed/shared stages run. Latent reduced output is read by the split up-proj callback at this offset. This removed nondeterministic token divergence in the split path.
+5. **CPU wide-residual determinism/parity** (already present in working tree): deterministic `simd_shuffle_xor` + precise sqrt in the GPU wide shader and matching NEON CPU `wideWrite/wideRead`; `V3CPUWideParityTests` PASS (80 M=1/4 cases).
+6. **Cache/prefetch observation**: all-HOBBIT with `TTDD_V3_ALL_HOBBIT_SEEDS=all` and `TTDD_V2_DISABLE_PREFETCH=0` improved warm S1 from **81.8 ms** (no prefetch) to **77.4 ms** in an 8-step probe; prefetch is neutral on S4 in that probe. Long-run hit-rate ≥92% / ≤30 misses / ≤15 MB per token is still unproven.
+
+### Clean final fast probe (warmup 8, S1 32 steps, S4 16 steps)
+
+Flags: `TTDD_V3_PROBE=1 TTDD_V2_SKIP_SHA256=1 TTDD_V3_BLOCK_WAIT=1 TTDD_V3_SLOT_FLAG_SYNC=1 TTDD_V3_RING_FLAG_SYNC=1 TTDD_V3_CPU_WIDE=1 TTDD_V3_CPU_SHORTCUT=1 TTDD_V3_SPLIT_MOE=1`.
+
+| Config | S1 step (rank 0–3) | S1 tok/s | S4 step | S4 aggregate tok/s | Notes |
+|---|---:|---:|---:|---:|---|
+| Static descriptors / bypass (compute+sync ceiling) | 63.81–64.89 ms | 15.41–15.67 | 84.16–84.17 ms | 47.52–47.53 | `TTDD_V3_STATIC_DESC=1 TTDD_V3_BYPASS_RESOLVE=1`, prefetch off |
+| All-HOBBIT real cache + seeds=all + prefetch | **76.72–78.13 ms** | **12.80–13.03** | **90.72–90.73 ms** | **44.09** | `TTDD_V3_ALL_HOBBIT=1 TTDD_V3_ALL_HOBBIT_SEEDS=all TTDD_V2_DISABLE_PREFETCH=0` |
+| Mock-ring static reachable floor (earlier same build family) | 39.7 ms (S1) | 25.18 | 53.6 ms | 74.6 | shows remaining real-ring exposure and real-cache delta |
+
+Logs (node1): `~/Downloads/TTDD/logs/v3_final_static.log`, `v3_final_real.log`, `v3_final_real2.log`, `v3_final_real_swap.log`, `v3_cur_mocksplitcs.log`, `v3_final_parity512.log`.
+
+- **Swap delta:** `vm_stat Swapouts` was identical before/after the real all-HOBBIT probe on all four nodes (`node1 2160355→2160355`, `node2 150484→150484`, `node3 153572→153572`, `node4 150156→150156`), i.e. **0 swapouts**.
+- **Determinism:** all four ranks emitted identical 32-token real-cache sequence on the probe (`[1320, 1032, 1585, 152474, 1266, 162801, 1413, 1366, 1633, 1907, 4195, 28300, 36700, 37182, 1044, 4091, 1724, 10886, 11254, 1413, 14945, 1046, 21263, 60816, 1460, 22654, 4302, 1476, 1607, 3594, 1413, 11736]`). Static/bypass emitted identical 32-token sequence on all ranks too.
+- **512-token real-model greedy parity gate (all-HOBBIT + all new flags): PASS on all four ranks**, `greedy_parity=true`, `greedy_tokens=512`, 61.1–61.6 s/rank. Log `~/Downloads/TTDD/logs/v3_final_parity512.log`.
+
+### Remaining gaps to targets
+
+- S1: **76.7 ms / 13.0 tok/s** vs **≤45 ms / ≥22.0 tok/s** (gap ~31.7 ms real-cache; static gap ~19 ms).
+- S4: **90.7 ms / 44.1 tok/s** vs **≤67 ms / ≥60.0 tok/s** (gap ~23.7 ms).
+- Main remaining wall-time components: real raw-L2 collectives + GPU wake on 72 exposed barriers (~16–24 ms depending S1/S4), all-HOBBIT cache/NVMe exposure on S1 (~13 ms over static), nontrivial GPU attention nonlinear kernels, shared expert, and final lm_head readout. Mock-ring static S1 (39.7 ms) shows the compute+CPU-offload path is close but ring exposure + real cache misses still dominate.
+- 2,048-token holdout quality gate (`ppl Δ ≤0.65%`, greedy ≥98.0%) has **not** been run for the new all-HOBBIT/prefetch + CPU-shortcut trace.
+
+### Negative / rejected experiments this session
+
+- **GPU spin-wait on CPU-written shared flag in a Metal kernel**: deadlocks because CPU writes to a live `.storageModeShared` `MTLBuffer` are not visible to an already-running GPU kernel (standalone test stayed at old flag until kernel timeout). CPU→GPU wake must stay on `MTLSharedEvent`; this ruled out the intended GPU-side up-proj wait-flag shortcut.
+- **Raw-L2 helper parallel mode (`TTDD_V2_RING_PARALLEL=1`)**: regressed full real probe to **882 ms S1** (helper/pause interaction); reverted/not used.
+- **M1 fused multi-MMA path** was the primary earlier S1 GPU regression; switching to GEMV fixed the bandwidth drop.
+- **MXFP4 32×32 tile prototype**: NO-GO (bit-exact PASS but only ~1.4–3.4% resident gain, no dispatch/barrier reduction, worse format stride/capacity; report under `V3/prototypes/mxfp4_tile/`).

@@ -102,6 +102,51 @@ public func tb4V2FlagLoadAcquire(_ ptr: UnsafePointer<UInt32>) -> UInt32
 @_silgen_name("tb4_v2_flag_store_release")
 public func tb4V2FlagStoreRelease(_ ptr: UnsafeMutablePointer<UInt32>, _ value: UInt32)
 
+@_silgen_name("ttdd_cpu_wide_write_inplace_bf16")
+public func ttddCPUWideWriteInplaceBF16(
+    _ streams: UnsafeMutablePointer<UInt16>,
+    _ update: UnsafePointer<UInt16>,
+    _ writeLogit: UnsafePointer<UInt16>,
+    _ retentionLogit: UnsafePointer<UInt16>,
+    _ tokens: Int32,
+    _ maxForget: Float
+)
+
+@_silgen_name("ttdd_cpu_wide_read_norm_bf16")
+public func ttddCPUWideReadNormBF16(
+    _ streams: UnsafePointer<UInt16>,
+    _ readLogit: UnsafePointer<UInt16>,
+    _ normWeight: UnsafePointer<UInt16>,
+    _ output: UnsafeMutablePointer<UInt16>,
+    _ tokens: Int32,
+    _ eps: Float
+)
+
+@_silgen_name("ttdd_cpu_shortcut_down_gate_rows")
+public func ttddCPUShortcutDownGateRows(
+    _ xSc: UnsafePointer<UInt16>,
+    _ downQs: UnsafePointer<Int8>,
+    _ downScales: UnsafePointer<UInt16>,
+    _ gateBF16: UnsafePointer<UInt16>,
+    _ zLatent: UnsafeMutablePointer<UInt16>,
+    _ gateLogits: UnsafeMutablePointer<Float>,
+    _ M: Int32,
+    _ latentRows: Int32,
+    _ gateRows: Int32,
+    _ cols: Int32,
+    _ rowStart: Int32,
+    _ rowEnd: Int32
+)
+
+@_silgen_name("ttdd_cpu_router_topk10")
+public func ttddCPURouterTopK10(
+    _ gateLogits: UnsafePointer<Float>,
+    _ biases: UnsafePointer<Float>,
+    _ top10IDs: UnsafeMutablePointer<UInt16>,
+    _ top10Wts: UnsafeMutablePointer<Float>,
+    _ M: Int32
+)
+
 @_silgen_name("ttdd_cpu_top8_pack_bf16")
 public func ttddV2CpuTop8Pack(
     _ seg0: UnsafePointer<UInt16>, _ rows0: Int32, _ base0: UInt32,

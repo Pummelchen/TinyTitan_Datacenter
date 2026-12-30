@@ -124,3 +124,21 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 | Profiled static real | 93.7 ms (10.67) | 118.8 ms (33.68) | ring_collective 13.3 ms, pump 87 ms |
 | All-HOBBIT no prefetch | 162.9 ms (6.14) | 189.1 ms (21.15) | 45–64 misses, 25–38 MB/token |
 | All-HOBBIT prefetch | 106.5 ms (9.39) | 128.4 ms (31.16) | 34–54 misses, 14–30 MB/token |
+
+
+## V3 fast-path optimization measurements (2026-12-30 later session)
+
+| Experiment | S1 | S4 | Notes |
+|---|---:|---:|---|
+| M1 fused-multi attention-only (before GEMV fix, masked/extrapolated) | ~23.8 ms | — | `multi4MMAM4PSO` used for `batchM<=4`, poor M1 bandwidth |
+| M1 fused-multi attention-only (after M=4-only MMA condition) | 12.4–15.9 ms | 15.3–19.0 ms | noisy masked runs; clear ~10 ms attention drop |
+| CPU shortcut M1 | -4.2 ms (real-cache 8-step) | — | exact 8-token sequence; CPU 213 µs/block M1, 453 µs M4 |
+| CPU shortcut M4 | — | -5.8 ms (static 4-step) | pump overlaps 4-thread shortcut with attention |
+| Split MoE sync + CPU wide separate reduce (`SPLIT_MOE=1`) | -2.5 to -5 ms | -2 to -6 ms | 100 collectives vs 72; hides attention + latent allreduce |
+| Current static/bypass probe (`CPU_SHORTCUT=1 SPLIT_MOE=1`, 32/16 steps) | 63.8–64.9 ms (15.4–15.7 tok/s) | 84.16 ms (47.5 tok/s) | sequence 32 tokens exact all ranks |
+| Current all-HOBBIT real cache + seeds=all + prefetch (32/16 steps) | 76.7–78.1 ms (12.8–13.0 tok/s) | 90.7 ms (44.1 tok/s) | 0 swapouts, 32-token sequence exact all ranks |
+| Mock-ring static fast path (floor) | 39.7 ms (25.2 tok/s) | 53.6 ms (74.6 tok/s) | raw ring + cache still open |
+| Raw-L2 `TTDD_V2_RING_PARALLEL=1` | 882 ms | 885 ms | rejected helper regression |
+| 512-token Tree-MTP vs K0 parity (all-HOBBIT + flags) | 61.1–61.6 s/rank PASS | — | `greedy_parity=true` all 4 ranks |
+| CPU parity tests | `V3CPUShortcutParityTests` PASS (M1/2/4 all diff 0); `V3CPUWideParityTests` PASS | — | node1 release build |
+| GPU spin on CPU-written shared flag microtest | deadlock (flag stayed 0) | — | CPU→GPU live buffer writes not visible to running kernel |

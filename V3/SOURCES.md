@@ -59,3 +59,13 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `V2MemoryArena.v3AllHobbit` (`TTDD_V3_ALL_HOBBIT=1`) selects an all-HOBBIT expert arena profile: no pinned MXFP4 region, one adaptive Tier-1 pool of **3,794 HOBBIT slots** (baseline, exact fit with 512 MTP slots in the unchanged `2,287.625 MiB` expert arena; `+241` shifted) plus the unchanged 1,200-slot POSIX Tier-2 warm pool.
 - `V2MemoryArena.resolveAllHobbitExpertSource` resolves `models/mistral5nano-v3/nodeN/experts_v3.bin` (fallback `experts_tail_v2.bin`; optional `TTDD_V3_EXPERTS_FILE` override). All HOBBIT warm seeds and NVMe exact/preload reads use this all-HOBBIT source with `key * 557,056` offsets.
 - The arena seeds all 2,688 manifest hot experts as canonical HOBBIT slices into adaptive Tier-1 slots `0..<2688`; `V2S3FIFOExpertCache` indexes them adaptively (evictable, no pinned MXFP4 lock) and leaves 1,106 dynamic slots plus 1,200 T2 slots.
+
+
+## V3 fast path additions (2026-12-30 later session)
+
+- `Sources/MetalBackendV2/Q8G32LinearShaders.swift`: M=1..3 fused-multi Q8 now uses `multi4GemvPSO` (M4 retains `multi4MMAM4PSO`/BK128 path); deterministic pairwise shortcut dot16 helpers for CPU parity.
+- `Sources/TB4NetC/TTDDCPUQ8.c`: NEON exact `ttdd_cpu_shortcut_down_gate_rows` (vaddvq pairwise reduction, M-shared weight loads) and `ttdd_cpu_router_topk10`; CPU wide residual write/read kernels.
+- `V3/Sources/TTDDv3/V2DistributedModelRunner.swift`: `TTDD_V3_CPU_SHORTCUT`, `TTDD_V3_SPLIT_MOE`, separate CPU reduce buffer at `v3RingPublishOffset + 2 MiB`, dual ring publish buffers (`+0` and `+1 MiB`), per-word tagged ring publish polling, CPU shortcut pump integration for base + split MoE, attention diagnostic mask (`TTDD_V3_ATTN_MASK`, default `0xFF`).
+- `V3/Sources/TTDDv3/V2MacroBlockExecutor.swift`: split MoE barrier records (`moeAttnAllReduce3072`, `latentAllReduce768`), split shared/up callback plumbing, split-MoE CPU-shortcut ordering (attention first, slot wait, routed), 100-barrier blocking pump sequence.
+- Tests: `V3/Tests/TTDDv3Tests/V3CPUWideParityTests.swift`, `V3/Tests/TTDDv3Tests/V3CPUShortcutParityTests.swift`.
+- Prototype report (NO-GO): `V3/prototypes/mxfp4_tile/report.md` and results.

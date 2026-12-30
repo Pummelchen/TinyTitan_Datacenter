@@ -1,0 +1,24 @@
+MTLTENSOR device=Apple M2 apple7=1 apple8=1 apple9=0 apple10=0 metal4=1
+MTLTENSOR step_descriptor=1
+MTLTENSOR step_extents=1
+MTLTENSOR step_dims_set
+MTLTENSOR step_about_new_tensor
+MTLTENSOR single_plane_created=1 error=none
+MTLTENSOR multi_plane_scales_created=1 error=none
+MTLTENSOR attachments_class=1 attach_selector=0
+MTLTENSOR mpp_compile_ok=0 error=program_source:5:25: error: use of undeclared identifier 'mpp'
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(8, 8, 8);
+                        ^
+program_source:6:3: error: use of undeclared identifier 'mpp'
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  ^
+program_source:6:42: error: no member named 'execution_simdgroup' in namespace 'metal'
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+                                  ~~~~~~~^
+program_source:6:63: error: use of undeclared identifier 'op'
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+                                                              ^
+program_source:7:9: error: use of undeclared identifier 'op'
+  (void)op; out[0] = 1.0h;
+        ^
+

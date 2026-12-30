@@ -500,9 +500,13 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         constant uint& tag [[buffer(3)]],
         uint tid [[thread_index_in_threadgroup]]
     ) {
-        for (uint i = tid; i < wordCount; i += 32u) {
+        for (uint i = tid; i < wordCount; i += 128u) {
             const uint v = uint(src[i]);
             atomic_store_explicit(&dst[i], tag | v, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0u) {
+            atomic_store_explicit(&dst[131072u], tag, memory_order_relaxed);
         }
     }
 
@@ -928,6 +932,20 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] == "1"
     private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] == "1"
     private static let v3RingFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_RING_FLAG_SYNC"] == "1"
+    private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
+    private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
+    private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
+    private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3AttnMask: UInt32 = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
+        return 0xFF
+    }()
+    private static let v3CPUWideMask: UInt32 = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_MASK"], let v = UInt32(raw) {
+            return v
+        }
+        return 0x1F
+    }()
     private static let v3FlagDebug = ProcessInfo.processInfo.environment["TTDD_V3_FLAG_DEBUG"] == "1"
     private static let v3PumpSleepUs: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_PUMP_SLEEP_US"], let v = UInt32(raw) {
@@ -6198,13 +6216,23 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }()
         ringEventA.signaledValue = ringSeqA &- 1
         slotEventA.signaledValue = slotSeqA &- 1
+        let splitMoESyncActive = Self.v3SplitMoESync && Self.v3CPUWide && !Self.v3CPUWideGPUAlso
+            && Self.v3RingFlagSync && Self.v3SlotFlagSync && Self.v3BlockWait
+            && waveBPrep == nil && !Self.v3SplitCB && !Self.v3SignalOnly && !Self.v3PreAck
+        let cpuShortcutActivePass = Self.v3CPUShortcut && Self.v3CPUWide && !Self.v3CPUWideGPUAlso
+            && Self.v3RingFlagSync && Self.v3SlotFlagSync && Self.v3BlockWait
+            && waveBPrep == nil && !Self.v3SplitCB && waveABatchM <= 4
+            && (Self.v3CPUWideMask & 0x2) != 0
         let rawCallbacksA = makeWaveCallbacks(
             waveScratch: wave0Scratch,
             context: waveAPrep,
             computeAllLogits: true,
             k0Profiler: k0Profiler,
             enableSlotFlagSync: Self.v3SlotFlagSync && waveBPrep == nil && !Self.v3SplitCB,
-            enableRingFlagSync: Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB
+            enableRingFlagSync: Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB,
+            enableCPUWide: Self.v3CPUWide && !Self.v3CPUWideGPUAlso && Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB,
+            enableCPUShortcut: cpuShortcutActivePass,
+            enableSplitMoESync: splitMoESyncActive
         )
         let maskA = Self.v3CallbackMask
         let callbacksA: V2MacroBlockExecutor.BlockComputeCallbacks = maskA == 0x3f
@@ -6289,6 +6317,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let slotWorkerResolveUsA = Mutex<Double>(0)
         let ringPollWaitUs = Mutex<Double>(0)
         let ringCollectiveUs = Mutex<Double>(0)
+        let ringPollOwnUs = Mutex<Double>(0)
+        let ringDecodeUs = Mutex<Double>(0)
+        let ringCpuWideUs = Mutex<Double>(0)
         let ringFinishedA = Mutex<Int>(-1)
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
@@ -6300,8 +6331,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         for (bIdx, bar) in ringBarriersA.enumerated() {
             let ord = topoBlocks[bar.blockIndex].moeOrdinal
             if ord >= 0 && ord < V2Constants.moeBlockCount && firstMoERingIdx[ord] < 0 {
-                // Barrier 1 of `ord` (`fusedAttnAndLatentAllReduce3840`) fires immediately AFTER `encodeMoERoutedExperts` completes on GPU!
-                firstMoERingIdx[ord] = bIdx
+                if splitMoESyncActive {
+                    // In split-MoE mode the latent barrier fires immediately AFTER `encodeMoERoutedExperts`.
+                    if bar.kind == .latentAllReduce768 { firstMoERingIdx[ord] = bIdx }
+                } else {
+                    // Barrier 1 of `ord` (`fusedAttnAndLatentAllReduce3840`) fires immediately AFTER `encodeMoERoutedExperts` completes on GPU!
+                    firstMoERingIdx[ord] = bIdx
+                }
             }
         }
         let ringIdxByMoE = firstMoERingIdx
@@ -6530,6 +6566,100 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
+        let cpuWideActive = Self.v3CPUWide && Self.v3RingFlagSync && Self.v3BlockWait
+            && !hasDualWave && !Self.v3SplitCB
+        let cpuReduceOffset = V2MemoryArena.v3RingPublishOffset + 2_097_152
+        let cpuReducePtr = scratchBase.ptr.advanced(by: cpuReduceOffset).assumingMemoryBound(to: UInt16.self)
+        let useSeparateReduce = splitMoESyncActive && cpuWideActive
+        let cpuWideScratch = scratchBase.ptr
+        let cpuWideTrunk = artifacts.arena.trunkBuffer.contents()
+        let cpuWideLayout = artifacts.trunkLayout
+        func cpuWideWrite(
+            _ handles: V2TrunkTensorLayout.WideConnectionHandles,
+            updateOffset: Int,
+            batchM: Int,
+            updateOverride: UnsafePointer<UInt16>? = nil
+        ) {
+            ttddCPUWideWriteInplaceBF16(
+                cpuWideScratch.advanced(by: wave0Local.wideStreamsOffset).assumingMemoryBound(to: UInt16.self),
+                updateOverride ?? UnsafePointer(cpuWideScratch.advanced(by: updateOffset).assumingMemoryBound(to: UInt16.self)),
+                cpuWideTrunk.advanced(by: handles.writeLogit.offset).assumingMemoryBound(to: UInt16.self),
+                cpuWideTrunk.advanced(by: handles.retentionLogit.offset).assumingMemoryBound(to: UInt16.self),
+                Int32(batchM), 0.1
+            )
+        }
+        func cpuWideRead(
+            _ handles: V2TrunkTensorLayout.WideReadHandles,
+            outputOffset: Int,
+            batchM: Int
+        ) {
+            ttddCPUWideReadNormBF16(
+                cpuWideScratch.advanced(by: wave0Local.wideStreamsOffset).assumingMemoryBound(to: UInt16.self),
+                cpuWideTrunk.advanced(by: handles.readLogit.offset).assumingMemoryBound(to: UInt16.self),
+                cpuWideTrunk.advanced(by: handles.normWeight.offset).assumingMemoryBound(to: UInt16.self),
+                cpuWideScratch.advanced(by: outputOffset).assumingMemoryBound(to: UInt16.self),
+                Int32(batchM), 1e-5
+            )
+        }
+        func cpuWideTransition(after blockIndex: Int, batchM: Int, updatePtr: UnsafePointer<UInt16>? = nil) {
+            if blockIndex >= 39 {
+                guard (Self.v3CPUWideMask & 0x10) != 0 else { return }
+                let lastBH = cpuWideLayout.blocks[39]
+                if let lastFFNWide = lastBH.ffnWide {
+                    cpuWideWrite(lastFFNWide, updateOffset: wave0Local.ringBufferOffset, batchM: batchM, updateOverride: updatePtr)
+                }
+                let finalRead = V2TrunkTensorLayout.WideReadHandles(
+                    readLogit: cpuWideLayout.topLevel.finalReadLogit,
+                    normWeight: cpuWideLayout.topLevel.finalNorm
+                )
+                cpuWideRead(finalRead, outputOffset: wave0Local.xAttnOffset, batchM: batchM)
+                return
+            }
+            let prevBH = cpuWideLayout.blocks[blockIndex]
+            let nextBH = cpuWideLayout.blocks[blockIndex + 1]
+            let neededBit: UInt32 = nextBH.descriptor.ffn == .moe ? 0x2 : 0x1
+            guard (Self.v3CPUWideMask & neededBit) != 0 else { return }
+            switch prevBH.descriptor.ffn {
+            case .dense, .moe:
+                if let prevFFNWide = prevBH.ffnWide {
+                    cpuWideWrite(prevFFNWide, updateOffset: wave0Local.ringBufferOffset, batchM: batchM, updateOverride: updatePtr)
+                }
+            case .none:
+                cpuWideWrite(prevBH.attentionWide, updateOffset: wave0Local.ringBufferOffset, batchM: batchM, updateOverride: updatePtr)
+            }
+            if nextBH.descriptor.ffn == .moe {
+                if let shortWide = nextBH.shortcutWide {
+                    cpuWideRead(shortWide, outputOffset: wave0Local.xShortcutOffset, batchM: batchM)
+                }
+                cpuWideRead(nextBH.attentionWide.read, outputOffset: wave0Local.xAttnOffset, batchM: batchM)
+            } else {
+                cpuWideRead(nextBH.attentionWide.read, outputOffset: wave0Local.xAttnOffset, batchM: batchM)
+            }
+        }
+        func cpuWideAfterBarrier(_ bar: V2MacroBlockExecutor.BarrierEventRecord, batchM: Int, updatePtr: UnsafePointer<UInt16>? = nil) {
+            let bh = cpuWideLayout.blocks[bar.blockIndex]
+            switch bar.kind {
+            case .attnAllReduce3072:
+                if bh.descriptor.ffn == .dense, let ffnWide = bh.ffnWide {
+                    if (Self.v3CPUWideMask & 0x4) != 0 {
+                        cpuWideWrite(bh.attentionWide, updateOffset: wave0Local.ringBufferOffset, batchM: batchM, updateOverride: updatePtr)
+                        cpuWideRead(ffnWide.read, outputOffset: wave0Local.xFFNOffset, batchM: batchM)
+                    }
+                } else if bh.descriptor.ffn == .none {
+                    cpuWideTransition(after: bar.blockIndex, batchM: batchM, updatePtr: updatePtr)
+                }
+            case .ffnOrMoEAllReduce3072:
+                cpuWideTransition(after: bar.blockIndex, batchM: batchM, updatePtr: updatePtr)
+            case .fusedAttnAndLatentAllReduce3840, .moeAttnAllReduce3072:
+                if let ffnWide = bh.ffnWide, (Self.v3CPUWideMask & 0x8) != 0 {
+                    cpuWideWrite(bh.attentionWide, updateOffset: wave0Local.ringBufferOffset, batchM: batchM, updateOverride: updatePtr)
+                    cpuWideRead(ffnWide.read, outputOffset: wave0Local.xFFNOffset, batchM: batchM)
+                }
+            case .latentAllReduce768:
+                break
+            }
+        }
+
         let epEncoded = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         if Self.v3PreAck, let planA {
             ringEventA.signaledValue = planA.nextRingSequence &- 1
@@ -6665,6 +6795,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     if slotOn { seq.append(.slot(seqSi)); seqSi += 1 }
                     if ringOn {
                         seq.append(.ring(seqRi)); seqRi += 1
+                        if splitMoESyncActive {
+                            seq.append(.ring(seqRi)); seqRi += 1
+                        }
                         seq.append(.ring(seqRi)); seqRi += 1
                     }
                 }
@@ -6683,7 +6816,62 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let hs = slotHandshakesA[si]
                     let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                     let w1: Double
-                    if Self.v3SlotFlagSync {
+                    if cpuShortcutActivePass {
+                        let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        let bh = artifacts.trunkLayout.blocks[hs.blockIndex]
+                        if case .moe(let moeH) = bh.ffn {
+                            let trunkPtr = artifacts.arena.trunkBuffer.contents()
+                            let xScPtr = scratchBase.ptr
+                                .advanced(by: wave0Local.xShortcutOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let downQs = trunkPtr
+                                .advanced(by: moeH.downProj.qsOffset)
+                                .assumingMemoryBound(to: Int8.self)
+                            let downScales = trunkPtr
+                                .advanced(by: moeH.downProj.scalesOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let gate = trunkPtr
+                                .advanced(by: moeH.gate.offset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let z = scratchBase.ptr
+                                .advanced(by: wave0Local.zLatentOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let logits = scratchBase.ptr
+                                .advanced(by: wave0Local.gateLogitsOffset)
+                                .assumingMemoryBound(to: Float.self)
+                            let topIDs = scratchBase.ptr
+                                .advanced(by: wave0Local.top10IDsOffset)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let topWts = scratchBase.ptr
+                                .advanced(by: wave0Local.top10WeightsOffset)
+                                .assumingMemoryBound(to: Float.self)
+                            let biasOff = waveAPrep.routerBiasStagingOffset + hs.moeOrdinal * 512 * 4
+                            let biases = scratchBase.ptr
+                                .advanced(by: biasOff)
+                                .assumingMemoryBound(to: Float.self)
+                            let totalRows = 768 + 512
+                            let batchM = waveABatchM
+                            DispatchQueue.concurrentPerform(iterations: 4) { part in
+                                let r0 = totalRows * part / 4
+                                let r1 = totalRows * (part + 1) / 4
+                                ttddCPUShortcutDownGateRows(
+                                    xScPtr, downQs, downScales, gate, z, logits,
+                                    Int32(batchM), 768, 512, 3_072,
+                                    Int32(r0), Int32(r1)
+                                )
+                            }
+                            ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
+                        }
+                        w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        resolveSlotA(hs)
+                        postSignalSlotA(hs)
+                        tb4V2FenceRelease()
+                        slotEventA.signaledValue = hs.waitValue
+                        if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                            let dt = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotWorkerResolveUsA.withLock { $0 += dt }
+                        }
+                    } else if Self.v3SlotFlagSync {
                         let pubPtr = artifacts.arena.scratchRingBuffer.contents()
                             .advanced(by: V2MemoryArena.scratchRingBytes - 2_048 + 1_024)
                             .assumingMemoryBound(to: UInt32.self)
@@ -6775,12 +6963,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                     let w1: Double
                     if Self.v3RingFlagSync {
+                        let publishBase = V2MemoryArena.v3RingPublishOffset + (bar.kind == .latentAllReduce768 ? 1_048_576 : 0)
                         let pubPtr = artifacts.arena.scratchRingBuffer.contents()
-                            .advanced(by: V2MemoryArena.v3RingPublishOffset)
+                            .advanced(by: publishBase)
                             .assumingMemoryBound(to: UInt32.self)
                         let count = bar.bf16ElementCount
                         let tag16 = UInt32(truncatingIfNeeded: bar.signalValue) & 0xFFFF
                         var spins: UInt64 = 0
+                        let tPoll0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         let deadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
                         while true {
                             var allReady = true
@@ -6802,19 +6992,49 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tag16) got=\(got >> 16)")
                             }
                         }
+                        if Self.k0ProfileEnabled {
+                            ringPollOwnUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tPoll0 }
+                        }
                         w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        let tDecode0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        let destOffset = bar.kind == .latentAllReduce768 ? 3_072 * waveABatchM : 0
+                        let reducePtr = useSeparateReduce ? cpuReducePtr : ringPtrA
+                        let localRingPtr = useSeparateReduce ? reducePtr : ringPtrA.advanced(by: destOffset)
                         tb4V2FenceAcquire()
                         for i in 0..<count {
-                            ringPtrA[i] = UInt16(truncatingIfNeeded: tb4V2FlagLoadAcquire(pubPtr + i) & 0xFFFF)
+                            localRingPtr[i] = UInt16(truncatingIfNeeded: tb4V2FlagLoadAcquire(pubPtr + i) & 0xFFFF)
+                        }
+                        let tDecode1 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        if Self.k0ProfileEnabled {
+                            ringDecodeUs.withLock { $0 += tDecode1 - tDecode0 }
                         }
                         if Self.v3MockRing {
                             tb4V2FenceRelease()
                         } else {
                             ringEngine.allReduceOnlyBF16(
-                                ptr: ringPtrA,
+                                ptr: localRingPtr,
                                 count: count,
                                 seq: UInt32(truncatingIfNeeded: bar.signalValue)
                             )
+                        }
+                        if useSeparateReduce {
+                            // Hand the reduced routed-latent slice back to the GPU buffer that
+                            // `routedNormShardedUpAdd` reads (disjoint from the shared-expert region).
+                            if bar.kind == .latentAllReduce768 && !splitMoESyncActive {
+                                memcpy(ringPtrA.advanced(by: 3_072 * waveABatchM), reducePtr, count * 2)
+                            } else if bar.kind == .fusedAttnAndLatentAllReduce3840 {
+                                let latentOff = 3_072 * waveABatchM
+                                memcpy(ringPtrA.advanced(by: latentOff), reducePtr.advanced(by: latentOff), 768 * waveABatchM * 2)
+                            }
+                        }
+                        if cpuWideActive {
+                            let tWide0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            cpuWideAfterBarrier(bar, batchM: waveABatchM, updatePtr: useSeparateReduce ? UnsafePointer(reducePtr) : nil)
+                            tb4V2FenceRelease()
+                            if Self.k0ProfileEnabled {
+                                let tWide1 = V2Trace.continuousTimeMicroseconds()
+                                ringCpuWideUs.withLock { $0 += tWide1 - tWide0 }
+                            }
                         }
                         ringEventA.signaledValue = bar.waitValue
                     } else {
@@ -7132,7 +7352,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "slot_poll_wait_us": slotWorkerWaitUsA.withLock { $0 },
                 "slot_worker_resolve_us": slotWorkerResolveUsA.withLock { $0 },
                 "ring_poll_wait_us": ringPollWaitUs.withLock { $0 },
-                "ring_collective_us": ringCollectiveUs.withLock { $0 }
+                "ring_collective_us": ringCollectiveUs.withLock { $0 },
+                "ring_poll_own_us": ringPollOwnUs.withLock { $0 },
+                "ring_decode_us": ringDecodeUs.withLock { $0 },
+                "ring_cpu_wide_us": ringCpuWideUs.withLock { $0 }
             ])
         }
 
@@ -7491,7 +7714,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         computeAllLogits: Bool,
         k0Profiler: MTPFineProfiler? = nil,
         enableSlotFlagSync: Bool = false,
-        enableRingFlagSync: Bool = false
+        enableRingFlagSync: Bool = false,
+        enableCPUWide: Bool = false,
+        enableCPUShortcut: Bool = false,
+        enableSplitMoESync: Bool = false
     ) -> V2MacroBlockExecutor.BlockComputeCallbacks {
         let trunkBuf = artifacts.arena.trunkBuffer
         let expertsBuf = artifacts.arena.expertArenaBuffer
@@ -7575,6 +7801,46 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
 
+        let encodeMoESharedW1W2Closure: (_ block: V2MacroBlockExecutor.BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void = { blk, encoder, batchM in
+            k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).start")
+            let bh = layout.blocks[blk.blockIndex]
+            guard let ffnWide = bh.ffnWide, case .moe(let moeH) = bh.ffn else { return }
+            if !(enableCPUWide && (Self.v3CPUWideMask & 0x8) != 0) {
+                encodeWideWrite(encoder, handles: bh.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                encodeWideRead(encoder, handles: ffnWide.read, outputOffset: waveScratch.xFFNOffset, batchM: batchM)
+            }
+            exec.linearPipelines.encodeLinear(
+                encoder: encoder, weightsBuf: trunkBuf,
+                qsOffset: moeH.sharedW1.qsOffset, scalesOffset: moeH.sharedW1.scalesOffset,
+                xBuf: scratchBuf, xOffset: waveScratch.xFFNOffset,
+                yBuf: scratchBuf, yOffset: waveScratch.denseOrSharedIntermOffset,
+                rows: moeH.sharedW1.rows, cols: 3_072, batchM: batchM,
+                activation: .tanhClampedSqReLU
+            )
+            exec.linearPipelines.encodeLinear(
+                encoder: encoder, weightsBuf: trunkBuf,
+                qsOffset: moeH.sharedW2.qsOffset, scalesOffset: moeH.sharedW2.scalesOffset,
+                xBuf: scratchBuf, xOffset: waveScratch.denseOrSharedIntermOffset,
+                yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
+                rows: 3_072, cols: moeH.sharedW2.cols, batchM: batchM
+            )
+        }
+        let encodeMoERoutedUpAddClosure: (_ block: V2MacroBlockExecutor.BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void = { blk, encoder, batchM in
+            let bh = layout.blocks[blk.blockIndex]
+            guard case .moe(let moeH) = bh.ffn else { return }
+            let routedLatentOff = enableSplitMoESync ? (V2MemoryArena.v3RingPublishOffset + 2_097_152) : (waveScratch.ringBufferOffset + 3_072 * batchM * 2)
+            exec.linearPipelines.encodeRoutedNormShardedUpAdd(
+                encoder: encoder,
+                routedLatentBuf: scratchBuf, routedLatentOffset: routedLatentOff,
+                latentNormBuf: trunkBuf, latentNormOffset: moeH.latentNorm.offset,
+                upWeightsBuf: trunkBuf, upQsOffset: moeH.upProjShard.qsOffset, upScalesOffset: moeH.upProjShard.scalesOffset,
+                sharedOutBuf: scratchBuf, sharedOutOffset: waveScratch.ringBufferOffset,
+                batchM: batchM,
+                rankIndex: localRank
+            )
+            k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).end")
+        }
+
         return V2MacroBlockExecutor.BlockComputeCallbacks(
             encodeAttention: { blk, encoder, batchM in
                 k0Profiler?.mark(encoder, "attn.\(blk.blockIndex).start")
@@ -7589,26 +7855,31 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         MTLSize(width: (V2Constants.hiddenSize + 63) / 64, height: batchM, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
-                }
-
-                if blk.blockIndex > 0 && blk.ffn != .moe {
-                    let prevBH = layout.blocks[blk.blockIndex - 1]
-                    switch prevBH.descriptor.ffn {
-                    case .dense, .moe:
-                        if let prevFFNWide = prevBH.ffnWide {
-                            encodeWideWrite(encoder, handles: prevFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                    encodeWideRead(encoder, handles: bh.attentionWide.read, outputOffset: waveScratch.xAttnOffset, batchM: batchM)
+                } else {
+                    let leadingBit: UInt32 = blk.ffn == .moe ? 0x2 : 0x1
+                    let skipLeading = enableCPUWide && (Self.v3CPUWideMask & leadingBit) != 0
+                    if !skipLeading {
+                        if blk.ffn != .moe {
+                            let prevBH = layout.blocks[blk.blockIndex - 1]
+                            switch prevBH.descriptor.ffn {
+                            case .dense, .moe:
+                                if let prevFFNWide = prevBH.ffnWide {
+                                    encodeWideWrite(encoder, handles: prevFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                                }
+                            case .none:
+                                encodeWideWrite(encoder, handles: prevBH.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                            }
                         }
-                    case .none:
-                        encodeWideWrite(encoder, handles: prevBH.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                        encodeWideRead(encoder, handles: bh.attentionWide.read, outputOffset: waveScratch.xAttnOffset, batchM: batchM)
                     }
                 }
-
-                encodeWideRead(encoder, handles: bh.attentionWide.read, outputOffset: waveScratch.xAttnOffset, batchM: batchM)
 
                 switch bh.attention {
                 case .gdp(let gdpH):
                     let gOrd = blk.gdpOrdinal
                     // Fused 4-way `Q8_G32` GDP input projection (`wq [768] + wk [2304] + wv [1152] + woGate [384] = 4,608` rows in 1 dispatch!)
+                    if (Self.v3AttnMask & 0x01) != 0 {
                     exec.linearPipelines.encodeFusedMultiLinear(
                         encoder: encoder,
                         weightsBuf: trunkBuf,
@@ -7624,6 +7895,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
                         ]
                     )
+                    }
+                    if (Self.v3AttnMask & 0x02) != 0 {
                     encodeBF16Linear(
                         encoder, weightOffset: gdpH.wDecay.offset, rows: 6, cols: 3_072,
                         xOffset: waveScratch.xAttnOffset, yOffset: ctx.decayLogOffset, batchM: batchM
@@ -7632,8 +7905,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         encoder, weightOffset: gdpH.wBeta.offset, rows: 18, cols: 3_072,
                         xOffset: waveScratch.xAttnOffset, yOffset: ctx.betaLogOffset, batchM: batchM
                     )
+                    }
 
                     // Single-dispatch fused `Q [768] + K [2304] + V [1152] = 4,224`-channel 4-tap ancestor-indexed causal `conv1d`!
+                    if (Self.v3AttnMask & 0x04) != 0 {
                     var fcp = TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams(
                         sessionsS: sessS,
                         treeWidthV: treeV,
@@ -7682,6 +7957,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         )
                     }
 
+                    }
+                    if (Self.v3AttnMask & 0x08) != 0 {
                     var totalM = UInt32(batchM)
                     encoder.setComputePipelineState(exec.attnPipelines.gdpPrepQKVAndGatesPSO)
                     encoder.setBuffer(scratchBuf, offset: ctx.qConvOffset, index: 0)
@@ -7720,6 +7997,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
                     )
 
+                    }
+                    if (Self.v3AttnMask & 0x10) != 0 {
                     exec.linearPipelines.encodeLinear(
                         encoder: encoder, weightsBuf: trunkBuf,
                         qsOffset: gdpH.wo.qsOffset, scalesOffset: gdpH.wo.scalesOffset,
@@ -7727,6 +8006,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
                         rows: 3_072, cols: 384, batchM: batchM
                     )
+                    }
 
                 case .sparse(let spH):
                     let spOrd = blk.sparseOrdinal
@@ -7735,6 +8015,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let layerIdxNormOff = ctx.allSparseIdxKNormOffset + spOrd * 32 * 128 * 2
 
                     // Fused 4-way `Q8_G32` Sparse MQA input projection (`wq [1024] + wk [256] + wv [256] + indexerWK [128] = 1,664` rows in 1 dispatch!)
+                    if (Self.v3AttnMask & 0x20) != 0 {
                     exec.linearPipelines.encodeFusedMultiLinear(
                         encoder: encoder,
                         weightsBuf: trunkBuf,
@@ -7750,6 +8031,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .init(qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset, yOffset: ctx.idxKRawOffset, rows: 128),
                         ]
                     )
+                    }
+                    if (Self.v3AttnMask & 0x40) != 0 {
                     struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
                     var lnp = LNP(cols: 128, batchM: UInt32(batchM), eps: 1e-6)
                     encoder.setComputePipelineState(mtpPipe.layerNormBF16PSO)
@@ -7828,6 +8111,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         )
                     }
 
+                    }
+                    if (Self.v3AttnMask & 0x80) != 0 {
                     exec.linearPipelines.encodeLinear(
                         encoder: encoder, weightsBuf: trunkBuf,
                         qsOffset: spH.wo.qsOffset, scalesOffset: spH.wo.scalesOffset,
@@ -7835,6 +8120,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
                         rows: 3_072, cols: 1_024, batchM: batchM
                     )
+                    }
                 }
                 k0Profiler?.mark(encoder, "attn.\(blk.blockIndex).end")
             },
@@ -7842,8 +8128,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 k0Profiler?.mark(encoder, "dense.\(blk.blockIndex).start")
                 let bh = layout.blocks[blk.blockIndex]
                 guard let ffnWide = bh.ffnWide, case .dense(let denseH) = bh.ffn else { return }
-                encodeWideWrite(encoder, handles: bh.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
-                encodeWideRead(encoder, handles: ffnWide.read, outputOffset: waveScratch.xFFNOffset, batchM: batchM)
+                if !(enableCPUWide && (Self.v3CPUWideMask & 0x4) != 0) {
+                    encodeWideWrite(encoder, handles: bh.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                    encodeWideRead(encoder, handles: ffnWide.read, outputOffset: waveScratch.xFFNOffset, batchM: batchM)
+                }
                 exec.linearPipelines.encodeLinear(
                     encoder: encoder, weightsBuf: trunkBuf,
                     qsOffset: denseH.w1.qsOffset, scalesOffset: denseH.w1.scalesOffset,
@@ -7865,19 +8153,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 k0Profiler?.mark(encoder, "shortcut.\(blk.blockIndex).start")
                 let bh = layout.blocks[blk.blockIndex]
                 guard let shortWide = bh.shortcutWide, case .moe(let moeH) = bh.ffn else { return }
-                if blk.blockIndex > 0 {
-                    let prevBH = layout.blocks[blk.blockIndex - 1]
-                    switch prevBH.descriptor.ffn {
-                    case .dense, .moe:
-                        if let prevFFNWide = prevBH.ffnWide {
-                            encodeWideWrite(encoder, handles: prevFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                if !(enableCPUWide && (Self.v3CPUWideMask & 0x2) != 0) {
+                    if blk.blockIndex > 0 {
+                        let prevBH = layout.blocks[blk.blockIndex - 1]
+                        switch prevBH.descriptor.ffn {
+                        case .dense, .moe:
+                            if let prevFFNWide = prevBH.ffnWide {
+                                encodeWideWrite(encoder, handles: prevFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                            }
+                        case .none:
+                            encodeWideWrite(encoder, handles: prevBH.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
                         }
-                    case .none:
-                        encodeWideWrite(encoder, handles: prevBH.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
                     }
-                }
 
-                encodeWideRead(encoder, handles: shortWide, outputOffset: waveScratch.xShortcutOffset, batchM: batchM)
+                    encodeWideRead(encoder, handles: shortWide, outputOffset: waveScratch.xShortcutOffset, batchM: batchM)
+                }
 
                 exec.linearPipelines.encodeShortcutDownAndGate(
                     encoder: encoder,
@@ -7953,39 +8243,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 k0Profiler?.mark(encoder, "routed.\(blk.blockIndex).end")
             },
             encodeMoESharedAndShardedUp: { blk, encoder, batchM in
-                k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).start")
-                let bh = layout.blocks[blk.blockIndex]
-                guard let ffnWide = bh.ffnWide, case .moe(let moeH) = bh.ffn else { return }
-                encodeWideWrite(encoder, handles: bh.attentionWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
-                encodeWideRead(encoder, handles: ffnWide.read, outputOffset: waveScratch.xFFNOffset, batchM: batchM)
-
-                exec.linearPipelines.encodeLinear(
-                    encoder: encoder, weightsBuf: trunkBuf,
-                    qsOffset: moeH.sharedW1.qsOffset, scalesOffset: moeH.sharedW1.scalesOffset,
-                    xBuf: scratchBuf, xOffset: waveScratch.xFFNOffset,
-                    yBuf: scratchBuf, yOffset: waveScratch.denseOrSharedIntermOffset,
-                    rows: moeH.sharedW1.rows, cols: 3_072, batchM: batchM,
-                    activation: .tanhClampedSqReLU
-                )
-                exec.linearPipelines.encodeLinear(
-                    encoder: encoder, weightsBuf: trunkBuf,
-                    qsOffset: moeH.sharedW2.qsOffset, scalesOffset: moeH.sharedW2.scalesOffset,
-                    xBuf: scratchBuf, xOffset: waveScratch.denseOrSharedIntermOffset,
-                    yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
-                    rows: 3_072, cols: moeH.sharedW2.cols, batchM: batchM
-                )
-
-                let routedLatentOff = waveScratch.ringBufferOffset + 3_072 * batchM * 2
-                exec.linearPipelines.encodeRoutedNormShardedUpAdd(
-                    encoder: encoder,
-                    routedLatentBuf: scratchBuf, routedLatentOffset: routedLatentOff,
-                    latentNormBuf: trunkBuf, latentNormOffset: moeH.latentNorm.offset,
-                    upWeightsBuf: trunkBuf, upQsOffset: moeH.upProjShard.qsOffset, upScalesOffset: moeH.upProjShard.scalesOffset,
-                    sharedOutBuf: scratchBuf, sharedOutOffset: waveScratch.ringBufferOffset,
-                    batchM: batchM,
-                    rankIndex: localRank
-                )
-                k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).end")
+                encodeMoESharedW1W2Closure(blk, encoder, batchM)
+                encodeMoERoutedUpAddClosure(blk, encoder, batchM)
             },
             encodeFinalReadoutAndLMHead: { encoder, batchM in
                 k0Profiler?.mark(encoder, "final.39.start")
@@ -7995,10 +8254,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     normWeight: layout.topLevel.finalNorm
                 )
                 // Preserves `[batchM, 3072]` post-`finalNorm` target hidden vectors at `waveScratch.xAttnOffset`!
-                if let lastFFNWide = lastBH.ffnWide {
-                    encodeWideWrite(encoder, handles: lastFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                if !(enableCPUWide && (Self.v3CPUWideMask & 0x10) != 0) {
+                    if let lastFFNWide = lastBH.ffnWide {
+                        encodeWideWrite(encoder, handles: lastFFNWide, updateOffset: waveScratch.ringBufferOffset, batchM: batchM)
+                    }
+                    encodeWideRead(encoder, handles: finalRead, outputOffset: waveScratch.xAttnOffset, batchM: batchM)
                 }
-                encodeWideRead(encoder, handles: finalRead, outputOffset: waveScratch.xAttnOffset, batchM: batchM)
 
                 if computeAllLogits {
                     exec.linearPipelines.encodeLinear(
@@ -8067,19 +8328,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
                 )
             } : nil,
-            encodeRingReadyPublish: enableRingFlagSync ? { enc, elementCount, seq in
+            encodeRingReadyPublish: enableRingFlagSync ? { enc, srcByteOffset, elementCount, seq in
                 var words = UInt32(elementCount)
                 var tag = (UInt32(truncatingIfNeeded: seq) & 0xFFFF) << 16
                 enc.setComputePipelineState(aux.publishRingPSO)
-                enc.setBuffer(scratchBuf, offset: waveScratch.ringBufferOffset, index: 0)
-                enc.setBuffer(scratchBuf, offset: V2MemoryArena.v3RingPublishOffset, index: 1)
+                enc.setBuffer(scratchBuf, offset: waveScratch.ringBufferOffset + srcByteOffset, index: 0)
+                let publishBase = V2MemoryArena.v3RingPublishOffset + (srcByteOffset != 0 ? 1_048_576 : 0)
+                enc.setBuffer(scratchBuf, offset: publishBase, index: 1)
                 enc.setBytes(&words, length: 4, index: 2)
                 enc.setBytes(&tag, length: 4, index: 3)
                 enc.dispatchThreadgroups(
                     MTLSize(width: 1, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                 )
-            } : nil
+            } : nil,
+            encodeMoESharedW1W2: enableSplitMoESync ? encodeMoESharedW1W2Closure : nil,
+            encodeMoERoutedUpAdd: enableSplitMoESync ? encodeMoERoutedUpAddClosure : nil,
+            splitMoESync: enableSplitMoESync,
+            cpuShortcut: enableCPUShortcut
         )
     }
 
