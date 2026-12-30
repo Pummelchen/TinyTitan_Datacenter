@@ -360,3 +360,8 @@ Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAI
 - Hybrid fast+coalesced M=2..4 MoE PSO: distinct worsened 196.8 ms and fork S4 93.0 ms.
 - Ring helper parallel (`TTDD_V2_RING_PARALLEL=1`) even on E-core/QoS: S1 78.3–79.3 ms, S4 94 ms (worse).
 - Tree-MTP/CPU lmhead/CPU shortcut overlap/keep-latest prefetch queue retained only where measured helpful.
+
+### M=1 Q8 GEMV kernel specializations
+- Added `q8_g32_gemv_m1` (2 KiB `tg_x` vs 8 KiB) and `q8_g32_multi4_gemv_m1` (same arithmetic order as the M=1..4 kernels) and dispatched them for `batchM == 1` in `encodeLinear` / `encodeFusedMultiLinear`.
+- Result: S1 fast-flag probe improved from 72.61–72.62 ms to **69.51–69.52 ms (14.38–14.39 tok/s)**; 80-token exact Tree-MTP parity PASS. S4 fork probe ~90.48–90.53 ms; S4-distinct unchanged (~189 ms; cache/DMA bound).
+- CPU-shortcut still beneficial with new kernels (`CPU_SHORTCUT=0`: S1 72.63 ms / S4 95.21 ms), so the CPU shortcut path stays enabled.

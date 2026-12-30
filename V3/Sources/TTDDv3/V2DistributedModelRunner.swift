@@ -6314,7 +6314,17 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 encodeMoEShortcutAndGate: { blk, enc, m in if (maskA & 0x04) != 0 { rawCallbacksA.encodeMoEShortcutAndGate(blk, enc, m) } },
                 encodeMoERoutedExperts: { blk, enc, m in if (maskA & 0x08) != 0 { rawCallbacksA.encodeMoERoutedExperts(blk, enc, m) } },
                 encodeMoESharedAndShardedUp: { blk, enc, m in if (maskA & 0x10) != 0 { rawCallbacksA.encodeMoESharedAndShardedUp(blk, enc, m) } },
-                encodeFinalReadoutAndLMHead: { enc, m in if (maskA & 0x20) != 0 { rawCallbacksA.encodeFinalReadoutAndLMHead(enc, m) } }
+                encodeFinalReadoutAndLMHead: { enc, m in if (maskA & 0x20) != 0 { rawCallbacksA.encodeFinalReadoutAndLMHead(enc, m) } },
+                encodeSlotReadyFlag: rawCallbacksA.encodeSlotReadyFlag,
+                encodeRingReadyPublish: rawCallbacksA.encodeRingReadyPublish,
+                encodeMoESharedW1W2: splitMoESyncActive ? { blk, enc, m in
+                    if (maskA & 0x10) != 0 { rawCallbacksA.encodeMoESharedW1W2?(blk, enc, m) }
+                } : nil,
+                encodeMoERoutedUpAdd: splitMoESyncActive ? { blk, enc, m in
+                    if (maskA & 0x10) != 0 { rawCallbacksA.encodeMoERoutedUpAdd?(blk, enc, m) }
+                } : nil,
+                splitMoESync: splitMoESyncActive,
+                cpuShortcut: cpuShortcutActivePass
             )
         let splitAllowed = Self.v3SplitCB && !Self.v3RingSyncOff && !Self.v3SlotSyncOff
             && !Self.v3SignalOnly && !Self.v3PreAck && !Self.v3SerialCommit
