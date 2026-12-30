@@ -879,6 +879,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3StaticDescFast = ProcessInfo.processInfo.environment["TTDD_V3_STATIC_DESC_FAST"] == "1"
     private static let v3SerialCommit = ProcessInfo.processInfo.environment["TTDD_V3_SERIAL_CB"] == "1"
     private static let v3MockRing = ProcessInfo.processInfo.environment["TTDD_V3_MOCK_RING"] == "1"
+    private static let v3PumpTrace = ProcessInfo.processInfo.environment["TTDD_V3_PUMP_TRACE"] == "1"
+    private static let v3SignalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
+    private static let v3PreAck = ProcessInfo.processInfo.environment["TTDD_V3_PREACK"] == "1"
+    private static let v3SplitCB = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_CB"] == "1"
+    private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] == "1"
+    private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] == "1"
+    private static let v3FlagDebug = ProcessInfo.processInfo.environment["TTDD_V3_FLAG_DEBUG"] == "1"
+    private static let v3PumpSleepUs: UInt32 = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_PUMP_SLEEP_US"], let v = UInt32(raw) {
+            return min(v, 5_000)
+        }
+        return 0
+    }()
     // V3 defaults to exact on-demand cold reads: the legacy predictive
     // prefetch over-reads 12 experts/row/layer and saturates NVMe/CPU on S=4
     // (measured 330 ms step vs 225 ms with exact reads). `TTDD_V2_DISABLE_PREFETCH=0`
@@ -6100,6 +6113,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         useProfile0LosslessMXFP4: Bool
     ) throws {
         let epStart = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+        if Self.v3SlotFlagSync {
+            let base = artifacts.arena.scratchRingBuffer.contents()
+                .advanced(by: V2MemoryArena.scratchRingBytes - 2_048)
+                .assumingMemoryBound(to: UInt32.self)
+            for ord in 0..<V2Constants.moeBlockCount {
+                tb4V2FlagStoreRelease(base + ord * 8, 0)
+            }
+        }
         if Self.v3StaticDesc {
             let scratch = artifacts.arena.scratchRingBuffer.contents()
             for ord in 0..<V2Constants.moeBlockCount {
@@ -6116,12 +6137,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
         let k0Profiler: MTPFineProfiler? = {
-            guard Self.k0GpuProfileEnabled, waveBPrep == nil,
-                  let ts = device.counterSets?.first(where: { $0.name == "timestamp" }),
+            guard Self.k0GpuProfileEnabled, waveBPrep == nil else { return nil }
+            let names = device.counterSets?.map { $0.name } ?? []
+            if names.isEmpty || device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") }) == nil {
+                V2Trace.emit(["debug": "counter_sets", "rank": rank, "names": names])
+            }
+            guard let ts = device.counterSets?.first(where: { $0.name == "timestamp" || $0.name.lowercased().contains("timestamp") }),
                   device.supportsCounterSampling(.atDispatchBoundary),
-                  let sb = try? makeFineProfileSampleBuffer(device: device, counterSet: ts, maxSamples: 512)
-            else { return nil }
-            return MTPFineProfiler(sampleBuffer: sb, maxSamples: 512)
+                  let sb = try? makeFineProfileSampleBuffer(device: device, counterSet: ts, maxSamples: 1024)
+            else {
+                if Self.k0ProfileEnabled {
+                    V2Trace.emit(["debug": "k0_profiler_unavailable", "rank": rank, "counter_sets": names])
+                }
+                return nil
+            }
+            return MTPFineProfiler(sampleBuffer: sb, maxSamples: 1024)
         }()
         ringEventA.signaledValue = ringSeqA &- 1
         slotEventA.signaledValue = slotSeqA &- 1
@@ -6129,7 +6159,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             waveScratch: wave0Scratch,
             context: waveAPrep,
             computeAllLogits: true,
-            k0Profiler: k0Profiler
+            k0Profiler: k0Profiler,
+            enableSlotFlagSync: Self.v3SlotFlagSync && waveBPrep == nil && !Self.v3SplitCB
         )
         let maskA = Self.v3CallbackMask
         let callbacksA: V2MacroBlockExecutor.BlockComputeCallbacks = maskA == 0x3f
@@ -6142,21 +6173,42 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 encodeMoESharedAndShardedUp: { blk, enc, m in if (maskA & 0x10) != 0 { rawCallbacksA.encodeMoESharedAndShardedUp(blk, enc, m) } },
                 encodeFinalReadoutAndLMHead: { enc, m in if (maskA & 0x20) != 0 { rawCallbacksA.encodeFinalReadoutAndLMHead(enc, m) } }
             )
-        let planA = try adaptiveEngine.executor.encodeForwardPass40Blocks(
-            queue: queueA,
-            ringEvent: ringEventA,
-            slotEvent: slotEventA,
-            initialRingSeq: ringSeqA,
-            initialSlotSeq: slotSeqA,
-            batchM: waveABatchM,
-            commitImmediately: false,
-            ringSync: !Self.v3RingSyncOff,
-            slotSync: !Self.v3SlotSyncOff,
-            callbacks: callbacksA
-        )
-        ringSeqA = planA.nextRingSequence
-        slotSeqA = planA.nextSlotSequence
+        let splitAllowed = Self.v3SplitCB && !Self.v3RingSyncOff && !Self.v3SlotSyncOff
+            && !Self.v3SignalOnly && !Self.v3PreAck && !Self.v3SerialCommit
+        var splitA: V2SplitPassController?
+        var planA: V2MacroBlockExecutor.EncodedPassPlan?
+        if splitAllowed {
+            let ctrl = try adaptiveEngine.executor.makeSplitPassController(
+                queue: queueA,
+                ringEvent: ringEventA,
+                slotEvent: slotEventA,
+                initialRingSeq: ringSeqA,
+                initialSlotSeq: slotSeqA,
+                batchM: waveABatchM,
+                callbacks: callbacksA
+            )
+            splitA = ctrl
+            ringSeqA = ctrl.nextRingSequence
+            slotSeqA = ctrl.nextSlotSequence
+        } else {
+            let p = try adaptiveEngine.executor.encodeForwardPass40Blocks(
+                queue: queueA,
+                ringEvent: ringEventA,
+                slotEvent: slotEventA,
+                initialRingSeq: ringSeqA,
+                initialSlotSeq: slotSeqA,
+                batchM: waveABatchM,
+                commitImmediately: false,
+                ringSync: !Self.v3RingSyncOff,
+                slotSync: !Self.v3SlotSyncOff,
+                callbacks: callbacksA
+            )
+            planA = p
+            ringSeqA = p.nextRingSequence
+            slotSeqA = p.nextSlotSequence
+        }
 
+        let legacyPlanA = planA
         var planB: V2MacroBlockExecutor.EncodedPassPlan?
         if let waveBPrep, waveBBatchM > 0 {
             ringEventB.signaledValue = ringSeqB &- 1
@@ -6197,9 +6249,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
 
+        let ringBarriersA = splitA?.ringBarriers ?? planA!.ringBarriers
+        let slotHandshakesA = splitA?.slotHandshakes ?? planA!.slotHandshakes
         var firstMoERingIdx = [Int](repeating: -1, count: V2Constants.moeBlockCount)
         let topoBlocks = adaptiveEngine.executor.blocks
-        for (bIdx, bar) in planA.ringBarriers.enumerated() {
+        for (bIdx, bar) in ringBarriersA.enumerated() {
             let ord = topoBlocks[bar.blockIndex].moeOrdinal
             if ord >= 0 && ord < V2Constants.moeBlockCount && firstMoERingIdx[ord] < 0 {
                 // Barrier 1 of `ord` (`fusedAttnAndLatentAllReduce3840`) fires immediately AFTER `encodeMoERoutedExperts` completes on GPU!
@@ -6328,13 +6382,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
 
         let slotBoxA = V3SlotClosureBox(resolve: resolveSlotA, postSignal: postSignalSlotA, onTiming: onTimingSlotA)
-        let useCombinedPump = !hasDualWave && Self.v3CombinedPump
-        if !useCombinedPump {
+        let useCombinedPump = !hasDualWave && Self.v3CombinedPump && !Self.v3SignalOnly && !Self.v3PreAck && splitA == nil
+        if !useCombinedPump && !Self.v3SignalOnly && !Self.v3PreAck && splitA == nil {
             persistentSlotWorkerA.dispatch { [adaptiveEngine, ringEngine, slotBoxA] in
+                guard let planLocal = legacyPlanA else { return }
                 let slotPumpStartUs = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                 _ = adaptiveEngine.pumpSlotHandshakes(
-                    plan: planA,
-                    event: planA.slotEvent,
+                    plan: planLocal,
+                    event: planLocal.slotEvent,
                     ringEngine: ringEngine,
                     resolve: slotBoxA.resolve,
                     postSignal: slotBoxA.postSignal,
@@ -6428,12 +6483,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
 
         let epEncoded = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
-        if Self.v3SerialCommit && planB == nil {
+        if Self.v3PreAck, let planA {
+            ringEventA.signaledValue = planA.nextRingSequence &- 1
+            slotEventA.signaledValue = planA.nextSlotSequence &- 1
+        }
+        if let splitA {
+            try splitA.commitNextSegment()
+        } else if Self.v3SerialCommit, let planA, planB == nil {
             for cb in planA.macroCommandBuffers {
                 cb.commit()
                 cb.waitUntilCompleted()
             }
-        } else {
+        } else if let planA {
             for cb in planA.macroCommandBuffers { cb.commit() }
             if let encodedB = planB {
                 for cb in encodedB.macroCommandBuffers { cb.commit() }
@@ -6444,12 +6505,86 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let ringPtrA = artifacts.arena.scratchRingBuffer.contents()
             .advanced(by: wave0Scratch.ringBufferOffset)
             .assumingMemoryBound(to: UInt16.self)
-        if let encodedB = planB {
+        if let splitA {
+            var ringIdxA = 0
+            var spins: UInt64 = 0
+            var splitLastEventUs = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+            for ev in splitA.events {
+                switch ev {
+                case .slot(let hs):
+                    let evT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    ringEngine.pollAndResolveEvent(
+                        event: slotEventA,
+                        waitVal: hs.signalValue,
+                        resolve: { resolveSlotA(hs) }
+                    )
+                    if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                        slotWorkerWaitUsA.withLock { $0 += ringEngine.lastSlotPollWaitMicroseconds }
+                        slotWorkerResolveUsA.withLock { $0 += ringEngine.lastSlotResolveMicroseconds }
+                    }
+                    postSignalSlotA(hs)
+                    if Self.v3PumpTrace {
+                        let evT1 = V2Trace.continuousTimeMicroseconds()
+                        V2Trace.emit([
+                            "debug": "split_event",
+                            "rank": rank,
+                            "kind": "slot",
+                            "block": hs.blockIndex,
+                            "delta_us": evT0 - splitLastEventUs,
+                            "op_us": evT1 - evT0
+                        ])
+                        splitLastEventUs = evT1
+                    }
+                    try splitA.commitNextSegment()
+                case .ring(let bar):
+                    let evT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    if Self.v3MockRing {
+                        while ringEventA.signaledValue < bar.signalValue {
+                            spins &+= 1
+                            if Self.v3PumpSleepUs > 0 {
+                                if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
+                            } else if (spins & 7) == 0 {
+                                V2PolledRingEngine.pollYield()
+                            }
+                        }
+                        ringEventA.signaledValue = bar.waitValue
+                    } else {
+                        ringEngine.pollAndAllReduceBF16(
+                            event: ringEventA,
+                            waitVal: bar.signalValue,
+                            ptr: ringPtrA,
+                            count: bar.bf16ElementCount,
+                            seq: UInt32(truncatingIfNeeded: bar.signalValue)
+                        )
+                    }
+                    ringFinishedA.withLock { $0 = ringIdxA }
+                    if Self.k0ProfileEnabled {
+                        ringPollWaitUs.withLock { $0 += ringEngine.lastPollWaitMicroseconds }
+                        ringCollectiveUs.withLock { $0 += ringEngine.lastCollectiveMicroseconds }
+                    }
+                    ringIdxA += 1
+                    if Self.v3PumpTrace {
+                        let evT1 = V2Trace.continuousTimeMicroseconds()
+                        V2Trace.emit([
+                            "debug": "split_event",
+                            "rank": rank,
+                            "kind": "ring",
+                            "block": bar.blockIndex,
+                            "type": bar.kind.rawValue,
+                            "delta_us": evT0 - splitLastEventUs,
+                            "op_us": evT1 - evT0
+                        ])
+                        splitLastEventUs = evT1
+                    }
+                    try splitA.commitNextSegment()
+                }
+            }
+        } else if let encodedB = planB {
             let ringPtrB = artifacts.arena.scratchRingBuffer.contents()
                 .advanced(by: wave1Scratch.ringBufferOffset)
                 .assumingMemoryBound(to: UInt16.self)
             adaptiveEngine.pumpDualRingBarriers(
-                planA: planA,
+                planA: planA!,
                 eventA: ringEventA,
                 planB: encodedB,
                 eventB: ringEventB,
@@ -6459,21 +6594,88 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 onCompletedA: { idx in ringFinishedA.withLock { $0 = idx } },
                 onCompletedB: { idx in ringFinishedB.withLock { $0 = idx } }
             )
-        } else if useCombinedPump {
-            let combinedStartUs = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
-            let ringCount = planA.ringBarriers.count
-            let slotCount = planA.slotHandshakes.count
-            var ri = 0
-            var si = 0
-            var spins: UInt64 = 0
-            var spinIdleUs = 0.0
-            var lastEventUs = combinedStartUs
-            var maxGapUs = 0.0
-            while ri < ringCount || si < slotCount {
-                var did = false
-                if si < slotCount {
-                    let hs = planA.slotHandshakes[si]
-                    if slotEventA.signaledValue >= hs.signalValue {
+        } else if Self.v3SignalOnly || Self.v3PreAck {
+            // timing-only: no pump
+        } else if Self.v3BlockWait && !hasDualWave {
+            enum BlockingEvent { case slot(Int); case ring(Int) }
+            var seq: [BlockingEvent] = []
+            seq.reserveCapacity(ringBarriersA.count + slotHandshakesA.count)
+            var seqRi = 0
+            var seqSi = 0
+            let ringOn = !Self.v3RingSyncOff
+            let slotOn = !Self.v3SlotSyncOff
+            for blk in adaptiveEngine.executor.blocks {
+                switch blk.ffn {
+                case .dense:
+                    if ringOn {
+                        seq.append(.ring(seqRi)); seqRi += 1
+                        seq.append(.ring(seqRi)); seqRi += 1
+                    }
+                case .none:
+                    if ringOn { seq.append(.ring(seqRi)); seqRi += 1 }
+                case .moe:
+                    if slotOn { seq.append(.slot(seqSi)); seqSi += 1 }
+                    if ringOn {
+                        seq.append(.ring(seqRi)); seqRi += 1
+                        seq.append(.ring(seqRi)); seqRi += 1
+                    }
+                }
+            }
+            if seqRi != ringBarriersA.count || seqSi != slotHandshakesA.count {
+                throw RunnerError.gpuExecutionFailed(
+                    "blocking wait event order mismatch ring \(seqRi)/\(ringBarriersA.count) slot \(seqSi)/\(slotHandshakesA.count)"
+                )
+            }
+            var ringIdxA = 0
+            let pumpTrace = Self.v3PumpTrace && rank == 0
+            var lastEventUs = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+            for ev in seq {
+                switch ev {
+                case .slot(let si):
+                    let hs = slotHandshakesA[si]
+                    let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                    let w1: Double
+                    if Self.v3SlotFlagSync {
+                        let flags = artifacts.arena.scratchRingBuffer.contents()
+                            .advanced(by: V2MemoryArena.scratchRingBytes - 2_048)
+                            .assumingMemoryBound(to: UInt32.self)
+                        let want = UInt32(truncatingIfNeeded: hs.signalValue)
+                        if Self.v3FlagDebug {
+                            fputs("FLAGDBG wait ord=\(hs.moeOrdinal) want=\(want)\n", stderr); fflush(stderr)
+                        }
+                        var spins: UInt64 = 0
+                        let flagDeadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
+                        while tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8) < want {
+                            spins &+= 1
+                            if Self.v3PumpSleepUs > 0 {
+                                if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
+                            } else if (spins & 7) == 0 {
+                                V2PolledRingEngine.pollYield()
+                            }
+                            if (spins & 0xFFF) == 0, V2Trace.continuousTimeMicroseconds() > flagDeadline {
+                                let got = tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8)
+                                throw RunnerError.gpuExecutionFailed("slot flag timeout ord=\(hs.moeOrdinal) want=\(want) got=\(got)")
+                            }
+                        }
+                        w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        if Self.v3FlagDebug {
+                            fputs("FLAGDBG got ord=\(hs.moeOrdinal) val=\(tb4V2FlagLoadAcquire(flags + hs.moeOrdinal * 8))\n", stderr); fflush(stderr)
+                        }
+                        tb4V2FenceAcquire()
+                        let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        resolveSlotA(hs)
+                        postSignalSlotA(hs)
+                        tb4V2FenceRelease()
+                        slotEventA.signaledValue = hs.waitValue
+                        if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                            let dt = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotWorkerResolveUsA.withLock { $0 += dt }
+                        }
+                    } else {
+                        if !slotEventA.wait(untilSignaledValue: hs.signalValue, timeoutMS: 5_000) {
+                            throw RunnerError.gpuExecutionFailed("slotEvent blocking wait timeout at signal \(hs.signalValue)")
+                        }
+                        w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                         ringEngine.pollAndResolveEvent(
                             event: slotEventA,
                             waitVal: hs.signalValue,
@@ -6484,13 +6686,126 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             slotWorkerResolveUsA.withLock { $0 += ringEngine.lastSlotResolveMicroseconds }
                         }
                         postSignalSlotA(hs)
+                    }
+                    if pumpTrace {
+                        let w2 = V2Trace.continuousTimeMicroseconds()
+                        V2Trace.emit([
+                            "debug": "pump_event",
+                            "rank": rank,
+                            "kind": "slot",
+                            "idx": si,
+                            "delta_us": w0 - lastEventUs,
+                            "wait_us": w1 - w0,
+                            "op_us": w2 - w1
+                        ])
+                        lastEventUs = w2
+                    }
+                case .ring(let ri):
+                    let bar = ringBarriersA[ri]
+                    let w0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                    if !ringEventA.wait(untilSignaledValue: bar.signalValue, timeoutMS: 5_000) {
+                        throw RunnerError.gpuExecutionFailed("ringEvent blocking wait timeout at signal \(bar.signalValue)")
+                    }
+                    let w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                    if Self.v3MockRing {
+                        ringEventA.signaledValue = bar.waitValue
+                    } else {
+                        ringEngine.pollAndAllReduceBF16(
+                            event: ringEventA,
+                            waitVal: bar.signalValue,
+                            ptr: ringPtrA,
+                            count: bar.bf16ElementCount,
+                            seq: UInt32(truncatingIfNeeded: bar.signalValue)
+                        )
+                    }
+                    ringFinishedA.withLock { $0 = ringIdxA }
+                    if Self.k0ProfileEnabled {
+                        ringPollWaitUs.withLock { $0 += ringEngine.lastPollWaitMicroseconds }
+                        ringCollectiveUs.withLock { $0 += ringEngine.lastCollectiveMicroseconds }
+                    }
+                    if pumpTrace {
+                        let w2 = V2Trace.continuousTimeMicroseconds()
+                        V2Trace.emit([
+                            "debug": "pump_event",
+                            "rank": rank,
+                            "kind": "ring",
+                            "idx": ri,
+                            "block": bar.blockIndex,
+                            "type": bar.kind.rawValue,
+                            "delta_us": w0 - lastEventUs,
+                            "wait_us": w1 - w0,
+                            "op_us": w2 - w1
+                        ])
+                        lastEventUs = w2
+                    }
+                    ringIdxA += 1
+                }
+            }
+        } else if useCombinedPump {
+            let combinedStartUs = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+            let ringCount = ringBarriersA.count
+            let slotCount = slotHandshakesA.count
+            let flagPtr = artifacts.arena.scratchRingBuffer.contents()
+                .advanced(by: V2MemoryArena.scratchRingBytes - 2_048)
+                .assumingMemoryBound(to: UInt32.self)
+            let pumpTrace = Self.v3PumpTrace && rank == 0
+            var ri = 0
+            var si = 0
+            var spins: UInt64 = 0
+            var spinIdleUs = 0.0
+            var lastEventUs = combinedStartUs
+            var maxGapUs = 0.0
+            while ri < ringCount || si < slotCount {
+                var did = false
+                if si < slotCount {
+                    let hs = slotHandshakesA[si]
+                    let slotReady: Bool = Self.v3SlotFlagSync
+                        ? (tb4V2FlagLoadAcquire(flagPtr + hs.moeOrdinal * 8) >= UInt32(truncatingIfNeeded: hs.signalValue))
+                        : (slotEventA.signaledValue >= hs.signalValue)
+                    if slotReady {
+                        let evT0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
+                        if Self.v3SlotFlagSync {
+                            tb4V2FenceAcquire()
+                            let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            resolveSlotA(hs)
+                            postSignalSlotA(hs)
+                            tb4V2FenceRelease()
+                            slotEventA.signaledValue = hs.waitValue
+                            if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                                let dt = V2Trace.continuousTimeMicroseconds() - rT0
+                                slotWorkerResolveUsA.withLock { $0 += dt }
+                            }
+                        } else {
+                            ringEngine.pollAndResolveEvent(
+                                event: slotEventA,
+                                waitVal: hs.signalValue,
+                                resolve: { resolveSlotA(hs) }
+                            )
+                            if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                                slotWorkerWaitUsA.withLock { $0 += ringEngine.lastSlotPollWaitMicroseconds }
+                                slotWorkerResolveUsA.withLock { $0 += ringEngine.lastSlotResolveMicroseconds }
+                            }
+                            postSignalSlotA(hs)
+                        }
+                        if pumpTrace {
+                            let evT1 = V2Trace.continuousTimeMicroseconds()
+                            V2Trace.emit([
+                                "debug": "pump_event",
+                                "rank": rank,
+                                "kind": "slot",
+                                "idx": si,
+                                "delta_us": evT0 - lastEventUs,
+                                "op_us": evT1 - evT0
+                            ])
+                        }
                         si += 1
                         did = true
                     }
                 }
                 if ri < ringCount {
-                    let bar = planA.ringBarriers[ri]
+                    let bar = ringBarriersA[ri]
                     if ringEventA.signaledValue >= bar.signalValue {
+                        let evT0 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                         if Self.v3MockRing {
                             ringEventA.signaledValue = bar.waitValue
                         } else {
@@ -6509,13 +6824,31 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             ringPollWaitUs.withLock { $0 += w }
                             ringCollectiveUs.withLock { $0 += c }
                         }
+                        if pumpTrace {
+                            let evT1 = V2Trace.continuousTimeMicroseconds()
+                            V2Trace.emit([
+                                "debug": "pump_event",
+                                "rank": rank,
+                                "kind": "ring",
+                                "idx": ri,
+                                "block": bar.blockIndex,
+                                "type": bar.kind.rawValue,
+                                "count": bar.bf16ElementCount,
+                                "delta_us": evT0 - lastEventUs,
+                                "op_us": evT1 - evT0
+                            ])
+                        }
                         ri += 1
                         did = true
                     }
                 }
                 if !did {
                     spins &+= 1
-                    if (spins & 7) == 0 { V2PolledRingEngine.pollYield() }
+                    if Self.v3PumpSleepUs > 0 {
+                        if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
+                    } else if (spins & 7) == 0 {
+                        V2PolledRingEngine.pollYield()
+                    }
                 } else if combinedStartUs > 0 {
                     let now = V2Trace.continuousTimeMicroseconds()
                     let gap = now - lastEventUs
@@ -6545,8 +6878,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             let ptrBox = UnsafeSendableMutPtr(ringPtrA)
             let profileRing = Self.k0ProfileEnabled
             persistentRingWorker.dispatch {
+                guard let planLocal = legacyPlanA else { return }
                 _ = adaptiveLocal.pumpRingBarriers(
-                    plan: planA,
+                    plan: planLocal,
                     event: eventLocal,
                     ringEngine: ringEngineLocal,
                     bufferFor: { _ in ptrBox.ptr.assumingMemoryBound(to: UInt16.self) },
@@ -6575,8 +6909,39 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             throw RunnerError.lookaheadFailed(slotErr)
         }
 
-        planA.macroCommandBuffers.last?.waitUntilCompleted()
-        planB?.macroCommandBuffers.last?.waitUntilCompleted()
+        if let splitA {
+            splitA.waitForFinalCompletion()
+            if Self.k0ProfileEnabled {
+                V2Trace.emit([
+                    "debug": "split_profile",
+                    "rank": rank,
+                    "wall_ms": splitA.wallSeconds * 1000.0,
+                    "gpu_busy_ms": splitA.gpuBusySeconds * 1000.0,
+                    "encode_commit_ms": splitA.encodeCommitSeconds * 1000.0,
+                    "segments": splitA.segmentCount
+                ])
+            }
+        } else {
+            planA?.macroCommandBuffers.last?.waitUntilCompleted()
+            planB?.macroCommandBuffers.last?.waitUntilCompleted()
+            if Self.k0ProfileEnabled, let planA, let cbs = Optional(planA.macroCommandBuffers), !cbs.isEmpty {
+                let gpuUs = cbs.map { max(0.0, ($0.gpuEndTime - $0.gpuStartTime) * 1_000_000.0) }
+                let spans = cbs.map { cb -> [Double] in
+                    let start = cb.gpuStartTime
+                    let end = cb.gpuEndTime
+                    return [start, end]
+                }
+                let firstStart = spans.map { $0[0] }.min() ?? 0
+                let lastEnd = spans.map { $0[1] }.max() ?? 0
+                V2Trace.emit([
+                    "debug": "cb_gpu_profile",
+                    "rank": rank,
+                    "sum_gpu_ms": gpuUs.reduce(0, +) / 1000.0,
+                    "span_ms": (lastEnd - firstStart) * 1000.0,
+                    "cb_gpu_ms": gpuUs.map { $0 / 1000.0 }
+                ])
+            }
+        }
         if let prof = k0Profiler {
             let deltas = prof.resolveDeltasUs()
             var sums: [String: Double] = [:]
@@ -6619,7 +6984,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             ])
         }
 
-        if let failedA = planA.macroCommandBuffers.first(where: { $0.status != .completed }) {
+        let failedA: MTLCommandBuffer? = splitA?.committedCommandBuffers.first(where: { (cb: MTLCommandBuffer) in cb.status != .completed })
+            ?? planA?.macroCommandBuffers.first(where: { (cb: MTLCommandBuffer) in cb.status != .completed })
+        if let failedA {
             throw RunnerError.gpuExecutionFailed(
                 failedA.error?.localizedDescription ?? "Wave-A Macro-CB status=\(failedA.status.rawValue)"
             )
@@ -6970,7 +7337,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         waveScratch: V2MacroBlockExecutor.WaveScratchOffsets,
         context ctx: PreparedWaveContext,
         computeAllLogits: Bool,
-        k0Profiler: MTPFineProfiler? = nil
+        k0Profiler: MTPFineProfiler? = nil,
+        enableSlotFlagSync: Bool = false
     ) -> V2MacroBlockExecutor.BlockComputeCallbacks {
         let trunkBuf = artifacts.arena.trunkBuffer
         let expertsBuf = artifacts.arena.expertArenaBuffer
@@ -7528,7 +7896,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     )
                 }
                 k0Profiler?.mark(encoder, "final.39.end")
-            }
+            },
+            encodeSlotReadyFlag: enableSlotFlagSync ? { cb, blk, slotSignal in
+                if V2DistributedModelRunner.v3FlagDebug {
+                    fputs("FLAGDBG encode ord=\(blk.moeOrdinal) sig=\(slotSignal)\n", stderr); fflush(stderr)
+                }
+                guard let enc = cb.makeComputeCommandEncoder() else { return }
+                var flagIdx = UInt32(blk.moeOrdinal * 8)
+                var flagVal = UInt32(truncatingIfNeeded: slotSignal)
+                enc.setComputePipelineState(aux.storeFlagPSO)
+                enc.setBuffer(scratchBuf, offset: V2MemoryArena.scratchRingBytes - 2_048, index: 0)
+                enc.setBytes(&flagIdx, length: 4, index: 1)
+                enc.setBytes(&flagVal, length: 4, index: 2)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
+                )
+                enc.endEncoding()
+            } : nil
         )
     }
 

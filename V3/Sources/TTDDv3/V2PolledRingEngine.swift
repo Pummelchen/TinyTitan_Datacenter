@@ -93,6 +93,9 @@ private func tb4ReleaseFence()
 @_silgen_name("tb4_v2_ring_set_helper_pause")
 private func tb4SetHelperPause(_ ring: OpaquePointer?, _ pause: Int32)
 
+public func tb4V2FenceAcquire() { tb4AcquireFence() }
+public func tb4V2FenceRelease() { tb4ReleaseFence() }
+
 @_silgen_name("tb4_v2_flag_load_acquire")
 public func tb4V2FlagLoadAcquire(_ ptr: UnsafePointer<UInt32>) -> UInt32
 

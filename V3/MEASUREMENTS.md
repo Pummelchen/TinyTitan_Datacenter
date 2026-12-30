@@ -88,3 +88,28 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 | Evented no-compute (`TTDD_V3_NO_COMPUTE=1`) | S1 0.74 ms; S4 1.12 ms | proves event plumbing is cheap without GPU callbacks |
 | V3 production fast probe (default) | S1 249.7 ms (4.00 tok/s), S4 223.5 ms (17.90 agg tok/s) | exact cache reads, combined event pump; targets open |
 | V3-M4.1 Block-40 hop | 2.54–2.69 ms batchM=4 | 4 ring ops, 0 NVMe; gate ≤1.999 ms still open |
+
+## Barrier mechanism experiments (2026-12-30 later session)
+
+| Experiment | Measurement | Notes |
+|---|---:|---|
+| Pre-ack ring waits (72 signals/waits encoded, waits pre-satisfied, no pump) | S1 45.36 ms (22.04 tok/s), S4 51.67 ms (77.42 tok/s) | Event encoding itself costs ~0 |
+| Split-CB (101 on-demand CBs, no GPU wait) | wall 298–306 ms, gpu_busy 116–121 ms, encode_commit ~1.5 ms | Per-CB overhead ~0.7 ms + ~1.8 ms gap; worse |
+| Hard-poll mock ring combined pump | S1 254–327 ms, pump 271–284 ms | — |
+| Throttled poll `PUMP_SLEEP_US=200` mock ring | S1 124.1 ms (8.06 tok/s), S4 160.4 ms (24.93 tok/s) | Hard polling contention cuts ~2× |
+| Throttled poll `PUMP_SLEEP_US=500` mock ring | S1 147.8 ms, S4 139.8 ms (28.61 tok/s) | Noise-sensitive optimum |
+| Slot-only `PUMP_SLEEP_US=200` | S1 125.8–171.5 ms | 28 slot events dominate |
+| Both ring+slot mock `PUMP_SLEEP_US=200` | S1 309.9 ms, S4 416.5 ms | — |
+| Both ring+slot real ring `PUMP_SLEEP_US=200` | S1 305.4 ms, S4 332.6 ms | Raw-L2 collectives small vs stalls |
+| usleep actual duration (node1) | 200 µs requested → ~304 µs actual | Timer granularity noted |
+
+## Slot-flag handshake + blocking wait (2026-12-30)
+
+| Experiment | S1 | S4 |
+|---|---:|---:|
+| Slot-only flag sync, block wait (`RING_SYNC=0 SLOT_SYNC=1 SLOT_FLAG_SYNC=1`) | 43.78 ms (22.84 tok/s) | 49.64 ms (80.58 tok/s) |
+| Both ring+slot flag sync, block wait, mock ring | 74.83 ms (13.36 tok/s) | 95.52 ms (41.87 tok/s) |
+| Both ring+slot flag sync, block wait, real ring (static/bypass) | 104.27 ms (9.59 tok/s) | 119.58 ms (33.45 tok/s) |
+| Real adaptive cache exact reads, block wait + flag sync | 155.15 ms (6.45 tok/s) | 188.47 ms (21.22 tok/s) |
+| GPU→CPU shared flag visibility test (`V3-GPU-FLAG`) | seen_before_completion=true, 588 µs including cold launch | — |
+| Real-cache per-step NVMe bytes / misses (rank 0 log) | 32–94 MB/token; cumulative misses +70–120/step | exceeds ≤15 MB & ≤30 gates |

@@ -83,3 +83,81 @@ The measured evidence points to reducing event-serialized kernel launches rather
 2. **Move tiny fixed-shape ops to CPU NEON asm** (wide residual updates/norms, decay/beta, router top-k, BF16 reduces) while the GPU executes the next dependent stage; this both removes GPU launches and uses the otherwise idle CPU cores during event waits.
 3. **Reduce event count** (especially per-MoE slot handshakes) via pre-resolved/CPU-computed shortcut routing (gate/down weights are replicated across ranks) or batching; the 28 slot handshakes alone add ~75–100 ms when serialized.
 4. Re-measure with the same four-node gates. Do not claim the V3 performance targets until a clean production configuration reaches ≤45 ms S1 and ≤67 ms S4 with exact parity and quality pass.
+
+## 7. Barrier-mechanism experiments (2026-12-30, later session)
+
+Decisive isolation runs on the four-node fast probe (static descriptors, bypassed slot resolution, exact reads, M=1/M=4):
+
+| Experiment | S1 step | S1 tok/s | S4 step | S4 tok/s | Meaning |
+|---|---:|---:|---:|---:|---|
+| No ring/slot events (`RING_SYNC=0 SLOT_SYNC=0`) | 45.5–47.7 ms | 20.9–22.0 | 51.4–51.8 ms | 77.2–77.8 | GPU kernel floor with full callbacks |
+| Pre-ack ring events (`PREACK=1`, all ring signal/wait ops encoded, waits already satisfied, no pump) | **45.36 ms** | **22.04** | **51.67 ms** | **77.42** | Encoding 72 signal/wait pairs costs ~0; GPU stalls only when wait actually blocks |
+| Mock ring, combined pump, hard polling | 254–327 ms | 3.1–3.9 | 472–983 ms* | 4.1–8.5 | Event-blocked pipeline |
+| Split-CB controller (`SPLIT_CB=1`, 101 on-demand CBs, no GPU waits, CPU commits next segment after resolve) | 454 ms | 2.20 | 1111 ms | 3.60 | 101 CBs: `gpu_busy_ms=116–121`, `wall_ms≈300`; per-CB GPU/dispatch overhead ~0.7 ms plus ~1.8 ms inter-CB gap — worse than single CB + waits |
+| Mock ring, combined pump, throttled poll (`PUMP_SLEEP_US=200`) | **124.1 ms** | **8.06** | **160.4 ms** | **24.93** | Hard polling contention was a large fraction of the stall; throttling improved S1 ~2× |
+| Mock ring, combined pump, throttled poll (`PUMP_SLEEP_US=500`) | 147.8 ms | 6.77 | **139.8 ms** | **28.61** | optimum sleep is noise-sensitive; S4 better, S1 worse |
+| Slot-only with throttled poll (`RING_SYNC=0 SLOT_SYNC=1`, `PUMP_SLEEP_US=200`) | 125.8–171.5 ms | 5.8–8.0 | 279–371 ms | 10.8–14.3 | 28 slot events still cost ~80–120 ms |
+| Both ring+slot with throttled poll, mock ring (`PUMP_SLEEP_US=200`) | 309.9 ms | 3.23 | 416.5 ms | 9.60 | Combined event count still dominates |
+| Both ring+slot with throttled poll, real ring (`PUMP_SLEEP_US=200`) | 305.4 ms | 3.27 | 332.6 ms | 12.03 | Real raw-L2 collectives add only a modest amount over mock |
+| Ring-only mock trace (`PUMP_SLEEP_US=200`) | — | — | — | — | Per-event wait delta median ~3 ms under hard polling; slot-only trace per-block ~3–5 ms |
+
+*S4 mock-ring numbers remain distorted by collective desync in the probe and are not clean throughput evidence.
+
+### Conclusions from these experiments
+
+1. **The GPU kernels themselves fit the targets**: pre-ack and no-sync runs execute the full 40-block callback stream in ~45 ms (S1) and ~52 ms (S4), without waits actually blocking.
+2. **Encoding event ops is free; actually blocking the GPU on a shared event is the expensive part**. Splitting work into 101 command buffers is even worse (per-CB overhead + idle gap ~2.5 ms/segment). So neither plain GPU-side waits nor plain CPU-orchestrated CB splits solve the 100-barrier synchronization problem.
+3. **Hard CPU polling of `MTLSharedEvent.signaledValue` materially slows the GPU/driver path**. Throttling the pump poll to ~200 µs cut mock S1 from ~254 ms to ~124 ms. The remaining ~80–120 ms is still per-event wake/serialization cost (~1–3 ms per slot/ring event).
+4. **Real raw-L2 collectives are not the dominant cost**: real-ring both-sync 305 ms vs mock-ring both-sync 310 ms at sleep=200 (static descriptors/bypass; raw-L2 buffer allreduce alone is ~0.156 ms ×72 = 11.3 ms).
+5. **Next lever:** remove event-blocking from the GPU-critical path:
+   - fewer GPU-visible sync points (pre-resolve slots on CPU/NEON ahead of GPU; eliminate slot handshakes),
+   - overlap CPU NEON work with GPU waits,
+   - investigate blocking event wait (`MTLSharedEvent.wait(untilSignaledValue:timeoutMS:)`) and larger fused stages so GPU never drains on a CPU roundtrip,
+   - then fuse/offload tiny kernels (`wideWrite/Read`, decay/beta, router top-k, sparse prep/compact) to NEON asm/CPU to cut event-delimited stage count and GPU dispatch count.
+
+### New diagnostic hooks added for this work
+
+- `TTDD_V3_PREACK=1` — pre-satisfy ring waits for timing isolation (mock correctness only).
+- `TTDD_V3_SPLIT_CB=1` — CPU-orchestrated 101-segment split-CB controller (`V2SplitPassController`) with `split_profile` GPU busy/wall/encode metrics.
+- `TTDD_V3_RING_EVERY=N` — encode only every Nth ring barrier (diagnostic).
+- `TTDD_V3_PUMP_TRACE=1` / `split_event` traces per-event deltas and CPU op times.
+- `TTDD_V3_BLOCK_WAIT=1` — blocking `MTLSharedEvent.wait(untilSignaledValue:timeoutMS:)` sequential pump path.
+- `TTDD_V3_PUMP_SLEEP_US=N` — throttled combined-pump polling.
+
+## 8. Blocking-wait pump and slot-overhead localization (2026-12-30)
+
+| Configuration | S1 step | S1 tok/s | S4 step | S4 tok/s | Notes |
+|---|---:|---:|---:|---:|---|
+| Pre-ack **both** ring+slot signals/waits (100 ops encoded, waits pre-satisfied, no pump) | **45.31 ms** | **22.07** | **51.61 ms** | **77.50** | All 100 event signal/wait ops are free when waits are satisfied |
+| Blocking wait (`BLOCK_WAIT=1`), ring-only mock | **91.35 ms** | **10.95** | **114.22 ms** | **35.02** | ~0.64 ms/ring barrier drain/wake cost |
+| Blocking wait, slot-only (`RING_SYNC=0 SLOT_SYNC=1`) | 115.5–259.6 ms | 3.85–8.66 | 284–439 ms | 9.1–14.1 | Per-slot trace: `wait_ms` 3–5 ms/event, `delta_ms≈0`, `op_ms≈0`; CPU blocked waiting for GPU to reach next slot signal |
+| Blocking wait, both ring+slot mock | 197.5 ms | 5.06 | 363.2 ms | 11.01 | Slot events add ~106 ms over ring-only |
+| Blocking wait, both ring+slot real ring (static/bypass, profiled) | 217.5–356.4 ms | 2.81–4.60 | 359.7–362.4 ms | 11.0–11.1 | `ring_collective_us=89 ms` (~1.24 ms/barrier incl. peer skew) |
+| Blocking wait, no-compute ring-only mock (`NO_COMPUTE=1`) | 1.30 ms | — | 1.82 ms | — | Blocking wait wake itself ~18 µs/event |
+
+### Slot handshake redesign in progress
+
+Because pre-ack proves that satisfied slot waits cost ~0, the next change replaces the GPU `slotEvent` signal after shortcut+gate with a GPU `storeFlag` kernel writing a shared-memory ready flag; the CPU pump polls that flag, resolves slots during the independent attention stage, sets `slotEvent.signaledValue = waitValue` before the GPU reaches the wait, and never blocks it (`TTDD_V3_SLOT_FLAG_SYNC=1`). This removes the GPU→CPU MTLSharedEvent blocking wake from the slot critical path while keeping the exact GPU routing math (no CPU numeric parity risk).
+
+### Slot-ready shared-flag handshake (`TTDD_V3_SLOT_FLAG_SYNC=1`) — measured improvement
+
+Implementation: the GPU no longer encodes an `MTLSharedEvent` slot signal after MoE shortcut+gate. Instead a `v2_aux_store_flag` kernel writes a monotonic ready flag per MoE layer into scratch shared memory; the CPU pump polls that shared flag (`tb4V2FlagLoadAcquire`), resolves slots during the independent attention stage, and writes `slotEvent.signaledValue = waitValue` before the GPU reaches its wait. The GPU routing math and descriptor resolution remain unchanged.
+
+| Configuration (fast probe, static descriptors/bypass unless noted) | S1 step | S1 tok/s | S4 step | S4 tok/s |
+|---|---:|---:|---:|---:|
+| V3 default before this work | 249.7 ms | 4.00 | 223.5 ms | 17.90 |
+| Slot-only, blocking wait + slot flag sync (`RING_SYNC=0 SLOT_SYNC=1`) | **43.78 ms** | **22.84** | **49.64 ms** | **80.58** |
+| Both ring+slot, blocking wait + flag sync, mock ring | **74.83 ms** | **13.36** | **95.52 ms** | **41.87** |
+| Both ring+slot, blocking wait + flag sync, real ring (static/bypass) | **104.27 ms** | **9.59** | **119.58 ms** | **33.45** |
+| Real adaptive cache, exact reads, blocking wait + flag sync | **155.15 ms** | **6.45** | **188.47 ms** | **21.22** |
+
+Key observations:
+- Slot handshakes are now effectively off the critical path when descriptors are pre-resolved: slot-only step is **43.78 ms S1 / 49.64 ms S4**, matching the GPU compute floor.
+- Ring barriers are now the dominant remaining synchronization cost: both-sync mock 74.8 ms vs slot-only 43.8 ms (+31 ms / 72 barriers ≈ 0.43 ms each), and real raw-L2 ring adds ~29 ms (104.3 vs 74.8) from collective + peer-skew wait.
+- With the real adaptive cache enabled, exact-read misses add ~51 ms S1 and ~69 ms S4. `k0_profile` shows **~32–94 MB NVMe/token** and **~70–120 misses/token** (`nvme_misses` cumulative increases by >70 per step), far above the V3 gates (`≤15 MB/token`, `≤30 misses/token`, ≥92% hit). This is now the largest single gap after ring sync.
+- **Artifact/cache gap identified:** the V3 runtime still loads the V2 artifact files (`trunk_v2.bin`, `experts_tail_v2.bin`, `experts_hot_v2.bin`) with the V2 slot budget (1,586 adaptive HOBBIT slots + 1,472 static pinned MXFP4). It does not yet consume the V3 deduplicated `experts_v3.bin`/directory or the T0.2 **~3,793 wired + 1,200 T2 HOBBIT-slot** capacity model that was the basis for the ≥92% hit target. That mismatch explains the measured ~70–120 misses/token and points directly at the next cache milestone: wire the V3 all-HOBBIT/dedup layout into the runtime and move to the full adaptive slot budget.
+- CPU→GPU shared-memory flag polling is impossible on Metal (proven earlier), but GPU→CPU shared flag visibility was independently verified (`V3-GPU-FLAG`: `seen_before_completion=true`, ~0.59 ms first-visible including cold launch).
+
+### GPU utilization note (V1 80–85% observation)
+
+The pre-ack and slot-only runs show the GPU can execute the full 40-block callback stream in **~44–45 ms S1 / ~50 ms S4** when waits are satisfied. The gap to targets is therefore not raw GPU arithmetic alone: it is (a) ~31–60 ms of ring-barrier stall/restart overhead and (b) ~51–69 ms of exposed synchronous expert I/O due to the unproven ≥92% cache hit rate. To keep all four SoCs saturated at 25+/90+ we need both: hide/reduce ring sync cost via fewer/fused kernel stages and CPU NEON offload of small per-block ops (wide residual write/read, decay/beta, router top-k, sparse prep/compact), and fix cache residency/prefetch so slot resolution never blocks the GPU.

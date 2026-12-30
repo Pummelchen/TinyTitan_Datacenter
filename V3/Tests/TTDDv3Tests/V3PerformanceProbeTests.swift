@@ -299,4 +299,243 @@ extension V3PerformanceProbeTests {
         try benchFlagWake(mode: "event_between")
 
     }
+
+    func testV3ComputeFlagVisibility() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_EVENT_BENCH"] == "1" else {
+            throw XCTSkip("set TTDD_V3_EVENT_BENCH=1")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), rank == 0 else {
+            throw XCTSkip("rank0 only")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw XCTSkip("no metal")
+        }
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void burn(device uint* buf [[buffer(0)]], constant uint& iters [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+            uint x = gid + 1u;
+            for (uint i = 0; i < iters; ++i) { x = x * 1664525u + 1013904223u; }
+            buf[gid] = x;
+        }
+        kernel void storeflag(device uint* flag [[buffer(0)]], constant uint& val [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+            if (gid == 0u) { flag[0] = val; }
+        }
+        """
+        let lib = try device.makeLibrary(source: src, options: nil)
+        let burnPSO = try device.makeComputePipelineState(function: lib.makeFunction(name: "burn")!)
+        let flagPSO = try device.makeComputePipelineState(function: lib.makeFunction(name: "storeflag")!)
+        let burnBuf = device.makeBuffer(length: 6_144 * 4, options: .storageModeShared)!
+        let flagBuf = device.makeBuffer(length: 64, options: .storageModeShared)!
+        let flagPtr = flagBuf.contents().assumingMemoryBound(to: UInt32.self)
+        let n = 12
+        var iters: UInt32 = 20_000
+        let flagBytes = flagBuf.contents().assumingMemoryBound(to: UInt8.self)
+        let ev = device.makeSharedEvent()!
+        ev.signaledValue = 0
+        var worker: V2ThreadTopology.DedicatedWorkerHandle?
+        worker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+            name: "ttdd.v3.burn.event",
+            qos: QOS_CLASS_USER_INTERACTIVE,
+            affinityTag: 1
+        ) {
+            var exp: UInt64 = 1
+            for _ in 0..<12 {
+                while ev.signaledValue < exp {}
+                ev.signaledValue = exp &+ 1
+                exp &+= 2
+            }
+        }
+        defer { worker?.join() }
+        func runMode(_ mode: String) throws {
+            flagPtr[0] = 0
+            var evSig: UInt64 = 1
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            for i in 0..<n {
+                guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { throw XCTSkip("cb") }
+                enc.setComputePipelineState(burnPSO)
+                enc.setBuffer(burnBuf, offset: 0, index: 0)
+                enc.setBytes(&iters, length: 4, index: 1)
+                enc.dispatchThreadgroups(MTLSize(width: 6_144, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                if mode == "flag" {
+                    enc.memoryBarrier(scope: .buffers)
+                    var val = UInt32(i + 1)
+                    enc.setComputePipelineState(flagPSO)
+                    enc.setBuffer(flagBuf, offset: 0, index: 0)
+                    enc.setBytes(&val, length: 4, index: 1)
+                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                }
+                enc.endEncoding()
+                if mode == "flag_blit" {
+                    if let blit = cb.makeBlitCommandEncoder() {
+                        blit.fill(buffer: flagBuf, range: 0..<1, value: UInt8(i + 1))
+                        blit.endEncoding()
+                    }
+                }
+                if mode == "event" {
+                    let sig = evSig
+                    cb.encodeSignalEvent(ev, value: sig)
+                    cb.encodeWaitForEvent(ev, value: sig &+ 1)
+                    evSig &+= 2
+                }
+                cb.commit()
+                if mode == "flag" {
+                    while flagPtr[0] != UInt32(i + 1) {}
+                } else if mode == "flag_blit" {
+                    while flagBytes[0] != UInt8(i + 1) {}
+                } else {
+                    cb.waitUntilCompleted()
+                }
+            }
+            let t1 = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit(["task": "V3-COMPUTE-FLAG", "mode": mode, "total_us": t1 - t0])
+        }
+        try runMode("none")
+        try runMode("flag")
+        try runMode("flag_blit")
+        try runMode("event")
+    }
+
+    func testV3SyncSchemeCost() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_EVENT_BENCH"] == "1" else {
+            throw XCTSkip("set TTDD_V3_EVENT_BENCH=1")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), rank == 0 else {
+            throw XCTSkip("rank0 only")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw XCTSkip("no metal")
+        }
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void burn(device uint* buf [[buffer(0)]], constant uint& iters [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+            uint x = gid + 1u;
+            for (uint i = 0; i < iters; ++i) { x = x * 1664525u + 1013904223u; }
+            buf[gid] = x;
+        }
+        """
+        let lib = try device.makeLibrary(source: src, options: nil)
+        let burnPSO = try device.makeComputePipelineState(function: lib.makeFunction(name: "burn")!)
+        let grid = 2_048
+        let burnBuf = device.makeBuffer(length: grid * 4, options: .storageModeShared)!
+        let N = Int(ProcessInfo.processInfo.environment["TTDD_V3_SYNC_N"] ?? "72") ?? 72
+        var iters: UInt32 = UInt32(ProcessInfo.processInfo.environment["TTDD_V3_SYNC_ITERS"] ?? "2000") ?? 2_000
+        let ev = device.makeSharedEvent()!
+        ev.signaledValue = 0
+
+        func encodeWork(_ cb: MTLCommandBuffer) throws {
+            guard let enc = cb.makeComputeCommandEncoder() else { throw XCTSkip("enc") }
+            enc.setComputePipelineState(burnPSO)
+            enc.setBuffer(burnBuf, offset: 0, index: 0)
+            enc.setBytes(&iters, length: 4, index: 1)
+            enc.dispatchThreadgroups(MTLSize(width: grid, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            enc.endEncoding()
+        }
+
+        func runNone() throws {
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            guard let cb = queue.makeCommandBuffer() else { throw XCTSkip("cb") }
+            for _ in 0..<N { try encodeWork(cb) }
+            cb.commit()
+            cb.waitUntilCompleted()
+            let t1 = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit(["task": "V3-SYNC-SCHEME", "mode": "none", "total_us": t1 - t0])
+        }
+
+        func runA() throws {
+            ev.signaledValue = 0
+            guard let cb = queue.makeCommandBuffer() else { throw XCTSkip("cb") }
+            for i in 0..<N {
+                try encodeWork(cb)
+                let sig = UInt64(2 * i + 1)
+                cb.encodeSignalEvent(ev, value: sig)
+                cb.encodeWaitForEvent(ev, value: sig &+ 1)
+            }
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            cb.commit()
+            for i in 0..<N {
+                let want = UInt64(2 * i + 1)
+                while ev.signaledValue < want { V2PolledRingEngine.pollYield() }
+                ev.signaledValue = want &+ 1
+            }
+            cb.waitUntilCompleted()
+            let t1 = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit(["task": "V3-SYNC-SCHEME", "mode": "singleCB_gpuWait", "total_us": t1 - t0])
+        }
+
+        func runB() throws {
+            ev.signaledValue = 0
+            var cbs: [MTLCommandBuffer] = []
+            for i in 0..<N {
+                guard let cb = queue.makeCommandBuffer() else { throw XCTSkip("cb") }
+                if i > 0 { cb.encodeWaitForEvent(ev, value: UInt64(i)) }
+                try encodeWork(cb)
+                cb.encodeSignalEvent(ev, value: UInt64(i + 1))
+                cbs.append(cb)
+            }
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            cbs[0].commit()
+            for i in 1..<N {
+                let want = UInt64(i)
+                while ev.signaledValue < want { V2PolledRingEngine.pollYield() }
+                cbs[i].commit()
+            }
+            while ev.signaledValue < UInt64(N) { V2PolledRingEngine.pollYield() }
+            cbs[N - 1].waitUntilCompleted()
+            let t1 = V2Trace.continuousTimeMicroseconds()
+            V2Trace.emit(["task": "V3-SYNC-SCHEME", "mode": "splitCB_cpuWait", "total_us": t1 - t0])
+        }
+
+        let scheme = ProcessInfo.processInfo.environment["TTDD_V3_SCHEME"] ?? "all"
+        fputs("V3SYNC start scheme=\(scheme)\n", stderr); fflush(stderr)
+        if scheme == "none" || scheme == "all" { try runNone() }
+        fputs("V3SYNC after none\n", stderr); fflush(stderr)
+        if scheme == "A" || scheme == "all" { try runA() }
+        fputs("V3SYNC after A\n", stderr); fflush(stderr)
+        if scheme == "B" || scheme == "all" { try runB() }
+        fputs("V3SYNC after B\n", stderr); fflush(stderr)
+    }
+
+    func testV3GpuFlagVisibility() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_EVENT_BENCH"] == "1" else {
+            throw XCTSkip("set TTDD_V3_EVENT_BENCH=1")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), rank == 0 else {
+            throw XCTSkip("rank0 only")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw XCTSkip("no metal")
+        }
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void storeflag(device atomic_uint* flags [[buffer(0)]], constant uint& val [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+            if (gid == 0u) { atomic_store_explicit(&flags[0], val, memory_order_relaxed); }
+        }
+        """
+        let lib = try device.makeLibrary(source: src, options: nil)
+        let pso = try device.makeComputePipelineState(function: lib.makeFunction(name: "storeflag")!)
+        let buf = device.makeBuffer(length: 64, options: .storageModeShared)!
+        let ptr = buf.contents().assumingMemoryBound(to: UInt32.self)
+        var val: UInt32 = 7
+        let t0 = V2Trace.continuousTimeMicroseconds()
+        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { throw XCTSkip("cb") }
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(buf, offset: 0, index: 0)
+        enc.setBytes(&val, length: 4, index: 1)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        enc.endEncoding()
+        cb.commit()
+        var seen = false
+        var spins: UInt64 = 0
+        while V2Trace.continuousTimeMicroseconds() - t0 < 500_000.0 {
+            if tb4V2FlagLoadAcquire(ptr) == 7 { seen = true; break }
+            spins &+= 1
+            if (spins & 7) == 0 { V2PolledRingEngine.pollYield() }
+        }
+        let dt = V2Trace.continuousTimeMicroseconds() - t0
+        cb.waitUntilCompleted()
+        V2Trace.emit(["task": "V3-GPU-FLAG", "seen_before_completion": seen, "elapsed_us": dt, "final": tb4V2FlagLoadAcquire(ptr), "spins": spins])
+    }
 }
