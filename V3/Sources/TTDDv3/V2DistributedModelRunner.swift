@@ -951,6 +951,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3AwaitPrefetch: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_AWAIT_PREFETCH"] {
+            return raw == "1"
+        }
+        return V3ExactMXFP4Runtime.enabled
+    }()
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -6510,7 +6516,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         memcpy(dst.baseAddress!, spineHidden, rowCnt * V2Constants.hiddenSize * 2)
                     }
                     prefetchAttempts.withLock { $0 += 1 }
-                    let dispatched = prefetchWorker.tryDispatchIfIdle { [lookaheadLocal, hiddenCopy] in
+                    let dispatched = prefetchWorker.tryDispatchKeepingLatest { [lookaheadLocal, hiddenCopy] in
                         hiddenCopy.withUnsafeBufferPointer { buf in
                             guard let base = buf.baseAddress else { return }
                             _ = try? lookaheadLocal.prefetch(
@@ -7018,6 +7024,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                     )
                                 }
                                 downDone.leave()
+                            }
+                            if waveABatchM > 1, Self.v3AwaitPrefetch {
+                                // M>1 adaptive prefetch targets this exact MoE ordinal;
+                                // wait for it before slot resolution so all ranks see
+                                // identical cache state and avoid duplicate sync DMA.
+                                prefetchWorker.waitUntilIdle()
                             }
                             w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                             resolveSlotA(hs)

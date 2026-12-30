@@ -174,6 +174,27 @@ public enum V2ThreadTopology {
             return true
         }
 
+        /// Non-blocking keep-latest dispatch: if the worker is busy, overwrite
+        /// any pending job with the newest lookahead work instead of dropping it.
+        @discardableResult
+        public func tryDispatchKeepingLatest(_ work: @escaping @Sendable () -> Void) -> Bool {
+            pthread_mutex_lock(&mutex)
+            if shouldShutdown {
+                pthread_mutex_unlock(&mutex)
+                return false
+            }
+            if isRunningJob {
+                pendingWork = work
+                pthread_mutex_unlock(&mutex)
+                return true
+            }
+            pendingWork = work
+            isRunningJob = true
+            pthread_cond_signal(&cond)
+            pthread_mutex_unlock(&mutex)
+            return true
+        }
+
         public func waitUntilIdle() {
             pthread_mutex_lock(&mutex)
             while isRunningJob || pendingWork != nil {

@@ -137,6 +137,69 @@ final class V3PerformanceProbeTests: XCTestCase {
             "seqs_head": seqs.map { Array($0.prefix(4)) },
         ])
     }
+
+    /// Single-session Tree-MTP speculative decode throughput probe.
+    func testV3TreeMTPSingleSessionProbe() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_TREE_PROBE"] == "1" else {
+            throw XCTSkip("set TTDD_V3_TREE_PROBE=1 across all four ranks")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), (0...3).contains(rank) else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let srcRoot = home.appending(path: "Downloads/TTDD/models/mistral5nano-fast")
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let prompt = try promptTokens(rank: rank)
+        let env = ProcessInfo.processInfo.environment
+        let warmup = Int(env["TTDD_V3_PROBE_WARMUP"] ?? "") ?? 4
+        let targetTokens = Int(env["TTDD_V3_TREE_PROBE_TOKENS"] ?? "") ?? 64
+        try runner.openSession(0)
+        defer { try? runner.closeSession(0) }
+        var next = try runner.prefillSession(
+            sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false
+        )
+        var emitted = 1
+        for _ in 0..<warmup {
+            let out = try runner.stepDecodeTreeMTP(activeSessions: [
+                .init(sessionID: 0, rootTokenID: next, sampling: V2SamplingParameters(temperature: 0))
+            ])
+            let res = out.sessionResults[0]
+            emitted += res.acceptedTokens.count
+            next = res.bonusToken
+        }
+        var steps = 0
+        var measuredEmitted = 0
+        let t0 = V2Trace.continuousTimeMicroseconds()
+        while measuredEmitted < targetTokens {
+            let out = try runner.stepDecodeTreeMTP(activeSessions: [
+                .init(sessionID: 0, rootTokenID: next, sampling: V2SamplingParameters(temperature: 0))
+            ])
+            let res = out.sessionResults[0]
+            measuredEmitted += res.acceptedTokens.count
+            next = res.bonusToken
+            steps += 1
+        }
+        let elapsed = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+        V2Trace.emit([
+            "task": "V3-TREE-PROBE",
+            "rank": rank,
+            "tokens": measuredEmitted,
+            "steps": steps,
+            "tok_s": Double(measuredEmitted) / (elapsed / 1_000_000.0),
+            "step_ms": elapsed / 1_000.0 / Double(steps),
+            "accept_per_step": Double(measuredEmitted) / Double(steps),
+        ])
+    }
 }
 
 extension V3PerformanceProbeTests {
