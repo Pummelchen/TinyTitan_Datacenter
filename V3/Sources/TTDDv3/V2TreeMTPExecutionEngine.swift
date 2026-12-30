@@ -799,20 +799,33 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
             }
         }
 
-        let dynRegionBytes = artifacts.arena.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes
-        let mxSlots = dynRegionBytes / V2Constants.mxfp4SliceBytes // 246 slots in baseline-4032
+        // In all-HOBBIT/exact arena modes Profile-0 may safely reuse the entire adaptive
+        // Tier-1 region (everything before the MTP slots) as its temporary MXFP4 cache;
+        // the cache metadata is invalidated after the reference pass. This lifts Profile-0
+        // from 246 dynamic slots to the full T1 capacity and speeds up the 2,048-token gate.
+        let p0Tier1Slots = V2MemoryArena.v3AllHobbit
+            ? artifacts.arena.adaptiveTier1HobbitSlots
+            : artifacts.arena.dynamicTier1HobbitSlots
+        let dynRegionBytes = p0Tier1Slots * V2Constants.hobbitSliceBytes
+        let mxSlots = dynRegionBytes / V2Constants.mxfp4SliceBytes // 2,529 in exact all-HOBBIT mode
         guard mxSlots >= 32 else {
             close(rawFD)
             return nil
         }
+        // Variant G/E adaptive Tier-1 starts at the arena header and grows with the larger slice;
+        // place Profile-0's temporary MXFP4 scratch at the start of that pool (never over the MTP
+        // D-slice region), and invalidate the cache after the reference pass.
+        let profile0DynamicBase = (V3VariantRuntime.isVariant || V3ExactMXFP4Runtime.enabled)
+            ? V2MemoryArena.adaptiveTier1Offset
+            : V2MemoryArena.dynamicTier1Offset
 
         self.fd = rawFD
         self.sliceOffsetsByBlockAndExpert = offsets
         self.pinnedMXFP4Offsets = pinnedMX
         self.maxMXFP4DynamicSlots = mxSlots
-        self.dynamicBaseArenaOffset = V2MemoryArena.dynamicTier1Offset
+        self.dynamicBaseArenaOffset = profile0DynamicBase
         self.dynamicBasePtr = artifacts.arena.expertArenaBuffer.contents()
-            .advanced(by: V2MemoryArena.dynamicTier1Offset)
+            .advanced(by: profile0DynamicBase)
         self.slotKeys = [Int32](repeating: -1, count: mxSlots)
         self.slotEpochs = [UInt64](repeating: 0, count: mxSlots)
         self.keyToSlot = [Int16](repeating: -1, count: V2Constants.totalTargetExperts)

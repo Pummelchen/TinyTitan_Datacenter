@@ -373,7 +373,7 @@ public enum V2SequentialExpertSweep {
     public static let defaultBufferBytes = 64 * 1024 * 1024
     public static let defaultRingBytes = 128 * 1024 * 1024
     public static let maximumBatchExperts = 128
-    public static let defaultBufferStrideSlices = defaultBufferBytes / Hobbit2D32Layout.sliceBytes // 120
+    public static let defaultBufferStrideSlices = defaultBufferBytes / V2Constants.hobbitSliceBytes // 120
     public static let defaultBatchExperts = defaultBufferStrideSlices
 
     public enum Error: Swift.Error, Equatable, Sendable, CustomStringConvertible {
@@ -426,7 +426,7 @@ public enum V2SequentialExpertSweep {
 
         public func fitsRing(bufferStrideSlices: Int) -> Bool {
             guard bufferStrideSlices > 0 else { return false }
-            return sweepBufferEndOffset <= UInt64(2 * bufferStrideSlices * Hobbit2D32Layout.sliceBytes)
+            return sweepBufferEndOffset <= UInt64(2 * bufferStrideSlices * V2Constants.hobbitSliceBytes)
         }
     }
 
@@ -576,11 +576,11 @@ public enum V2SequentialExpertSweep {
             batchIndex: batchIndex,
             firstExpert: firstExpert,
             expertCount: count,
-            fileOffset: UInt64(absoluteExpert) * UInt64(Hobbit2D32Layout.sliceBytes),
-            byteCount: count * Hobbit2D32Layout.sliceBytes,
+            fileOffset: UInt64(absoluteExpert) * UInt64(V2Constants.hobbitSliceBytes),
+            byteCount: count * V2Constants.hobbitSliceBytes,
             sweepBufferIndex: bufferIndex,
             sweepBufferOffset: UInt64(bufferIndex * bufferStrideSlices)
-                * UInt64(Hobbit2D32Layout.sliceBytes),
+                * UInt64(V2Constants.hobbitSliceBytes),
             tier1StartSlot: tier1StartSlot,
             tier1Epoch: tier1Epoch,
             requiresTier1Sync: requiresTier1Sync,
@@ -589,6 +589,6 @@ public enum V2SequentialExpertSweep {
     }
 
     public static func ringPaddingBytes(bufferStrideSlices: Int = defaultBufferStrideSlices) -> Int {
-        defaultRingBytes - 2 * bufferStrideSlices * Hobbit2D32Layout.sliceBytes
+        defaultRingBytes - 2 * bufferStrideSlices * V2Constants.hobbitSliceBytes
     }
 }

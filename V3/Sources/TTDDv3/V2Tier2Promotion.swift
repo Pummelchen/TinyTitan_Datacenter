@@ -4,7 +4,7 @@ import Foundation
 /// for the final V2-M5.5 qualification. No copy or allocation is performed.
 public enum V2Tier2Promotion {
     public static let workingSetBytes = 128 * 1024 * 1024
-    public static let sliceBytes = Hobbit2D32Layout.sliceBytes
+    public static let sliceBytes = V2Constants.hobbitSliceBytes
     public static let workingSetSliceCount = (workingSetBytes + sliceBytes - 1) / sliceBytes // 241
     public static let actualWorkingSetBytes = workingSetSliceCount * sliceBytes
 

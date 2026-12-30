@@ -296,13 +296,13 @@ public enum V2ArtifactLoader {
         "embed_top16k_q8.bin": UInt64(V2MemoryArena.posixTop16KEmbedBytes),      //    53,477,376 B
         "experts_hot_v2.bin": UInt64(
             V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
-            + V2Constants.pinnedWarmHobbitSlots * V2Constants.hobbitSliceBytes
+            + V2Constants.pinnedWarmHobbitSlots * V2Constants.hobbitDSliceBytes
         ),                                                                       // 1,907,359,744 B
         "mtp_experts_v2.bin": UInt64(
-            V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitSliceBytes
+            V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
         ),                                                                       //   285,212,672 B
         "experts_tail_v2.bin": UInt64(
-            V2Constants.totalTargetExperts * V2Constants.hobbitSliceBytes
+            V2Constants.totalTargetExperts * V2Constants.hobbitDSliceBytes
         )                                                                        // 7,985,954,816 B
     ]
 
@@ -867,8 +867,11 @@ public enum V2ArtifactLoader {
         guard targetCount > 0 else { return 0 }
 
         var pinnedSet = Set<Int>()
-        pinnedSet.reserveCapacity(hotExpertSlots.count)
-        for s in hotExpertSlots {
+        let pinnedEntries = V2MemoryArena.v3AllHobbit
+            ? V2MemoryArena.allHobbitSeedEntries(from: hotExpertSlots)
+            : hotExpertSlots
+        pinnedSet.reserveCapacity(pinnedEntries.count)
+        for s in pinnedEntries {
             pinnedSet.insert(s.moeOrdinal * 512 + Int(s.expertID))
         }
 
@@ -926,7 +929,7 @@ public enum V2ArtifactLoader {
             for ord in 0..<V2Constants.moeBlockCount where selected.count < targetCount {
                 if rankCursor < candidatesByLayer[ord].count {
                     let eid = candidatesByLayer[ord][rankCursor]
-                    let fileOff = UInt64(ord * 512 + eid) * UInt64(Hobbit2D32Layout.sliceBytes)
+                    let fileOff = UInt64(ord * 512 + eid) * UInt64(V2Constants.hobbitSliceBytes)
                     selected.append((ord, moeBlockIndices[ord], eid, fileOff))
                     addedInRound = true
                 }
@@ -953,13 +956,13 @@ public enum V2ArtifactLoader {
             for idx in batchStart..<batchEnd {
                 let localSlot = idx - batchStart
                 let dst = (localSlot < window / 2)
-                    ? nvmeReader.bounceBuffer0.advanced(by: localSlot * Hobbit2D32Layout.sliceBytes)
-                    : nvmeReader.bounceBuffer1.advanced(by: (localSlot - window / 2) * Hobbit2D32Layout.sliceBytes)
+                    ? nvmeReader.bounceBuffer0.advanced(by: localSlot * V2Constants.hobbitSliceBytes)
+                    : nvmeReader.bounceBuffer1.advanced(by: (localSlot - window / 2) * V2Constants.hobbitSliceBytes)
                 reqs.append(
                     V2NVMeReader.ReadRequest(
                         fileOffset: selected[idx].fileOffset,
                         destination: dst,
-                        byteCount: Hobbit2D32Layout.sliceBytes
+                        byteCount: V2Constants.hobbitSliceBytes
                     )
                 )
             }

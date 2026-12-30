@@ -236,14 +236,33 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
     public init(device: MTLDevice, geometry: Mistral5NanoModelGeometry? = nil) throws {
         self.device = device
         self.blocks = Self.canonical40BlockTopology(geometry: geometry)
+        let variant = V3VariantRuntime.variant
+        let shaderVariant: HobbitShaderVariant? = V3VariantRuntime.isVariant
+            ? HobbitShaderVariant(
+                centroidCount: variant.centroidCount,
+                indexBits: variant.indexBits,
+                packedBlockBytes: variant.packedBlockBytes,
+                w2IndicesOffset: variant.w2IndicesOffset,
+                w1ScalesOffset: variant.w1ScalesOffset,
+                w2ScalesOffset: variant.w2ScalesOffset,
+                w1OutliersOffset: variant.w1OutliersOffset,
+                w2OutliersOffset: variant.w2OutliersOffset,
+                w1GainsOffset: variant.w1GainsOffset,
+                w2GainsOffset: variant.w2GainsOffset
+            )
+            : nil
+        let bimodalSource = shaderVariant.map { BimodalLatentMoEShaders.source(for: $0) } ?? BimodalLatentMoEShaders.source
         let shaderLib = try V2ShaderLibrary(
             device: device,
             extraSources: [
                 Q8G32LinearShaders.source,
-                BimodalLatentMoEShaders.source,
+                bimodalSource,
                 TreeGDPAndSparseMQAShaders.source
             ]
         )
+        let dShaderLib: V2ShaderLibrary? = shaderVariant == nil
+            ? nil
+            : try V2ShaderLibrary(device: device, extraSources: [BimodalLatentMoEShaders.source])
         guard let rFn = shaderLib.library.makeFunction(name: "v2_wide_read_norm_bf16"),
               let wFn = shaderLib.library.makeFunction(name: "v2_wide_write_inplace_bf16"),
               let wrFn = shaderLib.library.makeFunction(name: "v2_wide_write_read_norm_bf16")
@@ -254,7 +273,12 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         self.wideWriteInPlacePSO = try device.makeComputePipelineState(function: wFn)
         self.wideWriteReadPSO = try device.makeComputePipelineState(function: wrFn)
         self.linearPipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
-        self.moePipelines = try BimodalLatentMoEPipelines(shaderLibrary: shaderLib)
+        self.moePipelines = try BimodalLatentMoEPipelines(
+            shaderLibrary: shaderLib,
+            dShaderLibrary: dShaderLib,
+            variant: shaderVariant,
+            forceGeneralTargetPath: V3ExactMXFP4Runtime.enabled
+        )
         self.attnPipelines = try TreeGDPAndSparseMQAPipelines(shaderLibrary: shaderLib)
     }
 

@@ -935,6 +935,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
+    private static let v3CPUShortcutTasks: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"] ?? "") ?? 4
+        return max(1, min(16, raw))
+    }()
+    private static let v3CPULmhead = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] == "1"
+    private static let v3CPULmheadGPURows: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD_GPU_ROWS"] ?? "") ?? 49_152
+        return max(0, min(V2Constants.vocabShardRows, raw))
+    }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
@@ -959,7 +968,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     // (measured 330 ms step vs 225 ms with exact reads). `TTDD_V2_DISABLE_PREFETCH=0`
     // re-enables the experimental lookahead streamer for A/B runs.
     private static let disablePrefetch: Bool = {
-        ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_PREFETCH"] != "0"
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_PREFETCH"] {
+            return raw != "0"
+        }
+        // Exact all-MXFP4 mode benefits from lookahead prefetch (measured -3.0/-2.3 ms S1/S4);
+        // legacy HOBBIT mode keeps prefetch disabled by default.
+        return !V3ExactMXFP4Runtime.enabled
     }()
     private static let mtpMixedMoEEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MOE_MIXED"] == "1"
     private static let mtpBalancedMoEEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MOE_BALANCED"] == "1"
@@ -1236,7 +1250,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
         for e in 0..<512 {
             mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
-                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitSliceBytes),
+                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
                 format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
             )
         }
@@ -1330,7 +1344,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     )
                 }
                 let elapsed = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
-                let delta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(Hobbit2D32Layout.sliceBytes))
+                let delta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(V2Constants.hobbitSliceBytes))
                 benchState.trees = localTrees
                 benchState.proposals = localProposals
                 benchState.hiddens = localHiddens
@@ -3587,7 +3601,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
         for e in 0..<512 {
             mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
-                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitSliceBytes),
+                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
                 format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
             )
         }
@@ -6240,6 +6254,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             && Self.v3RingFlagSync && Self.v3SlotFlagSync && Self.v3BlockWait
             && waveBPrep == nil && !Self.v3SplitCB && waveABatchM <= 4
             && (Self.v3CPUWideMask & 0x2) != 0
+        let cpuLmheadActivePass = Self.v3CPULmhead && Self.v3CPUWide && !Self.v3CPUWideGPUAlso
+            && Self.v3RingFlagSync && Self.v3SlotFlagSync && Self.v3BlockWait
+            && waveBPrep == nil && !Self.v3SplitCB && waveABatchM == 1
+            && (Self.v3CPUWideMask & 0x10) != 0
+            && Self.v3CPULmheadGPURows > 0
+            && Self.v3CPULmheadGPURows < V2Constants.vocabShardRows
         let rawCallbacksA = makeWaveCallbacks(
             waveScratch: wave0Scratch,
             context: waveAPrep,
@@ -6249,6 +6269,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enableRingFlagSync: Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB,
             enableCPUWide: Self.v3CPUWide && !Self.v3CPUWideGPUAlso && Self.v3RingFlagSync && Self.v3BlockWait && waveBPrep == nil && !Self.v3SplitCB,
             enableCPUShortcut: cpuShortcutActivePass,
+            enableCPULmhead: cpuLmheadActivePass,
             enableSplitMoESync: splitMoESyncActive
         )
         let maskA = Self.v3CallbackMask
@@ -6677,6 +6698,71 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
+        func cpuLmheadComputePartial() {
+            let lm = cpuWideLayout.topLevel.lmHead
+            let cols = lm.cols
+            let groups = cols / 32
+            let totalRows = V2Constants.vocabShardRows
+            let gpuRows = Self.v3CPULmheadGPURows
+            let cpuRows = totalRows - gpuRows
+            guard cpuRows > 0 else { return }
+            let hPtr = cpuWideScratch
+                .advanced(by: wave0Local.xAttnOffset)
+                .assumingMemoryBound(to: UInt16.self)
+            var xq = [Int8](repeating: 0, count: groups * 4 * 32)
+            var xs = [Float](repeating: 0, count: groups * 4)
+            xq.withUnsafeMutableBufferPointer { xqBuf in
+                xs.withUnsafeMutableBufferPointer { xsBuf in
+                    ttddV2CpuPrequantXM4(hPtr, Int32(cols), Int32(1), xqBuf.baseAddress!, xsBuf.baseAddress!)
+                    let outBase = cpuWideScratch
+                        .advanced(by: wave0Local.lmHeadLogitsOffset)
+                        .assumingMemoryBound(to: UInt16.self)
+                    let qsBase = cpuWideTrunk
+                        .advanced(by: lm.qsOffset)
+                        .assumingMemoryBound(to: CChar.self)
+                    let scBase = cpuWideTrunk
+                        .advanced(by: lm.scalesOffset)
+                        .assumingMemoryBound(to: UInt16.self)
+                    let tasks = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+                    DispatchQueue.concurrentPerform(iterations: tasks) { t in
+                        let st = cpuRows * t / tasks
+                        let cnt = cpuRows * (t + 1) / tasks - st
+                        if cnt > 0 {
+                            let row = gpuRows + st
+                            ttddV2CpuQ8GemvM4SdotPre3(
+                                qsBase.advanced(by: row * cols),
+                                scBase.advanced(by: row * groups),
+                                xqBuf.baseAddress!, xsBuf.baseAddress!,
+                                outBase.advanced(by: gpuRows + st),
+                                Int32(cnt), Int32(cols), Int32(1), Int32(totalRows)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        func cpuLmheadFinalizeArgmax() {
+            let totalRows = V2Constants.vocabShardRows
+            let outBase = cpuWideScratch
+                .advanced(by: wave0Local.lmHeadLogitsOffset)
+                .assumingMemoryBound(to: UInt16.self)
+            let pairs = cpuWideScratch
+                .advanced(by: waveAPrep.gpuArgmaxPairsOffset)
+                .assumingMemoryBound(to: UInt32.self)
+            var bestVal = -Float.infinity
+            var bestIdx = 0
+            for i in 0..<totalRows {
+                let v = Float(bitPattern: UInt32(outBase[i]) << 16)
+                if i == 0 || v > bestVal {
+                    bestVal = v
+                    bestIdx = i
+                }
+            }
+            if !bestVal.isFinite { bestVal = -Float.greatestFiniteMagnitude }
+            pairs[0] = bestVal.bitPattern
+            pairs[1] = UInt32(rank * totalRows + bestIdx)
+        }
+
         let epEncoded = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
         if Self.v3PreAck, let planA {
             ringEventA.signaledValue = planA.nextRingSequence &- 1
@@ -6868,9 +6954,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 .assumingMemoryBound(to: Float.self)
                             let totalRows = 768 + 512
                             let batchM = waveABatchM
-                            DispatchQueue.concurrentPerform(iterations: 4) { part in
-                                let r0 = totalRows * part / 4
-                                let r1 = totalRows * (part + 1) / 4
+                            let shortcutTasks = Self.v3CPUShortcutTasks
+                            DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
+                                let r0 = totalRows * part / shortcutTasks
+                                let r1 = totalRows * (part + 1) / shortcutTasks
                                 ttddCPUShortcutDownGateRows(
                                     xScPtr, downQs, downScales, gate, z, logits,
                                     Int32(batchM), 768, 512, 3_072,
@@ -7054,6 +7141,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             }
                         }
                         ringEventA.signaledValue = bar.waitValue
+                        if cpuLmheadActivePass && bar.blockIndex == 39 && bar.kind == .ffnOrMoEAllReduce3072 {
+                            cpuLmheadComputePartial()
+                        }
                     } else {
                         if !ringEventA.wait(untilSignaledValue: bar.signalValue, timeoutMS: 5_000) {
                             throw RunnerError.gpuExecutionFailed("ringEvent blocking wait timeout at signal \(bar.signalValue)")
@@ -7313,6 +7403,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         } else {
             planA?.macroCommandBuffers.last?.waitUntilCompleted()
             planB?.macroCommandBuffers.last?.waitUntilCompleted()
+            if cpuLmheadActivePass {
+                cpuLmheadFinalizeArgmax()
+            }
             if Self.k0ProfileEnabled, let planA, let cbs = Optional(planA.macroCommandBuffers), !cbs.isEmpty {
                 let gpuUs = cbs.map { max(0.0, ($0.gpuEndTime - $0.gpuStartTime) * 1_000_000.0) }
                 let spans = cbs.map { cb -> [Double] in
@@ -7734,6 +7827,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         enableRingFlagSync: Bool = false,
         enableCPUWide: Bool = false,
         enableCPUShortcut: Bool = false,
+        enableCPULmhead: Bool = false,
         enableSplitMoESync: Bool = false
     ) -> V2MacroBlockExecutor.BlockComputeCallbacks {
         let trunkBuf = artifacts.arena.trunkBuffer
@@ -8279,27 +8373,30 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
 
                 if computeAllLogits {
+                    let gpuLmRows = enableCPULmhead ? V2DistributedModelRunner.v3CPULmheadGPURows : V2Constants.vocabShardRows
                     exec.linearPipelines.encodeLinear(
                         encoder: encoder, weightsBuf: trunkBuf,
                         qsOffset: layout.topLevel.lmHead.qsOffset, scalesOffset: layout.topLevel.lmHead.scalesOffset,
                         xBuf: scratchBuf, xOffset: waveScratch.xAttnOffset,
                         yBuf: scratchBuf, yOffset: waveScratch.lmHeadLogitsOffset,
-                        rows: V2Constants.vocabShardRows, cols: 3_072, batchM: batchM
+                        rows: gpuLmRows, cols: 3_072, batchM: batchM
                     )
-                    struct ArgP { var vocabShardRows: UInt32; var rowCount: UInt32; var localStart: UInt32 }
-                    var ap = ArgP(
-                        vocabShardRows: UInt32(V2Constants.vocabShardRows),
-                        rowCount: UInt32(batchM),
-                        localStart: UInt32(localRank * V2Constants.vocabShardRows)
-                    )
-                    encoder.setComputePipelineState(aux.gpuArgmaxRowsPSO)
-                    encoder.setBuffer(scratchBuf, offset: waveScratch.lmHeadLogitsOffset, index: 0)
-                    encoder.setBuffer(scratchBuf, offset: ctx.gpuArgmaxPairsOffset, index: 1)
-                    encoder.setBytes(&ap, length: MemoryLayout<ArgP>.stride, index: 2)
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: batchM, height: 1, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-                    )
+                    if !enableCPULmhead {
+                        struct ArgP { var vocabShardRows: UInt32; var rowCount: UInt32; var localStart: UInt32 }
+                        var ap = ArgP(
+                            vocabShardRows: UInt32(V2Constants.vocabShardRows),
+                            rowCount: UInt32(batchM),
+                            localStart: UInt32(localRank * V2Constants.vocabShardRows)
+                        )
+                        encoder.setComputePipelineState(aux.gpuArgmaxRowsPSO)
+                        encoder.setBuffer(scratchBuf, offset: waveScratch.lmHeadLogitsOffset, index: 0)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gpuArgmaxPairsOffset, index: 1)
+                        encoder.setBytes(&ap, length: MemoryLayout<ArgP>.stride, index: 2)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: batchM, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                        )
+                    }
                 } else {
                     // During batched prefill, score `lm_head` ONLY for the terminal row `batchM - 1` (`32x` less `lm_head` DRAM traffic!)
                     let termXOff = waveScratch.xAttnOffset + (batchM - 1) * V2Constants.hiddenSize * 2

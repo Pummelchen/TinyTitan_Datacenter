@@ -23,7 +23,13 @@ public enum V2Constants {
     public static let tier2PosixExpertSlots: Int = 1_200
 
     public static let mxfp4SliceBytes: Int = 835_584   // 816.000 KiB = 51 * 16,384 B
-    public static let hobbitSliceBytes: Int = 557_056  // 544.000 KiB = 34 * 16,384 B
+    /// Fixed Variant-D HOBBIT slice size (MTP pinned experts + legacy V2 artifacts).
+    public static let hobbitDSliceBytes: Int = 557_056 // 544.000 KiB = 34 * 16,384 B
+    /// Active target expert slice size: exact all-MXFP4 fallback (`TTDD_V3_ALL_MXFP4=1`,
+    /// `835,584 B`) or active HOBBIT variant (`TTDD_V3_HOBBIT_VARIANT=D|G|E`, default D).
+    public static var hobbitSliceBytes: Int {
+        V3ExactMXFP4Runtime.enabled ? mxfp4SliceBytes : V3VariantRuntime.sliceBytes
+    }
     public static let arenaHeaderBytes: Int = 65_536   //  64.000 KiB =  4 * 16,384 B
 
     public static let q8GroupSize: Int = 32
@@ -31,7 +37,9 @@ public enum V2Constants {
     public static let vocabShardRows: Int = 65_536
     public static let q8EmbedRowBytes: Int = 3_072 + (3_072 / 32) * 2 // 3,264 B
     public static let codebook4DCentroids: Int = 1_024
-    public static let codebook4DLayerBytes: Int = 1_024 * 4 * 2 // 8,192 B (1,024 x half4)
+    public static let codebook4DLayerBytes: Int = 1_024 * 4 * 2 // 8,192 B (1,024 x half4, Variant D / MTP)
+    /// Active target HOBBIT variant codebook layer size (`centroidCount * 4 * 2`).
+    public static var targetCodebookLayerBytes: Int { V3VariantRuntime.codebookLayerBytes }
     public static let expectedTrunkRawBytes: UInt64 = 1_297_422_526
     public static let expectedTrunkAlignedBytes: UInt64 = 1_297_499_392 // includes final 256 B pad
     public static let expectedTrunkFileBytes: UInt64 = 1_297_514_496 // includes final 16 KiB page pad
@@ -203,6 +211,39 @@ public struct HobbitVariantLayout: Equatable, Sendable {
         case "E": return .e
         default: return nil
         }
+    }
+}
+
+/// Exact lossless all-MXFP4 fallback mode (`TTDD_V3_ALL_MXFP4=1`): every routed expert is
+/// streamed/cached as its `835,584 B` MXFP4 record from `mistral5nano-fast/nodeN/experts.bin`
+/// (already contiguous in `moeOrdinal * 512 + expertID` order), giving quality-gate parity
+/// with Profile 0 while using the normal K0 decode pipeline + lookahead prefetch.
+public enum V3ExactMXFP4Runtime {
+    public static let enabled: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if env["TTDD_V3_ALL_MXFP4"] == "1" { return true }
+        let raw = env["TTDD_V3_HOBBIT_VARIANT"] ?? "D"
+        return raw.uppercased() == "MXFP4" || raw.uppercased() == "0"
+    }()
+}
+
+/// Process-wide active target HOBBIT variant selected by `TTDD_V3_HOBBIT_VARIANT` (`D`/`G`/`E`).
+/// Defaults to locked Variant D; MTP Block-40 always stays Variant D (`hobbitDSliceBytes`).
+public enum V3VariantRuntime {
+    public static let variant: HobbitVariantLayout = {
+        let raw = ProcessInfo.processInfo.environment["TTDD_V3_HOBBIT_VARIANT"]
+        return HobbitVariantLayout.named(raw) ?? .d
+    }()
+    public static var name: String { variant.name }
+    public static var isVariant: Bool { variant.name != "D" }
+    public static var sliceBytes: Int { variant.sliceBytes }
+    public static var codebookLayerBytes: Int { variant.codebookLayerBytes }
+    public static var centroidCount: Int { variant.centroidCount }
+    public static var indexBits: Int { variant.indexBits }
+    public static var packedBlockBytes: Int { variant.packedBlockBytes }
+    /// Sibling artifact directory name: D=`mistral5nano-v3`, G=`mistral5nano-v3g`, E=`mistral5nano-v3e`.
+    public static var artifactRootName: String {
+        variant.name == "D" ? "mistral5nano-v3" : "mistral5nano-v3\(variant.name.lowercased())"
     }
 }
 

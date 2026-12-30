@@ -16,7 +16,7 @@ public final class V2NVMeReader: @unchecked Sendable {
         public init(
             fileOffset: UInt64,
             destination: UnsafeMutableRawPointer,
-            byteCount: Int = Hobbit2D32Layout.sliceBytes
+            byteCount: Int = V2Constants.hobbitSliceBytes
         ) {
             self.fileOffset = fileOffset
             self.destination = destination
@@ -111,7 +111,7 @@ public final class V2NVMeReader: @unchecked Sendable {
 
     public init(fileURL: URL, bounceWindowSlices: Int = 16, dmaAffinityTag: Int32 = 3) throws {
         guard bounceWindowSlices >= 2,
-              bounceWindowSlices <= Int.max / Hobbit2D32Layout.sliceBytes
+              bounceWindowSlices <= Int.max / V2Constants.hobbitSliceBytes
         else {
             throw ReaderError.invalidWindow(bounceWindowSlices)
         }
@@ -149,7 +149,7 @@ public final class V2NVMeReader: @unchecked Sendable {
             throw ReaderError.fcntlFailed("F_RDAHEAD fd1", e)
         }
 
-        let bounceBytes = bounceWindowSlices * Hobbit2D32Layout.sliceBytes
+        let bounceBytes = bounceWindowSlices * V2Constants.hobbitSliceBytes
         var p0: UnsafeMutableRawPointer?
         var p1: UnsafeMutableRawPointer?
         if posix_memalign(&p0, V2Constants.pageSize, bounceBytes) != 0 || p0 == nil {

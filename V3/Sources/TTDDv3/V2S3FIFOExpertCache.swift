@@ -65,6 +65,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public let tier2SlotCapacity: Int
     public let smallQueueCapacity: Int
     public let mainQueueCapacity: Int
+    public let targetFormat: ExpertFormat
 
     // Packed key = moeOrdinal * 512 + expertID in 0..<14,336 (-1 == empty)
     private let moeOrdinalByBlock: [Int] // indexed by blockIndex 0..<40 -> 0..<28 or -1
@@ -124,6 +125,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.tier2SlotCapacity = t2Cap
         self.smallQueueCapacity = sCap
         self.mainQueueCapacity = mCap
+        let resolvedTargetFormat: ExpertFormat = V3ExactMXFP4Runtime.enabled ? .mxfp4 : .hobbit2D32
+        self.targetFormat = resolvedTargetFormat
 
         var ordMap = [Int](repeating: -1, count: 64)
         var seenBlocks: Set<Int> = []
@@ -135,7 +138,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.moeOrdinalByBlock = ordMap
 
         var pOff = [Int](repeating: -1, count: V2Constants.totalTargetExperts)
-        var pFmt = [ExpertFormat](repeating: .hobbit2D32, count: V2Constants.totalTargetExperts)
+        var pFmt = [ExpertFormat](repeating: resolvedTargetFormat, count: V2Constants.totalTargetExperts)
         var seenPinnedKeys: Set<Int> = []
         for entry in hotExpertSlots {
             precondition((0..<moeBlockIndices.count).contains(entry.moeOrdinal),
@@ -292,7 +295,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             tier1DynamicHits &+= 1
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + existingT1 * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: existingT1,
                 source: .tier1Dynamic
             )
@@ -324,7 +327,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             tier2PosixHits &+= 1
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: dynSlot,
                 source: .tier2PosixPromoted
             )
@@ -375,7 +378,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if epoch > t1PinnedEpoch[curT1] { t1PinnedEpoch[curT1] = epoch }
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + curT1 * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: curT1,
                 source: .tier1Dynamic
             )
@@ -401,7 +404,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             keyToT1Slot[key] = Int16(dynSlot)
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: dynSlot,
                 source: .tier2PosixPromoted
             )
@@ -453,7 +456,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
         return ResolvedSlot(
             tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
-            format: .hobbit2D32,
+            format: targetFormat,
             tier1DynamicIndex: dynSlot,
             source: .nvmeInserted
         )
@@ -562,7 +565,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if epoch > t1PinnedEpoch[curT1] { t1PinnedEpoch[curT1] = epoch }
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + curT1 * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: curT1,
                 source: .tier1Dynamic
             )
@@ -588,7 +591,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             keyToT1Slot[key] = Int16(dynSlot)
             return ResolvedSlot(
                 tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
-                format: .hobbit2D32,
+                format: targetFormat,
                 tier1DynamicIndex: dynSlot,
                 source: .tier2PosixPromoted
             )
@@ -606,7 +609,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
         return ResolvedSlot(
             tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
-            format: .hobbit2D32,
+            format: targetFormat,
             tier1DynamicIndex: dynSlot,
             source: .nvmeInserted
         )

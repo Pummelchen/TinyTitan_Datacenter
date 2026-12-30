@@ -19,7 +19,17 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// HOBBIT Tier-1 pool (`3,794` baseline / `4,035` shifted slots) plus
     /// the unchanged `512` MTP HOBBIT slots.
     public static let v3AllHobbit = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT"] == "1"
-    public static let v3AllHobbitAdaptiveTier1Slots: Int = 3_794
+        || V3VariantRuntime.isVariant || V3ExactMXFP4Runtime.enabled
+    /// Fixed target Tier-1 byte budget inside `expertArenaBytes` after reserving `512` Variant-D MTP slots.
+    public static let v3AllHobbitTier1BudgetBytes: Int = 2_113_470_464
+    /// Adaptive Tier-1 target slots at the active variant slice size (`3,794` D / `3,486` G / `3,224` E).
+    public static var v3AllHobbitAdaptiveTier1Slots: Int {
+        v3AllHobbitTier1BudgetBytes / V2Constants.hobbitSliceBytes
+    }
+    /// Tier-2 -> Tier-1 shift slots equivalent to the `241` D slots of `.shifted4160`.
+    public static var v3AllHobbitShiftExtraSlots: Int {
+        (241 * V2Constants.hobbitDSliceBytes) / V2Constants.hobbitSliceBytes
+    }
     /// Unused scratch headroom (single-wave block-wait path) for ring-ready
     /// tagged publish words: starts after wave0/wave1 scratch end (~65.34 MiB)
     /// and ends well before the MTP lm-head slot region (~80.1 MiB).
@@ -28,6 +38,20 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static func allHobbitSeedEntries(
         from hot: [V2NodeManifest.HotExpertSlotEntry]
     ) -> [V2NodeManifest.HotExpertSlotEntry] {
+        if V3ExactMXFP4Runtime.enabled {
+            // Exact MXFP4 T1 holds 2,529 slices (< 2,688 hot keys): seed the hottest 90/layer = 2,520.
+            let perLayerCap = max(1, min(96, v3AllHobbitAdaptiveTier1Slots / V2Constants.moeBlockCount))
+            var used = [Int](repeating: 0, count: V2Constants.moeBlockCount)
+            var out: [V2NodeManifest.HotExpertSlotEntry] = []
+            out.reserveCapacity(perLayerCap * V2Constants.moeBlockCount)
+            for e in hot where (0..<V2Constants.moeBlockCount).contains(e.moeOrdinal) {
+                if used[e.moeOrdinal] < perLayerCap {
+                    used[e.moeOrdinal] += 1
+                    out.append(e)
+                }
+            }
+            return out
+        }
         switch v3AllHobbitSeedMode {
         case "0", "none": return []
         case "all": return hot
@@ -64,6 +88,10 @@ public final class V2MemoryArena: @unchecked Sendable {
         }
 
         public var tier2PosixExpertSlots: Int {
+            if V2MemoryArena.v3AllHobbit {
+                let base = V2MemoryArena.posixTier2ExpertBytes / V2Constants.hobbitSliceBytes
+                return self == .shifted4160 ? base - V2MemoryArena.v3AllHobbitShiftExtraSlots : base
+            }
             switch self {
             case .baseline4032: return V2Constants.tier2PosixExpertSlots // 1,200
             case .shifted4160:  return V2Constants.tier2PosixExpertSlots - 241 // 959
@@ -72,7 +100,8 @@ public final class V2MemoryArena: @unchecked Sendable {
 
         public var adaptiveTier1HobbitSlots: Int {
             if V2MemoryArena.v3AllHobbit {
-                return V2MemoryArena.v3AllHobbitAdaptiveTier1Slots + (self == .shifted4160 ? 241 : 0)
+                return V2MemoryArena.v3AllHobbitAdaptiveTier1Slots
+                    + (self == .shifted4160 ? V2MemoryArena.v3AllHobbitShiftExtraSlots : 0)
             }
             return V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots
         }
@@ -80,13 +109,13 @@ public final class V2MemoryArena: @unchecked Sendable {
         public var expertArenaBytes: Int {
             if V2MemoryArena.v3AllHobbit {
                 return V2Constants.arenaHeaderBytes
-                    + (adaptiveTier1HobbitSlots + V2Constants.pinnedMTPHobbitSlots)
-                    * V2Constants.hobbitSliceBytes
+                    + adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
+                    + V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
             }
             return V2Constants.arenaHeaderBytes
                 + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
                 + (V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots + V2Constants.pinnedMTPHobbitSlots)
-                * V2Constants.hobbitSliceBytes
+                * V2Constants.hobbitDSliceBytes
         }
 
         public var posixTier2ExpertBytes: Int {
@@ -147,8 +176,8 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static let arenaHeaderOffset: Int      = 0
     public static let pinnedMXFP4Offset: Int      = V2Constants.arenaHeaderBytes // 65,536
     public static let pinnedWarmHobbitOffset: Int = pinnedMXFP4Offset + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes // 1,230,045,184
-    public static let dynamicTier1Offset: Int     = pinnedWarmHobbitOffset + V2Constants.pinnedWarmHobbitSlots * V2Constants.hobbitSliceBytes // 1,907,425,280
-    public static let pinnedMTPHobbitOffset: Int  = dynamicTier1Offset + V2Constants.dynamicTier1HobbitSlots * V2Constants.hobbitSliceBytes // 2,113,536,000
+    public static let dynamicTier1Offset: Int     = pinnedWarmHobbitOffset + V2Constants.pinnedWarmHobbitSlots * V2Constants.hobbitDSliceBytes // 1,907,425,280
+    public static let pinnedMTPHobbitOffset: Int  = dynamicTier1Offset + V2Constants.dynamicTier1HobbitSlots * V2Constants.hobbitDSliceBytes // 2,113,536,000
 
     public enum ArenaError: Error, CustomStringConvertible, Sendable {
         case allocationFailed(String)
@@ -539,7 +568,7 @@ public final class V2MemoryArena: @unchecked Sendable {
             guard keys.insert(key).inserted, offsets.insert(arenaOffset).inserted else {
                 throw ArenaError.artifactLoadFailed("duplicate pinned hot key or arena offset")
             }
-            let expectedBytes = entry.isMXFP4 ? V2Constants.mxfp4SliceBytes : V2Constants.hobbitSliceBytes
+            let expectedBytes = entry.isMXFP4 ? V2Constants.mxfp4SliceBytes : V2Constants.hobbitDSliceBytes
             guard entry.byteCount == expectedBytes else {
                 throw ArenaError.artifactLoadFailed("wrong byteCount for pinned hot slot \(key)")
             }
@@ -567,9 +596,41 @@ public final class V2MemoryArena: @unchecked Sendable {
         return manifest
     }
 
+    /// Resolves the active variant artifact node directory (`TTDD_V3_VARIANT_ROOT` override or sibling
+    /// `models/mistral5nano-v3g|v3e/<node>`); returns nil for locked Variant D (uses V2 node files).
+    public static func variantArtifactNodeDirectory(nodeDir: URL) -> URL? {
+        guard V3VariantRuntime.isVariant else { return nil }
+        if let override = ProcessInfo.processInfo.environment["TTDD_V3_VARIANT_ROOT"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+                .appendingPathComponent(nodeDir.lastPathComponent, isDirectory: true)
+        }
+        return nodeDir
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(V3VariantRuntime.artifactRootName, isDirectory: true)
+            .appendingPathComponent(nodeDir.lastPathComponent, isDirectory: true)
+    }
+
+    public static func resolveVariantCodebookSource(nodeDir: URL) -> URL? {
+        guard let dir = variantArtifactNodeDirectory(nodeDir: nodeDir) else { return nil }
+        return dir.appendingPathComponent("codebooks4d_v3.bin")
+    }
+
     public static func resolveAllHobbitExpertSource(nodeDir: URL) -> URL {
         if let env = ProcessInfo.processInfo.environment["TTDD_V3_EXPERTS_FILE"], !env.isEmpty {
             return URL(fileURLWithPath: env)
+        }
+        if V3ExactMXFP4Runtime.enabled {
+            let source = nodeDir
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("mistral5nano-fast", isDirectory: true)
+                .appendingPathComponent(nodeDir.lastPathComponent, isDirectory: true)
+                .appendingPathComponent("experts.bin")
+            return source
+        }
+        if let variantDir = variantArtifactNodeDirectory(nodeDir: nodeDir) {
+            return variantDir.appendingPathComponent("experts_v3.bin")
         }
         let siblingModels = nodeDir
             .deletingLastPathComponent()
@@ -600,14 +661,18 @@ public final class V2MemoryArena: @unchecked Sendable {
               Self.trunkBytes - cbOffset >= expectedCodebookBytes else {
             throw ArenaError.artifactLoadFailed("codebooks4d_v2.bin exceeds trunkBuffer capacity")
         }
-        let cbURL = nodeDir.appendingPathComponent("codebooks4d_v2.bin")
+        let cbURL = Self.resolveVariantCodebookSource(nodeDir: nodeDir)
+            ?? nodeDir.appendingPathComponent("codebooks4d_v2.bin")
+        let expectedActiveCodebookBytes = V3VariantRuntime.isVariant
+            ? 28 * V2Constants.targetCodebookLayerBytes + V2Constants.codebook4DLayerBytes
+            : expectedCodebookBytes
         let cbBytes = try readEntireFileFNOCACHE(
             url: cbURL,
             into: trunkPtr.advanced(by: cbOffset),
             maxCapacity: Self.trunkBytes - cbOffset
         )
-        guard cbBytes == expectedCodebookBytes else {
-            throw ArenaError.artifactLoadFailed("unexpected codebooks4d_v2.bin size \(cbBytes)")
+        guard cbBytes == expectedActiveCodebookBytes else {
+            throw ArenaError.artifactLoadFailed("unexpected \(cbURL.lastPathComponent) size \(cbBytes) (expected \(expectedActiveCodebookBytes))")
         }
 
         // 2. Expert hot/warm seeding.
@@ -670,9 +735,9 @@ public final class V2MemoryArena: @unchecked Sendable {
         let mtpBytes = try readEntireFileFNOCACHE(
             url: mtpURL,
             into: expertsPtr.advanced(by: mtpHobbitOffset),
-            maxCapacity: V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitSliceBytes
+            maxCapacity: V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
         )
-        guard mtpBytes == V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitSliceBytes else {
+        guard mtpBytes == V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes else {
             throw ArenaError.artifactLoadFailed("unexpected mtp_experts_v2.bin size \(mtpBytes)")
         }
 

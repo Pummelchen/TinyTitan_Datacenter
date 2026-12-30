@@ -7,6 +7,30 @@ import Metal
 /// `544 KiB` `HOBBIT-2D32` Variant-D (`format == 2`, `8.0 KiB` `half4[1024]` SRAM codebook, `4/8` TGs/core, `0` inner-loop barriers!)
 /// inside the same `expertArenaBuffer`, plus off-spine cold expert skip (`format == 0`) with `3.16f` weight renormalization
 /// and `100%` deterministic `[M, 10, 768] -> [M, 768]` ordered top-10 combination (`0` racey atomic float adds!).
+/// Variant parameters needed by the generated HOBBIT-2D32 Metal source.
+public struct HobbitShaderVariant: Sendable {
+    public let centroidCount: Int
+    public let indexBits: Int
+    public let packedBlockBytes: Int
+    public let w2IndicesOffset: Int
+    public let w1ScalesOffset: Int
+    public let w2ScalesOffset: Int
+    public let w1OutliersOffset: Int
+    public let w2OutliersOffset: Int
+    public let w1GainsOffset: Int
+    public let w2GainsOffset: Int
+    public init(
+        centroidCount: Int, indexBits: Int, packedBlockBytes: Int,
+        w2IndicesOffset: Int, w1ScalesOffset: Int, w2ScalesOffset: Int,
+        w1OutliersOffset: Int, w2OutliersOffset: Int, w1GainsOffset: Int, w2GainsOffset: Int
+    ) {
+        self.centroidCount = centroidCount; self.indexBits = indexBits; self.packedBlockBytes = packedBlockBytes
+        self.w2IndicesOffset = w2IndicesOffset; self.w1ScalesOffset = w1ScalesOffset; self.w2ScalesOffset = w2ScalesOffset
+        self.w1OutliersOffset = w1OutliersOffset; self.w2OutliersOffset = w2OutliersOffset
+        self.w1GainsOffset = w1GainsOffset; self.w2GainsOffset = w2GainsOffset
+    }
+}
+
 public enum BimodalLatentMoEShaders {
     /// CPU-populated `16 B` expert slot descriptor (`512` entries = `8,192 B` per MoE block, stored in `scratchRingBuffer`).
     public struct ExpertSlotDescriptor: Equatable, Sendable {
@@ -4342,6 +4366,135 @@ public enum BimodalLatentMoEShaders {
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
     """
+
+    /// Generates the HOBBIT-2D32 Metal source specialized for Variant D/G/E layout.
+    /// Only the HOBBIT slice offsets/index stride/codebook stride/extraction rules change;
+    /// production M<=4 `c12`/`c4` kernels read the codebook from global device memory so
+    /// Variant E's 4,096-centroid (32 KiB) codebook needs no threadgroup-SRAM allocation.
+    public static func source(for variant: HobbitShaderVariant) -> String {
+        let bits = variant.indexBits
+        let packed = variant.packedBlockBytes
+        let mask: UInt32 = (1 << UInt32(bits)) - 1
+        var out = source
+        // 1) Extraction helper: little-endian `bits`-bit index from packed block bytes.
+        let oldHelper = """
+    inline uint v2_extract_hobbit_10bit(device const ushort* u16Block5, uint g) {
+        const uint b  = 10u * g;
+        const uint w  = b >> 4u;
+        const uint sh = b & 15u;
+        const uint lo = uint(u16Block5[w]);
+        const uint hi = uint(u16Block5[min(w + 1u, 4u)]);
+        return ((lo | (hi << 16u)) >> sh) & 1023u;
+    }
+    """
+        let newHelper = """
+    inline uint v2_extract_hobbit_10bit(device const ushort* u16Block, uint g) {
+        device const uchar* b = (device const uchar*)u16Block;
+        const uint bit = \(bits)u * g;
+        const uint by = bit >> 3u;
+        const uint sh = bit & 7u;
+        const uint lo = uint(b[by]);
+        const uint mid = uint(b[by + 1u]);
+        const uint hi = uint(b[by + 2u]);
+        return ((lo | (mid << 8u) | (hi << 16u)) >> sh) & \(mask)u;
+    }
+    inline uint4 v2_unpack4_hobbit_bits(device const ushort* u16Block, uint half16) {
+        device const uchar* b = (device const uchar*)u16Block;
+        const uint startBit = half16 * 4u * \(bits)u;
+        uint idx[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint bit = startBit + \(bits)u * j;
+            const uint by = bit >> 3u;
+            const uint sh = bit & 7u;
+            const uint lo = uint(b[by]);
+            const uint mid = uint(b[by + 1u]);
+            const uint hi = uint(b[by + 2u]);
+            idx[j] = ((lo | (mid << 8u) | (hi << 16u)) >> sh) & \(mask)u;
+        }
+        return uint4(idx[0], idx[1], idx[2], idx[3]);
+    }
+    """
+        guard out.contains(oldHelper) else { fatalError("BimodalLatentMoEShaders source helper mismatch") }
+        out = out.replacingOccurrences(of: oldHelper, with: newHelper)
+        // 2) Slice offsets/strides.
+        out = out.replacingOccurrences(of: "ulong(p.layerCodebookIndex) * 1024ul", with: "ulong(p.layerCodebookIndex) * \(variant.centroidCount)ul")
+        // Single-pass offset substitution: sequential replacements would cascade when one
+        // variant's new offset equals another field's Variant-D literal (e.g. G's w1ScalesOffset
+        // 540672 equals D's w1OutliersOffset literal).
+        let offsetMap: [String: String] = [
+            "245760u": "\(variant.w2IndicesOffset)u",
+            "491520u": "\(variant.w1ScalesOffset)u",
+            "516096u": "\(variant.w2ScalesOffset)u",
+            "540672u": "\(variant.w1OutliersOffset)u",
+            "544768u": "\(variant.w2OutliersOffset)u",
+            "550912u": "\(variant.w1GainsOffset)u",
+            "552960u": "\(variant.w2GainsOffset)u",
+        ]
+        let offRx = try! NSRegularExpression(pattern: "(245760|491520|516096|540672|544768|550912|552960)u")
+        let offNS = out as NSString
+        let offMatches = offRx.matches(in: out, range: NSRange(location: 0, length: offNS.length))
+        for m in offMatches.reversed() {
+            let key = offNS.substring(with: m.range)
+            if let rep = offsetMap[key] {
+                out = (out as NSString).replacingCharacters(in: m.range, with: rep)
+            }
+        }
+        // 3) Index stride on lines that address a HOBBIT slice.
+        out = out.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            var l = String(line)
+            if l.contains("slice") && l.contains("* 10u") {
+                l = l.replacingOccurrences(of: "* 10u", with: "* \(packed)u")
+            }
+            return l
+        }.joined(separator: "\n")
+        // 4) Manual 5-ushort 4-index unpack blocks -> generic helper (all c12/c4/half kernels).
+        let pattern = #"const ushort w0 = u\[0\], w1 = u\[1\], w2 = u\[2\], w3 = u\[3\], w4 = u\[4\];\n\s*const ulong lo = ulong\(w0\) \| \(ulong\(w1\) << 16u\) \| \(ulong\(w2\) << 32u\) \| \(ulong\(w3\) << 48u\);\n\s*const ulong word = \(half16 == 0u\) \? lo : \(\(lo >> 40u\) \| \(ulong\(w4\) << 24u\)\);\n\s*const uint idx0 = uint\(word & 1023u\);\n\s*const uint idx1 = uint\(\(word >> 10u\) & 1023u\);\n\s*const uint idx2 = uint\(\(word >> 20u\) & 1023u\);\n\s*const uint idx3 = uint\(\(word >> 30u\) & 1023u\);"#
+        let repl = """
+                    const uint4 idx4 = v2_unpack4_hobbit_bits(u, half16);
+                    const uint idx0 = idx4.x;
+                    const uint idx1 = idx4.y;
+                    const uint idx2 = idx4.z;
+                    const uint idx3 = idx4.w;
+                    """
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { fatalError("regex") }
+        let ns = out as NSString
+        let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+        guard matches.count == 12 else {
+            fatalError("expected 12 c12/c4 unpack blocks for variant source, matched \(matches.count)")
+        }
+        out = regex.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: NSRegularExpression.escapedTemplate(for: repl))
+        // 5) Variant G/E codebooks (16/32 KiB) exceed the 8 KiB `tg_cb[1024]` SRAM copies:
+        //    read the active centroid table directly from global device memory in the legacy
+        //    BK32/coalesced/fast HOBBIT kernels as well (M<=4 c12/c4 kernels already do).
+        let scopedCB = #"if \(bucket\.format == 2u\) \{\s*device const half4\* layerCB = allCodebooks \+ ulong\(p\.layerCodebookIndex\) \* \d+ul;\s*for \(uint i = tid; i < 1024u; i \+= 128u\) \{\s*tg_cb\[i\] = layerCB\[i\];\s*\}\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);\s*\}"#
+        guard let scopedRx = try? NSRegularExpression(pattern: scopedCB) else { fatalError("scopedCB regex") }
+        let scopedMatches = scopedRx.numberOfMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length))
+        guard scopedMatches == 2 else {
+            fatalError("expected 2 scoped tg_cb blocks, got \(scopedMatches)")
+        }
+        out = scopedRx.stringByReplacingMatches(
+            in: out,
+            range: NSRange(location: 0, length: (out as NSString).length),
+            withTemplate: "device const half4* layerCBDev = allCodebooks + ulong(p.layerCodebookIndex) * \(variant.centroidCount)ul;"
+        )
+        let copyLoop = #"for \(uint i = tid; i < 1024u; i \+= 128u\) \{\s*tg_cb3?2?\[i\] = layerCBDev\[i\];\s*\}"#
+        guard let copyRx = try? NSRegularExpression(pattern: copyLoop) else { fatalError("copyLoop regex") }
+        let copyMatches = copyRx.numberOfMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length))
+        guard copyMatches == 8 else {
+            fatalError("expected 8 tg_cb copy loops, got \(copyMatches)")
+        }
+        out = copyRx.stringByReplacingMatches(
+            in: out,
+            range: NSRange(location: 0, length: (out as NSString).length),
+            withTemplate: "// variant \(variant.indexBits)-bit: global codebook reads (no 8 KiB SRAM copy)"
+        )
+        out = out.replacingOccurrences(of: "float4(tg_cb[", with: "float4(layerCBDev[")
+        out = out.replacingOccurrences(of: "float4(tg_cb32[", with: "float4(layerCBDev[")
+        guard !out.contains("float4(tg_cb[") && !out.contains("float4(tg_cb32[") else {
+            fatalError("residual tg_cb codebook access in variant source")
+        }
+        return out
+    }
 }
 
 /// Precompiled compute pipeline state bundle for `V2-M2.2` Radix-Bucket + Bimodal Latent-MoE kernels.
@@ -4371,7 +4524,29 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     public let useHalfC4: Bool
     public let combineTop10PSO: MTLComputePipelineState
 
-    public init(shaderLibrary: V2ShaderLibrary) throws {
+    // Locked Variant-D MTP Block-40 PSOs (used whenever `layerCodebookIndex == 28` under G/E).
+    private let dW1HobbitOnlyPSO: MTLComputePipelineState
+    private let dW2HobbitOnlyPSO: MTLComputePipelineState
+    private let dW1HobbitC12PSO: MTLComputePipelineState
+    private let dW2HobbitC12PSO: MTLComputePipelineState
+    private let dW1HobbitC4PSO: MTLComputePipelineState
+    private let dW2HobbitC4PSO: MTLComputePipelineState
+    private let dW1HobbitC4HalfPSO: MTLComputePipelineState
+    private let dW2HobbitC4HalfPSO: MTLComputePipelineState
+    private let dW1HobbitMixedHalfPSO: MTLComputePipelineState
+    private let dW2HobbitMixedHalfPSO: MTLComputePipelineState
+    private let dW1HobbitC12HalfPSO: MTLComputePipelineState
+    private let dW2HobbitC12HalfPSO: MTLComputePipelineState
+    private let activeVariant: HobbitShaderVariant?
+    private let mtpCodebookOffsetDelta: Int
+    private let forceGeneralTargetPath: Bool
+
+    public init(
+        shaderLibrary: V2ShaderLibrary,
+        dShaderLibrary: V2ShaderLibrary? = nil,
+        variant: HobbitShaderVariant? = nil,
+        forceGeneralTargetPath: Bool = false
+    ) throws {
         let dev = shaderLibrary.device
         let lib = shaderLibrary.library
 
@@ -4415,6 +4590,63 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         self.useHalfC12 = ProcessInfo.processInfo.environment["TTDD_V2_MOE_C12_HALF"] == "1"
         self.useHalfC4 = ProcessInfo.processInfo.environment["TTDD_V2_MOE_C4_HALF"] == "1"
         self.combineTop10PSO = try makePSO("v2_moe_combine_top10")
+        self.activeVariant = variant
+        self.forceGeneralTargetPath = forceGeneralTargetPath
+        if let variant, variant.centroidCount != 1024 {
+            self.mtpCodebookOffsetDelta = 28 * (variant.centroidCount * 8 - 1024 * 8)
+        } else {
+            self.mtpCodebookOffsetDelta = 0
+        }
+        if let dLib = dShaderLibrary?.library {
+            func makeDPSO(_ name: String) throws -> MTLComputePipelineState {
+                guard let fn = dLib.makeFunction(name: name) else {
+                    throw NSError(
+                        domain: "BimodalLatentMoEPipelines",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "missing D Metal function \(name)"]
+                    )
+                }
+                return try shaderLibrary.device.makeComputePipelineState(function: fn)
+            }
+            self.dW1HobbitOnlyPSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_fast")
+            self.dW2HobbitOnlyPSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_fast")
+            self.dW1HobbitC12PSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_c12")
+            self.dW2HobbitC12PSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_c12")
+            self.dW1HobbitC4PSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_c4")
+            self.dW2HobbitC4PSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_c4")
+            self.dW1HobbitC4HalfPSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_c4_half")
+            self.dW2HobbitC4HalfPSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_c4_half")
+            self.dW1HobbitMixedHalfPSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_mixed_half")
+            self.dW2HobbitMixedHalfPSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_mixed_half")
+            self.dW1HobbitC12HalfPSO = try makeDPSO("v2_bimodal_moe_w1_hobbit_c12_half")
+            self.dW2HobbitC12HalfPSO = try makeDPSO("v2_bimodal_moe_w2_hobbit_c12_half")
+        } else {
+            self.dW1HobbitOnlyPSO = self.w1HobbitOnlyPSO
+            self.dW2HobbitOnlyPSO = self.w2HobbitOnlyPSO
+            self.dW1HobbitC12PSO = self.w1HobbitC12PSO
+            self.dW2HobbitC12PSO = self.w2HobbitC12PSO
+            self.dW1HobbitC4PSO = self.w1HobbitC4PSO
+            self.dW2HobbitC4PSO = self.w2HobbitC4PSO
+            self.dW1HobbitC4HalfPSO = self.w1HobbitC4HalfPSO
+            self.dW2HobbitC4HalfPSO = self.w2HobbitC4HalfPSO
+            self.dW1HobbitMixedHalfPSO = self.w1HobbitMixedHalfPSO
+            self.dW2HobbitMixedHalfPSO = self.w2HobbitMixedHalfPSO
+            self.dW1HobbitC12HalfPSO = self.w1HobbitC12HalfPSO
+            self.dW2HobbitC12HalfPSO = self.w2HobbitC12HalfPSO
+        }
+    }
+
+    @inline(__always)
+    private func isMTPLayer(_ layerIndex: UInt32) -> Bool {
+        layerIndex == UInt32(28)
+    }
+
+    @inline(__always)
+    private func effectiveCodebookOffset(layerIndex: UInt32, offset: Int) -> Int {
+        if isMTPLayer(layerIndex) && mtpCodebookOffsetDelta != 0 {
+            return offset + mtpCodebookOffsetDelta
+        }
+        return offset
     }
 
     /// Encodes high-occupancy split `MXFP4` (`<= 8 KiB` SRAM = `4` TGs/core = `2.0x` M2 warps!) + `HOBBIT-2D32` (`2` TGs/core)
@@ -4434,9 +4666,11 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     ) {
         var dp = params
         let tg = MTLSize(width: 128, height: 1, depth: 1)
+        let mtp = isMTPLayer(params.layerCodebookIndex)
+        let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(zLatentBuf, offset: zLatentOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
@@ -4445,20 +4679,20 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         // Single coalesced dispatch handles BOTH MXFP4 and HOBBIT buckets (branch is per-bucket) and
         // mixes `count <= 2` scalar-dot + `count >= 3` MMA paths, instead of launching two
         // full indirect grids where half the threadgroups early-return on format mismatch.
-        encoder.setComputePipelineState(useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO)
+        encoder.setComputePipelineState(mtp ? dW1HobbitC12PSO : (useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO))
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
         encoder.setComputePipelineState(w1SqReLUPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
         encoder.setBuffer(effectiveWeightsBuf, offset: effectiveWeightsOffset, index: 5)
         encoder.setBuffer(pairLatentOutBuf, offset: pairLatentOutOffset, index: 6)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-        encoder.setComputePipelineState(useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO)
+        encoder.setComputePipelineState(mtp ? dW2HobbitC12PSO : (useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO))
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
         encoder.setComputePipelineState(w2PerPairPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
@@ -4481,25 +4715,27 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     ) {
         var dp = params
         let tg = MTLSize(width: 128, height: 1, depth: 1)
+        let mtp = isMTPLayer(params.layerCodebookIndex)
+        let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(zLatentBuf, offset: zLatentOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 5)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
-        encoder.setComputePipelineState(w1HobbitC4HalfPSO)
+        encoder.setComputePipelineState(mtp ? dW1HobbitC4HalfPSO : w1HobbitC4HalfPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
         encoder.setBuffer(effectiveWeightsBuf, offset: effectiveWeightsOffset, index: 5)
         encoder.setBuffer(pairLatentOutBuf, offset: pairLatentOutOffset, index: 6)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
-        encoder.setComputePipelineState(w2HobbitC4HalfPSO)
+        encoder.setComputePipelineState(mtp ? dW2HobbitC4HalfPSO : w2HobbitC4HalfPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
     }
 
@@ -4519,24 +4755,26 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     ) {
         var dp = params
         let tg = MTLSize(width: 128, height: 1, depth: 1)
+        let mtp = isMTPLayer(params.layerCodebookIndex)
+        let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(zLatentBuf, offset: zLatentOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 5)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
         if ownedKind != 0 {
-            encoder.setComputePipelineState(useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO)
+            encoder.setComputePipelineState(mtp ? dW1HobbitC12PSO : (useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO))
             encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
         }
         if ownedKind != 1 {
-            encoder.setComputePipelineState(useHalfC4 ? w1HobbitC4HalfPSO : w1HobbitC4PSO)
+            encoder.setComputePipelineState(mtp ? dW1HobbitC4PSO : (useHalfC4 ? w1HobbitC4HalfPSO : w1HobbitC4PSO))
             encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
         }
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
@@ -4544,11 +4782,11 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         encoder.setBuffer(pairLatentOutBuf, offset: pairLatentOutOffset, index: 6)
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
         if ownedKind != 0 {
-            encoder.setComputePipelineState(useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO)
+            encoder.setComputePipelineState(mtp ? dW2HobbitC12PSO : (useHalfC12 ? w2HobbitC12HalfPSO : w2HobbitC12PSO))
             encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
         }
         if ownedKind != 1 {
-            encoder.setComputePipelineState(useHalfC4 ? w2HobbitC4HalfPSO : w2HobbitC4PSO)
+            encoder.setComputePipelineState(mtp ? dW2HobbitC4PSO : (useHalfC4 ? w2HobbitC4HalfPSO : w2HobbitC4PSO))
             encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w2IndirectOffset, threadsPerThreadgroup: tg)
         }
     }
@@ -4570,7 +4808,10 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         params: BimodalLatentMoEShaders.MoEDispatchParams,
         ownedKind: Int = -1
     ) {
-        if params.batchM <= 4 {
+        // Exact all-MXFP4 target layers need the general coalesced MXFP4 kernels even
+        // at M<=4; the HOBBIT-only c12/c4 path is only for HOBBIT target layers and
+        // MTP Block-40 (layerCodebookIndex == 28, always Variant-D HOBBIT).
+        if params.batchM <= 4 && !(forceGeneralTargetPath && params.layerCodebookIndex != 28) {
             encodeSplitRoutedHobbitC4Indirect(
                 encoder: encoder,
                 expertArenaBuf: expertArenaBuf,
@@ -4621,11 +4862,13 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         guard numActive > 0 else { return }
         var dp = params
         let tg = MTLSize(width: 128, height: 1, depth: 1)
+        let mtp = isMTPLayer(params.layerCodebookIndex)
+        let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
         let gW1 = MTLSize(width: 16, height: numActive, depth: 1)
         let gW2 = MTLSize(width: 12, height: numActive, depth: 1)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(zLatentBuf, offset: zLatentOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
@@ -4633,11 +4876,11 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 6)
         encoder.setComputePipelineState(w1MXFP4OnlyPSO)
         encoder.dispatchThreadgroups(gW1, threadsPerThreadgroup: tg)
-        encoder.setComputePipelineState(w1HobbitOnlyPSO)
+        encoder.setComputePipelineState(mtp ? dW1HobbitOnlyPSO : w1HobbitOnlyPSO)
         encoder.dispatchThreadgroups(gW1, threadsPerThreadgroup: tg)
 
         encoder.setBuffer(expertArenaBuf, offset: 0, index: 0)
-        encoder.setBuffer(codebooksBuf, offset: codebooksOffset, index: 1)
+        encoder.setBuffer(codebooksBuf, offset: cbOffset, index: 1)
         encoder.setBuffer(intermBuf, offset: intermOffset, index: 2)
         encoder.setBuffer(activeBucketsBuf, offset: activeBucketsOffset, index: 3)
         encoder.setBuffer(compactedPairsBuf, offset: compactedPairsOffset, index: 4)
@@ -4646,7 +4889,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         encoder.setBytes(&dp, length: MemoryLayout<BimodalLatentMoEShaders.MoEDispatchParams>.stride, index: 7)
         encoder.setComputePipelineState(w2MXFP4OnlyPSO)
         encoder.dispatchThreadgroups(gW2, threadsPerThreadgroup: tg)
-        encoder.setComputePipelineState(w2HobbitOnlyPSO)
+        encoder.setComputePipelineState(mtp ? dW2HobbitOnlyPSO : w2HobbitOnlyPSO)
         encoder.dispatchThreadgroups(gW2, threadsPerThreadgroup: tg)
     }
 }

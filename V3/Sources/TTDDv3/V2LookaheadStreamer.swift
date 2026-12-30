@@ -61,7 +61,7 @@ public struct V2LookaheadColdExpert: Equatable, Sendable {
         self.moeOrdinal = moeOrdinal
         self.blockIndex = blockIndex
         self.expertID = expertID
-        self.fileOffset = UInt64(moeOrdinal * 512 + expertID) * UInt64(Hobbit2D32Layout.sliceBytes)
+        self.fileOffset = UInt64(moeOrdinal * 512 + expertID) * UInt64(V2Constants.hobbitSliceBytes)
     }
 }
 
@@ -143,7 +143,13 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
             return v
         }
-        return 12
+        return V3ExactMXFP4Runtime.enabled ? 10 : 12
+    }()
+    public static let lookaheadDepth: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_DEPTH"], let v = Int(raw), v >= 1, v <= 12 {
+            return v
+        }
+        return 3
     }()
 
     private let moeBlockIndices: [Int]
@@ -274,7 +280,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
             if dma != nil {
-                let bytes = self.dmaWindowSlices * Hobbit2D32Layout.sliceBytes
+                let bytes = self.dmaWindowSlices * V2Constants.hobbitSliceBytes
                 var raw: UnsafeMutableRawPointer?
                 guard posix_memalign(&raw, V2Constants.pageSize, bytes) == 0, let raw else {
                     throw V2LookaheadError.allocationFailed(bytes)
@@ -358,7 +364,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             return (0..<moeBlockIndices.count).contains(currentBlock) ? currentBlock : nil
         }
         guard let ordinal = moeBlockIndices.firstIndex(of: currentBlock) else { return nil }
-        let target = ordinal + 3
+        let target = ordinal + Self.lookaheadDepth
         return target < moeBlockIndices.count ? target : nil
     }
 
@@ -614,12 +620,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     moeOrdinal: target, blockIndex: block, expertID: expert
                 )
                 let destination = window.advanced(
-                    by: (index - batchStart) * Hobbit2D32Layout.sliceBytes
+                    by: (index - batchStart) * V2Constants.hobbitSliceBytes
                 )
                 requests.append(
                     V2NVMeReader.ReadRequest(
                         fileOffset: cold.fileOffset, destination: destination,
-                        byteCount: Hobbit2D32Layout.sliceBytes
+                        byteCount: V2Constants.hobbitSliceBytes
                     )
                 )
             }
@@ -747,12 +753,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 requests.reserveCapacity(batchEnd - batchStart)
                 for idx in batchStart..<batchEnd {
                     let cold = stillCold[idx]
-                    let destination = window.advanced(by: (idx - batchStart) * Hobbit2D32Layout.sliceBytes)
+                    let destination = window.advanced(by: (idx - batchStart) * V2Constants.hobbitSliceBytes)
                     requests.append(
                         V2NVMeReader.ReadRequest(
                             fileOffset: cold.fileOffset,
                             destination: destination,
-                            byteCount: Hobbit2D32Layout.sliceBytes
+                            byteCount: V2Constants.hobbitSliceBytes
                         )
                     )
                 }
