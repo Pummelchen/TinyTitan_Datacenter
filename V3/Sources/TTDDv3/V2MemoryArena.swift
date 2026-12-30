@@ -39,8 +39,14 @@ public final class V2MemoryArena: @unchecked Sendable {
         from hot: [V2NodeManifest.HotExpertSlotEntry]
     ) -> [V2NodeManifest.HotExpertSlotEntry] {
         if V3ExactMXFP4Runtime.enabled {
-            // Exact MXFP4 T1 holds 2,529 slices (< 2,688 hot keys): seed the hottest 90/layer = 2,520.
-            let perLayerCap = max(1, min(96, v3AllHobbitAdaptiveTier1Slots / V2Constants.moeBlockCount))
+            // Exact MXFP4 T1 holds 2,529 slices (< 2,688 hot keys); default 0 seeds/layer
+            // leaves the entire T1 pool adaptive (probe-optimal). Diagnostic override
+            // `TTDD_V3_EXACT_SEEDS_PER_LAYER=0..96` can seed up to 90/layer.
+            let defaultCap = max(1, min(96, v3AllHobbitAdaptiveTier1Slots / V2Constants.moeBlockCount))
+            let envCap = Int(ProcessInfo.processInfo.environment["TTDD_V3_EXACT_SEEDS_PER_LAYER"] ?? "")
+            // Measured on exact-mode probes: a fully adaptive T1 pool (0 fixed seeds;
+            // cold experts fit/T2-preload then adapt) beat 32-90 fixed seeds/layer.
+            let perLayerCap = max(0, min(defaultCap, envCap ?? 0))
             var used = [Int](repeating: 0, count: V2Constants.moeBlockCount)
             var out: [V2NodeManifest.HotExpertSlotEntry] = []
             out.reserveCapacity(perLayerCap * V2Constants.moeBlockCount)

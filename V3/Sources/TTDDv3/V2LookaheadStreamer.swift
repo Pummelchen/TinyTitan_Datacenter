@@ -145,12 +145,23 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         }
         return V3ExactMXFP4Runtime.enabled ? 10 : 12
     }()
-    public static let lookaheadDepth: Int = {
+    private static let lookaheadDepthOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_DEPTH"], let v = Int(raw), v >= 1, v <= 12 {
             return v
         }
-        return 3
+        return nil
     }()
+    public static let lookaheadDepth: Int = {
+        if let v = lookaheadDepthOverride { return v }
+        return V3ExactMXFP4Runtime.enabled ? 2 : 3
+    }()
+    private static func adaptiveLookaheadDepth(spineRowCount: Int) -> Int {
+        if let v = lookaheadDepthOverride { return v }
+        if V3ExactMXFP4Runtime.enabled {
+            return spineRowCount <= 1 ? 2 : 1
+        }
+        return 3
+    }
 
     private let moeBlockIndices: [Int]
     private let gateLayers: [V2LookaheadGateLayer]
@@ -358,13 +369,14 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     /// a current MoE ordinal `o` prefetches `o + 3`.
     public static func targetMoEOrdinal(
         currentBlock: Int,
-        moeBlockIndices: [Int]
+        moeBlockIndices: [Int],
+        depth: Int? = nil
     ) -> Int? {
         if (0...2).contains(currentBlock) {
             return (0..<moeBlockIndices.count).contains(currentBlock) ? currentBlock : nil
         }
         guard let ordinal = moeBlockIndices.firstIndex(of: currentBlock) else { return nil }
-        let target = ordinal + Self.lookaheadDepth
+        let target = ordinal + (depth ?? Self.lookaheadDepth)
         return target < moeBlockIndices.count ? target : nil
     }
 
@@ -463,14 +475,15 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     public func planLookahead(
         currentBlock: Int,
         hiddenSpineBF16: UnsafePointer<UInt16>,
-        spineRowCount: Int
+        spineRowCount: Int,
+        depth: Int? = nil
     ) throws -> V2LookaheadDecision {
         guard (1...Self.maxSpineRows).contains(spineRowCount) else {
             throw V2LookaheadError.invalidRoute("spineRowCount must be 1...16")
         }
         let start = DispatchTime.now().uptimeNanoseconds
         guard let target = Self.targetMoEOrdinal(
-            currentBlock: currentBlock, moeBlockIndices: moeBlockIndices
+            currentBlock: currentBlock, moeBlockIndices: moeBlockIndices, depth: depth
         ) else {
             return V2LookaheadDecision(
                 targetMoEOrdinal: nil, predictedExpertIDs: [], coldExpertIDs: [],
@@ -598,7 +611,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     ) throws -> V2LookaheadDecision {
         let decision = try planLookahead(
             currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
-            spineRowCount: spineRowCount
+            spineRowCount: spineRowCount,
+            depth: Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
         )
         guard let target = decision.targetMoEOrdinal, !decision.coldExpertIDs.isEmpty else {
             return decision

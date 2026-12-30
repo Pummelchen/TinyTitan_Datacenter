@@ -39,7 +39,11 @@ void tb4_v2_arm64_yield(void);
 void tb4_v2_fence_acquire(void);
 void tb4_v2_fence_release(void);
 uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr);
+uint32_t tb4_v2_flag_load_relaxed(const uint32_t *ptr);
+int32_t tb4_v2_wait_ring_publish(const uint32_t *src, uint32_t tag16, size_t count,
+                                 uint32_t timeout_ms, uint32_t sleep_us);
 void tb4_v2_flag_store_release(uint32_t *ptr, uint32_t value);
+void tb4_v2_decode_ring_publish(const uint32_t *src, uint16_t *dst, size_t count);
 
 /* Opens a V2 ring from two already-open raw-L2 channels.  `next` connects to
  * rank+1 and `previous` connects to rank-1 (mod 4).  No TCP/UDP/Unix socket

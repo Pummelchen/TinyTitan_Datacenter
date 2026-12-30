@@ -3404,6 +3404,45 @@ uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr) {
 void tb4_v2_flag_store_release(uint32_t *ptr, uint32_t value) {
   __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
 }
+uint32_t tb4_v2_flag_load_relaxed(const uint32_t *ptr) {
+  return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+}
+int32_t tb4_v2_wait_ring_publish(const uint32_t *src, uint32_t tag16, size_t count,
+                                 uint32_t timeout_ms, uint32_t sleep_us) {
+  if (src == NULL || count > 131072U) return -1;
+  size_t i = 0U;
+  uint32_t spins = 0U;
+  const uint64_t deadline = wt_now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (i < count) {
+    const uint32_t word = __atomic_load_n(src + i, __ATOMIC_RELAXED);
+    if ((word >> 16) == tag16) {
+      i++;
+      continue;
+    }
+    spins++;
+    if (sleep_us > 0U) {
+      if ((spins & 15U) == 0U) (void)usleep(sleep_us);
+    } else if ((spins & 7U) == 0U) {
+      tb4_arm64_yield();
+    }
+    if ((spins & 0xFFFU) == 0U && wt_now_us() > deadline) return -1;
+  }
+  return 0;
+}
+void tb4_v2_decode_ring_publish(const uint32_t *src, uint16_t *dst, size_t count) {
+  size_t i = 0;
+#if defined(__aarch64__)
+  for (; i + 8 <= count; i += 8) {
+    const uint32x4_t a = vld1q_u32(src + i);
+    const uint32x4_t b = vld1q_u32(src + i + 4);
+    const uint16x8_t out = vcombine_u16(vmovn_u32(a), vmovn_u32(b));
+    vst1q_u16(dst + i, out);
+  }
+#endif
+  for (; i < count; ++i) {
+    dst[i] = (uint16_t)src[i];
+  }
+}
 
 int32_t wt_tb4_message_channel_is_l2(const wt_tb4_message_channel_t *channel) {
   if (channel == NULL) return 0;

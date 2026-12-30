@@ -939,7 +939,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"] ?? "") ?? 4
         return max(1, min(16, raw))
     }()
-    private static let v3CPULmhead = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] == "1"
+    private static let v3CPULmhead: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] {
+            return raw == "1"
+        }
+        return V3ExactMXFP4Runtime.enabled
+    }()
     private static let v3CPULmheadGPURows: Int = {
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD_GPU_ROWS"] ?? "") ?? 49_152
         return max(0, min(V2Constants.vocabShardRows, raw))
@@ -6349,6 +6354,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let completedOrdinalA = Mutex<Int>(-1)
         let completedOrdinalB = Mutex<Int>(-1)
         let slotResolveUsA = Mutex<Double>(0)
+        let slotShortcutUsA = Mutex<Double>(0)
+        let slotPostSignalUsA = Mutex<Double>(0)
         let slotResolveUsB = Mutex<Double>(0)
         let slotWorkerWaitUsA = Mutex<Double>(0)
         let slotWorkerPumpUsA = Mutex<Double>(0)
@@ -6966,9 +6973,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             }
                             ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
                         }
+                        if Self.k0ProfileEnabled {
+                            let dtSC = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotShortcutUsA.withLock { $0 += dtSC }
+                        }
                         w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                         resolveSlotA(hs)
+                        let tPost0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         postSignalSlotA(hs)
+                        if Self.k0ProfileEnabled {
+                            let dtPost = V2Trace.continuousTimeMicroseconds() - tPost0
+                            slotPostSignalUsA.withLock { $0 += dtPost }
+                        }
                         tb4V2FenceRelease()
                         slotEventA.signaledValue = hs.waitValue
                         if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
@@ -7073,28 +7089,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .assumingMemoryBound(to: UInt32.self)
                         let count = bar.bf16ElementCount
                         let tag16 = UInt32(truncatingIfNeeded: bar.signalValue) & 0xFFFF
-                        var spins: UInt64 = 0
                         let tPoll0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
-                        let deadline = V2Trace.continuousTimeMicroseconds() + 5_000_000.0
-                        while true {
-                            var allReady = true
-                            for i in 0..<count {
-                                if (tb4V2FlagLoadAcquire(pubPtr + i) >> 16) != tag16 {
-                                    allReady = false
-                                    break
-                                }
-                            }
-                            if allReady { break }
-                            spins &+= 1
-                            if Self.v3PumpSleepUs > 0 {
-                                if (spins & 15) == 0 { usleep(Self.v3PumpSleepUs) }
-                            } else if (spins & 7) == 0 {
-                                V2PolledRingEngine.pollYield()
-                            }
-                            if (spins & 0xFFF) == 0, V2Trace.continuousTimeMicroseconds() > deadline {
-                                let got = tb4V2FlagLoadAcquire(pubPtr)
-                                throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tag16) got=\(got >> 16)")
-                            }
+                        // Monotonic frontier inside a single C call: each word's tag is written
+                        // once per barrier and never reverts until after the ring wait releases
+                        // the GPU, so already matched words are never re-scanned.
+                        let pollStatus = tb4V2WaitRingPublish(
+                            pubPtr, tag16, count, 5_000, Self.v3PumpSleepUs
+                        )
+                        if pollStatus != 0 {
+                            let got = tb4V2FlagLoadAcquire(pubPtr)
+                            throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tag16) got=\(got >> 16)")
                         }
                         if Self.k0ProfileEnabled {
                             ringPollOwnUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tPoll0 }
@@ -7105,9 +7109,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         let reducePtr = useSeparateReduce ? cpuReducePtr : ringPtrA
                         let localRingPtr = useSeparateReduce ? reducePtr : ringPtrA.advanced(by: destOffset)
                         tb4V2FenceAcquire()
-                        for i in 0..<count {
-                            localRingPtr[i] = UInt16(truncatingIfNeeded: tb4V2FlagLoadAcquire(pubPtr + i) & 0xFFFF)
-                        }
+                        tb4V2DecodeRingPublish(pubPtr, localRingPtr, count)
                         let tDecode1 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         if Self.k0ProfileEnabled {
                             ringDecodeUs.withLock { $0 += tDecode1 - tDecode0 }
@@ -7115,11 +7117,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         if Self.v3MockRing {
                             tb4V2FenceRelease()
                         } else {
+                            let tColl0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                             ringEngine.allReduceOnlyBF16(
                                 ptr: localRingPtr,
                                 count: count,
                                 seq: UInt32(truncatingIfNeeded: bar.signalValue)
                             )
+                            if Self.k0ProfileEnabled {
+                                let dtColl = V2Trace.continuousTimeMicroseconds() - tColl0
+                                ringCollectiveUs.withLock { $0 += dtColl }
+                            }
                         }
                         if useSeparateReduce {
                             // Hand the reduced routed-latent slice back to the GPU buffer that
@@ -7464,6 +7471,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "ring_poll_wait_us": ringPollWaitUs.withLock { $0 },
                 "ring_collective_us": ringCollectiveUs.withLock { $0 },
                 "ring_poll_own_us": ringPollOwnUs.withLock { $0 },
+                "slot_cpu_shortcut_us": slotShortcutUsA.withLock { $0 },
+                "slot_post_signal_us": slotPostSignalUsA.withLock { $0 },
                 "ring_decode_us": ringDecodeUs.withLock { $0 },
                 "ring_cpu_wide_us": ringCpuWideUs.withLock { $0 }
             ])

@@ -99,6 +99,21 @@ public func tb4V2FenceRelease() { tb4ReleaseFence() }
 @_silgen_name("tb4_v2_flag_load_acquire")
 public func tb4V2FlagLoadAcquire(_ ptr: UnsafePointer<UInt32>) -> UInt32
 
+@_silgen_name("tb4_v2_flag_load_relaxed")
+public func tb4V2FlagLoadRelaxed(_ ptr: UnsafePointer<UInt32>) -> UInt32
+
+@_silgen_name("tb4_v2_wait_ring_publish")
+public func tb4V2WaitRingPublish(
+    _ src: UnsafePointer<UInt32>,
+    _ tag16: UInt32,
+    _ count: Int,
+    _ timeoutMs: UInt32,
+    _ sleepUs: UInt32
+) -> Int32
+
+@_silgen_name("tb4_v2_decode_ring_publish")
+public func tb4V2DecodeRingPublish(_ src: UnsafePointer<UInt32>, _ dst: UnsafeMutablePointer<UInt16>, _ count: Int)
+
 @_silgen_name("tb4_v2_flag_store_release")
 public func tb4V2FlagStoreRelease(_ ptr: UnsafeMutablePointer<UInt32>, _ value: UInt32)
 
