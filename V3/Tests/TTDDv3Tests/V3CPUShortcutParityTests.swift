@@ -119,6 +119,32 @@ final class V3CPUShortcutParityTests: XCTestCase {
             XCTAssertEqual(lDiff, 0)
             XCTAssertEqual(idDiff, 0)
             XCTAssertEqual(wDiff, 0)
+
+            // Fast preconverted-xf pairwise-add NEON path must be bit-exact with the legacy path.
+            let xf = UnsafeMutablePointer<Float>.allocate(capacity: M * cols)
+            xf.initialize(repeating: 0, count: M * cols)
+            ttddCPUShortcutPrepX(xP, xf, Int32(M), Int32(cols))
+            let zFast = device.makeBuffer(length: M * latentRows * 2, options: .storageModeShared)!
+            let logitsFast = device.makeBuffer(length: M * gateRows * 4, options: .storageModeShared)!
+            let zfP = zFast.contents().assumingMemoryBound(to: UInt16.self)
+            let lfP = logitsFast.contents().assumingMemoryBound(to: Float.self)
+            let tf0 = V2Trace.continuousTimeMicroseconds()
+            DispatchQueue.concurrentPerform(iterations: 4) { part in
+                let r0 = totalRows * part / 4
+                let r1 = totalRows * (part + 1) / 4
+                ttddCPUShortcutDownGateRowsPre(xf, dP, sP, gP, zfP, lfP, Int32(M), Int32(latentRows), Int32(gateRows), Int32(cols), Int32(r0), Int32(r1))
+            }
+            let tf1 = V2Trace.continuousTimeMicroseconds()
+            print("V3-CPU-SHORTCUT-FAST-TIME M=\(M) down_gate_us=\(tf1 - tf0)")
+            var fastZDiff = 0
+            for i in 0..<(M * latentRows) where zc[i] != zfP[i] { fastZDiff += 1 }
+            var fastLDiff = 0
+            for i in 0..<(M * gateRows) where lc[i].bitPattern != lfP[i].bitPattern { fastLDiff += 1 }
+            print("V3-CPU-SHORTCUT-FAST M=\(M) zDiff=\(fastZDiff) logitDiff=\(fastLDiff)")
+            XCTAssertEqual(fastZDiff, 0)
+            XCTAssertEqual(fastLDiff, 0)
+            xf.deinitialize(count: M * cols)
+            xf.deallocate()
         }
     }
 }

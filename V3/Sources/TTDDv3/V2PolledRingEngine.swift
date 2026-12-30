@@ -153,6 +153,30 @@ public func ttddCPUShortcutDownGateRows(
     _ rowEnd: Int32
 )
 
+@_silgen_name("ttdd_cpu_shortcut_prep_x")
+public func ttddCPUShortcutPrepX(
+    _ xSc: UnsafePointer<UInt16>,
+    _ xf: UnsafeMutablePointer<Float>,
+    _ M: Int32,
+    _ cols: Int32
+)
+
+@_silgen_name("ttdd_cpu_shortcut_down_gate_rows_pre")
+public func ttddCPUShortcutDownGateRowsPre(
+    _ xf: UnsafePointer<Float>,
+    _ downQs: UnsafePointer<Int8>,
+    _ downScales: UnsafePointer<UInt16>,
+    _ gateBF16: UnsafePointer<UInt16>,
+    _ zLatent: UnsafeMutablePointer<UInt16>,
+    _ gateLogits: UnsafeMutablePointer<Float>,
+    _ M: Int32,
+    _ latentRows: Int32,
+    _ gateRows: Int32,
+    _ cols: Int32,
+    _ rowStart: Int32,
+    _ rowEnd: Int32
+)
+
 @_silgen_name("ttdd_cpu_router_topk10")
 public func ttddCPURouterTopK10(
     _ gateLogits: UnsafePointer<Float>,

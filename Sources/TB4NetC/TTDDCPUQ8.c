@@ -848,6 +848,24 @@ void ttdd_cpu_shortcut_down_gate_rows(
     int cols,
     int row_start,
     int row_end);
+void ttdd_cpu_shortcut_prep_x(
+    const uint16_t *x_sc_bf16,
+    float *xf,
+    int M,
+    int cols);
+void ttdd_cpu_shortcut_down_gate_rows_pre(
+    const float *xf,
+    const int8_t *down_qs,
+    const uint16_t *down_scales_half,
+    const uint16_t *gate_bf16,
+    uint16_t *z_latent_bf16,
+    float *gate_logits,
+    int M,
+    int latent_rows,
+    int gate_rows,
+    int cols,
+    int row_start,
+    int row_end);
 void ttdd_cpu_router_topk10(
     const float *gate_logits,
     const float *biases,
@@ -880,6 +898,29 @@ static inline float ttdd_shortcut_dotf4(const float32x4_t w[4], const float *x) 
   const float s2 = vaddvq_f32(vmulq_f32(w[2], vld1q_f32(x + 8)));
   const float s3 = vaddvq_f32(vmulq_f32(w[3], vld1q_f32(x + 12)));
   return (s0 + s1) + (s2 + s3);
+}
+/* Pairwise-add formulation with identical rounding tree to `ttdd_shortcut_dotf4`:
+ * (p0.x+p0.y)+(p0.z+p0.w) etc., then ((s0+s1)+(s2+s3)). */
+static inline float ttdd_shortcut_dotf4_padd(const float32x4_t w[4], const float *x) {
+  const float32x4_t p0 = vmulq_f32(w[0], vld1q_f32(x + 0));
+  const float32x4_t p1 = vmulq_f32(w[1], vld1q_f32(x + 4));
+  const float32x4_t p2 = vmulq_f32(w[2], vld1q_f32(x + 8));
+  const float32x4_t p3 = vmulq_f32(w[3], vld1q_f32(x + 12));
+  const float32x4_t q01 = vpaddq_f32(p0, p1);
+  const float32x4_t q23 = vpaddq_f32(p2, p3);
+  const float32x4_t q = vpaddq_f32(q01, q23);
+  const float32x2_t a = vpadd_f32(vget_low_f32(q), vget_high_f32(q));
+  return vget_lane_f32(a, 0) + vget_lane_f32(a, 1);
+}
+static inline void ttdd_shortcut_bf16_to_f4_fast(const uint16_t *w, float32x4_t out[4]) {
+  const uint16x4_t u0 = vld1_u16(w + 0);
+  const uint16x4_t u1 = vld1_u16(w + 4);
+  const uint16x4_t u2 = vld1_u16(w + 8);
+  const uint16x4_t u3 = vld1_u16(w + 12);
+  out[0] = vreinterpretq_f32_u32(vshll_n_u16(u0, 16));
+  out[1] = vreinterpretq_f32_u32(vshll_n_u16(u1, 16));
+  out[2] = vreinterpretq_f32_u32(vshll_n_u16(u2, 16));
+  out[3] = vreinterpretq_f32_u32(vshll_n_u16(u3, 16));
 }
 #endif
 
@@ -970,6 +1011,113 @@ void ttdd_cpu_shortcut_down_gate_rows(
   }
 #else
   (void)x_sc_bf16; (void)down_qs; (void)down_scales_half; (void)gate_bf16;
+  (void)z_latent_bf16; (void)gate_logits; (void)M; (void)latent_rows;
+  (void)gate_rows; (void)cols; (void)row_start; (void)row_end;
+#endif
+}
+
+void ttdd_cpu_shortcut_prep_x(
+    const uint16_t *x_sc_bf16,
+    float *xf,
+    int M,
+    int cols) {
+#if defined(__aarch64__)
+  if (x_sc_bf16 == NULL || xf == NULL || M <= 0 || M > 4 ||
+      cols <= 0 || cols > 3072) {
+    return;
+  }
+  for (int m = 0; m < M; ++m) {
+    const uint16_t *xr = x_sc_bf16 + (size_t)m * (size_t)cols;
+    float *dst = xf + (size_t)m * (size_t)cols;
+    for (int c = 0; c < cols; ++c) dst[c] = ttdd_bf16_to_f32(xr[c]);
+  }
+#else
+  (void)x_sc_bf16; (void)xf; (void)M; (void)cols;
+#endif
+}
+
+void ttdd_cpu_shortcut_down_gate_rows_pre(
+    const float *xf,
+    const int8_t *down_qs,
+    const uint16_t *down_scales_half,
+    const uint16_t *gate_bf16,
+    uint16_t *z_latent_bf16,
+    float *gate_logits,
+    int M,
+    int latent_rows,
+    int gate_rows,
+    int cols,
+    int row_start,
+    int row_end) {
+#if defined(__aarch64__)
+  if (xf == NULL || down_qs == NULL || down_scales_half == NULL ||
+      gate_bf16 == NULL || z_latent_bf16 == NULL || gate_logits == NULL ||
+      M <= 0 || M > 4 || latent_rows <= 0 || gate_rows <= 0 ||
+      cols <= 0 || cols > 3072 || (cols & 31) != 0 ||
+      row_start < 0 || row_end > latent_rows + gate_rows || row_start >= row_end) {
+    return;
+  }
+  const int groups = cols >> 5;
+  const int total_rows = latent_rows + gate_rows;
+  for (int row = row_start; row < row_end; ++row) {
+    if (row >= total_rows) break;
+    float acc[4][16] = {{0}};
+    if (row < latent_rows) {
+      const int8_t *qr = down_qs + (size_t)row * (size_t)cols;
+      const uint16_t *sr = down_scales_half + (size_t)row * (size_t)groups;
+      for (int tileBase = 0; tileBase < cols; tileBase += 512) {
+        for (int sub = 0; sub < 512; sub += 256) {
+          const int base = tileBase + sub;
+          for (int l = 0; l < 16; ++l) {
+            const int col = base + l * 16;
+            if (col + 16 <= cols) {
+              const float sc = ttdd_f16_to_f32(sr[col >> 5]);
+              float32x4_t w[4];
+              ttdd_shortcut_q8_to_f4(vld1q_s8(qr + col), w);
+              for (int m = 0; m < M; ++m) {
+                const float dot = ttdd_shortcut_dotf4_padd(w, xf + (size_t)m * (size_t)cols + col);
+                acc[m][l] = fmaf(dot, sc, acc[m][l]);
+              }
+            }
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) {
+        for (int off = 8; off >= 1; off >>= 1) {
+          for (int i = 0; i < off; ++i) acc[m][i] = acc[m][i] + acc[m][i + off];
+        }
+        z_latent_bf16[(size_t)m * (size_t)latent_rows + (size_t)row] =
+            ttdd_f32_to_bf16_rne(acc[m][0]);
+      }
+    } else {
+      const int grow = row - latent_rows;
+      const uint16_t *gr = gate_bf16 + (size_t)grow * (size_t)cols;
+      for (int tileBase = 0; tileBase < cols; tileBase += 512) {
+        for (int sub = 0; sub < 512; sub += 256) {
+          const int base = tileBase + sub;
+          for (int l = 0; l < 16; ++l) {
+            const int col = base + l * 16;
+            if (col + 16 <= cols) {
+              float32x4_t w[4];
+              ttdd_shortcut_bf16_to_f4_fast(gr + col, w);
+              for (int m = 0; m < M; ++m) {
+                const float dot = ttdd_shortcut_dotf4_padd(w, xf + (size_t)m * (size_t)cols + col);
+                acc[m][l] = acc[m][l] + dot;
+              }
+            }
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) {
+        for (int off = 8; off >= 1; off >>= 1) {
+          for (int i = 0; i < off; ++i) acc[m][i] = acc[m][i] + acc[m][i + off];
+        }
+        gate_logits[(size_t)m * (size_t)gate_rows + (size_t)grow] = acc[m][0];
+      }
+    }
+  }
+#else
+  (void)xf; (void)down_qs; (void)down_scales_half; (void)gate_bf16;
   (void)z_latent_bf16; (void)gate_logits; (void)M; (void)latent_rows;
   (void)gate_rows; (void)cols; (void)row_start; (void)row_end;
 #endif

@@ -853,6 +853,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private let persistentPrefetchWorker: V2ThreadTopology.PersistentPCoreWorker
     private var staticWave0Staged: Bool = false
     private var staticWave1Staged: Bool = false
+    private let cpuShortcutXfBuffer: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 4 * 3_072)
+        p.initialize(repeating: 0, count: 4 * 3_072)
+        return p
+    }()
     private let wave0Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 0)
     private let wave1Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 1)
     private var profile0Streamer: V2Profile0MXFP4Streamer?
@@ -921,7 +926,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CombinedPump = ProcessInfo.processInfo.environment["TTDD_V3_COMBINED_PUMP"] != "0"
     private static let v3CallbackMask: UInt32 = {
         if ProcessInfo.processInfo.environment["TTDD_V3_NO_COMPUTE"] == "1" { return 0 }
-        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CALLBACK_MASK"], let v = UInt32(raw) { return v }
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CALLBACK_MASK"] {
+            let normalized = raw.lowercased().hasPrefix("0x") ? String(raw.dropFirst(2)) : raw
+            if let v = UInt32(normalized, radix: 16) { return v }
+        }
         return 0x3f
     }()
     private static let v3StaticDescFast = ProcessInfo.processInfo.environment["TTDD_V3_STATIC_DESC_FAST"] == "1"
@@ -937,6 +945,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
+    private static let v3CPUShortcutFast = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_FAST"] == "1"
     private static let v3CPUShortcutTasks: Int = {
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"] ?? "") ?? 4
         return max(1, min(16, raw))
@@ -955,6 +964,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] == "1"
+    private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
     private static let v3ForceSplitK: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_FORCE_SPLITK"], let v = Int(raw), v >= 1, v <= 16 {
             return v
@@ -1193,24 +1204,35 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let env = ProcessInfo.processInfo.environment
         let ringAffinity = Int32(env["TTDD_V3_RING_AFFINITY"] ?? "") ?? 1
         let slotAffinity = Int32(env["TTDD_V3_SLOT_AFFINITY"] ?? "") ?? 1
+        let ringWorkerQoS: qos_class_t = env["TTDD_V3_RING_QOS"] == "utility"
+            ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE
+        let slotWorkerQoS: qos_class_t = env["TTDD_V3_SLOT_QOS"] == "utility"
+            ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE
+        let ringRealtime = env["TTDD_V3_RING_REALTIME"] == "1"
+        let slotRealtime = env["TTDD_V3_SLOT_REALTIME"] == "1"
         let pRing = try V2ThreadTopology.PersistentPCoreWorker(
             name: "ttdd.v3.pcore1.ring",
-            qos: QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: ringAffinity
+            qos: ringWorkerQoS,
+            affinityTag: ringAffinity,
+            realtime: ringRealtime
         )
         let pWorkerA = try V2ThreadTopology.PersistentPCoreWorker(
             name: "ttdd.v2.pcore2.slotA",
-            qos: QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: slotAffinity
+            qos: slotWorkerQoS,
+            affinityTag: slotAffinity,
+            realtime: slotRealtime
         )
         let pWorkerB = try V2ThreadTopology.PersistentPCoreWorker(
             name: "ttdd.v2.pcore2.slotB",
             qos: QOS_CLASS_USER_INTERACTIVE,
             affinityTag: slotAffinity
         )
+        let prefetchQoS: qos_class_t = env["TTDD_V3_PREFETCH_QOS"] == "utility"
+            ? QOS_CLASS_UTILITY : (env["TTDD_V3_PREFETCH_QOS"] == "background"
+                ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INITIATED)
         let pPrefetch = try V2ThreadTopology.PersistentPCoreWorker(
             name: "ttdd.v2.pcore3.prefetch",
-            qos: QOS_CLASS_USER_INITIATED,
+            qos: prefetchQoS,
             affinityTag: 3
         )
 
@@ -1286,6 +1308,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }
 
     deinit {
+        cpuShortcutXfBuffer.deinitialize(count: 4 * 3_072)
+        cpuShortcutXfBuffer.deallocate()
         if hotnessPersistenceEnabled {
             TTDDExpertHotness.shared.flush()
         }
@@ -3233,15 +3257,39 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             publishMetrics(activeSessions: S, waveMode: partition.mode.rawValue, treeWidthV: 1)
             return sampledTokens
         }
-        try executeDualOrSingleWave40Blocks(
-            waveABatchM: waveASlice.count,
-            waveAPrep: waveAPrep,
-            waveBBatchM: waveBSlice.count,
-            waveBPrep: waveBPrep,
-            epoch: currentEpoch,
-            activeGPUEpoch: activeGPUEpoch,
-            useProfile0LosslessMXFP4: useProfile0LosslessMXFP4
-        )
+        if Self.v3ExecWorker {
+            let execBox = V3AsyncSlotBox { [self] in
+                try self.executeDualOrSingleWave40Blocks(
+                    waveABatchM: waveASlice.count,
+                    waveAPrep: waveAPrep,
+                    waveBBatchM: waveBSlice.count,
+                    waveBPrep: waveBPrep,
+                    epoch: currentEpoch,
+                    activeGPUEpoch: activeGPUEpoch,
+                    useProfile0LosslessMXFP4: useProfile0LosslessMXFP4
+                )
+            }
+            let execError = Mutex<String?>(nil)
+            persistentRingWorker.dispatch {
+                do { try execBox.body() } catch {
+                    execError.withLock { if $0 == nil { $0 = "\(error)" } }
+                }
+            }
+            persistentRingWorker.waitUntilIdle()
+            if let msg = execError.withLock({ $0 }) {
+                throw RunnerError.gpuExecutionFailed(msg)
+            }
+        } else {
+            try executeDualOrSingleWave40Blocks(
+                waveABatchM: waveASlice.count,
+                waveAPrep: waveAPrep,
+                waveBBatchM: waveBSlice.count,
+                waveBPrep: waveBPrep,
+                epoch: currentEpoch,
+                activeGPUEpoch: activeGPUEpoch,
+                useProfile0LosslessMXFP4: useProfile0LosslessMXFP4
+            )
+        }
         let k0AfterExec = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
         if activeGPUEpoch > 0 {
@@ -5538,6 +5586,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let cols: Int
     }
 
+    private final class V3AsyncSlotBox: @unchecked Sendable {
+        let body: () throws -> Void
+        init(_ body: @escaping () throws -> Void) { self.body = body }
+    }
+
     private final class V3SlotClosureBox: @unchecked Sendable {
         let resolve: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void
         let postSignal: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void
@@ -6456,12 +6509,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             if names.isEmpty || device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") }) == nil {
                 V2Trace.emit(["debug": "counter_sets", "rank": rank, "names": names])
             }
+            let dispatchOK = device.supportsCounterSampling(.atDispatchBoundary)
+            let stageOK = device.supportsCounterSampling(.atStageBoundary)
             guard let ts = device.counterSets?.first(where: { $0.name == "timestamp" || $0.name.lowercased().contains("timestamp") }),
-                  device.supportsCounterSampling(.atDispatchBoundary),
                   let sb = try? makeFineProfileSampleBuffer(device: device, counterSet: ts, maxSamples: 1024)
             else {
                 if Self.k0ProfileEnabled {
-                    V2Trace.emit(["debug": "k0_profiler_unavailable", "rank": rank, "counter_sets": names])
+                    V2Trace.emit([
+                        "debug": "k0_profiler_unavailable", "rank": rank, "counter_sets": names,
+                        "dispatch_ok": dispatchOK, "stage_ok": stageOK
+                    ])
                 }
                 return nil
             }
@@ -7115,6 +7172,226 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         } else if Self.v3SignalOnly || Self.v3PreAck {
             // timing-only: no pump
+        } else if Self.v3BlockWait && !hasDualWave && Self.v3AsyncPump
+                    && useCombinedPump && splitMoESyncActive && cpuShortcutActivePass
+                    && Self.v3RingFlagSync && !Self.v3MockRing
+                    && !Self.v3SignalOnly && !Self.v3PreAck {
+            let slotReadySem = DispatchSemaphore(value: 0)
+            let slotWorkerBox = V3AsyncSlotBox {
+                for si in 0..<slotHandshakesA.count {
+                    let hs = slotHandshakesA[si]
+                    slotReadySem.wait()
+                    let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled
+                        ? V2Trace.continuousTimeMicroseconds() : 0
+                    let bh = self.artifacts.trunkLayout.blocks[hs.blockIndex]
+                    if case .moe(let moeH) = bh.ffn {
+                        let trunkPtr = self.artifacts.arena.trunkBuffer.contents()
+                        let xScPtr = scratchBase.ptr
+                            .advanced(by: wave0Local.xShortcutOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let downQs = trunkPtr
+                            .advanced(by: moeH.downProj.qsOffset)
+                            .assumingMemoryBound(to: Int8.self)
+                        let downScales = trunkPtr
+                            .advanced(by: moeH.downProj.scalesOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let gate = trunkPtr
+                            .advanced(by: moeH.gate.offset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let z = scratchBase.ptr
+                            .advanced(by: wave0Local.zLatentOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let logits = scratchBase.ptr
+                            .advanced(by: wave0Local.gateLogitsOffset)
+                            .assumingMemoryBound(to: Float.self)
+                        let topIDs = scratchBase.ptr
+                            .advanced(by: wave0Local.top10IDsOffset)
+                            .assumingMemoryBound(to: UInt16.self)
+                        let topWts = scratchBase.ptr
+                            .advanced(by: wave0Local.top10WeightsOffset)
+                            .assumingMemoryBound(to: Float.self)
+                        let biasOff = waveAPrep.routerBiasStagingOffset + hs.moeOrdinal * 512 * 4
+                        let biases = scratchBase.ptr
+                            .advanced(by: biasOff)
+                            .assumingMemoryBound(to: Float.self)
+                        let batchM = waveABatchM
+                        let shortcutTasks = Self.v3CPUShortcutTasks
+                        if Self.v3CPUShortcutFast {
+                            ttddCPUShortcutPrepX(xScPtr, self.cpuShortcutXfBuffer, Int32(batchM), 3_072)
+                        }
+                        DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
+                            let r0 = 768 + 512 * part / shortcutTasks
+                            let r1 = 768 + 512 * (part + 1) / shortcutTasks
+                            if Self.v3CPUShortcutFast {
+                                ttddCPUShortcutDownGateRowsPre(
+                                    self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
+                                    Int32(batchM), 768, 512, 3_072,
+                                    Int32(r0), Int32(r1)
+                                )
+                            } else {
+                                ttddCPUShortcutDownGateRows(
+                                    xScPtr, downQs, downScales, gate, z, logits,
+                                    Int32(batchM), 768, 512, 3_072,
+                                    Int32(r0), Int32(r1)
+                                )
+                            }
+                        }
+                        ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
+                        if Self.k0ProfileEnabled {
+                            let dtSC = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotShortcutUsA.withLock { $0 += dtSC }
+                        }
+                        let downArgs = CPUShortcutDownArgs(
+                            xScPtr: xScPtr, downQs: downQs, downScales: downScales,
+                            gate: gate, z: z, logits: logits,
+                            batchM: batchM, tasks: shortcutTasks,
+                            latentRows: 768, gateRows: 512, cols: 3_072
+                        )
+                        let downDone = DispatchGroup()
+                        downDone.enter()
+                        DispatchQueue.global(qos: .userInteractive).async {
+                            DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
+                                let r0 = downArgs.latentRows * part / downArgs.tasks
+                                let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
+                                if Self.v3CPUShortcutFast {
+                                    ttddCPUShortcutDownGateRowsPre(
+                                        UnsafePointer(self.cpuShortcutXfBuffer),
+                                        downArgs.downQs, downArgs.downScales,
+                                        downArgs.gate, downArgs.z, downArgs.logits,
+                                        Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                        Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                        Int32(r0), Int32(r1)
+                                    )
+                                } else {
+                                    ttddCPUShortcutDownGateRows(
+                                        downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
+                                        downArgs.gate, downArgs.z, downArgs.logits,
+                                        Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                        Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                        Int32(r0), Int32(r1)
+                                    )
+                                }
+                            }
+                            downDone.leave()
+                        }
+                        if waveABatchM > 1, Self.v3AwaitPrefetch {
+                            prefetchWorker.waitUntilIdle()
+                        }
+                        resolveSlotA(hs)
+                        downDone.wait()
+                        let tPost0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        postSignalSlotA(hs)
+                        if Self.k0ProfileEnabled {
+                            let dtPost = V2Trace.continuousTimeMicroseconds() - tPost0
+                            slotPostSignalUsA.withLock { $0 += dtPost }
+                        }
+                        tb4V2FenceRelease()
+                        self.slotEventA.signaledValue = hs.waitValue
+                        if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                            let dt = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotWorkerResolveUsA.withLock { $0 += dt }
+                        }
+                    } else {
+                        resolveSlotA(hs)
+                        postSignalSlotA(hs)
+                        tb4V2FenceRelease()
+                        self.slotEventA.signaledValue = hs.waitValue
+                        if Self.k0ProfileEnabled || Self.v3SlotProfileEnabled {
+                            let dt = V2Trace.continuousTimeMicroseconds() - rT0
+                            slotWorkerResolveUsA.withLock { $0 += dt }
+                        }
+                    }
+                }
+            }
+            let ringWorkerBox = V3AsyncSlotBox {
+                var ringIdxA = 0
+                for ri in 0..<ringBarriersA.count {
+                    let bar = ringBarriersA[ri]
+                    let publishBase = V2MemoryArena.v3RingPublishOffset + (bar.kind == .latentAllReduce768 ? 1_048_576 : 0)
+                    let pubPtr = self.artifacts.arena.scratchRingBuffer.contents()
+                        .advanced(by: publishBase)
+                        .assumingMemoryBound(to: UInt32.self)
+                    let count = bar.bf16ElementCount
+                    let tag16 = UInt32(truncatingIfNeeded: bar.signalValue) & 0xFFFF
+                    let tPoll0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    let pollStatus = tb4V2WaitRingPublish(
+                        pubPtr, tag16, count, 5_000, Self.v3PumpSleepUs
+                    )
+                    if pollStatus != 0 {
+                        let got = tb4V2FlagLoadAcquire(pubPtr)
+                        throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tag16) got=\(got >> 16)")
+                    }
+                    if Self.k0ProfileEnabled {
+                        ringPollOwnUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tPoll0 }
+                    }
+                    let tDecode0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    let destOffset = bar.kind == .latentAllReduce768 ? 3_072 * waveABatchM : 0
+                    let reducePtr = useSeparateReduce ? cpuReducePtr : ringPtrA
+                    let localRingPtr = useSeparateReduce ? reducePtr : ringPtrA.advanced(by: destOffset)
+                    tb4V2FenceAcquire()
+                    tb4V2DecodeRingPublish(pubPtr, localRingPtr, count)
+                    let tDecode1 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    if Self.k0ProfileEnabled {
+                        ringDecodeUs.withLock { $0 += tDecode1 - tDecode0 }
+                    }
+                    let tColl0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                    self.ringEngine.allReduceOnlyBF16(
+                        ptr: localRingPtr,
+                        count: count,
+                        seq: UInt32(truncatingIfNeeded: bar.signalValue)
+                    )
+                    if Self.k0ProfileEnabled {
+                        let dtColl = V2Trace.continuousTimeMicroseconds() - tColl0
+                        ringCollectiveUs.withLock { $0 += dtColl }
+                    }
+                    if useSeparateReduce {
+                        if bar.kind == .latentAllReduce768 && !splitMoESyncActive {
+                            memcpy(ringPtrA.advanced(by: 3_072 * waveABatchM), reducePtr, count * 2)
+                        } else if bar.kind == .fusedAttnAndLatentAllReduce3840 {
+                            let latentOff = 3_072 * waveABatchM
+                            memcpy(ringPtrA.advanced(by: latentOff), reducePtr.advanced(by: latentOff), 768 * waveABatchM * 2)
+                        }
+                    }
+                    if cpuWideActive {
+                        let tWide0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        cpuWideAfterBarrier(bar, batchM: waveABatchM, updatePtr: useSeparateReduce ? UnsafePointer(reducePtr) : nil)
+                        tb4V2FenceRelease()
+                        if Self.k0ProfileEnabled {
+                            let tWide1 = V2Trace.continuousTimeMicroseconds()
+                            ringCpuWideUs.withLock { $0 += tWide1 - tWide0 }
+                        }
+                    }
+                    self.ringEventA.signaledValue = bar.waitValue
+                    let blk = topoBlocks[bar.blockIndex]
+                    let isLastBarrier: Bool
+                    switch blk.ffn {
+                    case .dense, .moe:
+                        isLastBarrier = bar.kind == .ffnOrMoEAllReduce3072
+                    case .none:
+                        isLastBarrier = true
+                    }
+                    if isLastBarrier, bar.blockIndex + 1 < topoBlocks.count,
+                       topoBlocks[bar.blockIndex + 1].ffn == .moe {
+                        slotReadySem.signal()
+                    }
+                    if cpuLmheadActivePass && bar.blockIndex == 39 && bar.kind == .ffnOrMoEAllReduce3072 {
+                        cpuLmheadComputePartial()
+                    }
+                    ringFinishedA.withLock { $0 = ringIdxA }
+                    ringIdxA += 1
+                }
+            }
+            persistentSlotWorkerA.dispatch {
+                do { try slotWorkerBox.body() } catch {
+                    slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
+                }
+            }
+            persistentRingWorker.dispatch {
+                do { try ringWorkerBox.body() } catch {
+                    slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
+                }
+            }
+            persistentRingWorker.waitUntilIdle()
         } else if Self.v3BlockWait && !hasDualWave {
             enum BlockingEvent { case slot(Int); case ring(Int) }
             var seq: [BlockingEvent] = []
@@ -7149,7 +7426,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
             }
             var ringIdxA = 0
-            let pumpTrace = Self.v3PumpTrace && rank == 0
+            let pumpTrace = Self.v3PumpTrace
             var lastEventUs = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
             for ev in seq {
                 switch ev {
@@ -7194,14 +7471,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             let shortcutTasks = Self.v3CPUShortcutTasks
                             // Phase 1: gate rows -> router top-10 first, so cache/DMA slot
                             // resolution can overlap Phase 2 (down-proj zLatent) on another core.
+                            if Self.v3CPUShortcutFast {
+                                ttddCPUShortcutPrepX(xScPtr, self.cpuShortcutXfBuffer, Int32(batchM), 3_072)
+                            }
                             DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
                                 let r0 = 768 + 512 * part / shortcutTasks
                                 let r1 = 768 + 512 * (part + 1) / shortcutTasks
-                                ttddCPUShortcutDownGateRows(
-                                    xScPtr, downQs, downScales, gate, z, logits,
-                                    Int32(batchM), 768, 512, 3_072,
-                                    Int32(r0), Int32(r1)
-                                )
+                                if Self.v3CPUShortcutFast {
+                                    ttddCPUShortcutDownGateRowsPre(
+                                        self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
+                                        Int32(batchM), 768, 512, 3_072,
+                                        Int32(r0), Int32(r1)
+                                    )
+                                } else {
+                                    ttddCPUShortcutDownGateRows(
+                                        xScPtr, downQs, downScales, gate, z, logits,
+                                        Int32(batchM), 768, 512, 3_072,
+                                        Int32(r0), Int32(r1)
+                                    )
+                                }
                             }
                             ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
                             if Self.k0ProfileEnabled {
@@ -7220,13 +7508,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
                                     let r0 = downArgs.latentRows * part / downArgs.tasks
                                     let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
-                                    ttddCPUShortcutDownGateRows(
-                                        downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
-                                        downArgs.gate, downArgs.z, downArgs.logits,
-                                        Int32(downArgs.batchM), Int32(downArgs.latentRows),
-                                        Int32(downArgs.gateRows), Int32(downArgs.cols),
-                                        Int32(r0), Int32(r1)
-                                    )
+                                    if Self.v3CPUShortcutFast {
+                                        ttddCPUShortcutDownGateRowsPre(
+                                            UnsafePointer(self.cpuShortcutXfBuffer),
+                                            downArgs.downQs, downArgs.downScales,
+                                            downArgs.gate, downArgs.z, downArgs.logits,
+                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    } else {
+                                        ttddCPUShortcutDownGateRows(
+                                            downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
+                                            downArgs.gate, downArgs.z, downArgs.logits,
+                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    }
                                 }
                                 downDone.leave()
                             }
@@ -7465,7 +7764,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             let flagPtr = artifacts.arena.scratchRingBuffer.contents()
                 .advanced(by: V2MemoryArena.scratchRingBytes - 2_048)
                 .assumingMemoryBound(to: UInt32.self)
-            let pumpTrace = Self.v3PumpTrace && rank == 0
+            let pumpTrace = Self.v3PumpTrace
             var ri = 0
             var si = 0
             var spins: UInt64 = 0
@@ -7749,7 +8048,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "resolve_lookup_us": lookaheadLocal.resolveProfileSnapshot.lookupUs,
                 "resolve_dma_us": lookaheadLocal.resolveProfileSnapshot.dmaUs,
                 "resolve_insert_us": lookaheadLocal.resolveProfileSnapshot.insertUs,
-                "resolve_total_us": lookaheadLocal.resolveProfileSnapshot.totalUs
+                "resolve_total_us": lookaheadLocal.resolveProfileSnapshot.totalUs,
+                "cache_prefetch_inserts": artifacts.expertCache.prefetchInserts,
+                "cache_prefetch_t2_hits": artifacts.expertCache.prefetchT2Hits,
+                "cache_prefetch_t2_evictions": artifacts.expertCache.prefetchT2Evictions,
+                "cache_t1_dynamic_hits": artifacts.expertCache.tier1DynamicHits,
+                "cache_t2_hits": artifacts.expertCache.tier2PosixHits,
+                "cache_nvme_misses": artifacts.expertCache.nvmeMisses
             ])
         }
 

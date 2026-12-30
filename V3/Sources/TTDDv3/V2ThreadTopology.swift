@@ -103,14 +103,16 @@ public enum V2ThreadTopology {
         public init(
             name: String,
             qos: qos_class_t = QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: Int32 = 2
+            affinityTag: Int32 = 2,
+            realtime: Bool = false
         ) throws {
             pthread_mutex_init(&mutex, nil)
             pthread_cond_init(&cond, nil)
             self.workerHandle = try V2ThreadTopology.spawnDedicatedPCoreWorker(
                 name: name,
                 qos: qos,
-                affinityTag: affinityTag
+                affinityTag: affinityTag,
+                realtime: realtime
             ) { [weak self] in
                 self?.runLoop()
             }

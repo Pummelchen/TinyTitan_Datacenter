@@ -4309,6 +4309,58 @@ static int32_t tb4_v2_helper_launch_single(tb4_msg_channel_t *ch, int op,
   return WT_OK;
 }
 
+/* Polls both ring links in an interleaved fashion until two expected frames
+ * have arrived, keeping already-matched data and stashing unmatched traffic.
+ * Avoids head-of-line blocking where waiting on one link delays consuming a
+ * frame already present on the other link. */
+static int32_t tb4_v2_recv_two_raw(tb4_msg_channel_t *ring,
+                                   uint32_t step_seq,
+                                   int linkA, uint32_t hopA, uint32_t chunkA,
+                                   uint8_t senderA, uint8_t *outA,
+                                   int linkB, uint32_t hopB, uint32_t chunkB,
+                                   uint8_t senderB, uint8_t *outB,
+                                   size_t expected_payload_bytes) {
+  int gotA = tb4_v2_try_pop_stash(ring, linkA, TB4_V2_OP_ALLREDUCE, step_seq, 0U,
+                                  hopA, chunkA, senderA, outA, expected_payload_bytes);
+  int gotB = tb4_v2_try_pop_stash(ring, linkB, TB4_V2_OP_ALLREDUCE, step_seq, 0U,
+                                  hopB, chunkB, senderB, outB, expected_payload_bytes);
+  if (gotA && gotB) return WT_OK;
+  uint32_t spins = 0U;
+  uint64_t deadline = 0ULL;
+  while (!gotA || !gotB) {
+    if (!gotA) {
+      int matched = 0;
+      int32_t rc = tb4_v2_poll_bpf_once(ring, linkA, 1, TB4_V2_OP_ALLREDUCE,
+                                        step_seq, 0U, hopA, chunkA, senderA,
+                                        outA, expected_payload_bytes, &matched);
+      if (rc != WT_OK) return rc;
+      gotA = matched;
+    }
+    if (!gotB) {
+      int matched = 0;
+      int32_t rc = tb4_v2_poll_bpf_once(ring, linkB, 1, TB4_V2_OP_ALLREDUCE,
+                                        step_seq, 0U, hopB, chunkB, senderB,
+                                        outB, expected_payload_bytes, &matched);
+      if (rc != WT_OK) return rc;
+      gotB = matched;
+    }
+    if (gotA && gotB) return WT_OK;
+    if ((++spins & 63U) == 0U) {
+      wt_tb4_message_channel_t *cA = (linkA == 0) ? ring->next : ring->previous;
+      if (deadline == 0ULL) {
+        deadline = wt_now_us() + (uint64_t)cA->timeout_ms * 1000ULL;
+      } else if (wt_now_us() >= deadline) {
+        fprintf(stderr,
+                "TB4V2-RECV2-TIMEOUT rank=%u seq=%u bytes=%zu\n",
+                (unsigned)ring->rank, (unsigned)step_seq, expected_payload_bytes);
+        return WT_ERR_TIMEOUT;
+      }
+    }
+    tb4_arm64_yield();
+  }
+  return WT_OK;
+}
+
 int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
                                       uint16_t *inout_bf16, size_t count,
                                       uint32_t step_seq) {
@@ -4345,9 +4397,18 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
     uint64_t tr0 = 0, tr1 = 0, tr2 = 0, tr3 = 0, tr4 = 0, tr5 = 0, tr6 = 0;
     {
       static int trace_env = -1;
+      static int trace_skip = 0;
       static int trace_count = 0;
-      if (trace_env < 0) trace_env = (getenv("TTDD_V2_RING_TRACE") != NULL) ? 1 : 0;
-      if (trace_env && trace_count < 6) { ring_trace = 1; trace_count++; tr0 = wt_now_us(); }
+      static int trace_seen = 0;
+      if (trace_env < 0) {
+        trace_env = (getenv("TTDD_V2_RING_TRACE") != NULL) ? 1 : 0;
+        const char *sk = getenv("TTDD_V2_RING_TRACE_SKIP");
+        trace_skip = (sk != NULL) ? atoi(sk) : 0;
+      }
+      if (trace_env) {
+        trace_seen++;
+        if (trace_seen > trace_skip && trace_count < 6) { ring_trace = 1; trace_count++; tr0 = wt_now_us(); }
+      }
     }
     if (ch->helper_started && tb4_v2_ring_parallel_enabled(0)) {
       uint32_t job = 0U;
@@ -4397,16 +4458,13 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
       if (ring_trace) tr4 = wt_now_us();
 
       /* Receive `next_rank` (Hop 0 on link 0) and `opp_rank` (Hop 1 on link 1) */
-      status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
-                               next_rank, next_rank, (uint8_t *)b_next,
-                               TB4_V2_FRAME_BYTES, bytes);
+      status = tb4_v2_recv_two_raw(
+          ch, step_seq,
+          0, 0U, (uint32_t)next_rank, next_rank, (uint8_t *)b_next,
+          1, 1U, (uint32_t)((rank + 2U) & 3U), prev_rank, (uint8_t *)b_opp,
+          bytes);
       if (status != WT_OK) goto cleanup;
-      if (ring_trace) tr5 = wt_now_us();
-      status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
-                               (uint8_t)((rank + 2U) & 3U), prev_rank,
-                               (uint8_t *)b_opp, TB4_V2_FRAME_BYTES, bytes);
-      if (status != WT_OK) goto cleanup;
-      if (ring_trace) tr6 = wt_now_us();
+      if (ring_trace) { tr5 = wt_now_us(); tr6 = tr5; }
     }
 
     const uint16_t *p0 = NULL;

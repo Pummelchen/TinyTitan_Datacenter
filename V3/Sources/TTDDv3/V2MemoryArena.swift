@@ -35,6 +35,12 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// and ends well before the MTP lm-head slot region (~80.1 MiB).
     public static let v3RingPublishOffset: Int = scratchRingBytes - 40 * 1_024 * 1_024
     public static let v3AllHobbitSeedMode = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT_SEEDS"] ?? "warm"
+    /// Optional extra exact-mode POSIX Tier-2 expert slots (default 0) for
+    /// headroom experiments under the 5,040 MiB footprint gate.
+    public static let v3T2ExtraSlots: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_T2_EXTRA_SLOTS"] ?? "") ?? 0
+        return max(0, min(400, raw))
+    }()
     public static func allHobbitSeedEntries(
         from hot: [V2NodeManifest.HotExpertSlotEntry]
     ) -> [V2NodeManifest.HotExpertSlotEntry] {
@@ -96,6 +102,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         public var tier2PosixExpertSlots: Int {
             if V2MemoryArena.v3AllHobbit {
                 let base = V2MemoryArena.posixTier2ExpertBytes / V2Constants.hobbitSliceBytes
+                    + V2MemoryArena.v3T2ExtraSlots
                 return self == .shifted4160 ? base - V2MemoryArena.v3AllHobbitShiftExtraSlots : base
             }
             switch self {
