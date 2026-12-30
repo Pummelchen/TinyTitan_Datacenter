@@ -846,6 +846,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private let auxPipelines: V2RunnerAuxPipelines
     private let mtpPipelines: V2TreeMTPPipelines
     private let hotnessPersistenceEnabled: Bool
+    private let persistentPrefixEnabled: Bool
     private let persistentRingWorker: V2ThreadTopology.PersistentPCoreWorker
     private let persistentSlotWorkerA: V2ThreadTopology.PersistentPCoreWorker
     private let persistentSlotWorkerB: V2ThreadTopology.PersistentPCoreWorker
@@ -1112,20 +1113,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         qB.addResidencySet(loaded.arena.residencySet)
 
         let hotnessEnabled = ProcessInfo.processInfo.environment["TTDD_V3_EXPERT_HOTNESS"] != "0"
-        let hotnessSeeds: [Int: [Int]]
-        if hotnessEnabled {
+        let persistentPrefixEnabled = V2PrefixDiskCache.enabled
+        self.hotnessPersistenceEnabled = hotnessEnabled
+        self.persistentPrefixEnabled = persistentPrefixEnabled
+        let engineTag = "v3-mxfp4-\(V2Constants.hobbitSliceBytes)-\(V2Constants.moeBlockCount)"
+        if TTDDCacheKey.hasConfiguredRuntimeIdentity {
+            TTDDCacheKey.configureRuntimeIdentity(engineProfileTag: engineTag)
+        } else if hotnessEnabled || persistentPrefixEnabled {
             TTDDCacheKey.configureRuntimeIdentity(
                 modelManifestHash: loaded.manifest.sourceManifestDigest,
                 binaryTag: "ttdd-v3-exact",
                 tokenizerTag: "mistral5nano-tekken",
                 templateTag: "v3",
-                engineProfileTag: "v3-mxfp4-\(V2Constants.hobbitSliceBytes)-\(V2Constants.moeBlockCount)"
+                engineProfileTag: engineTag
             )
-            hotnessSeeds = TTDDExpertHotness.shared.activateSeeds()
-        } else {
-            hotnessSeeds = [:]
         }
-        self.hotnessPersistenceEnabled = hotnessEnabled
+        let hotnessSeeds: [Int: [Int]] = hotnessEnabled
+            ? TTDDExpertHotness.shared.activateSeeds()
+            : [:]
 
         let resolvedRing: V2PolledRingEngine
         if let ringEngine {
@@ -2392,6 +2397,110 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         sessionMTPStates[sessionID].reset(seed: 0x5454_4444_5632_0000 &+ UInt64(sessionID))
     }
 
+    // MARK: - Persistent Prefix Disk Cache (`.prefixSnapshot` / `.prefixTrie` / `.expertWarm`)
+
+    /// Persists a `64`-token-aligned prefix snapshot + resident expert-warm metadata
+    /// into the shared SQLite/`F_NOCACHE` cache store. Caller must hold `stepLock`.
+    @discardableResult
+    private func persistPrefixSnapshotHeldLock(
+        sessionID: Int,
+        prefixTokens: [Int],
+        isPinned: Bool
+    ) -> Bool {
+        guard persistentPrefixEnabled else { return false }
+        let cache = TTDDCacheStore.shared
+        guard cache.enabled, cache.operational else { return false }
+        let maxTokens = V2PrefixDiskCache.maxSnapshotTokens
+        let alignedCount = (min(prefixTokens.count, maxTokens) / V2RadixCoWStatePool.kvPageTokens)
+            * V2RadixCoWStatePool.kvPageTokens
+        guard alignedCount >= V2RadixCoWStatePool.kvPageTokens else { return false }
+        let tokens = Array(prefixTokens.prefix(alignedCount))
+        guard let payload = try? statePool.exportPrefixSnapshot(
+            sessionID: sessionID,
+            tokenCount: alignedCount,
+            prefixTokens: tokens
+        ) else { return false }
+        let warm = artifacts.expertCache.residentExpertIDsByBlock(maxPerBlock: 64)
+        let snapshot = V2PrefixSnapshot(
+            tokens: tokens,
+            createdAt: Date().timeIntervalSince1970,
+            ttlSeconds: V2PrefixDiskCache.snapshotTTLSeconds,
+            isPinned: isPinned,
+            pageData: payload.q8Pages,
+            indexerData: payload.indexerPages,
+            gdpData: payload.gdpState
+        )
+        return V2PrefixDiskCache.store(snapshot, warmExperts: warm, cache: cache)
+    }
+
+    /// Returns the longest persisted prefix length (`64`-token aligned, leaving at
+    /// least one suffix token). Caller must hold `stepLock`.
+    private func matchingPersistentPrefixLengthHeldLock(for promptTokens: [Int]) -> Int {
+        guard persistentPrefixEnabled else { return 0 }
+        let cache = TTDDCacheStore.shared
+        guard cache.enabled, cache.operational else { return 0 }
+        let cap = min(V2PrefixDiskCache.maxSnapshotTokens, max(0, promptTokens.count - 1))
+        guard let count = cache.longestPrefixTokenCount(
+            kinds: [.prefixSnapshot, .prefixTrie],
+            promptTokens: promptTokens,
+            minTokenCount: V2RadixCoWStatePool.kvPageTokens,
+            maxTokenCount: cap
+        ) else { return 0 }
+        return count
+    }
+
+    /// Restores an exact persisted prefix into `sessionID`. Caller must hold `stepLock`.
+    @discardableResult
+    private func restorePersistentPrefixHeldLock(
+        sessionID: Int,
+        prefixTokens: [Int]
+    ) throws -> Bool {
+        guard persistentPrefixEnabled,
+              let loaded = V2PrefixDiskCache.loadExact(tokens: prefixTokens)
+        else { return false }
+        let snap = loaded.snapshot
+        let payload = V2RadixCoWStatePool.PrefixSnapshotPayload(
+            tokens: snap.tokens,
+            q8Pages: snap.pageData,
+            indexerPages: snap.indexerData,
+            gdpState: snap.gdpData
+        )
+        try statePool.restorePrefixSnapshot(into: sessionID, payload: payload)
+        sessionMTPStates[sessionID].mtpCommittedPosition = 0
+        sessionMTPStates[sessionID].pendingEagleTokens.removeAll(keepingCapacity: true)
+        sessionMTPStates[sessionID].pendingEagleHiddensBF16.removeAll(keepingCapacity: true)
+        sessionMTPStates[sessionID].recordActiveTokens(prefixTokens)
+        if let warm = V2PrefixDiskCache.loadWarm(tokens: prefixTokens), !warm.isEmpty {
+            let lookaheadLocal = lookaheadStreamer
+            let epoch = stepEpoch &+ 1
+            persistentPrefetchWorker.tryDispatchIfIdle {
+                for (block, ids) in warm where block >= 0 {
+                    _ = try? lookaheadLocal.prefetchKnownExperts(
+                        blockIndex: block, expertIDs: ids, epoch: epoch
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    /// Longest persistent `.prefixSnapshot`/`.prefixTrie` prefix matching `promptTokens`
+    /// (always leaves at least one suffix token so terminal logits/Eagle state is computed).
+    public func matchingPersistentPrefixLength(for promptTokens: [Int]) -> Int {
+        stepLock.lock()
+        defer { stepLock.unlock() }
+        return matchingPersistentPrefixLengthHeldLock(for: promptTokens)
+    }
+
+    /// Restores an exact persistent snapshot prefix into an open `sessionID` and
+    /// queues its `.expertWarm` metadata for background Tier-2 prefetch.
+    @discardableResult
+    public func restorePersistentPrefix(sessionID: Int, prefixTokens: [Int]) throws -> Bool {
+        stepLock.lock()
+        defer { stepLock.unlock() }
+        return try restorePersistentPrefixHeldLock(sessionID: sessionID, prefixTokens: prefixTokens)
+    }
+
     /// Pre-warms and pins an aligned `64`-token-multiple system prefix checkpoint (e.g., `TTDDSystemPrompt`)
     /// into one of the `5` wired `GDP` checkpoint slots (`52..<57`) so every matching user session restores
     /// up to `2,048+` system tokens in `< 0.5 ms` (`0` KV bytes copied!).
@@ -2415,6 +2524,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             promptTokens: prefixSlice,
             captureAlignedPrefixCheckpoint: true
         )
+        if persistentPrefixEnabled {
+            stepLock.lock()
+            _ = persistPrefixSnapshotHeldLock(
+                sessionID: temporarySessionID,
+                prefixTokens: prefixSlice,
+                isPinned: true
+            )
+            stepLock.unlock()
+        }
         return alignedCount
     }
 
@@ -2561,6 +2679,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 } catch {
                     restoredPrefixCount = 0
                 }
+            } else if persistentPrefixEnabled {
+                let persistentLen = matchingPersistentPrefixLengthHeldLock(for: promptTokens)
+                if persistentLen >= V2RadixCoWStatePool.kvPageTokens {
+                    let persistentTokens = Array(promptTokens.prefix(persistentLen))
+                    do {
+                        if try restorePersistentPrefixHeldLock(
+                            sessionID: sessionID,
+                            prefixTokens: persistentTokens
+                        ) {
+                            restoredPrefixCount = persistentLen
+                        }
+                    } catch {
+                        restoredPrefixCount = 0
+                    }
+                }
             }
             stepLock.unlock()
         }
@@ -2650,6 +2783,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             prefixTokens: alignedPrefixTokens
         ) {
             pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt))
+        }
+        if persistentPrefixEnabled,
+           alignedPrefixTokens.count >= V2PrefixDiskCache.blockCheckpointTokens,
+           alignedPrefixTokens.count % V2PrefixDiskCache.blockCheckpointTokens == 0 {
+            _ = persistPrefixSnapshotHeldLock(
+                sessionID: sessionID,
+                prefixTokens: alignedPrefixTokens,
+                isPinned: false
+            )
         }
     }
 

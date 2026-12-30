@@ -212,6 +212,12 @@ public enum TTDDCacheKey {
         runtimeIdentity.cachedFrontendFingerprint = nil
     }
 
+    public static var hasConfiguredRuntimeIdentity: Bool {
+        runtimeIdentity.lock.lock()
+        defer { runtimeIdentity.lock.unlock() }
+        return runtimeIdentity.isConfigured
+    }
+
     /// Resets runtime identity for isolated unit tests so early unconfigured vs configured
     /// fingerprint transitions can be exercised deterministically.
     internal static func resetRuntimeIdentityForTesting() {
@@ -797,6 +803,69 @@ public final class TTDDCacheStore: @unchecked Sendable {
     /// Does not modify hit/miss counters; the caller records hit/miss for the selected kind.
     /// Uses candidate token lengths + hash point lookups instead of scanning every token_ids/value BLOB,
     /// and reads multi-MB snapshot blob files outside `lock` so concurrent cache callers are not blocked.
+    /// Lightweight selection counterpart to `longestPrefixMatch` that validates only
+    /// SQLite metadata and returns the longest matching aligned prefix length without
+    /// loading the snapshot blob. Callers then load exactly one key via `fetchData`.
+    public func longestPrefixTokenCount(
+        kinds: [TTDDCacheKind],
+        promptTokens: [Int],
+        minTokenCount: Int = 0,
+        maxTokenCount: Int? = nil
+    ) -> Int? {
+        guard enabled, operational, promptTokens.count > 1 else { return nil }
+        let maxLen = min(promptTokens.count - 1, min(maxTokenCount ?? Int(Int32.max), Int(Int32.max)))
+        let minLen = max(0, minTokenCount)
+        guard maxLen >= minLen else { return nil }
+        lock.lock()
+        purgeExpiredLocked()
+        let now = Date().timeIntervalSince1970
+        var lengths = Set<Int>()
+        for kind in kinds {
+            guard let stmt = prepareLocked(
+                "SELECT DISTINCT token_count FROM cache_entries WHERE kind = ? AND token_count >= ? AND token_count > 0 AND token_count <= ? AND expires_at > ? ORDER BY token_count DESC")
+            else { continue }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
+            sqlite3_bind_int(stmt, 2, Int32(clamping: minLen))
+            sqlite3_bind_int(stmt, 3, Int32(clamping: maxLen))
+            sqlite3_bind_double(stmt, 4, now)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let len = Int(sqlite3_column_int(stmt, 0))
+                if len > 0 && len <= maxLen { lengths.insert(len) }
+            }
+        }
+        lock.unlock()
+        for len in lengths.sorted(by: >) {
+            let hash = TTDDCacheKey.prefixHash(tokenIDs: promptTokens.prefix(len))
+            lock.lock()
+            var matched = false
+            let checkNow = Date().timeIntervalSince1970
+            for kind in kinds {
+                guard let stmt = prepareLocked(
+                    "SELECT token_ids, expires_at FROM cache_entries WHERE kind = ? AND key = ? AND token_count = ? AND expires_at > ?")
+                else { continue }
+                sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
+                bindString(stmt, 2, hash)
+                sqlite3_bind_int(stmt, 3, Int32(clamping: len))
+                sqlite3_bind_double(stmt, 4, checkNow)
+                if sqlite3_step(stmt) == SQLITE_ROW,
+                   let tokensBlob = columnData(stmt, 0),
+                   let storedTokens = TTDDCacheKey.decodeTokenIDs(tokensBlob),
+                   storedTokens.count == len,
+                   Array(promptTokens.prefix(len)) == storedTokens
+                {
+                    sqlite3_finalize(stmt)
+                    matched = true
+                    break
+                }
+                sqlite3_finalize(stmt)
+            }
+            lock.unlock()
+            if matched { return len }
+        }
+        return nil
+    }
+
     public func longestPrefixMatch(
         kinds: [TTDDCacheKind],
         promptTokens: [Int],

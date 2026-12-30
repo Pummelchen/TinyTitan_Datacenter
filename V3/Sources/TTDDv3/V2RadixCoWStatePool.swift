@@ -162,6 +162,27 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         public let spineGDPSlot: Int
     }
 
+    /// Exact serializable payload for a `64`-token-aligned prefix: lossless q8 KV
+    /// pages, matching wired q8 indexer row blocks, and the full-model GDP slot.
+    public struct PrefixSnapshotPayload: Sendable {
+        public let tokens: [Int]
+        public let q8Pages: [Data]
+        public let indexerPages: [Data]
+        public let gdpState: Data
+
+        public init(
+            tokens: [Int],
+            q8Pages: [Data],
+            indexerPages: [Data],
+            gdpState: Data
+        ) {
+            self.tokens = tokens
+            self.q8Pages = q8Pages
+            self.indexerPages = indexerPages
+            self.gdpState = gdpState
+        }
+    }
+
     /// Returns physical `indexerBaseSlot`, `tokenFill`, and current `location` for each requested logical page ID.
     public func describeLogicalPages(_ logicalPageIDs: [Int]) throws -> [LogicalPageBinding] {
         os_unfair_lock_lock(&lock)
@@ -918,6 +939,213 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         }
         releaseTokenGDSCheckpointRetainLocked(checkpoint)
         if let firstError { throw firstError }
+    }
+
+    // MARK: - Persistent Prefix Snapshot Export / Import
+
+    /// Exports an aligned `64`-token prefix of `sessionID` from any RAM/disk tier.
+    public func exportPrefixSnapshot(
+        sessionID: Int,
+        tokenCount: Int,
+        prefixTokens: [Int]? = nil
+    ) throws -> PrefixSnapshotPayload {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard sessionActive[sessionID] else { throw StatePoolError.sessionNotOpen(sessionID) }
+        guard tokenCount > 0, tokenCount % Self.kvPageTokens == 0 else {
+            throw StatePoolError.invalidPrefixRange("prefix snapshot requires aligned 64-token boundary")
+        }
+        let plan = try makeTokenPrefixPlanLocked(
+            sessionID: sessionID,
+            tokenCount: tokenCount,
+            prefixTokens: prefixTokens
+        )
+        guard plan.partialTokens.isEmpty else {
+            throw StatePoolError.invalidPrefixRange("prefix snapshot cannot contain a partial tail")
+        }
+        let pageIDs = plan.pageIDs
+        guard pageIDs.count == tokenCount / Self.kvPageTokens else {
+            throw StatePoolError.invalidPrefixRange("prefix snapshot page count mismatch")
+        }
+        let rowChunk = Self.kvPageTokens * Self.indexerRowBytes
+        let indexerPageBytes = Self.sparseLayerCount * rowChunk
+        var q8Pages: [Data] = []
+        var indexerPages: [Data] = []
+        q8Pages.reserveCapacity(pageIDs.count)
+        indexerPages.reserveCapacity(pageIDs.count)
+        for pid in pageIDs {
+            guard let meta = pages[pid], meta.refCount > 0, !deferredFreePages.contains(pid),
+                  meta.tokenFill == Self.kvPageTokens
+            else {
+                throw StatePoolError.corruptSessionState(sessionID)
+            }
+            var pageData = Data(count: Self.q8KVPageBytes)
+            try pageData.withUnsafeMutableBytes { raw in
+                guard let dst = raw.baseAddress else {
+                    throw StatePoolError.stateInvariant("empty page export buffer")
+                }
+                switch meta.location {
+                case .tier1IOGPU(let slot):
+                    if let base = stateAndKVBase {
+                        memcpy(
+                            dst,
+                            base.advanced(by: Self.tier1KVPoolOffset + slot * Self.q8KVPageBytes),
+                            Self.q8KVPageBytes
+                        )
+                    }
+                case .tier2PosixQ8(let slot):
+                    if let posix = posixTier2KVBase {
+                        memcpy(dst, posix.advanced(by: slot * V2Constants.pageSize), Self.q8KVPageBytes)
+                    }
+                case .tier2PosixQ4(let slot):
+                    if let posix = posixTier2KVBase {
+                        Self.unpackQ4PageToQ8(
+                            srcQ4: posix.advanced(by: slot * V2Constants.pageSize),
+                            dstQ8: dst
+                        )
+                    }
+                case .tier3Disk(let slot, let isQ4):
+                    guard loadDiskPageLocked(slot: slot, isQ4: isQ4, into: dst) else {
+                        throw StatePoolError.diskIOFailure(
+                            "export read page \(pid) slot \(slot) errno \(errno)"
+                        )
+                    }
+                }
+            }
+            q8Pages.append(pageData)
+            var idxData = Data(count: indexerPageBytes)
+            if let base = stateAndKVBase {
+                idxData.withUnsafeMutableBytes { raw in
+                    guard let dst = raw.baseAddress else { return }
+                    for layer in 0..<Self.sparseLayerCount {
+                        let src = base.advanced(
+                            by: Self.indexerPoolOffset
+                                + layer * Self.maxWiredIndexerTokens * Self.indexerRowBytes
+                                + meta.indexerBaseSlot * rowChunk
+                        )
+                        memcpy(dst.advanced(by: layer * rowChunk), src, rowChunk)
+                    }
+                }
+            }
+            indexerPages.append(idxData)
+        }
+        var gdpData = Data(count: Self.gdpFullModelSlotBytes)
+        if let base = stateAndKVBase {
+            let spine = sessionSpineSlots[sessionID]
+            gdpData.withUnsafeMutableBytes { raw in
+                guard let dst = raw.baseAddress else { return }
+                memcpy(
+                    dst,
+                    base.advanced(by: Self.gdpPoolOffset + spine * Self.gdpFullModelSlotBytes),
+                    Self.gdpFullModelSlotBytes
+                )
+            }
+        }
+        return PrefixSnapshotPayload(
+            tokens: plan.prefixTokens,
+            q8Pages: q8Pages,
+            indexerPages: indexerPages,
+            gdpState: gdpData
+        )
+    }
+
+    /// Restores a previously exported aligned prefix into `sessionID`, overwriting
+    /// that session's KV/indexer/GDP state. All pages are promoted to Tier-1 while
+    /// their exact q8/indexer bytes are copied, then remain in the normal T1/T2/T3
+    /// eviction hierarchy.
+    public func restorePrefixSnapshot(
+        into sessionID: Int,
+        payload: PrefixSnapshotPayload
+    ) throws {
+        guard (0..<Self.maxSessions).contains(sessionID) else {
+            throw StatePoolError.invalidSession(sessionID)
+        }
+        let tokenCount = payload.tokens.count
+        let pageCount = tokenCount / Self.kvPageTokens
+        let rowChunk = Self.kvPageTokens * Self.indexerRowBytes
+        let indexerPageBytes = Self.sparseLayerCount * rowChunk
+        guard tokenCount > 0, tokenCount % Self.kvPageTokens == 0,
+              payload.q8Pages.count == pageCount,
+              payload.indexerPages.count == pageCount,
+              payload.gdpState.count == Self.gdpFullModelSlotBytes,
+              payload.q8Pages.allSatisfy({ $0.count == Self.q8KVPageBytes }),
+              payload.indexerPages.allSatisfy({ $0.count == indexerPageBytes })
+        else {
+            throw StatePoolError.invalidCheckpointRestore("invalid prefix snapshot geometry")
+        }
+
+        os_unfair_lock_lock(&lock)
+        guard sessionActive[sessionID] else {
+            os_unfair_lock_unlock(&lock)
+            throw StatePoolError.sessionNotOpen(sessionID)
+        }
+        try releaseSessionPagesLocked(sessionID)
+        clearSessionRuntimeStateLocked(sessionID)
+        os_unfair_lock_unlock(&lock)
+
+        try appendTokens(sessionID: sessionID, tokens: payload.tokens)
+        let view = sessionView(sessionID)
+        guard view.logicalPageIDs.count == pageCount, view.tokenLength == tokenCount else {
+            throw StatePoolError.corruptSessionState(sessionID)
+        }
+
+        for (index, pid) in view.logicalPageIDs.enumerated() {
+            _ = try ensurePagesInTier1IOGPU(
+                logicalPageIDs: [pid],
+                epoch: nil,
+                activeGPUEpoch: 0
+            )
+            os_unfair_lock_lock(&lock)
+            guard let meta = pages[pid],
+                  case .tier1IOGPU(let slot) = meta.location
+            else {
+                os_unfair_lock_unlock(&lock)
+                throw StatePoolError.corruptSessionState(pid)
+            }
+            if let base = stateAndKVBase {
+                payload.q8Pages[index].withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress else { return }
+                    memcpy(
+                        base.advanced(by: Self.tier1KVPoolOffset + slot * Self.q8KVPageBytes),
+                        src,
+                        Self.q8KVPageBytes
+                    )
+                }
+                payload.indexerPages[index].withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress else { return }
+                    for layer in 0..<Self.sparseLayerCount {
+                        memcpy(
+                            base.advanced(
+                                by: Self.indexerPoolOffset
+                                    + layer * Self.maxWiredIndexerTokens * Self.indexerRowBytes
+                                    + meta.indexerBaseSlot * rowChunk
+                            ),
+                            src.advanced(by: layer * rowChunk),
+                            rowChunk
+                        )
+                    }
+                }
+            }
+            accessTick &+= 1
+            var updated = meta
+            updated.lastAccessTick = accessTick
+            pages[pid] = updated
+            os_unfair_lock_unlock(&lock)
+        }
+
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if let base = stateAndKVBase {
+            let spine = sessionSpineSlots[sessionID]
+            payload.gdpState.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                memcpy(
+                    base.advanced(by: Self.gdpPoolOffset + spine * Self.gdpFullModelSlotBytes),
+                    src,
+                    Self.gdpFullModelSlotBytes
+                )
+            }
+        }
     }
 
     /// Ensures the requested logical page IDs (e.g., top-`2,048` DSA Indexer selected pages) reside in Tier-1 `IOGPU`

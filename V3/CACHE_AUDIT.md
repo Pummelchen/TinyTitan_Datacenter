@@ -92,3 +92,16 @@ Tier-1 `IOGPU` and Tier-2 POSIX RAM:
 - V3 `resolveExactSlots` records each MoE layer's unique routed expert set through the new lock-only `TTDDExpertHotness.recordFast` path; `deinit` flushes decayed counts to `~/Downloads/TTDD/run/ttdd-cache/cache.sqlite` (verified V3 row updated: 197,334 B, fresh `last_used`).
 - `V2LookaheadStreamer` augments per-block lookahead predictions with up to `TTDD_V3_HOTNESS_EXTRA` (default 4) persisted hot experts not already predicted, so restart/returning workloads prefetch known hot experts into Tier-2. Disable with `TTDD_V3_EXPERT_HOTNESS=0`; set extra to 0 to keep persistence-only.
 - Measured with hotness enabled: S1 65.86 ms (`15.18 tok/s`), S4 fork 88.57 ms (`45.16 tok/s`), S4-distinct 176.69 ms (`22.64 tok/s`); 80-token exact Tree-MTP parity PASS on all ranks. KV Tier-3 disk files under `run/v3-kv-rankN/v3-kv-pages.bin` remain active.
+
+## Update 2026-12-31: feature-complete V3 cache baseline
+
+All planned V3 cache layers are now coded and wired:
+
+1. **Persistent prefix snapshot (`.prefixSnapshot`) / block prefix trie (`.prefixTrie`) / expert warm (`.expertWarm`)** — `V3/Sources/TTDDv3/V2PrefixDiskCache.swift` implements the checksummed `TTDV3PX1` SSD codec and `TTDDCacheStore` bridge; `V2RadixCoWStatePool` exports/restores aligned q8 KV pages + wired q8 indexer rows + full GDP slot across T1/T2/T3; `V2DistributedModelRunner` persists pinned system prefixes as `.prefixSnapshot`, aligned 2048-token blocks as `.prefixTrie`, and resident expert IDs as `.expertWarm`, restores longest persistent prefixes in `prefillSession` and the lockstep serving coordinator, and queues `.expertWarm` IDs to background Tier-2 prefetch (`V2LookaheadStreamer.prefetchKnownExperts`). Disabled with `TTDD_V3_PERSISTENT_PREFIX=0`.
+2. **Tokenization / template cache (`.tokenization`)** — the shared `Mistral5NanoServeCommand.encodeChatPrompt` / `tokenizePromptDetailed` caches are active in `V2ServeCommand` once runtime identity is configured (`configureCacheIdentity` before runner creation; runner adds V3 engine tag without overwriting model/tokenizer identity).
+3. **Grammar (`.grammar`) / tool catalog (`.toolCatalog`)** — shared `TokenConstraints.swift` and `OpenAIToolCatalog.swift` cache paths are active in the V3 serving path.
+4. **Exact response cache (`.exactResponse`)** — `V2ServeCommand` now caches deterministic responses (strict eligibility: temp 0 or explicit stochastic opt-in, no attachments/constraint/logprobs, seed normalized) with single-flight coalescing, binary plist payloads, no historical cache token billing on replay, and `TTDD_RESPONSE_CACHE=0` disable.
+5. **Quantized weights cache** — not applicable to V3's direct sealed-arena `trunk_v2.bin` loader (no slab rebuild path; documented in audit).
+6. **KV Tier-3 disk cache and expert hotness** — already implemented (`9019e70d`, `0000e741`).
+
+Verification: `V3PrefixDiskCacheTests` (codec checksum corruption rejection, pool export/restore + SQLite cache layers, physical-arena byte round-trip PASS on node1), 80-token exact Tree-MTP parity PASS on all four ranks after wiring.

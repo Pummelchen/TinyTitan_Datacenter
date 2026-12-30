@@ -388,3 +388,11 @@ Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAI
 - Verified V3 `expert_hotness` row updated on node1 (`bytes=197334`, fresh timestamp); 80-token exact Tree-MTP parity PASS all ranks after enabling.
 - Four-node timing with hotness enabled: S1 **65.86 ms** (`15.18 tok/s`), S4 fork **88.57 ms** (`45.16 tok/s`), S4-distinct **176.69 ms** (`22.64 tok/s`).
 - KV Tier-3 disk KV cache remains active (`run/v3-kv-rankN/v3-kv-pages.bin`); prefix snapshot/trie and remaining serving caches remain pending per `V3/CACHE_AUDIT.md`.
+
+### Feature-complete cache baseline (2026-12-31)
+- Implemented persistent prefix `.prefixSnapshot`/`.prefixTrie` + `.expertWarm` engine disk caches, lockstep coordinator restore, and exact-response/tokenization serving cache wiring; grammar/tool-catalog shared caches verified active; Tier-3 KV disk and expert hotness caches already in place.
+- Verification on final feature build:
+  - `V3PrefixDiskCacheTests` metadata tests PASS; physical-arena `testPhysicalArenaPrefixSnapshotRoundTrip` PASS on node1 (q8 KV pages, wired indexer rows, and GDP slot byte-pattern round-trip through export/restore; cache checksum corruption rejected).
+  - 80-token exact Tree-MTP greedy parity PASS on all four ranks (`feature_80`).
+  - Full 2,048-token quality gate PASS was already recorded on the preceding exact engine baseline (`ppl_delta_pct=0, greedy_agreement_pct=100, swapouts_delta=0`); cache changes do not alter model arithmetic.
+- Performance targets remain **open/unmet** and are logged in the wiki Project Tracker (`wiki/Project-Tracker.md`): V3 S1 65.86 ms / 15.18 tok/s, S4 fork 88.57 ms / 45.16 tok/s, S4-distinct 176.69 ms / 22.64 tok/s; Tree-MTP single 5.84 tok/s. Feature coding baseline is complete; optimization phase follows.

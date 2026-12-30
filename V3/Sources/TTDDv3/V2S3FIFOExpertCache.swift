@@ -89,6 +89,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
     // Packed key = moeOrdinal * 512 + expertID in 0..<14,336 (-1 == empty)
     private let moeOrdinalByBlock: [Int] // indexed by blockIndex 0..<40 -> 0..<28 or -1
+    private let moeBlockByOrdinal: [Int] // indexed by moeOrdinal 0..<28 -> blockIndex or -1
     private let pinnedArenaOffset: [Int] // count == 14,336 (-1 if not pinned)
     private let pinnedFormat: [ExpertFormat] // count == 14,336
 
@@ -149,13 +150,16 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.targetFormat = resolvedTargetFormat
 
         var ordMap = [Int](repeating: -1, count: 64)
+        var reverseMap = [Int](repeating: -1, count: moeBlockIndices.count)
         var seenBlocks: Set<Int> = []
         for (ord, b) in moeBlockIndices.enumerated() {
             precondition(b >= 0 && b < ordMap.count && seenBlocks.insert(b).inserted,
                          "moeBlockIndices must contain unique valid block IDs")
             ordMap[b] = ord
+            reverseMap[ord] = b
         }
         self.moeOrdinalByBlock = ordMap
+        self.moeBlockByOrdinal = reverseMap
 
         var pOff = [Int](repeating: -1, count: V2Constants.totalTargetExperts)
         var pFmt = [ExpertFormat](repeating: resolvedTargetFormat, count: V2Constants.totalTargetExperts)
@@ -235,6 +239,28 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             self.dynamicTier1Base = nil
             self.posixTier2Base = nil
         }
+    }
+
+    /// Snapshot of currently payload-resident experts grouped by model block index
+    /// (`<= maxPerBlock`, deterministic ascending expert IDs), used by persistent
+    /// prefix snapshots' `.expertWarm` metadata.
+    public func residentExpertIDsByBlock(maxPerBlock: Int = 64) -> [Int: [Int]] {
+        let cap = max(1, maxPerBlock)
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        var out: [Int: [Int]] = [:]
+        for key in 0..<V2Constants.totalTargetExperts {
+            guard Int(keyToT1Slot[key]) >= 0 || Int(keyToT2Slot[key]) >= 0 else { continue }
+            let ord = key / V2Constants.routedExpertsPerBlock
+            guard ord >= 0, ord < moeBlockByOrdinal.count else { continue }
+            let block = moeBlockByOrdinal[ord]
+            guard block >= 0 else { continue }
+            var list = out[block] ?? []
+            if list.count >= cap { continue }
+            list.append(key % V2Constants.routedExpertsPerBlock)
+            out[block] = list
+        }
+        return out
     }
 
     @inline(__always)

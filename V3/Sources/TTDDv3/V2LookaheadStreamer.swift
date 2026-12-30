@@ -728,6 +728,76 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         return decision
     }
 
+    /// Prefetches a known list of expert IDs (e.g. `.expertWarm` metadata restored
+    /// with a persistent prefix snapshot) into Tier-2 without requiring a hidden
+    /// activation projection. Runs synchronously on the caller (normally the
+    /// background prefetch worker).
+    @discardableResult
+    public func prefetchKnownExperts(
+        blockIndex: Int,
+        expertIDs: [Int],
+        epoch: UInt64
+    ) throws -> Int {
+        guard !expertIDs.isEmpty, let cache else { return 0 }
+        guard let moeOrdinal = moeBlockIndices.firstIndex(of: blockIndex) else {
+            throw V2LookaheadError.invalidRoute("unknown MoE block \(blockIndex)")
+        }
+        guard let prefetchDMA = self.prefetchDMA, let window = prefetchWindow ?? dmaWindow else {
+            throw V2LookaheadError.dmaUnavailable
+        }
+        var cold: [Int] = []
+        var seen = Set<Int>()
+        for expert in expertIDs where (0..<512).contains(expert) && seen.insert(expert).inserted {
+            if (try cache.residence(forBlock: blockIndex, expertID: expert)) == .cold {
+                cold.append(expert)
+            }
+        }
+        guard !cold.isEmpty else { return 0 }
+        cold.sort {
+            let oa = UInt64(moeOrdinal * 512 + $0)
+            let ob = UInt64(moeOrdinal * 512 + $1)
+            return oa < ob
+        }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        var enqueued = 0
+        for batchStart in stride(from: 0, to: cold.count, by: dmaWindowSlices) {
+            let batchEnd = min(batchStart + dmaWindowSlices, cold.count)
+            var requests: [V2NVMeReader.ReadRequest] = []
+            requests.reserveCapacity(batchEnd - batchStart)
+            for index in batchStart..<batchEnd {
+                let expert = cold[index]
+                let offset = UInt64(moeOrdinal * 512 + expert) * UInt64(V2Constants.hobbitSliceBytes)
+                let destination = window.advanced(
+                    by: (index - batchStart) * V2Constants.hobbitSliceBytes
+                )
+                requests.append(
+                    V2NVMeReader.ReadRequest(
+                        fileOffset: offset,
+                        destination: destination,
+                        byteCount: V2Constants.hobbitSliceBytes
+                    )
+                )
+            }
+            try prefetchDMA.performBatchLBASortedRead(requests)
+            for (index, request) in requests.enumerated() {
+                let expert = cold[batchStart + index]
+                try cache.insertPrefetchWarm(
+                    blockIdx: blockIndex,
+                    expertID: expert,
+                    sliceData: request.destination,
+                    epoch: epoch,
+                    intoMain: true
+                )
+                enqueued += 1
+            }
+        }
+        projectionLock.lock()
+        prefetchRequests &+= UInt64(enqueued)
+        projectionLock.unlock()
+        return enqueued
+    }
+
     /// Resolves the exact GPU top-10 route.  A cold expert is skipped only when
     /// no primary-spine row requires it.  Any spine requirement forces a
     /// synchronous priority DMA (batched in `dmaWindowSlices`-wide LBA-sorted

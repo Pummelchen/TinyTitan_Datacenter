@@ -105,6 +105,13 @@ public enum V2ServeCommand {
         let tokenizer: Mistral5NanoTokenizer = try autoreleasepool {
             try Mistral5NanoTokenizer(reader: reader)
         }
+        Mistral5NanoServeCommand.configureCacheIdentity(
+            rank: options.rank,
+            worldSize: 4,
+            reader: reader,
+            tokenizer: tokenizer,
+            templateTag: "mistral-chat-wire-v1"
+        )
 
         let metricsDirectory: URL = if let env = ProcessInfo.processInfo.environment["TTDD_METRICS_DIR"],
             !env.isEmpty
@@ -300,6 +307,59 @@ public enum V2ServeCommand {
                     )
                 }
 
+                let responseCache = TTDDCacheStore.shared
+                let responseCacheStochastic = ProcessInfo.processInfo.environment[
+                    "TTDD_RESPONSE_CACHE_STOCHASTIC"] == "1"
+                let responseCacheEnabled = ProcessInfo.processInfo.environment[
+                    "TTDD_RESPONSE_CACHE"] != "0"
+                let responseCacheEligible = responseCacheEnabled
+                    && attachments.isEmpty
+                    && tokenMaskSource == nil
+                    && V2ServeConstraintTLS.current() == nil
+                    && !sampling.captureLogprobs
+                    && (effectiveTemp == 0 || responseCacheStochastic)
+                let responseCacheKey: String? = responseCacheEligible
+                    ? V2ServeCaches.exactResponseKey(
+                        promptIDs: promptIDs,
+                        maxTokens: limit,
+                        effectiveTemperature: effectiveTemp,
+                        effectiveMinP: effectiveMinP,
+                        sampling: sampling)
+                    : nil
+                var ownsResponseCacheFlight = false
+                defer {
+                    if ownsResponseCacheFlight, let key = responseCacheKey {
+                        MistralResponseCacheFlight.shared.finish(key)
+                    }
+                }
+                if let responseCacheKey {
+                    while true {
+                        if let data = responseCache.fetchData(.exactResponse, key: responseCacheKey) {
+                            if let cached = try? PropertyListDecoder().decode(
+                                V2CachedResponse.self, from: data)
+                            {
+                                responseCache.recordHit(.exactResponse)
+                                let finalText = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
+                                    ids: cached.tokens, tokenizer: tokenizer, final: true)
+                                if !finalText.isEmpty {
+                                    try emit(OpenAIGeneratedDelta(text: finalText))
+                                }
+                                return OpenAIGenerationResult(
+                                    text: finalText,
+                                    promptTokens: promptIDs.count,
+                                    completionTokens: cached.tokens.count,
+                                    finishReason: cached.stopped ? .stop : .length)
+                            }
+                            responseCache.discard(.exactResponse, key: responseCacheKey)
+                        }
+                        if MistralResponseCacheFlight.shared.claim(responseCacheKey) {
+                            ownsResponseCacheFlight = true
+                            responseCache.recordMiss(.exactResponse)
+                            break
+                        }
+                    }
+                }
+
                 final class LockedDeltaEmitter: @unchecked Sendable {
                     private let lock = NSLock()
                     private let emitFn: (OpenAIGeneratedDelta) throws -> Void
@@ -377,6 +437,16 @@ public enum V2ServeCommand {
                     }
                 }
 
+                if let responseCacheKey {
+                    let cached = V2CachedResponse(tokens: out.tokens, stopped: out.stoppedByEOS)
+                    let encoder = PropertyListEncoder()
+                    encoder.outputFormat = .binary
+                    if let data = try? encoder.encode(cached) {
+                        responseCache.putData(
+                            .exactResponse, key: responseCacheKey, data: data,
+                            ttlSeconds: 7 * 24 * 3600, recordEntryMetrics: true)
+                    }
+                }
                 return OpenAIGenerationResult(
                     text: finalText,
                     promptTokens: promptIDs.count,

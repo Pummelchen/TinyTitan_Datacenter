@@ -133,3 +133,13 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `Sources/Core/TTDDExpertHotness.swift`: added `recordFast(block:expertIDs:weight:)` (lock-only update without per-layer Date/decay/metrics overhead); existing `flush` persists decayed counts to `TTDDCacheStore` SQLite and metrics.
 - `V2DistributedModelRunner`: configures V3 cache identity from `manifest.sourceManifestDigest` + `ttdd-v3-exact` engine tag, calls `activateSeeds()`, records unique routed experts per MoE block, and flushes at `deinit` (`TTDD_V3_EXPERT_HOTNESS=0` disables).
 - `V2LookaheadStreamer`: accepts persisted hotness seeds + recorder callback; `planLookahead` adds up to `TTDD_V3_HOTNESS_EXTRA` (default 4) seeded experts not already predicted (`TTDD_V3_HOTNESS_EXTRA=0` disables the extra prefetch seeds).
+
+## Feature-complete caches baseline (2026-12-31)
+
+- `V3/Sources/TTDDv3/V2PrefixDiskCache.swift`: `TTDV3PX1` checksummed snapshot codec; `.prefixSnapshot` / `.prefixTrie` / `.expertWarm` storage in `TTDDCacheStore`; `maxSnapshotTokens` (default 8,192), `blockCheckpointTokens` (default 2,048), `TTDD_V3_PERSISTENT_PREFIX=0` disable.
+- `V2RadixCoWStatePool`: `exportPrefixSnapshot` / `restorePrefixSnapshot` for aligned 64-token prefixes (lossless q8 KV pages across T1/T2/T3, wired q8 indexer rows, full-model GDP slot); `restorePrefixSnapshot` promotes/rewrites each page then retains normal eviction hierarchy.
+- `V2DistributedModelRunner`: configures persistent cache identity, persists `.prefixSnapshot` for `pinSystemPrefix` and `.prefixTrie` at aligned block checkpoints, restores persistent prefixes in `prefillSession`, exposes `matchingPersistentPrefixLength` / `restorePersistentPrefix`, and queues `.expertWarm` metadata to background prefetch.
+- `V2OpenAIServingAdapter`: new `restorePersistentPrefix` wire opcode/coordinator lockstep path; worker ranks restore from their local SSD cache with identical token prefixes.
+- `V2S3FIFOExpertCache.residentExpertIDsByBlock` + `V2LookaheadStreamer.prefetchKnownExperts`: expert-warm capture/restore path.
+- `Sources/Core/TTDDCacheStore.swift`: added `longestPrefixTokenCount` metadata-only longest-prefix selection and `hasConfiguredRuntimeIdentity`.
+- `Sources/CLI/V2ServeCommand.swift` + `V2ServeCaches.swift`: cache identity configuration, deterministic exact-response cache with single-flight and zero replay billing; shared tokenization/template/grammar/tool-catalog caches now active for V3 serving.

@@ -98,6 +98,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         case decodeStepTreeMTP   = 5 // `Tree-MTP v3` multi-token speculative batch (`S in 1..16`, `V in 2..6`)
         case pinSystemPrefix     = 6 // lockstep startup system-prompt Radix-CoW checkpoint capture
         case restorePinnedPrefix = 7 // `< 0.5 ms` lockstep Radix-CoW prefix checkpoint restore (`0` KV bytes copied!)
+        case restorePersistentPrefix = 8 // lockstep persistent `.prefixSnapshot`/`.prefixTrie` restore from local SSD cache
         case shutdown            = 99
     }
 
@@ -281,6 +282,14 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                 try broadcastU16Buffer(&packed)
                 let prefixTokens = decodePackedTokens(from: packed, startU16: 0, tokenCount: count)
                 _ = try runner.restorePinnedPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
+
+            case .restorePersistentPrefix:
+                let sessionID = Int(frame[1])
+                let count = Int(UInt32(frame[2]) | (UInt32(frame[3]) << 16))
+                var packed = [UInt16](repeating: 0, count: count * 2)
+                try broadcastU16Buffer(&packed)
+                let prefixTokens = decodePackedTokens(from: packed, startU16: 0, tokenCount: count)
+                _ = try runner.restorePersistentPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
 
             case .prefillBatchChunk:
                 let sessionID = Int(frame[1])
@@ -481,6 +490,19 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                             )
                             if restored {
                                 pfSlot.prefillCursor = matchLen
+                            }
+                        } else {
+                            let persistentLen = runner.matchingPersistentPrefixLength(for: job.promptTokens)
+                            if persistentLen > 0 {
+                                let prefixSlice = Array(job.promptTokens.prefix(persistentLen))
+                                let restored = try restorePersistentPrefixLockstep(
+                                    sessionID: pfSid,
+                                    prefixTokens: prefixSlice,
+                                    frame: &frame
+                                )
+                                if restored {
+                                    pfSlot.prefillCursor = persistentLen
+                                }
                             }
                         }
                     }
@@ -711,6 +733,31 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             try broadcastU16Buffer(&packed)
         }
         return try runner.restorePinnedPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
+    }
+
+    private func restorePersistentPrefixLockstep(
+        sessionID: Int,
+        prefixTokens: [Int],
+        frame: inout [UInt16]
+    ) throws -> Bool {
+        if useRingControlBroadcast {
+            memset(&frame, 0, frame.count * 2)
+            frame[0] = WireOpcode.restorePersistentPrefix.rawValue
+            frame[1] = UInt16(sessionID)
+            let countU32 = UInt32(prefixTokens.count)
+            frame[2] = UInt16(truncatingIfNeeded: countU32)
+            frame[3] = UInt16(truncatingIfNeeded: countU32 >> 16)
+            try broadcastControlFrame(&frame)
+
+            var packed = [UInt16](repeating: 0, count: prefixTokens.count * 2)
+            for (i, tok) in prefixTokens.enumerated() {
+                let v = UInt32(tok)
+                packed[i * 2] = UInt16(truncatingIfNeeded: v)
+                packed[i * 2 + 1] = UInt16(truncatingIfNeeded: v >> 16)
+            }
+            try broadcastU16Buffer(&packed)
+        }
+        return try runner.restorePersistentPrefix(sessionID: sessionID, prefixTokens: prefixTokens)
     }
 
     private func runLockstepPrefillChunk(
