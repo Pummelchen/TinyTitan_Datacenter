@@ -20,6 +20,7 @@ V2's throughput failure was traced to packing/cache policy and per-layer pipelin
 V3/
   README.md                 this file
   DESIGN.md                 V3 packing/distribution/runtime plan, gates, estimates
+  TASK_PLAN.md              detailed phased task plan with timing/quality targets
   MEASUREMENTS.md           fresh 4-node component timings
   V1/Sources/               copied V1 production engine modules
   V1/Tests/                 V1 tests
