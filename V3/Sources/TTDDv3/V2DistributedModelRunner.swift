@@ -6381,6 +6381,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let ringPollOwnUs = Mutex<Double>(0)
         let ringDecodeUs = Mutex<Double>(0)
         let ringCpuWideUs = Mutex<Double>(0)
+        let prefetchAttempts = Mutex<Int>(0)
+        let prefetchDispatched = Mutex<Int>(0)
         let ringFinishedA = Mutex<Int>(-1)
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
@@ -6507,7 +6509,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
                         memcpy(dst.baseAddress!, spineHidden, rowCnt * V2Constants.hiddenSize * 2)
                     }
-                    _ = prefetchWorker.tryDispatchIfIdle { [lookaheadLocal, hiddenCopy] in
+                    prefetchAttempts.withLock { $0 += 1 }
+                    let dispatched = prefetchWorker.tryDispatchIfIdle { [lookaheadLocal, hiddenCopy] in
                         hiddenCopy.withUnsafeBufferPointer { buf in
                             guard let base = buf.baseAddress else { return }
                             _ = try? lookaheadLocal.prefetch(
@@ -6519,6 +6522,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             )
                         }
                     }
+                    if dispatched { prefetchDispatched.withLock { $0 += 1 } }
         }
         let onTimingSlotA: (Double, Double) -> Void = { waitUs, resolveUs in
                     guard Self.k0ProfileEnabled || Self.v3SlotProfileEnabled else { return }
@@ -7519,6 +7523,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "ring_poll_own_us": ringPollOwnUs.withLock { $0 },
                 "slot_cpu_shortcut_us": slotShortcutUsA.withLock { $0 },
                 "slot_post_signal_us": slotPostSignalUsA.withLock { $0 },
+                "prefetch_attempts": prefetchAttempts.withLock { $0 },
+                "prefetch_dispatched": prefetchDispatched.withLock { $0 },
+                "prefetch_requests": lookaheadLocal.prefetchRequestsValue,
+                "lookahead_last_us": lookaheadLocal.lastLookaheadMicrosecondsValue,
                 "ring_decode_us": ringDecodeUs.withLock { $0 },
                 "ring_cpu_wide_us": ringCpuWideUs.withLock { $0 }
             ])

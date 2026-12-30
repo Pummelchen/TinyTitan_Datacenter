@@ -353,6 +353,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         return lastLookaheadMicroseconds
     }
 
+    public var prefetchRequestsValue: UInt64 {
+        projectionLock.lock()
+        defer { projectionLock.unlock() }
+        return prefetchRequests
+    }
+
     public var spineColdSkipsValue: UInt64 {
         projectionLock.lock()
         defer { projectionLock.unlock() }
@@ -733,14 +739,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     // Never convert a spine miss into a skip or zero-fill.
                     throw V2LookaheadError.dmaUnavailable
                 }
-                // Count the cold miss in S3-FIFO telemetry (matching `lookupOrPromote -> nil`) unless just promoted by prefetch
-                if let resolvedRace = try cache?.lookupOrPromote(
-                    blockIdx: blockIndex, expertID: expert,
-                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
-                ) {
-                    descriptors[expert] = Self.makeDescriptor(resolvedRace)
-                    continue
-                }
+                // The lookup above already checked both tiers (and counted the cold miss);
+                // the exact-lock re-check below handles any prefetch race before DMA.
                 pendingColdSpineExperts.append(
                     V2LookaheadColdExpert(
                         moeOrdinal: moeOrdinal, blockIndex: blockIndex, expertID: expert

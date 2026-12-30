@@ -217,6 +217,46 @@ public final class V2NVMeReader: @unchecked Sendable {
         submitLock.lock()
         defer { submitLock.unlock() }
 
+        // Single-request fast path: avoid waking both persistent P-core worker
+        // threads via condvars for the common case of one synchronous exact
+        // cold slice read (or one predicted prefetch slice).
+        if requests.count == 1 {
+            let req = requests[0]
+            let start = V2Trace.continuousTimeMicroseconds()
+            var done = 0
+            while done < req.byteCount {
+                let r = pread(
+                    fd0,
+                    req.destination.advanced(by: done),
+                    req.byteCount - done,
+                    off_t(req.fileOffset) + off_t(done)
+                )
+                if r <= 0 {
+                    throw ReaderError.shortRead(
+                        offset: req.fileOffset,
+                        expected: req.byteCount,
+                        actual: done + max(0, r),
+                        errno: errno
+                    )
+                }
+                done += r
+            }
+            let elapsed = max(1.0, V2Trace.continuousTimeMicroseconds() - start)
+            let gibPerSec = (Double(done) / 1_073_741_824.0) / (elapsed / 1_000_000.0)
+            statsLock.lock()
+            totalBytesRead &+= UInt64(done)
+            lastMeasuredGiBPerSecond = gibPerSec
+            statsLock.unlock()
+            return [
+                ReadTiming(
+                    requestIndex: 0,
+                    fileOffset: req.fileOffset,
+                    latencyMicroseconds: elapsed,
+                    bytesRead: done
+                )
+            ]
+        }
+
         let ordered = requests.enumerated().sorted { lhs, rhs in
             if lhs.element.fileOffset != rhs.element.fileOffset {
                 return lhs.element.fileOffset < rhs.element.fileOffset
