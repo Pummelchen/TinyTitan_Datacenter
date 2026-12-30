@@ -1,4 +1,5 @@
 import Accelerate
+import Core
 import Darwin
 import Foundation
 import MetalBackendV2
@@ -210,6 +211,11 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     private var resolveDMAMicroseconds: Double = 0
     private var resolveInsertMicroseconds: Double = 0
     private var resolveTotalMicroseconds: Double = 0
+    private let persistedHotnessSeeds: [Int: [Int]]
+    private let recordHotness: (@Sendable (Int, [Int]) -> Void)?
+    private static let hotnessExtraExperts: Int = max(
+        0, min(24, Int(ProcessInfo.processInfo.environment["TTDD_V3_HOTNESS_EXTRA"] ?? "") ?? 4)
+    )
 
     public init(
         moeBlockIndices: [Int],
@@ -218,7 +224,9 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         dma: (any V2LookaheadDMA)? = nil,
         prefetchDMA: (any V2LookaheadDMA)? = nil,
         dmaWindowSlices: Int = 32,
-        project: V2LookaheadProject? = nil
+        project: V2LookaheadProject? = nil,
+        hotnessSeeds: [Int: [Int]] = [:],
+        recordHotness: (@Sendable (Int, [Int]) -> Void)? = nil
     ) throws {
         guard !moeBlockIndices.isEmpty,
               moeBlockIndices.count == gateLayers.count,
@@ -234,6 +242,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         self.prefetchDMA = prefetchDMA ?? dma
         self.customProject = project
         self.dmaWindowSlices = max(2, dmaWindowSlices)
+        self.persistedHotnessSeeds = hotnessSeeds
+        self.recordHotness = recordHotness
         self.useQ8SDOTFastPath = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_BNNS"] != "1"
 
         let projection = UnsafeMutablePointer<UInt16>.allocate(
@@ -600,6 +610,28 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
         }
         projectionLock.unlock()
+        if Self.hotnessExtraExperts > 0, !persistedHotnessSeeds.isEmpty,
+           let seeds = persistedHotnessSeeds[moeBlockIndices[target]] {
+            var added = 0
+            for expert in seeds where (0..<Self.gateRows).contains(expert) && added < Self.hotnessExtraExperts {
+                let word = expert >> 6
+                let bit = UInt64(1) << UInt64(expert & 63)
+                let already: Bool
+                switch word {
+                case 0: already = (chosenMask.0 & bit) != 0
+                case 1: already = (chosenMask.1 & bit) != 0
+                case 2: already = (chosenMask.2 & bit) != 0
+                case 3: already = (chosenMask.3 & bit) != 0
+                case 4: already = (chosenMask.4 & bit) != 0
+                case 5: already = (chosenMask.5 & bit) != 0
+                case 6: already = (chosenMask.6 & bit) != 0
+                default: already = (chosenMask.7 & bit) != 0
+                }
+                if already { continue }
+                markExpert(expert)
+                added += 1
+            }
+        }
 
         var predictedIDs: [Int] = []
         predictedIDs.reserveCapacity(min(Self.gateRows, spineRowCount * kTop))
@@ -742,6 +774,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
         }
 
+        recordHotness?(blockIndex, uniqueExperts)
         var descriptors = [BimodalLatentMoEShaders.ExpertSlotDescriptor](
             repeating: BimodalLatentMoEShaders.ExpertSlotDescriptor(
                 arenaByteOffset: 0,

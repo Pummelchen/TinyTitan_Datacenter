@@ -85,3 +85,10 @@ Tier-1 `IOGPU` and Tier-2 POSIX RAM:
 - S1/S4 fork probe unchanged within noise (S1 69.25 ms, S4 90.96 ms), swap
   usage delta 0 on all four nodes; disk file created on all nodes at
   `run/v3-kv-rankN/v3-kv-pages.bin`.
+
+## Update 2026-12-30: expert hotness engine disk cache wired into V3
+
+- `V2DistributedModelRunner` configures `TTDDCacheKey` identity for the exact V3 engine (`manifest.sourceManifestDigest`, `ttdd-v3-exact`, tokenizer/template V3 tags) and activates persisted expert hotness seeds from the shared SQLite cache (`kind=expert_hotness`) at startup.
+- V3 `resolveExactSlots` records each MoE layer's unique routed expert set through the new lock-only `TTDDExpertHotness.recordFast` path; `deinit` flushes decayed counts to `~/Downloads/TTDD/run/ttdd-cache/cache.sqlite` (verified V3 row updated: 197,334 B, fresh `last_used`).
+- `V2LookaheadStreamer` augments per-block lookahead predictions with up to `TTDD_V3_HOTNESS_EXTRA` (default 4) persisted hot experts not already predicted, so restart/returning workloads prefetch known hot experts into Tier-2. Disable with `TTDD_V3_EXPERT_HOTNESS=0`; set extra to 0 to keep persistence-only.
+- Measured with hotness enabled: S1 65.86 ms (`15.18 tok/s`), S4 fork 88.57 ms (`45.16 tok/s`), S4-distinct 176.69 ms (`22.64 tok/s`); 80-token exact Tree-MTP parity PASS on all ranks. KV Tier-3 disk files under `run/v3-kv-rankN/v3-kv-pages.bin` remain active.

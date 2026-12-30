@@ -845,6 +845,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
     private let auxPipelines: V2RunnerAuxPipelines
     private let mtpPipelines: V2TreeMTPPipelines
+    private let hotnessPersistenceEnabled: Bool
     private let persistentRingWorker: V2ThreadTopology.PersistentPCoreWorker
     private let persistentSlotWorkerA: V2ThreadTopology.PersistentPCoreWorker
     private let persistentSlotWorkerB: V2ThreadTopology.PersistentPCoreWorker
@@ -1110,6 +1111,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         )
         qB.addResidencySet(loaded.arena.residencySet)
 
+        let hotnessEnabled = ProcessInfo.processInfo.environment["TTDD_V3_EXPERT_HOTNESS"] != "0"
+        let hotnessSeeds: [Int: [Int]]
+        if hotnessEnabled {
+            TTDDCacheKey.configureRuntimeIdentity(
+                modelManifestHash: loaded.manifest.sourceManifestDigest,
+                binaryTag: "ttdd-v3-exact",
+                tokenizerTag: "mistral5nano-tekken",
+                templateTag: "v3",
+                engineProfileTag: "v3-mxfp4-\(V2Constants.hobbitSliceBytes)-\(V2Constants.moeBlockCount)"
+            )
+            hotnessSeeds = TTDDExpertHotness.shared.activateSeeds()
+        } else {
+            hotnessSeeds = [:]
+        }
+        self.hotnessPersistenceEnabled = hotnessEnabled
+
         let resolvedRing: V2PolledRingEngine
         if let ringEngine {
             resolvedRing = ringEngine
@@ -1148,13 +1165,23 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             fileURL: loaded.expertsTailURL,
             bounceWindowSlices: loaded.nvmeReader.bounceWindowSlices
         )
+        let hotnessRecorder: (@Sendable (Int, [Int]) -> Void)?
+        if hotnessEnabled {
+            hotnessRecorder = { @Sendable block, expertIDs in
+                TTDDExpertHotness.shared.recordFast(block: block, expertIDs: expertIDs)
+            }
+        } else {
+            hotnessRecorder = nil
+        }
         let streamer = try V2LookaheadStreamer(
             moeBlockIndices: loaded.trunkLayout.moeBlockIndices,
             gateLayers: loaded.makeLookaheadGateLayers(),
             cache: loaded.expertCache,
             dma: loaded.nvmeReader,
             prefetchDMA: prefetchNVMeReader,
-            dmaWindowSlices: loaded.nvmeReader.bounceWindowSlices
+            dmaWindowSlices: loaded.nvmeReader.bounceWindowSlices,
+            hotnessSeeds: hotnessSeeds,
+            recordHotness: hotnessRecorder
         )
         let aux = try V2RunnerAuxPipelines(device: dev)
         let mtpPipe = try V2TreeMTPPipelines(device: dev)
@@ -1250,6 +1277,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         self.staticWave1Staged = true
         if self.metricsWriter != nil {
             publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
+        }
+    }
+
+    deinit {
+        if hotnessPersistenceEnabled {
+            TTDDExpertHotness.shared.flush()
         }
     }
 

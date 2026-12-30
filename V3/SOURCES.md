@@ -127,3 +127,9 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `V2S3FIFOExpertCache`: cold misses now allocate their Dynamic Tier-1 slot first and defer Tier-2 insertion until T1 victim eviction, removing one 816 KiB copy per cold miss and avoiding T2 churn from one-token experts (`TTDD_V3_DEFER_T2_ON_COLD=0` restores the old copy-into-both behavior).
 - `V2LookaheadStreamer` / `V2S3FIFOExpertCache`: opt-out direct NVMe DMA into the reserved Dynamic Tier-1 slot (`reserveColdMiss` / `cancelColdMissReservation`, `TTDD_V3_DIRECT_T1_DMA=0` disables), removing the second host copy from the DMA bounce window into T1 while preserving error rollback, duplicate handling, and active-GPU-epoch protection. `resolve_*_us` phase counters are emitted by `exec_profile`.
 - `V2DistributedModelRunner`: the M=1 CPU LM-head split now defaults off (`TTDD_V3_CPU_LMHEAD=1` re-enables) because the specialized M=1 Q8 GEMV full-GPU LM head is faster; `resolve_lookup_us` / `resolve_dma_us` / `resolve_insert_us` / `resolve_total_us` are additive fields in `exec_profile`.
+
+## Expert hotness engine disk cache (2026-12-30)
+
+- `Sources/Core/TTDDExpertHotness.swift`: added `recordFast(block:expertIDs:weight:)` (lock-only update without per-layer Date/decay/metrics overhead); existing `flush` persists decayed counts to `TTDDCacheStore` SQLite and metrics.
+- `V2DistributedModelRunner`: configures V3 cache identity from `manifest.sourceManifestDigest` + `ttdd-v3-exact` engine tag, calls `activateSeeds()`, records unique routed experts per MoE block, and flushes at `deinit` (`TTDD_V3_EXPERT_HOTNESS=0` disables).
+- `V2LookaheadStreamer`: accepts persisted hotness seeds + recorder callback; `planLookahead` adds up to `TTDD_V3_HOTNESS_EXTRA` (default 4) seeded experts not already predicted (`TTDD_V3_HOTNESS_EXTRA=0` disables the extra prefetch seeds).

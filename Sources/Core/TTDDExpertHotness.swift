@@ -205,6 +205,24 @@ public final class TTDDExpertHotness: @unchecked Sendable {
         os_unfair_lock_unlock(&unfairLock)
     }
 
+    /// Lock-only hot-path update for engines that call once per MoE layer.
+    /// Skips per-call date/decay/metrics work; `flush()` applies decay and
+    /// persists the accumulated counts to SQLite in the background/at teardown.
+    public func recordFast(block: Int, expertIDs: [Int], weight: Double = 1.0) {
+        guard !expertIDs.isEmpty, block >= 0, block < Self.maxBlocks else { return }
+        let delta = max(0.0, weight)
+        guard delta > 0 else { return }
+        os_unfair_lock_lock(&unfairLock)
+        let base = block * Self.maxExpertsPerLayer
+        var any = blockNonEmpty[block]
+        for expert in expertIDs where expert >= 0 && expert < Self.maxExpertsPerLayer {
+            flatCounts[base + expert] += delta
+            any = true
+        }
+        blockNonEmpty[block] = any
+        os_unfair_lock_unlock(&unfairLock)
+    }
+
     public func flush(cache: TTDDCacheStore = .shared) {
         os_unfair_lock_lock(&unfairLock)
         let now = Date().timeIntervalSince1970

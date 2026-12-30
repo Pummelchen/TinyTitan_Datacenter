@@ -382,3 +382,9 @@ Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAI
   - S4-distinct locked prompts: **178.90 ms** (`22.36 tok/s`) vs 189.42 ms before (≈−5.6%); best direct-DMA run 176.95 ms.
 - Failed/reverted A/Bs: 4-worker NVMe reader (S4-distinct 187.86 ms vs 189.42 ms, phase timing unchanged, no reproducible gain); early lookahead dispatch before slot resolve (S1 71.59 ms worse, S4-distinct 223.4 ms much worse due prefetch/await interleaving); `TOPK_MULTI=2/8` (208/213 ms) and `AWAIT_PREFETCH=0` (216 ms) worse than default topK=4 await-on.
 - Correctness: 80-token exact Tree-MTP greedy parity PASS on all ranks; 128-token and full 2,048-token holdout quality gates PASS on all ranks (`ppl_delta_pct=0, greedy_agreement_pct=100, swapouts_delta=0`; 2048 gate 406.3–406.4 s/rank).
+
+### Expert hotness engine disk cache (2026-12-30)
+- Wired V3 routed experts into `TTDDExpertHotness` via `recordFast`, activated persisted seeds at startup, augmented lookahead prefetch with up to 4 hot seeds/block, and flush to `TTDDCacheStore` SQLite at runner teardown.
+- Verified V3 `expert_hotness` row updated on node1 (`bytes=197334`, fresh timestamp); 80-token exact Tree-MTP parity PASS all ranks after enabling.
+- Four-node timing with hotness enabled: S1 **65.86 ms** (`15.18 tok/s`), S4 fork **88.57 ms** (`45.16 tok/s`), S4-distinct **176.69 ms** (`22.64 tok/s`).
+- KV Tier-3 disk KV cache remains active (`run/v3-kv-rankN/v3-kv-pages.bin`); prefix snapshot/trie and remaining serving caches remain pending per `V3/CACHE_AUDIT.md`.
