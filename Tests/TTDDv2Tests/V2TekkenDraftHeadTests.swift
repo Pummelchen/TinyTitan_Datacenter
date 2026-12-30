@@ -534,7 +534,7 @@ final class V2TekkenDraftHeadTests: XCTestCase {
         ])
         XCTAssertEqual(V2TekkenDraftHead.ringOperationsPerHop, 4)
         XCTAssertLessThanOrEqual(V2SlidingSinkMTPKV.totalBytes, 2_936_012)
-        XCTAssertLessThanOrEqual(hopMetrics.hopMicroseconds, 2_050.0)
+        XCTAssertLessThanOrEqual(hopMetrics.hopMicroseconds, 1_999.0)
         XCTAssertEqual(hopMetrics.nvmeReadsDelta, 0)
     }
 }

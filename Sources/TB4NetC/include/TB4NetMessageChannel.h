@@ -48,6 +48,7 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
                          wt_tb4_message_channel_t *previous, uint8_t rank,
                          tb4_msg_channel_t **out_ring);
 void tb4_v2_ring_destroy(tb4_msg_channel_t *ring);
+void tb4_v2_ring_set_helper_pause(tb4_msg_channel_t *ring, int pause);
 int32_t tb4_v2_ring_get_stats(tb4_msg_channel_t *ring,
                               tb4_v2_ring_stats_t *out_stats);
 
@@ -191,6 +192,38 @@ void wt_tb4_pin_current_thread_to_pcore(int32_t affinity_tag);
 
 void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
 void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);
+
+void ttdd_cpu_q8_gemv_m4_bf16(const char *qs, const uint16_t *scales,
+                              const uint16_t *x_bf16, uint16_t *out_bf16,
+                              int rows, int cols, int M, int out_stride);
+void ttdd_cpu_top8_pack_bf16(const uint16_t *seg0, int rows0, uint32_t base0,
+                             const uint16_t *seg1, int rows1, uint32_t base1,
+                             int F, uint16_t *outPack);
+void ttdd_cpu_top8_pack_multi_bf16(const uint16_t *seg0, int rows0, uint32_t base0,
+                                   const uint16_t *seg1, int rows1, uint32_t base1,
+                                   const uint16_t *seg2, int rows2, uint32_t base2,
+                                   const uint16_t *seg3, int rows3, uint32_t base3,
+                                   int F, uint16_t *outPack);
+void ttdd_cpu_q8_gemv_m4_sdot(const char *qs, const uint16_t *scales,
+                              const uint16_t *x_bf16, uint16_t *out_bf16,
+                              int rows, int cols, int M, int out_stride);
+void ttdd_cpu_mtp_add_rmsnorm_bf16(const uint16_t *a, const uint16_t *b,
+                                   const uint16_t *w, uint16_t *normOut,
+                                   int M, int cols, float eps);
+void ttdd_cpu_prequant_x_m4_bf16(const uint16_t *x_bf16, int cols, int M,
+                                 int8_t *xq, float *xs);
+void ttdd_cpu_q8_gemv_m4_sdot_pre(const char *qs, const uint16_t *scales,
+                                  const int8_t *xq, const float *xs,
+                                  uint16_t *out_bf16, int rows, int cols,
+                                  int M, int out_stride);
+void ttdd_cpu_q8_gemv_m4_sdot_pre2(const char *qs, const uint16_t *scales,
+                                   const int8_t *xq, const float *xs,
+                                   uint16_t *out_bf16, int rows, int cols,
+                                   int M, int out_stride);
+void ttdd_cpu_q8_gemv_m4_sdot_pre3(const char *qs, const uint16_t *scales,
+                                   const int8_t *xq, const float *xs,
+                                   uint16_t *out_bf16, int rows, int cols,
+                                   int M, int out_stride);
 
 #ifdef __cplusplus
 }

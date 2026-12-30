@@ -139,7 +139,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     public static let hiddenColumns = 3_072
     public static let gateRows = 512
     public static let maxSpineRows = 16
-    public static let predictedExpertsPerRow = 12
+    public static let predictedExpertsPerRow: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
+            return v
+        }
+        return 12
+    }()
 
     private let moeBlockIndices: [Int]
     private let gateLayers: [V2LookaheadGateLayer]
@@ -606,10 +611,9 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             try dma.performBatchLBASortedRead(requests)
             for (index, request) in requests.enumerated() {
                 let expert = decision.coldExpertIDs[batchStart + index]
-                _ = try cache.insertColdMiss(
+                try cache.insertPrefetchWarm(
                     blockIdx: block, expertID: expert,
-                    sliceData: request.destination, epoch: epoch,
-                    activeGPUEpoch: activeGPUEpoch
+                    sliceData: request.destination, epoch: epoch
                 )
             }
         }

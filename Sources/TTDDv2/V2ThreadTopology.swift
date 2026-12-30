@@ -70,6 +70,7 @@ public enum V2ThreadTopology {
         let name: String
         let qos: qos_class_t
         let affinityTag: Int32
+        let realtime: Bool
         let startupState: WorkerStartupState
         let body: @Sendable () -> Void
 
@@ -77,12 +78,14 @@ public enum V2ThreadTopology {
             name: String,
             qos: qos_class_t,
             affinityTag: Int32,
+            realtime: Bool,
             startupState: WorkerStartupState,
             body: @escaping @Sendable () -> Void
         ) {
             self.name = name
             self.qos = qos
             self.affinityTag = affinityTag
+            self.realtime = realtime
             self.startupState = startupState
             self.body = body
         }
@@ -197,6 +200,7 @@ public enum V2ThreadTopology {
         name: String,
         qos: qos_class_t = QOS_CLASS_USER_INTERACTIVE,
         affinityTag: Int32 = 1,
+        realtime: Bool = false,
         body: @escaping @Sendable () -> Void
     ) throws -> DedicatedWorkerHandle {
         var attr = pthread_attr_t()
@@ -218,6 +222,7 @@ public enum V2ThreadTopology {
             name: name,
             qos: qos,
             affinityTag: affinityTag,
+            realtime: realtime,
             startupState: startupState,
             body: body
         )
@@ -305,7 +310,8 @@ public enum V2ThreadTopology {
     fileprivate static func pinCurrentThread(
         cluster: Cluster,
         qos: qos_class_t,
-        affinityTag: Int32
+        affinityTag: Int32,
+        realtime: Bool = false
     ) -> String? {
         let qosResult = pthread_set_qos_class_self_np(qos, 0)
         // Best-effort Darwin cluster bind + Mach affinity hints: on Apple Silicon macOS 27,
@@ -322,6 +328,38 @@ public enum V2ThreadTopology {
             &clusterName,
             1
         )
+        if realtime && cluster == .performance {
+            var tb = mach_timebase_info_data_t()
+            _ = mach_timebase_info(&tb)
+            if tb.denom != 0 {
+                let ticksPerUs = Double(tb.denom) / Double(tb.numer) * 1000.0
+                var rt = thread_time_constraint_policy_data_t(
+                    period: UInt32(1_000.0 * ticksPerUs),
+                    computation: UInt32(900.0 * ticksPerUs),
+                    constraint: UInt32(1_000.0 * ticksPerUs),
+                    preemptible: 1
+                )
+                let rtCount = mach_msg_type_number_t(
+                    MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size
+                )
+                let rtPort = mach_thread_self()
+                defer { mach_port_deallocate(mach_task_self_, rtPort) }
+                _ = withUnsafeMutablePointer(to: &rt) { pointer in
+                    pointer.withMemoryRebound(to: integer_t.self, capacity: Int(rtCount)) { ip in
+                        thread_policy_set(rtPort, thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), ip, rtCount)
+                    }
+                }
+                var prec = thread_precedence_policy_data_t(importance: 63)
+                let precCount = mach_msg_type_number_t(
+                    MemoryLayout<thread_precedence_policy_data_t>.size / MemoryLayout<integer_t>.size
+                )
+                _ = withUnsafeMutablePointer(to: &prec) { pointer in
+                    pointer.withMemoryRebound(to: integer_t.self, capacity: Int(precCount)) { ip in
+                        thread_policy_set(rtPort, thread_policy_flavor_t(THREAD_PRECEDENCE_POLICY), ip, precCount)
+                    }
+                }
+            }
+        }
         if affinityTag > 0 {
             if let bitPtr = UnsafeMutableRawPointer(bitPattern: Int(affinityTag)) {
                 _ = pthread_setspecific(affinityTLSKey, bitPtr)

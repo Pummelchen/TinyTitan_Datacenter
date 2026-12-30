@@ -90,11 +90,74 @@ private func tb4AcquireFence()
 @_silgen_name("tb4_v2_fence_release")
 private func tb4ReleaseFence()
 
+@_silgen_name("tb4_v2_ring_set_helper_pause")
+private func tb4SetHelperPause(_ ring: OpaquePointer?, _ pause: Int32)
+
 @_silgen_name("tb4_v2_flag_load_acquire")
 public func tb4V2FlagLoadAcquire(_ ptr: UnsafePointer<UInt32>) -> UInt32
 
 @_silgen_name("tb4_v2_flag_store_release")
 public func tb4V2FlagStoreRelease(_ ptr: UnsafeMutablePointer<UInt32>, _ value: UInt32)
+
+@_silgen_name("ttdd_cpu_top8_pack_bf16")
+public func ttddV2CpuTop8Pack(
+    _ seg0: UnsafePointer<UInt16>, _ rows0: Int32, _ base0: UInt32,
+    _ seg1: UnsafePointer<UInt16>, _ rows1: Int32, _ base1: UInt32,
+    _ F: Int32, _ outPack: UnsafeMutablePointer<UInt16>
+)
+
+@_silgen_name("ttdd_cpu_top8_pack_multi_bf16")
+public func ttddV2CpuTop8PackMulti(
+    _ seg0: UnsafePointer<UInt16>, _ rows0: Int32, _ base0: UInt32,
+    _ seg1: UnsafePointer<UInt16>, _ rows1: Int32, _ base1: UInt32,
+    _ seg2: UnsafePointer<UInt16>, _ rows2: Int32, _ base2: UInt32,
+    _ seg3: UnsafePointer<UInt16>, _ rows3: Int32, _ base3: UInt32,
+    _ F: Int32, _ outPack: UnsafeMutablePointer<UInt16>
+)
+
+@_silgen_name("ttdd_cpu_q8_gemv_m4_sdot")
+public func ttddV2CpuQ8GemvM4Sdot(
+    _ qs: UnsafePointer<CChar>, _ scales: UnsafePointer<UInt16>,
+    _ x: UnsafePointer<UInt16>, _ out: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32, _ cols: Int32, _ M: Int32, _ outStride: Int32
+)
+
+@_silgen_name("ttdd_cpu_mtp_add_rmsnorm_bf16")
+public func ttddV2CpuAddRmsNorm(
+    _ a: UnsafePointer<UInt16>, _ b: UnsafePointer<UInt16>,
+    _ w: UnsafePointer<UInt16>, _ normOut: UnsafeMutablePointer<UInt16>,
+    _ M: Int32, _ cols: Int32, _ eps: Float
+)
+
+@_silgen_name("ttdd_cpu_prequant_x_m4_bf16")
+public func ttddV2CpuPrequantXM4(
+    _ x: UnsafePointer<UInt16>, _ cols: Int32, _ M: Int32,
+    _ xq: UnsafeMutablePointer<Int8>, _ xs: UnsafeMutablePointer<Float>
+)
+
+@_silgen_name("ttdd_cpu_q8_gemv_m4_sdot_pre")
+public func ttddV2CpuQ8GemvM4SdotPre(
+    _ qs: UnsafePointer<CChar>, _ scales: UnsafePointer<UInt16>,
+    _ xq: UnsafePointer<Int8>, _ xs: UnsafePointer<Float>,
+    _ out: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32, _ cols: Int32, _ M: Int32, _ outStride: Int32
+)
+
+@_silgen_name("ttdd_cpu_q8_gemv_m4_sdot_pre2")
+public func ttddV2CpuQ8GemvM4SdotPre2(
+    _ qs: UnsafePointer<CChar>, _ scales: UnsafePointer<UInt16>,
+    _ xq: UnsafePointer<Int8>, _ xs: UnsafePointer<Float>,
+    _ out: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32, _ cols: Int32, _ M: Int32, _ outStride: Int32
+)
+
+@_silgen_name("ttdd_cpu_q8_gemv_m4_sdot_pre3")
+public func ttddV2CpuQ8GemvM4SdotPre3(
+    _ qs: UnsafePointer<CChar>, _ scales: UnsafePointer<UInt16>,
+    _ xq: UnsafePointer<Int8>, _ xs: UnsafePointer<Float>,
+    _ out: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32, _ cols: Int32, _ M: Int32, _ outStride: Int32
+)
 
 private struct RawV2RingStats {
     var allreduces: UInt64 = 0
@@ -234,6 +297,13 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         if let ring {
             tb4RingDestroy(ring)
         }
+    }
+
+    /// Temporarily pause the background helper spin thread (e.g. during
+    /// single-frame M4.1 draft-hop benchmarks that never use it) to free its
+    /// P-core from contention.
+    public func setHelperPause(_ paused: Bool) {
+        if let ring { tb4SetHelperPause(ring, paused ? 1 : 0) }
     }
 
     public func readStatistics() throws -> V2PolledRingStats {

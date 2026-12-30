@@ -3370,10 +3370,15 @@ struct tb4_v2_ring {
   atomic_int helper_stop;
   atomic_uint_least32_t helper_job_seq;
   atomic_uint_least32_t helper_done_seq;
+  atomic_int helper_pause;
   int32_t helper_status;
+  int helper_op;
   uint16_t *helper_inout;
+  uint16_t *helper_prev_out;
+  uint16_t *helper_opp_out;
   size_t helper_count;
   uint32_t helper_step_seq;
+  atomic_int helper_prev_ready;
   pthread_mutex_t mutex;
   uint32_t transfer_ids[2];
   uint16_t *work;
@@ -3388,6 +3393,9 @@ struct tb4_v2_ring {
 };
 
 void tb4_v2_arm64_yield(void) { tb4_arm64_yield(); }
+void tb4_v2_ring_set_helper_pause(tb4_msg_channel_t *ring, int pause) {
+  if (ring != NULL) atomic_store_explicit(&ring->helper_pause, pause != 0 ? 1 : 0, memory_order_relaxed);
+}
 void tb4_v2_fence_acquire(void) { tb4_fence_acquire(); }
 void tb4_v2_fence_release(void) { tb4_fence_release(); }
 uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr) {
@@ -3674,17 +3682,75 @@ static int tb4_v2_link_rank_matches(
 static void *tb4_v2_ccw_helper_main(void *arg) {
   tb4_msg_channel_t *ch = (tb4_msg_channel_t *)arg;
   wt_tb4_pin_current_thread_to_pcore(4);
+  {
+    const char *qenv = getenv("TTDD_V2_HELPER_QOS");
+    int q = (qenv != NULL) ? atoi(qenv) : 1;
+    if (q == 1) {
+      (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    } else if (q == 2) {
+      (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    } else if (q == 3) {
+      (void)pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+    }
+    if (q > 0) {
+      thread_precedence_policy_data_t pp;
+      pp.importance = 1;
+      mach_port_t thr = mach_thread_self();
+      (void)thread_policy_set(thr, THREAD_PRECEDENCE_POLICY,
+                              (thread_policy_t)&pp, THREAD_PRECEDENCE_POLICY_COUNT);
+      (void)mach_port_deallocate(mach_task_self(), thr);
+    }
+  }
   uint32_t last_job = 0U;
   while (!atomic_load_explicit(&ch->helper_stop, memory_order_acquire)) {
     uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_acquire);
     if (job == last_job) {
-      tb4_arm64_yield();
+      if (atomic_load_explicit(&ch->helper_pause, memory_order_relaxed)) {
+        usleep(1000U);
+      } else {
+        static int idle_sleep_us = -1;
+        if (idle_sleep_us < 0) {
+          const char *e = getenv("TTDD_V2_HELPER_IDLE_US");
+          idle_sleep_us = (e != NULL) ? atoi(e) : 0;
+          if (idle_sleep_us < 0) idle_sleep_us = 0;
+        }
+        if (idle_sleep_us > 0) {
+          usleep((useconds_t)idle_sleep_us);
+        } else {
+          tb4_arm64_yield();
+        }
+      }
       continue;
     }
     if (atomic_load_explicit(&ch->helper_stop, memory_order_acquire)) break;
     last_job = job;
 
     int32_t st = WT_OK;
+    if (ch->helper_op != 0) {
+      const uint8_t hrank = ch->rank;
+      const uint8_t hprev = (uint8_t)((hrank + 3U) & 3U);
+      const uint8_t hopp = (uint8_t)((hrank + 2U) & 3U);
+      const uint32_t hseq = ch->helper_step_seq;
+      const size_t hcount = ch->helper_count;
+      const size_t hbytes = hcount * sizeof(uint16_t);
+      const uint32_t hopcode = (ch->helper_op == 2) ? TB4_V2_OP_ALLGATHER : TB4_V2_OP_ALLREDUCE;
+      st = tb4_v2_send_raw(ch, 1, hopcode, hseq, 0U, 0U, hrank,
+                           (const uint8_t *)ch->helper_inout, hbytes);
+      if (st == WT_OK) {
+        st = tb4_v2_recv_raw(ch, 1, hopcode, hseq, 0U, 0U, hprev, hprev,
+                             (uint8_t *)ch->helper_prev_out,
+                             TB4_V2_FRAME_BYTES, hbytes);
+      }
+      atomic_store_explicit(&ch->helper_prev_ready, 1, memory_order_release);
+      if (st == WT_OK) {
+        st = tb4_v2_recv_raw(ch, 1, hopcode, hseq, 0U, 1U, hopp, hprev,
+                             (uint8_t *)ch->helper_opp_out,
+                             TB4_V2_FRAME_BYTES, hbytes);
+      }
+      ch->helper_status = st;
+      atomic_store_explicit(&ch->helper_done_seq, job, memory_order_release);
+      continue;
+    }
     uint16_t *inout_bf16 = ch->helper_inout;
     const size_t count = ch->helper_count;
     const uint32_t step_seq = ch->helper_step_seq;
@@ -4174,6 +4240,32 @@ static void tb4_v2_bf16_reduce4(uint16_t *out, const uint16_t *p0,
  *   chained ring where half the frames flow CW (`link 0`) and half flow CCW (`link 1`)
  *   simultaneously over both 20 Gbit/s TB4 links (`2x` wire bandwidth, pipelined bursts,
  *   zero thread wakeups)! */
+static int tb4_v2_ring_parallel_enabled(int is_allgather) {
+  const char *env = getenv(is_allgather ? "TTDD_V2_RING_PARALLEL_AG" : "TTDD_V2_RING_PARALLEL");
+  return (env != NULL && strcmp(env, "0") != 0) ? 1 : 0;
+}
+
+static int32_t tb4_v2_helper_launch_single(tb4_msg_channel_t *ch, int op,
+                                           uint16_t *local, size_t count,
+                                           uint32_t step_seq,
+                                           uint16_t *prev_out, uint16_t *opp_out,
+                                           uint32_t *out_job) {
+  if (ch == NULL || !ch->helper_started || out_job == NULL) return WT_ERR_INVALID_ARGUMENT;
+  ch->helper_op = op;
+  ch->helper_inout = local;
+  ch->helper_prev_out = prev_out;
+  ch->helper_opp_out = opp_out;
+  ch->helper_count = count;
+  ch->helper_step_seq = step_seq;
+  ch->helper_status = WT_OK;
+  atomic_store_explicit(&ch->helper_prev_ready, 0, memory_order_relaxed);
+  uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_relaxed) + 1U;
+  if (job == 0U) job = 1U;
+  atomic_store_explicit(&ch->helper_job_seq, job, memory_order_release);
+  *out_job = job;
+  return WT_OK;
+}
+
 int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
                                       uint16_t *inout_bf16, size_t count,
                                       uint32_t step_seq) {
@@ -4206,32 +4298,73 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
     uint16_t *b_next = ch->peer_slices[1];
     uint16_t *b_opp  = ch->peer_slices[2];
 
-    /* Hop 0: simultaneously transmit local slice on BOTH links (`next` and `previous`) */
-    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
-                             (const uint8_t *)inout_bf16, bytes);
-    if (status != WT_OK) goto cleanup;
-    status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
-                             (const uint8_t *)inout_bf16, bytes);
-    if (status != WT_OK) goto cleanup;
+    int ring_trace = 0;
+    uint64_t tr0 = 0, tr1 = 0, tr2 = 0, tr3 = 0, tr4 = 0, tr5 = 0, tr6 = 0;
+    {
+      static int trace_env = -1;
+      static int trace_count = 0;
+      if (trace_env < 0) trace_env = (getenv("TTDD_V2_RING_TRACE") != NULL) ? 1 : 0;
+      if (trace_env && trace_count < 6) { ring_trace = 1; trace_count++; tr0 = wt_now_us(); }
+    }
+    if (ch->helper_started && tb4_v2_ring_parallel_enabled(0)) {
+      uint32_t job = 0U;
+      status = tb4_v2_helper_launch_single(ch, 1, inout_bf16, count, step_seq,
+                                           b_prev, b_opp, &job);
+      if (status != WT_OK) goto cleanup;
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                               (const uint8_t *)inout_bf16, bytes);
+      if (status == WT_OK) {
+        status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                                 next_rank, next_rank, (uint8_t *)b_next,
+                                 TB4_V2_FRAME_BYTES, bytes);
+      }
+      while (atomic_load_explicit(&ch->helper_prev_ready, memory_order_acquire) == 0) {
+        tb4_arm64_yield();
+      }
+      if (status == WT_OK) {
+        status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                                 prev_rank, (const uint8_t *)b_prev, bytes);
+      }
+      while (atomic_load_explicit(&ch->helper_done_seq, memory_order_acquire) != job) {
+        tb4_arm64_yield();
+      }
+      if (status == WT_OK && ch->helper_status != WT_OK) status = ch->helper_status;
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) { tr1 = tr2 = tr3 = tr4 = tr5 = tr6 = wt_now_us(); }
+    } else {
+      /* Hop 0: simultaneously transmit local slice on BOTH links (`next` and `previous`) */
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                               (const uint8_t *)inout_bf16, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr1 = wt_now_us();
+      status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                               (const uint8_t *)inout_bf16, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr2 = wt_now_us();
 
-    /* Receive `prev_rank` on link 1 and immediately relay it forward on link 0 (Hop 1)! */
-    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
-                             prev_rank, prev_rank, (uint8_t *)b_prev,
-                             TB4_V2_FRAME_BYTES, bytes);
-    if (status != WT_OK) goto cleanup;
-    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
-                             prev_rank, (const uint8_t *)b_prev, bytes);
-    if (status != WT_OK) goto cleanup;
+      /* Receive `prev_rank` on link 1 and immediately relay it forward on link 0 (Hop 1)! */
+      status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                               prev_rank, prev_rank, (uint8_t *)b_prev,
+                               TB4_V2_FRAME_BYTES, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr3 = wt_now_us();
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                               prev_rank, (const uint8_t *)b_prev, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr4 = wt_now_us();
 
-    /* Receive `next_rank` (Hop 0 on link 0) and `opp_rank` (Hop 1 on link 1) */
-    status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
-                             next_rank, next_rank, (uint8_t *)b_next,
-                             TB4_V2_FRAME_BYTES, bytes);
-    if (status != WT_OK) goto cleanup;
-    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
-                             (uint8_t)((rank + 2U) & 3U), prev_rank,
-                             (uint8_t *)b_opp, TB4_V2_FRAME_BYTES, bytes);
-    if (status != WT_OK) goto cleanup;
+      /* Receive `next_rank` (Hop 0 on link 0) and `opp_rank` (Hop 1 on link 1) */
+      status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                               next_rank, next_rank, (uint8_t *)b_next,
+                               TB4_V2_FRAME_BYTES, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr5 = wt_now_us();
+      status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                               (uint8_t)((rank + 2U) & 3U), prev_rank,
+                               (uint8_t *)b_opp, TB4_V2_FRAME_BYTES, bytes);
+      if (status != WT_OK) goto cleanup;
+      if (ring_trace) tr6 = wt_now_us();
+    }
 
     const uint16_t *p0 = NULL;
     const uint16_t *p1 = NULL;
@@ -4244,6 +4377,15 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
       default: p0 = b_next; p1 = b_opp; p2 = b_prev; p3 = inout_bf16; break;
     }
     tb4_v2_bf16_reduce4(inout_bf16, p0, p1, p2, p3, count);
+    if (ring_trace) {
+      uint64_t tr7 = wt_now_us();
+      fprintf(stderr, "RINGTRACE rank=%u seq=%u bytes=%zu send0=%llu send1=%llu recvprev=%llu relay=%llu recvnext=%llu recvopp=%llu reduce=%llu total=%llu\n",
+              (unsigned)rank, (unsigned)step_seq, bytes,
+              (unsigned long long)(tr1 - tr0), (unsigned long long)(tr2 - tr1),
+              (unsigned long long)(tr3 - tr2), (unsigned long long)(tr4 - tr3),
+              (unsigned long long)(tr5 - tr4), (unsigned long long)(tr6 - tr5),
+              (unsigned long long)(tr7 - tr6), (unsigned long long)(tr7 - tr0));
+    }
     ch->stats.allreduces++;
     goto cleanup;
   }
@@ -4271,6 +4413,7 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
   if (ch->helper_started && count > TB4_V2_FRAME_ELEMS &&
       (count + TB4_V2_FRAME_ELEMS - 1U) / TB4_V2_FRAME_ELEMS <= 64U) {
     /* Wake spin-polled CCW helper (`P-Core 4`, `< 0.3 us` atomic store, `0` syscalls!) */
+    ch->helper_op = 0;
     ch->helper_inout = inout_bf16;
     ch->helper_count = count;
     ch->helper_step_seq = step_seq;
@@ -4697,31 +4840,81 @@ int32_t tb4_v2_allgather_bf16(tb4_msg_channel_t *ch, uint16_t *packets,
   uint16_t *next_slot = packets + (size_t)next_rank * count_per_rank;
   uint16_t *opp_slot  = packets + (size_t)opp_rank * count_per_rank;
 
-  /* 2-hop bidirectional full-duplex all-gather: every rank sends its local
-   * packet to both neighbors on hop 0, relays its previous neighbor's packet
-   * on hop 1, and receives next (hop 0), prev (hop 0), and opp (hop 1). */
-  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
-                           (uint32_t)rank, (const uint8_t *)local, payload_bytes);
-  if (status != WT_OK) goto cleanup;
-  status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
-                           (uint32_t)rank, (const uint8_t *)local, payload_bytes);
-  if (status != WT_OK) goto cleanup;
-  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
-                           (uint32_t)prev_rank, prev_rank,
-                           (uint8_t *)prev_slot, payload_bytes, payload_bytes);
-  if (status != WT_OK) goto cleanup;
-  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
-                           (uint32_t)prev_rank, (const uint8_t *)prev_slot,
-                           payload_bytes);
-  if (status != WT_OK) goto cleanup;
-  status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
-                           (uint32_t)next_rank, next_rank,
-                           (uint8_t *)next_slot, payload_bytes, payload_bytes);
-  if (status != WT_OK) goto cleanup;
-  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
-                           (uint32_t)opp_rank, prev_rank,
-                           (uint8_t *)opp_slot, payload_bytes, payload_bytes);
-  if (status != WT_OK) goto cleanup;
+  int ag_trace = 0;
+  uint64_t ag0 = 0, ag1 = 0, ag2 = 0, ag3 = 0, ag4 = 0, ag5 = 0;
+  {
+    static int ag_env = -1;
+    static int ag_count = 0;
+    if (ag_env < 0) ag_env = (getenv("TTDD_V2_RING_TRACE") != NULL) ? 1 : 0;
+    if (ag_env && ag_count < 6) { ag_trace = 1; ag_count++; ag0 = wt_now_us(); }
+  }
+  if (ch->helper_started && tb4_v2_ring_parallel_enabled(1)) {
+    uint32_t job = 0U;
+    status = tb4_v2_helper_launch_single(ch, 2, local, count_per_rank, step_seq,
+                                         prev_slot, opp_slot, &job);
+    if (status != WT_OK) goto cleanup;
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                             (uint32_t)rank, (const uint8_t *)local, payload_bytes);
+    if (status == WT_OK) {
+      status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                               (uint32_t)next_rank, next_rank,
+                               (uint8_t *)next_slot, payload_bytes, payload_bytes);
+    }
+    while (atomic_load_explicit(&ch->helper_prev_ready, memory_order_acquire) == 0) {
+      tb4_arm64_yield();
+    }
+    if (status == WT_OK) {
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
+                               (uint32_t)prev_rank, (const uint8_t *)prev_slot,
+                               payload_bytes);
+    }
+    while (atomic_load_explicit(&ch->helper_done_seq, memory_order_acquire) != job) {
+      tb4_arm64_yield();
+    }
+    if (status == WT_OK && ch->helper_status != WT_OK) status = ch->helper_status;
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) { ag1 = ag2 = ag3 = ag4 = ag5 = wt_now_us(); }
+  } else {
+    /* 2-hop bidirectional full-duplex all-gather: every rank sends its local
+     * packet to both neighbors on hop 0, relays its previous neighbor's packet
+     * on hop 1, and receives next (hop 0), prev (hop 0), and opp (hop 1). */
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                             (uint32_t)rank, (const uint8_t *)local, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) ag1 = wt_now_us();
+    status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                             (uint32_t)rank, (const uint8_t *)local, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) ag2 = wt_now_us();
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                             (uint32_t)prev_rank, prev_rank,
+                             (uint8_t *)prev_slot, payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) ag3 = wt_now_us();
+    status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
+                             (uint32_t)prev_rank, (const uint8_t *)prev_slot,
+                             payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) ag4 = wt_now_us();
+    status = tb4_v2_recv_raw(ch, 0, TB4_V2_OP_ALLGATHER, step_seq, 0U, 0U,
+                             (uint32_t)next_rank, next_rank,
+                             (uint8_t *)next_slot, payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+    if (ag_trace) ag5 = wt_now_us();
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLGATHER, step_seq, 0U, 1U,
+                             (uint32_t)opp_rank, prev_rank,
+                             (uint8_t *)opp_slot, payload_bytes, payload_bytes);
+    if (status != WT_OK) goto cleanup;
+  }
+  if (ag_trace) {
+    uint64_t ag6 = wt_now_us();
+    fprintf(stderr, "AGTTRACE rank=%u seq=%u bytes=%zu send0=%llu send1=%llu recvprev=%llu relay=%llu recvnext=%llu recvopp=%llu total=%llu\n",
+            (unsigned)rank, (unsigned)step_seq, payload_bytes,
+            (unsigned long long)(ag1 - ag0), (unsigned long long)(ag2 - ag1),
+            (unsigned long long)(ag3 - ag2), (unsigned long long)(ag4 - ag3),
+            (unsigned long long)(ag5 - ag4), (unsigned long long)(ag6 - ag5),
+            (unsigned long long)(ag6 - ag0));
+  }
   ch->stats.broadcasts++;
 
 cleanup:

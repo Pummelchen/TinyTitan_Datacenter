@@ -13,6 +13,17 @@ import Transport
 /// Auxiliary Metal compute pipelines for `V2DistributedModelRunner` compiled inside `TTDDv2`
 /// without touching `Sources/MetalBackendV2/*Shaders.swift` (protected files) and without
 /// allocating any `MTLBuffer` outside the sealed 4-buffer `V2MemoryArena`.
+private struct V2MTPTop8PackParams {
+    var shortlistRows: UInt32
+    var activeCount: UInt32
+    var frontierCount: UInt32
+    var localStart: UInt32
+    var seg1Rows: UInt32
+    var seg1OffsetU16: UInt32
+    var seg1BaseGid: UInt32
+    var seg1Pad: UInt32
+}
+
 internal final class V2RunnerAuxPipelines: @unchecked Sendable {
     let initWideStreamsPSO: MTLComputePipelineState
     let bf16LinearPSO: MTLComputePipelineState
@@ -25,6 +36,7 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
     let prefetchReadPSO: MTLComputePipelineState
     let storeFlagPSO: MTLComputePipelineState
     let waitFlagPSO: MTLComputePipelineState
+    let clockBurnPSO: MTLComputePipelineState
 
     private static let mslSource: String = """
     // 1. Initialize 3-stream NemoChonk wide residual state (`streams[m, s, col] = emb[m, col]` for s in 0..2)
@@ -259,13 +271,17 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         uint activeCount;
         uint frontierCount;
         uint localStart;
+        uint seg1Rows;
+        uint seg1OffsetU16;
+        uint seg1BaseGid;
+        uint seg1Pad;
     };
 
     kernel void v2_aux_gpu_shortlist_top8_bf16(
-        device const ushort*                 slLogitsBF16 [[buffer(0)]], // [F, shortlistRows]
-        device const float*                  actLogitsF32 [[buffer(1)]], // [F, activeCount]
-        device const uint*                   actRowIDs    [[buffer(2)]], // [activeCount]
-        device ushort*                       outPackU16   [[buffer(3)]], // [F * 36] (`72 B`/row!)
+        device const ushort*                 slLogitsBF16 [[buffer(0)]],
+        device const float*                  actLogitsF32 [[buffer(1)]],
+        device const uint*                   actRowIDs    [[buffer(2)]],
+        device ushort*                       outPackU16   [[buffer(3)]],
         constant V2AuxShortlistTop8Params&   p            [[buffer(4)]],
         uint3 tgid [[threadgroup_position_in_grid]],
         uint  tid  [[thread_index_in_threadgroup]]
@@ -276,53 +292,60 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         threadgroup float tg_v[512];
         threadgroup uint  tg_i[512];
         threadgroup uint  tg_ci[8];
+        threadgroup float tg_cv[8];
 
-        device const ushort* slRow = slLogitsBF16 + ulong(f) * ulong(p.shortlistRows);
-        device const float*  acRow = actLogitsF32 + ulong(f) * ulong(p.activeCount);
-        const uint slRows = p.shortlistRows;
-        const uint total = slRows + p.activeCount;
+        device const float* acRow = actLogitsF32 + ulong(f) * ulong(p.activeCount);
 
         for (uint k = 0u; k < 8u; ++k) {
             float bv = -INFINITY;
             uint  bi = 0xFFFFFFFFu;
-            // Vectorized 4-logit loads over the shortlist (512 threads x 4 = 2048 logits/step).
-            for (uint base = tid * 4u; base + 4u <= slRows; base += 2048u) {
-                const ulong pk = *(device const ulong*)(slRow + base);
-                const float4 vals = v2_bf16x4_to_f32(pk);
-                const float cand[4] = {vals.x, vals.y, vals.z, vals.w};
-                for (uint j = 0u; j < 4u; ++j) {
-                    const uint gid = p.localStart + base + j;
-                    bool dup = false;
-                    for (uint prev = 0u; prev < k; ++prev) {
-                        if (gid == tg_ci[prev]) { dup = true; break; }
+            for (uint seg = 0u; seg < 2u; ++seg) {
+                const uint slRows = (seg == 0u) ? p.shortlistRows : p.seg1Rows;
+                if (slRows == 0u) continue;
+                device const ushort* slRow = (seg == 0u)
+                    ? (slLogitsBF16 + ulong(f) * ulong(p.shortlistRows))
+                    : (slLogitsBF16 + ulong(p.seg1OffsetU16) + ulong(f) * ulong(p.seg1Rows));
+                const uint baseGid = (seg == 0u) ? p.localStart : p.seg1BaseGid;
+                for (uint base = tid * 4u; base + 4u <= slRows; base += 2048u) {
+                    const ulong pk = *(device const ulong*)(slRow + base);
+                    const float4 vals = v2_bf16x4_to_f32(pk);
+                    const float cand[4] = {vals.x, vals.y, vals.z, vals.w};
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint gid = baseGid + base + j;
+                        const float v = cand[j];
+                        if (isfinite(v) && (v > bv || (v == bv && gid < bi))) {
+                            bool dup = false;
+                            for (uint prev = 0u; prev < k; ++prev) {
+                                if (gid == tg_ci[prev]) { dup = true; break; }
+                            }
+                            if (!dup) { bv = v; bi = gid; }
+                        }
                     }
-                    if (dup) continue;
-                    const float v = cand[j];
+                }
+                for (uint idx = (slRows & ~3u) + tid; idx < slRows; idx += 512u) {
+                    const uint gid = baseGid + idx;
+                    const float v = v2_bf16_to_f32(slRow[idx]);
                     if (isfinite(v) && (v > bv || (v == bv && gid < bi))) {
-                        bv = v;
-                        bi = gid;
+                        bool dup = false;
+                        for (uint prev = 0u; prev < k; ++prev) {
+                            if (gid == tg_ci[prev]) { dup = true; break; }
+                        }
+                        if (!dup) { bv = v; bi = gid; }
                     }
                 }
             }
-            for (uint idx = (slRows & ~3u) + tid; idx < slRows; idx += 512u) {
-                const uint gid = p.localStart + idx;
-                bool dup = false;
-                for (uint prev = 0u; prev < k; ++prev) {
-                    if (gid == tg_ci[prev]) { dup = true; break; }
+            if (p.activeCount > 0u) {
+                for (uint idx = tid; idx < p.activeCount; idx += 512u) {
+                    const uint gid = p.localStart + actRowIDs[idx];
+                    const float v = acRow[idx];
+                    if (isfinite(v) && (v > bv || (v == bv && gid < bi))) {
+                        bool dup = false;
+                        for (uint prev = 0u; prev < k; ++prev) {
+                            if (gid == tg_ci[prev]) { dup = true; break; }
+                        }
+                        if (!dup) { bv = v; bi = gid; }
+                    }
                 }
-                if (dup) continue;
-                const float v = v2_bf16_to_f32(slRow[idx]);
-                if (isfinite(v) && (v > bv || (v == bv && gid < bi))) { bv = v; bi = gid; }
-            }
-            for (uint idx = tid; idx < p.activeCount; idx += 512u) {
-                const uint gid = p.localStart + actRowIDs[idx];
-                bool dup = false;
-                for (uint prev = 0u; prev < k; ++prev) {
-                    if (gid == tg_ci[prev]) { dup = true; break; }
-                }
-                if (dup) continue;
-                const float v = acRow[idx];
-                if (isfinite(v) && (v > bv || (v == bv && gid < bi))) { bv = v; bi = gid; }
             }
             tg_v[tid] = bv;
             tg_i[tid] = bi;
@@ -340,36 +363,34 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (tid == 0u) tg_ci[k] = tg_i[0];
+            if (tid == 0u) {
+                tg_ci[k] = tg_i[0];
+                tg_cv[k] = tg_v[0];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        // Recompute the ordered top-8 (values + tie-broken IDs) in a single thread from the 8 winners.
+
         if (tid == 0u) {
             float ov[8];
             uint oi[8];
-            for (uint k = 0u; k < 8u; ++k) { ov[k] = -INFINITY; oi[k] = 0xFFFFFFFFu; }
+            bool used[8];
+            for (uint k = 0u; k < 8u; ++k) { ov[k] = -INFINITY; oi[k] = 0xFFFFFFFFu; used[k] = false; }
             for (uint pass = 0u; pass < 8u; ++pass) {
-                uint bestIdx = pass;
+                uint bestIdx = 0u;
+                bool have = false;
                 float bestV = -INFINITY;
+                uint bestGid = 0xFFFFFFFFu;
                 for (uint j = 0u; j < 8u; ++j) {
+                    if (used[j]) continue;
+                    const float v = tg_cv[j];
                     const uint gid = tg_ci[j];
-                    float v;
-                    if (gid < p.localStart) { v = -INFINITY; }
-                    else {
-                        const uint rel = gid - p.localStart;
-                        if (rel < slRows) v = v2_bf16_to_f32(slRow[rel]);
-                        else if (rel - slRows < p.activeCount) v = acRow[rel - slRows];
-                        else v = -INFINITY;
-                    }
-                    // mark already used by scanning oi
-                    bool used = false;
-                    for (uint u = 0u; u < pass; ++u) if (oi[u] == gid) { used = true; break; }
-                    if (!used && (v > bestV || (v == bestV && gid < tg_ci[bestIdx]))) {
-                        bestV = v; bestIdx = j;
+                    if (!have || v > bestV || (v == bestV && gid < bestGid)) {
+                        have = true; bestV = v; bestGid = gid; bestIdx = j;
                     }
                 }
+                used[bestIdx] = true;
                 ov[pass] = bestV;
-                oi[pass] = tg_ci[bestIdx];
+                oi[pass] = bestGid;
             }
             device uint* dst32 = (device uint*)(outPackU16 + ulong(f) * 36ul);
             for (uint k = 0u; k < 8u; ++k) {
@@ -414,6 +435,38 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         while (atomic_fetch_add_explicit(p, 0u, memory_order_relaxed) < value) {
         }
     }
+
+    kernel void v2_aux_clock_burn(
+        device uint* sink [[buffer(0)]],
+        constant uint& iters [[buffer(1)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint tgid [[threadgroup_position_in_grid]]
+    ) {
+        threadgroup half a[8][36];
+        for (uint i = tid; i < 8u * 36u; i += 128u) ((threadgroup half*)a)[i] = half(0.01h);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const uint s0 = (simdId & 3u);
+        for (uint it = 0u; it < iters; ++it) {
+            simdgroup_matrix<half, 8, 8> b0, a0, b1, a1;
+            simdgroup_load(b0, &a[s0][0], 36u, ulong2(0, 0), true);
+            simdgroup_load(a0, &a[0][0], 36u);
+            simdgroup_load(b1, &a[s0][8], 36u, ulong2(0, 0), true);
+            simdgroup_load(a1, &a[0][8], 36u);
+            simdgroup_multiply_accumulate(acc0, a0, b0, acc0);
+            simdgroup_multiply_accumulate(acc1, a1, b1, acc1);
+        }
+        threadgroup float* o = (threadgroup float*)(&a[0][0]);
+        if (simdId == 0u) {
+            simdgroup_store(acc0, o, 8u);
+            simdgroup_store(acc1, o + 64u, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (laneId == 0u && tgid == 0u) sink[0] = uint(o[0]);
+        }
+    }
     """
 
     init(device: MTLDevice) throws {
@@ -439,6 +492,7 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
         self.prefetchReadPSO = try makePSO("v2_aux_prefetch_uint4")
         self.storeFlagPSO = try makePSO("v2_aux_store_flag")
         self.waitFlagPSO = try makePSO("v2_aux_wait_flag")
+        self.clockBurnPSO = try makePSO("v2_aux_clock_burn")
     }
 }
 
@@ -729,6 +783,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var ringSeqB: UInt64 = 1
     private var slotSeqB: UInt64 = 1
     private var collectiveSeq: UInt32 = 1_000_000
+    private var mtpLmheadShareLoaded: Bool = false
+    private static let mtpLmheadShareEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_LMHEAD_SHARE"] != "0"
+    private static let mtpLmheadRank0Rows: Int = 6_592
+    private static let mtpLmheadShareStarts: [Int] = [6_592, 8_512, 10_400]
+    private static let mtpLmheadShareRows: [Int] = [1_920, 1_888, 1_888]
+    private static let mtpLmheadSlotStride: Int = 6_291_456
+    private static let mtpLmheadSlotBase: Int = V2MemoryArena.scratchRingBytes - 26 * 1_024 * 1_024
+    private static let mtpLmheadLogitsShareOff: Int = 2_097_152
     private var stepEpoch: UInt64 = 1_024
     private let baselineSwapSnapshot: V2SwapSnapshot
 
@@ -744,12 +806,26 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let mtpFlagWait = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_WAIT"] == "1"
     private static let mtpFlagDebug = ProcessInfo.processInfo.environment["TTDD_V2_MTP_FLAG_DEBUG"] == "1"
     private static let mtpStageProfile = ProcessInfo.processInfo.environment["TTDD_V2_MTP_STAGEPROFILE"] == "1"
+    private static let mtpWarmupHops = Int(ProcessInfo.processInfo.environment["TTDD_V2_MTP_WARMUP_HOPS"] ?? "") ?? 16
+    private static let mtpBurnIters = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_BURN_ITERS"] ?? "") ?? 0
+    private static let mtpBurnMode = Int(ProcessInfo.processInfo.environment["TTDD_V2_MTP_BURN_MODE"] ?? "0") ?? 0
+    private static let mtpPreburnIters = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREBURN_ITERS"] ?? "") ?? 0
     private static let mtpPrefetchInCB = ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH_INCB"] == "1"
     private static let mtpPrefetchExactMask: UInt32 = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH_EXACT"] ?? "0") ?? 0
     private static let debugTreeMTPEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_TREE"] == "1"
     private static let debugPrefillEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_PREFILL"] == "1"
     private static let k0ProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_K0_PROFILE"] == "1"
     private static let disablePrefetch = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_PREFETCH"] == "1"
+    private static let mtpMixedMoEEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MOE_MIXED"] == "1"
+    private static let mtpBalancedMoEEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MOE_BALANCED"] == "1"
+    private static let mtpGpuLocalPackEnabled = ProcessInfo.processInfo.environment["TTDD_V2_GPU_LOCAL_PACK"] == "1"
+    private static let mtpCpuTopPackEnabled = ProcessInfo.processInfo.environment["TTDD_V2_CPU_TOPPACK"] != "0"
+    private static let mtpDisableMTP = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_MTP"] == "1"
+    private static let mtpCpuLmheadEnabled = ProcessInfo.processInfo.environment["TTDD_V2_CPU_LMHEAD"] != "0"
+    private static let mtpCpuLmheadR0Rows = Int(ProcessInfo.processInfo.environment["TTDD_V2_CPU_LMHEAD_R0_ROWS"] ?? "") ?? 3_000
+    private static let mtpCpuLmheadShareRows = Int(ProcessInfo.processInfo.environment["TTDD_V2_CPU_LMHEAD_SHARE_ROWS"] ?? "") ?? -1
+    private static let mtpCpuLmheadLocalRows = Int(ProcessInfo.processInfo.environment["TTDD_V2_CPU_LMHEAD_LOCAL_ROWS"] ?? "") ?? 1_200
+    private static let mtpCpuLmheadTasks = max(1, Int(ProcessInfo.processInfo.environment["TTDD_V2_CPU_LMHEAD_TASKS"] ?? "") ?? 8)
     private var mtpProfileCollecting = false
     private var mtpProfileTotals: [String: Double] = [:]
     private var mtpProfileCounts: [String: Int] = [:]
@@ -981,6 +1057,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws -> (hopMicroseconds: Double, nvmeReadsDelta: Int) {
         stepLock.lock()
         defer { stepLock.unlock() }
+        let pauseRingHelper = ProcessInfo.processInfo.environment["TTDD_V2_RING_HELPER_PAUSE"] == "1"
+        if pauseRingHelper {
+            ringEngine.setHelperPause(true)
+        }
+        defer { if pauseRingHelper { ringEngine.setHelperPause(false) } }
         precondition((1...16).contains(batchM) && iterations > 0)
         guard let mtpHandles = artifacts.trunkLayout.mtp else {
             throw RunnerError.mtpUnavailable("manifest_v2.json does not include Block-40 MTP weights")
@@ -1034,13 +1115,32 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let benchWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
             name: "ttdd.v2.m41.bench",
             qos: QOS_CLASS_USER_INTERACTIVE,
-            affinityTag: 1
+            affinityTag: 1,
+            realtime: ProcessInfo.processInfo.environment["TTDD_V2_M41_RT"] == "1"
         ) { [self] in
             do {
                 var localTrees = benchState.trees
                 var localProposals = benchState.proposals
                 var localHiddens = benchState.hiddens
-                for _ in 0..<16 {
+                if Self.mtpPreburnIters > 0 {
+                    let scratch = artifacts.arena.scratchRingBuffer
+                    if let burnCB = queueA.makeCommandBuffer(),
+                       let burnEnc = burnCB.makeComputeCommandEncoder() {
+                        var iters = Self.mtpPreburnIters
+                        burnCB.label = "ttdd.v2.mtp.preburn"
+                        burnEnc.setComputePipelineState(auxPipelines.clockBurnPSO)
+                        burnEnc.setBuffer(scratch, offset: V2MemoryArena.scratchRingBytes - 4_096, index: 0)
+                        burnEnc.setBytes(&iters, length: 4, index: 1)
+                        burnEnc.dispatchThreadgroups(
+                            MTLSize(width: 80, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        )
+                        burnEnc.endEncoding()
+                        burnCB.commit()
+                        burnCB.waitUntilCompleted()
+                    }
+                }
+                for _ in 0..<Self.mtpWarmupHops {
                     try runMTPBlock40SubBatch(
                         rows: benchConfig.rows,
                         sessions: benchConfig.sessions,
@@ -3141,7 +3241,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
 
-        let useTreeMTP = isTreeMTPAvailable && ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_MTP"] != "1"
+        let useTreeMTP = isTreeMTPAvailable && !Self.mtpDisableMTP
         var currentTokens = [Int](repeating: 1, count: cell.sessions)
         // Prefill canonical benchmark prompt when `sourcePackagesDirectory` tokenizer is available so BOTH Profile 1
         // and lossless Profile 0 draft real natural-language chapters (`E[A] = 2.5..4.2` accepted tokens/wave)!
@@ -3431,6 +3531,62 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return out
     }
 
+    /// One-time lazy copy of rank-0 lm-head shortlist slices to peers into the
+    /// unused tail of `scratchRingBuffer` so the static `12,288`-row draft head
+    /// can be balanced across all four GPUs (rank 0: `7,808`, peers: `4,096` own
+    /// shard + `1,472/1,472/1,536` balanced rank-0 rows).
+    private func loadMTPLmheadSlicesIfNeeded() throws {
+        guard Self.mtpLmheadShareEnabled, !mtpLmheadShareLoaded else { return }
+        mtpLmheadShareLoaded = true
+        let lm = artifacts.trunkLayout.topLevel.lmHead
+        let cols = lm.cols
+        let trunkPtr = artifacts.arena.trunkBuffer.contents()
+        let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
+        let colsU16 = cols / 2
+        let chunkElems = 16_384
+        for ti in 0..<3 {
+            let targetRank = ti + 1
+            let startRow = Self.mtpLmheadShareStarts[ti]
+            let sliceRows = Self.mtpLmheadShareRows[ti]
+            let slotOff = Self.mtpLmheadSlotBase + ti * Self.mtpLmheadSlotStride
+            let qsBytes = sliceRows * cols
+            let scaleBytes = sliceRows * (cols / 32) * 2
+            let qsSrcOff = lm.qsOffset + startRow * cols
+            let scSrcOff = lm.scalesOffset + startRow * (cols / 32) * 2
+            // qs bytes then scales bytes into the peer's slot.
+            for (isScales, srcOff, byteCount, dstOff) in [
+                (false, qsSrcOff, qsBytes, slotOff),
+                (true, scSrcOff, scaleBytes, slotOff + qsBytes)
+            ] {
+                _ = isScales
+                let totalU16 = byteCount / 2
+                var done = 0
+                while done < totalU16 {
+                    let chunk = min(chunkElems, totalU16 - done)
+                    collectiveSeq &+= 1
+                    let ptr: UnsafeMutablePointer<UInt16>
+                    if rank == 0 {
+                        ptr = UnsafeMutablePointer(mutating: trunkPtr.advanced(by: srcOff + done * 2).assumingMemoryBound(to: UInt16.self))
+                    } else {
+                        ptr = scratchPtr.advanced(by: dstOff + done * 2).assumingMemoryBound(to: UInt16.self)
+                    }
+                    try ringEngine.broadcastBF16(ptr: ptr, count: chunk, seq: collectiveSeq, ownerRank: 0)
+                    // Flow-control barrier: the raw-L2 broadcast is fire-and-forget on the owner,
+                    // so an unpaced stream overruns peers' 512 KiB BPF receive buffers and drops
+                    // frames. One tiny AllReduce per chunk keeps at most one 32 KiB frame in flight.
+                    collectiveSeq &+= 1
+                    var sync: [UInt16] = [0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80]
+                    sync.withUnsafeMutableBufferPointer { sb in
+                        ringEngine.allReduceOnlyBF16(ptr: sb.baseAddress!, count: sb.count, seq: collectiveSeq)
+                    }
+                    done += chunk
+                }
+            }
+            _ = targetRank
+            _ = colsU16
+        }
+    }
+
     /// Executes ONE Block-40 Eagle MTP hop sub-batch (`1 <= M <= 32`) in **exactly `4` ring operations**:
     /// - Ring Op 1: `Eagle Dual-RMSNorm + slice1536 -> mtp_linear [3072, 1536]` -> `AllReduce [3072, M]` (`h0`).
     /// - Ring Op 2: `shortcut_moe_pre_norm -> down_proj + gate -> 512/512 pinned HOBBIT MTP experts -> [768, M]`
@@ -3452,6 +3608,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws {
         let M = rows.count
         precondition((1...32).contains(M))
+        try loadMTPLmheadSlicesIfNeeded()
         var profMark = mtpProfileNow()
 
         let trunkBuf = artifacts.arena.trunkBuffer
@@ -3516,6 +3673,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         // Gather union of local active-vocabulary rows (`>= shortlistRows`) across participating sessions
         let shortlistRows = try V2TekkenDraftHead.draftPrefixRows(rank: rank)
+        let lmheadShare = Self.mtpLmheadShareEnabled
+        let localShortlistRows: Int = lmheadShare
+            ? (rank == 0 ? Self.mtpLmheadRank0Rows : shortlistRows)
+            : shortlistRows
+        let shareRows: Int = (lmheadShare && rank != 0) ? Self.mtpLmheadShareRows[min(rank - 1, 2)] : 0
+        let shareStart: Int = (lmheadShare && rank != 0) ? Self.mtpLmheadShareStarts[min(rank - 1, 2)] : 0
         let localStart = rank * V2Constants.vocabShardRows
         let localEnd = localStart + V2Constants.vocabShardRows
         var activeLocalSet = Set<UInt32>()
@@ -3535,6 +3698,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         let frontierIndices = rows.indices.filter { rows[$0].emitsLogits }
         let F = frontierIndices.count
+        let cpuLmheadAssist = Self.mtpCpuLmheadEnabled
+            && activeLocalCount == 0
+            && F == M && F > 0 && F <= 4
+            && frontierIndices == Array(0..<M)
+        let cpuLmheadRank0Rows = (cpuLmheadAssist && rank == 0)
+            ? max(0, min(localShortlistRows - 1_024, Self.mtpCpuLmheadR0Rows))
+            : 0
+        let cpuLmheadLocalRows = (cpuLmheadAssist && rank != 0)
+            ? max(0, min(localShortlistRows - 1_024, Self.mtpCpuLmheadLocalRows))
+            : 0
+        let gpuShortlistRows = localShortlistRows - cpuLmheadRank0Rows - cpuLmheadLocalRows
+        let cpuLmheadShareRows = (cpuLmheadAssist && rank != 0)
+            ? max(0, min(shareRows, Self.mtpCpuLmheadShareRows < 0 ? shareRows : Self.mtpCpuLmheadShareRows))
+            : 0
+        let gpuShareRows = shareRows - cpuLmheadShareRows
 
         mtpProfileMark("setup_embed", &profMark)
 
@@ -3610,6 +3788,56 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
         }
 
+        func encodeCopyDualRmsNorm(
+            _ enc: MTLComputeCommandEncoder,
+            srcOff: Int,
+            h0Off: Int,
+            wScOff: Int,
+            wAttnOff: Int,
+            xScOff: Int,
+            xAttnOff: Int,
+            batch: Int
+        ) {
+            struct P { var cols: UInt32; var batchM: UInt32; var eps: Float }
+            var p = P(cols: 3_072, batchM: UInt32(batch), eps: 1e-5)
+            enc.setComputePipelineState(mtpPipelines.copyDualRmsNormPSO)
+            enc.setBuffer(scratchBuf, offset: srcOff, index: 0)
+            enc.setBuffer(trunkBuf, offset: wScOff, index: 1)
+            enc.setBuffer(trunkBuf, offset: wAttnOff, index: 2)
+            enc.setBuffer(scratchBuf, offset: h0Off, index: 3)
+            enc.setBuffer(scratchBuf, offset: xScOff, index: 4)
+            enc.setBuffer(scratchBuf, offset: xAttnOff, index: 5)
+            enc.setBytes(&p, length: MemoryLayout<P>.stride, index: 6)
+            enc.dispatchThreadgroups(
+                MTLSize(width: batch, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            )
+        }
+
+        func encodeAddRmsNorm(
+            _ enc: MTLComputeCommandEncoder,
+            aOff: Int,
+            bOff: Int,
+            wOff: Int,
+            addOutOff: Int,
+            normOutOff: Int,
+            batch: Int
+        ) {
+            struct P { var cols: UInt32; var batchM: UInt32; var eps: Float }
+            var p = P(cols: 3_072, batchM: UInt32(batch), eps: 1e-5)
+            enc.setComputePipelineState(mtpPipelines.addRmsNormPSO)
+            enc.setBuffer(scratchBuf, offset: aOff, index: 0)
+            enc.setBuffer(scratchBuf, offset: bOff, index: 1)
+            enc.setBuffer(trunkBuf, offset: wOff, index: 2)
+            enc.setBuffer(scratchBuf, offset: addOutOff, index: 3)
+            enc.setBuffer(scratchBuf, offset: normOutOff, index: 4)
+            enc.setBytes(&p, length: MemoryLayout<P>.stride, index: 5)
+            enc.dispatchThreadgroups(
+                MTLSize(width: batch, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            )
+        }
+
         func encodeAdd(_ enc: MTLComputeCommandEncoder, aOff: Int, bOff: Int, yOff: Int, count: Int) {
             var cU32 = UInt32(count)
             enc.setComputePipelineState(mtpPipelines.residualAddBF16PSO)
@@ -3652,6 +3880,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             enc.dispatchThreadgroups(
                 MTLSize(width: (n + 255) / 256, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            )
+        }
+
+        func encodeClockBurn(_ enc: MTLComputeCommandEncoder) {
+            guard Self.mtpBurnIters > 0 else { return }
+            var iters = Self.mtpBurnIters
+            enc.setComputePipelineState(auxPipelines.clockBurnPSO)
+            enc.setBuffer(scratchBuf, offset: V2MemoryArena.scratchRingBytes - 4_096, index: 0)
+            enc.setBytes(&iters, length: 4, index: 1)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 80, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
         }
 
@@ -3793,6 +4033,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
             if !splitCB {
+                if (Self.mtpBurnMode & 1) != 0 { try withEnc { enc in encodeClockBurn(enc) } }
                 cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
                 if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 1) }
             }
@@ -3805,12 +4046,17 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         try withEnc { enc in
             if Self.mtpFlagSync { encodeWaitFlag(enc, 4, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             if Self.mtpFlagWait { encodeWaitFlag(enc, 0, UInt32(truncatingIfNeeded: rSeq &- 2)) }
-            encodeCopy(enc, srcOff: ws.ringBufferOffset, dstOff: h0Off, count: 3_072 * M)
+            encodeCopyDualRmsNorm(
+                enc,
+                srcOff: ws.ringBufferOffset,
+                h0Off: h0Off,
+                wScOff: mtpHandles.shortcutPreNorm.offset,
+                wAttnOff: mtpHandles.attentionNorm.offset,
+                xScOff: ws.xShortcutOffset,
+                xAttnOff: ws.xAttnOffset,
+                batch: M
+            )
             fineProfiler?.mark(enc, "B.copyH0")
-
-            // Shortcut pre-norm -> down_proj + gate -> routerTopK10 -> 512/512 pinned HOBBIT experts -> `ringBufferOffset + 3072*M*2`
-            encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.shortcutPreNorm.offset, yOff: ws.xShortcutOffset, batch: M)
-            fineProfiler?.mark(enc, "B.rmsnormSc")
             exec.linearPipelines.encodeShortcutDownAndGate(
                 encoder: enc,
                 xScBuf: scratchBuf, xScOffset: ws.xShortcutOffset,
@@ -3851,7 +4097,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 MTLSize(width: 1, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
             )
-            enc.setComputePipelineState(exec.moePipelines.rankCompact512PSO)
+            let useMixedMoE = Self.mtpMixedMoEEnabled
+            let useBalancedMoE = Self.mtpBalancedMoEEnabled || useMixedMoE
+            enc.setComputePipelineState(useBalancedMoE ? exec.moePipelines.rankCompact512BalancedPSO : exec.moePipelines.rankCompact512PSO)
             enc.setBuffer(scratchBuf, offset: ws.activeBucketsOffset, index: 0)
             enc.setBuffer(scratchBuf, offset: ws.compactedPairsOffset, index: 1)
             enc.setBuffer(scratchBuf, offset: ws.effectiveWeightsOffset, index: 2)
@@ -3865,21 +4113,39 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             fineProfiler?.mark(enc, "B.radixBucket")
 
             let dp = BimodalLatentMoEShaders.MoEDispatchParams(batchM: M, layerCodebookIndex: 28)
-            exec.moePipelines.encodeSplitRoutedW1W2IndirectAuto(
-                encoder: enc,
-                expertArenaBuf: expertsBuf,
-                codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
-                zLatentBuf: scratchBuf, zLatentOffset: ws.zLatentOffset,
-                activeBucketsBuf: scratchBuf, activeBucketsOffset: ws.activeBucketsOffset,
-                compactedPairsBuf: scratchBuf, compactedPairsOffset: ws.compactedPairsOffset,
-                effectiveWeightsBuf: scratchBuf, effectiveWeightsOffset: ws.effectiveWeightsOffset,
-                intermBuf: scratchBuf, intermOffset: ws.moeIntermOffset,
-                pairLatentOutBuf: scratchBuf, pairLatentOutOffset: ws.moePairLatentOffset,
-                indirectArgsBuf: scratchBuf,
-                w1IndirectOffset: ws.numActiveOffset + 2 * 4,
-                w2IndirectOffset: ws.numActiveOffset + 5 * 4,
-                params: dp
-            )
+            if useMixedMoE {
+                exec.moePipelines.encodeSplitRoutedHobbitMixedIndirect(
+                    encoder: enc,
+                    expertArenaBuf: expertsBuf,
+                    codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
+                    zLatentBuf: scratchBuf, zLatentOffset: ws.zLatentOffset,
+                    activeBucketsBuf: scratchBuf, activeBucketsOffset: ws.activeBucketsOffset,
+                    compactedPairsBuf: scratchBuf, compactedPairsOffset: ws.compactedPairsOffset,
+                    effectiveWeightsBuf: scratchBuf, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                    intermBuf: scratchBuf, intermOffset: ws.moeIntermOffset,
+                    pairLatentOutBuf: scratchBuf, pairLatentOutOffset: ws.moePairLatentOffset,
+                    indirectArgsBuf: scratchBuf,
+                    w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                    w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                    params: dp
+                )
+            } else {
+                exec.moePipelines.encodeSplitRoutedW1W2IndirectAuto(
+                    encoder: enc,
+                    expertArenaBuf: expertsBuf,
+                    codebooksBuf: trunkBuf, codebooksOffset: codebooksOffset,
+                    zLatentBuf: scratchBuf, zLatentOffset: ws.zLatentOffset,
+                    activeBucketsBuf: scratchBuf, activeBucketsOffset: ws.activeBucketsOffset,
+                    compactedPairsBuf: scratchBuf, compactedPairsOffset: ws.compactedPairsOffset,
+                    effectiveWeightsBuf: scratchBuf, effectiveWeightsOffset: ws.effectiveWeightsOffset,
+                    intermBuf: scratchBuf, intermOffset: ws.moeIntermOffset,
+                    pairLatentOutBuf: scratchBuf, pairLatentOutOffset: ws.moePairLatentOffset,
+                    indirectArgsBuf: scratchBuf,
+                    w1IndirectOffset: ws.numActiveOffset + 2 * 4,
+                    w2IndirectOffset: ws.numActiveOffset + 5 * 4,
+                    params: dp
+                )
+            }
             fineProfiler?.mark(enc, "B.moeW1W2")
 
             let routedLatentOff = ws.ringBufferOffset + 3_072 * M * 2
@@ -3894,8 +4160,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             )
             fineProfiler?.mark(enc, "B.combine")
 
-            // Attention norm -> fused 4-way wq/wk/wv/indexerWK -> k_norm -> pack `676 B` rows into `mtpKVPool` -> Sliding-Sink Sparse MQA -> `wo`!
-            encodeRMSNorm(enc, xOff: h0Off, wOff: mtpHandles.attentionNorm.offset, yOff: ws.xAttnOffset, batch: M)
+            // Attention norm was fused into the Stage-B copy/dual-RMSNorm dispatch -> fused 4-way wq/wk/wv/indexerWK -> k_norm -> pack -> sparse MQA -> wo!
             fineProfiler?.mark(enc, "B.rmsnormAttn")
             exec.linearPipelines.encodeFusedMultiLinear(
                 encoder: enc,
@@ -3985,6 +4250,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
             if !splitCB {
+                if (Self.mtpBurnMode & 1) != 0 { try withEnc { enc in encodeClockBurn(enc) } }
                 cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
                 if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 2) }
             }
@@ -3997,10 +4263,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         try withEnc { enc in
             if Self.mtpFlagSync { encodeWaitFlag(enc, 5, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             if Self.mtpFlagWait { encodeWaitFlag(enc, 1, UInt32(truncatingIfNeeded: rSeq &- 2)) }
-            encodeAdd(enc, aOff: h0Off, bOff: ws.ringBufferOffset, yOff: h1Off, count: 3_072 * M)
+            encodeAddRmsNorm(
+                enc,
+                aOff: h0Off,
+                bOff: ws.ringBufferOffset,
+                wOff: mtpHandles.ffnNorm.offset,
+                addOutOff: h1Off,
+                normOutOff: ws.xFFNOffset,
+                batch: M
+            )
             fineProfiler?.mark(enc, "C.add")
-            encodeRMSNorm(enc, xOff: h1Off, wOff: mtpHandles.ffnNorm.offset, yOff: ws.xFFNOffset, batch: M)
-            fineProfiler?.mark(enc, "C.rmsnorm")
 
             exec.linearPipelines.encodeLinear(
                 encoder: enc, weightsBuf: trunkBuf,
@@ -4052,6 +4324,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
             if !splitCB {
+                if (Self.mtpBurnMode & 1) != 0 { try withEnc { enc in encodeClockBurn(enc) } }
                 cb.encodeWaitForEvent(ringEventA, value: rSeq &+ 1)
                 if let pev = stageProfEv { cb.encodeSignalEvent(pev, value: 3) }
             }
@@ -4064,10 +4337,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         try withEnc { enc in
             if Self.mtpFlagSync { encodeWaitFlag(enc, 6, UInt32(truncatingIfNeeded: rSeq &- 2)) }
             if Self.mtpFlagWait { encodeWaitFlag(enc, 2, UInt32(truncatingIfNeeded: rSeq &- 2)) }
-            encodeAdd(enc, aOff: h1Off, bOff: ws.ringBufferOffset, yOff: h2Off, count: 3_072 * M)
+            encodeAddRmsNorm(
+                enc,
+                aOff: h1Off,
+                bOff: ws.ringBufferOffset,
+                wOff: mtpHandles.normOut.offset,
+                addOutOff: h2Off,
+                normOutOff: hOutOff,
+                batch: M
+            )
             fineProfiler?.mark(enc, "D.add")
-            encodeRMSNorm(enc, xOff: h2Off, wOff: mtpHandles.normOut.offset, yOff: hOutOff, batch: M)
-            fineProfiler?.mark(enc, "D.rmsnorm")
 
             if F > 0 {
                 let frontierIsContiguous = frontierIndices == Array(0..<M)
@@ -4089,8 +4368,20 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     scalesOffset: artifacts.trunkLayout.topLevel.lmHead.scalesOffset,
                     xBuf: scratchBuf, xOffset: frontierIsContiguous ? hOutOff : frontierHOff,
                     yBuf: scratchBuf, yOffset: ws.lmHeadLogitsOffset,
-                    rows: shortlistRows, cols: 3_072, batchM: F
+                    rows: gpuShortlistRows, cols: 3_072, batchM: F
                 )
+                if lmheadShare && rank != 0 && gpuShareRows > 0 {
+                    let slotOff = Self.mtpLmheadSlotBase + (rank - 1) * Self.mtpLmheadSlotStride
+                    let shareQsBytes = shareRows * 3_072
+                    exec.linearPipelines.encodeLinear(
+                        encoder: enc, weightsBuf: scratchBuf,
+                        qsOffset: slotOff,
+                        scalesOffset: slotOff + shareQsBytes,
+                        xBuf: scratchBuf, xOffset: frontierIsContiguous ? hOutOff : frontierHOff,
+                        yBuf: scratchBuf, yOffset: ws.lmHeadLogitsOffset + Self.mtpLmheadLogitsShareOff,
+                        rows: gpuShareRows, cols: 3_072, batchM: F
+                    )
+                }
                 fineProfiler?.mark(enc, "D.lmHead")
 
                 if activeLocalCount > 0 {
@@ -4111,6 +4402,34 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
 
             }
+            let gpuLocalPack = F > 0 && activeLocalCount == 0
+                && Self.mtpGpuLocalPackEnabled
+                && frontierIndices.allSatisfy { sessions[rows[$0].sIdx].sampling.grammarMask == nil }
+            if gpuLocalPack {
+                let seg1Rows = (lmheadShare && rank != 0) ? shareRows : 0
+                let seg1Base = (lmheadShare && rank != 0) ? shareStart : 0
+                let seg1OffU16 = (lmheadShare && rank != 0) ? (Self.mtpLmheadLogitsShareOff / 2) : 0
+                var gp = V2MTPTop8PackParams(
+                    shortlistRows: UInt32(localShortlistRows),
+                    activeCount: 0,
+                    frontierCount: UInt32(F),
+                    localStart: UInt32(rank == 0 ? 0 : localStart),
+                    seg1Rows: UInt32(seg1Rows),
+                    seg1OffsetU16: UInt32(seg1OffU16),
+                    seg1BaseGid: UInt32(seg1Base),
+                    seg1Pad: 0
+                )
+                enc.setComputePipelineState(auxPipelines.gpuShortlistTop8PSO)
+                enc.setBuffer(scratchBuf, offset: ws.lmHeadLogitsOffset, index: 0)
+                enc.setBuffer(scratchBuf, offset: actLogitsOff, index: 1)
+                enc.setBuffer(scratchBuf, offset: actRowIDsOff, index: 2)
+                enc.setBuffer(scratchBuf, offset: embOff, index: 3)
+                enc.setBytes(&gp, length: MemoryLayout<V2MTPTop8PackParams>.stride, index: 4)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: F, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1)
+                )
+            }
             if Self.mtpFlagSync || Self.mtpFlagPoll { encodeStoreFlag(enc, 3, UInt32(truncatingIfNeeded: rSeq)) }
             if Self.mtpFlagDebug { encodeStoreFlag(enc, 7, UInt32(truncatingIfNeeded: rSeq)) }
         }
@@ -4119,6 +4438,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         let finalHopSignal = rSeq
         ringSeqA = rSeq &+ 1
+        if (Self.mtpBurnMode & 2) != 0 { try withEnc { enc in encodeClockBurn(enc) } }
         let stageProfCommit = stageProfEv != nil ? V2Trace.continuousTimeMicroseconds() : 0
         if splitCB {
             splitBuffers[0].commit()
@@ -4293,6 +4613,78 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
         }
         mtpProfileMark("barriers_total", &profMark)
+        if cpuLmheadAssist && F > 0 {
+            let hNormPtr = scratchPtr.advanced(by: embOff).assumingMemoryBound(to: UInt16.self)
+            ttddV2CpuAddRmsNorm(
+                scratchPtr.advanced(by: h1Off).assumingMemoryBound(to: UInt16.self),
+                scratchPtr.advanced(by: ws.ringBufferOffset).assumingMemoryBound(to: UInt16.self),
+                trunkBuf.contents().advanced(by: mtpHandles.normOut.offset).assumingMemoryBound(to: UInt16.self),
+                hNormPtr, Int32(F), Int32(3_072), Float(1e-5)
+            )
+            let lm = artifacts.trunkLayout.topLevel.lmHead
+            let cols = lm.cols
+            let groups = cols / 32
+            let tasks = Self.mtpCpuLmheadTasks
+            let xqPtr = scratchPtr.advanced(by: embOff + 32_768).assumingMemoryBound(to: Int8.self)
+            let xsPtr = scratchPtr.advanced(by: embOff + 49_152).assumingMemoryBound(to: Float.self)
+            ttddV2CpuPrequantXM4(hNormPtr, Int32(cols), Int32(F), xqPtr, xsPtr)
+            if rank == 0 && cpuLmheadRank0Rows > 0 {
+                let rows = cpuLmheadRank0Rows
+                let startRow = gpuShortlistRows
+                let qsBase = trunkBuf.contents().advanced(by: lm.qsOffset + startRow * cols).assumingMemoryBound(to: CChar.self)
+                let scBase = trunkBuf.contents().advanced(by: lm.scalesOffset + startRow * groups * 2).assumingMemoryBound(to: UInt16.self)
+                let outBase = scratchPtr.advanced(by: ws.lmHeadLogitsOffset + F * gpuShortlistRows * 2).assumingMemoryBound(to: UInt16.self)
+                DispatchQueue.concurrentPerform(iterations: tasks) { t in
+                    let st = rows * t / tasks
+                    let cnt = rows * (t + 1) / tasks - st
+                    if cnt > 0 {
+                        ttddV2CpuQ8GemvM4SdotPre3(
+                            qsBase.advanced(by: st * cols), scBase.advanced(by: st * groups),
+                            xqPtr, xsPtr, outBase.advanced(by: st),
+                            Int32(cnt), Int32(cols), Int32(F), Int32(rows)
+                        )
+                    }
+                }
+            } else if rank != 0 {
+                if cpuLmheadLocalRows > 0 {
+                    let rows = cpuLmheadLocalRows
+                    let startRow = gpuShortlistRows
+                    let qsBase = trunkBuf.contents().advanced(by: lm.qsOffset + startRow * cols).assumingMemoryBound(to: CChar.self)
+                    let scBase = trunkBuf.contents().advanced(by: lm.scalesOffset + startRow * groups * 2).assumingMemoryBound(to: UInt16.self)
+                    let outBase = scratchPtr.advanced(by: ws.lmHeadLogitsOffset + F * gpuShortlistRows * 2).assumingMemoryBound(to: UInt16.self)
+                    DispatchQueue.concurrentPerform(iterations: tasks) { t in
+                        let st = rows * t / tasks
+                        let cnt = rows * (t + 1) / tasks - st
+                        if cnt > 0 {
+                            ttddV2CpuQ8GemvM4SdotPre3(
+                                qsBase.advanced(by: st * cols), scBase.advanced(by: st * groups),
+                                xqPtr, xsPtr, outBase.advanced(by: st),
+                                Int32(cnt), Int32(cols), Int32(F), Int32(rows)
+                            )
+                        }
+                    }
+                }
+                if cpuLmheadShareRows > 0 {
+                    let rows = cpuLmheadShareRows
+                    let startRow = gpuShareRows
+                    let slotOff = Self.mtpLmheadSlotBase + (rank - 1) * Self.mtpLmheadSlotStride
+                    let qsBase = scratchPtr.advanced(by: slotOff + startRow * cols).assumingMemoryBound(to: CChar.self)
+                    let scBase = scratchPtr.advanced(by: slotOff + shareRows * cols + startRow * groups * 2).assumingMemoryBound(to: UInt16.self)
+                    let outBase = scratchPtr.advanced(by: ws.lmHeadLogitsOffset + Self.mtpLmheadLogitsShareOff + F * gpuShareRows * 2).assumingMemoryBound(to: UInt16.self)
+                    DispatchQueue.concurrentPerform(iterations: tasks) { t in
+                        let st = rows * t / tasks
+                        let cnt = rows * (t + 1) / tasks - st
+                        if cnt > 0 {
+                            ttddV2CpuQ8GemvM4SdotPre3(
+                                qsBase.advanced(by: st * cols), scBase.advanced(by: st * groups),
+                                xqPtr, xsPtr, outBase.advanced(by: st),
+                                Int32(cnt), Int32(cols), Int32(F), Int32(rows)
+                            )
+                        }
+                    }
+                }
+            }
+        }
         let finalPollStart = V2Trace.continuousTimeMicroseconds()
         var finalSpins = 0
         var spFinalObserved = 0.0
@@ -4386,13 +4778,82 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         // which removes a low-occupancy 4-threadgroup GPU reduction from the critical path.
         let u16PerRow = 36
         var localPack = [UInt16](repeating: 0, count: F * u16PerRow)
-        if F > 0 {
+        let usedGpuLocalPack = F > 0 && activeLocalCount == 0
+            && Self.mtpGpuLocalPackEnabled
+            && frontierIndices.allSatisfy { sessions[rows[$0].sIdx].sampling.grammarMask == nil }
+        if usedGpuLocalPack {
+            let src = scratchPtr.advanced(by: embOff).assumingMemoryBound(to: UInt16.self)
+            localPack.withUnsafeMutableBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    base.update(from: src, count: F * u16PerRow)
+                }
+            }
+        } else if F > 0 {
+            let fastCPack = activeLocalCount == 0
+                && Self.mtpCpuTopPackEnabled
+                && frontierIndices.allSatisfy { sessions[rows[$0].sIdx].sampling.grammarMask == nil }
+            if fastCPack {
+                let p0 = scratchPtr.advanced(by: ws.lmHeadLogitsOffset).assumingMemoryBound(to: UInt16.self)
+                let pShare = scratchPtr.advanced(by: ws.lmHeadLogitsOffset + Self.mtpLmheadLogitsShareOff).assumingMemoryBound(to: UInt16.self)
+                var s0 = p0, s1 = p0, s2 = p0, s3 = p0
+                var r0 = 0, r1 = 0, r2 = 0, r3 = 0
+                var b0: UInt32 = 0, b1: UInt32 = 0, b2: UInt32 = 0, b3: UInt32 = 0
+                if rank == 0 {
+                    if cpuLmheadRank0Rows > 0 {
+                        s0 = p0; r0 = gpuShortlistRows; b0 = 0
+                        s1 = p0.advanced(by: F * gpuShortlistRows); r1 = cpuLmheadRank0Rows; b1 = UInt32(gpuShortlistRows)
+                    } else {
+                        r0 = localShortlistRows; b0 = 0
+                    }
+                } else {
+                    if cpuLmheadLocalRows > 0 {
+                        s0 = p0; r0 = gpuShortlistRows; b0 = UInt32(localStart)
+                        s1 = p0.advanced(by: F * gpuShortlistRows); r1 = cpuLmheadLocalRows; b1 = UInt32(localStart + gpuShortlistRows)
+                    } else {
+                        r0 = shortlistRows; b0 = UInt32(localStart)
+                    }
+                    if lmheadShare && shareRows > 0 {
+                        if cpuLmheadShareRows > 0 {
+                            if gpuShareRows > 0 {
+                                s2 = pShare; r2 = gpuShareRows; b2 = UInt32(shareStart)
+                                s3 = pShare.advanced(by: F * gpuShareRows); r3 = cpuLmheadShareRows; b3 = UInt32(shareStart + gpuShareRows)
+                            } else {
+                                s2 = pShare; r2 = cpuLmheadShareRows; b2 = UInt32(shareStart)
+                            }
+                        } else {
+                            s2 = pShare; r2 = shareRows; b2 = UInt32(shareStart)
+                        }
+                    }
+                }
+                localPack.withUnsafeMutableBufferPointer { buf in
+                    if let outBase = buf.baseAddress {
+                        ttddV2CpuTop8PackMulti(
+                            s0, Int32(r0), b0,
+                            s1, Int32(r1), b1,
+                            s2, Int32(r2), b2,
+                            s3, Int32(r3), b3,
+                            Int32(F), outBase
+                        )
+                    }
+                }
+            } else {
             let slBox = UnsafeSendableMutPtr(UnsafeMutableRawPointer(mutating: slLogitsBase))
             let actBox = UnsafeSendableMutPtr(UnsafeMutableRawPointer(mutating: actLogitsBase))
             let activeRowsSnapshot = sortedActiveLocalRows
             let localStartVal = localStart
             let slRowsVal = shortlistRows
             let activeCountVal = activeLocalCount
+            let shareEnabledVal = lmheadShare
+            let rankVal = rank
+            let localShortlistRowsVal = localShortlistRows
+            let gpuShortlistRowsVal = gpuShortlistRows
+            let cpuLmheadRank0RowsVal = cpuLmheadRank0Rows
+            let cpuLmheadLocalRowsVal = cpuLmheadLocalRows
+            let shareRowsVal = shareRows
+            let gpuShareRowsVal = gpuShareRows
+            let cpuLmheadShareRowsVal = cpuLmheadShareRows
+            let shareStartVal = shareStart
+            let shareLogitsU16Off = Self.mtpLmheadLogitsShareOff / 2
             let grammars: [[Bool]?] = frontierIndices.map { idx in
                 sessions[rows[idx].sIdx].sampling.grammarMask
             }
@@ -4401,7 +4862,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 let outRaw = UnsafeMutableRawPointer(outBase)
                 let outBox = UnsafeSendableMutPtr(outRaw)
                 let scanRow: @Sendable (Int) -> Void = { fIdx in
-                    let sl = slBox.ptr.assumingMemoryBound(to: UInt16.self).advanced(by: fIdx * slRowsVal)
+                    let slBase = slBox.ptr.assumingMemoryBound(to: UInt16.self)
                     var tVal = [Float](repeating: -.infinity, count: 8)
                     var tTok = [UInt32](repeating: 0, count: 8)
                     let mask = grammars[fIdx]
@@ -4427,10 +4888,43 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             minTok = tTok[7]
                         }
                     }
-                    let baseGid = UInt32(localStartVal)
-                    for i in 0..<slRowsVal {
-                        consider(Float(bitPattern: UInt32(sl[i]) << 16), baseGid &+ UInt32(i))
+                    @inline(__always)
+                    func scanSlice(_ u16Off: Int, _ rowCount: Int, _ baseGid: UInt32) {
+                        let sl = slBase.advanced(by: u16Off + fIdx * rowCount)
+                        for i in 0..<rowCount {
+                            consider(Float(bitPattern: UInt32(sl[i]) << 16), baseGid &+ UInt32(i))
+                        }
                     }
+                    if shareEnabledVal {
+                        if rankVal == 0 {
+                            if cpuLmheadRank0RowsVal > 0 {
+                                scanSlice(0, gpuShortlistRowsVal, 0)
+                                scanSlice(F * gpuShortlistRowsVal, cpuLmheadRank0RowsVal, UInt32(gpuShortlistRowsVal))
+                            } else {
+                                scanSlice(0, localShortlistRowsVal, 0)
+                            }
+                        } else {
+                            if cpuLmheadLocalRowsVal > 0 {
+                                scanSlice(0, gpuShortlistRowsVal, UInt32(localStartVal))
+                                scanSlice(F * gpuShortlistRowsVal, cpuLmheadLocalRowsVal, UInt32(localStartVal) &+ UInt32(gpuShortlistRowsVal))
+                            } else {
+                                scanSlice(0, slRowsVal, UInt32(localStartVal))
+                            }
+                            if shareRowsVal > 0 {
+                                if cpuLmheadShareRowsVal > 0 {
+                                    if gpuShareRowsVal > 0 {
+                                        scanSlice(shareLogitsU16Off, gpuShareRowsVal, UInt32(shareStartVal))
+                                    }
+                                    scanSlice(shareLogitsU16Off + F * gpuShareRowsVal, cpuLmheadShareRowsVal, UInt32(shareStartVal) &+ UInt32(gpuShareRowsVal))
+                                } else {
+                                    scanSlice(shareLogitsU16Off, shareRowsVal, UInt32(shareStartVal))
+                                }
+                            }
+                        }
+                    } else {
+                        scanSlice(0, slRowsVal, UInt32(localStartVal))
+                    }
+                    let baseGid = UInt32(localStartVal)
                     if activeCountVal > 0 {
                         let ac = actBox.ptr.assumingMemoryBound(to: Float.self)
                             .advanced(by: fIdx * activeCountVal)
@@ -4452,6 +4946,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 } else {
                     scanRow(0)
                 }
+            }
             }
         }
 
@@ -5447,6 +5942,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let p0Streamer = useProfile0LosslessMXFP4 ? profile0Streamer : nil
         let completedOrdinalA = Mutex<Int>(-1)
         let completedOrdinalB = Mutex<Int>(-1)
+        let slotResolveUsA = Mutex<Double>(0)
+        let slotResolveUsB = Mutex<Double>(0)
+        let ringPollWaitUs = Mutex<Double>(0)
+        let ringCollectiveUs = Mutex<Double>(0)
         let ringFinishedA = Mutex<Int>(-1)
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
@@ -5469,6 +5968,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 event: planA.slotEvent,
                 ringEngine: ringEngine,
                 resolve: { handshake in
+                    let resolveT0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                     do {
                         let topIDs = scratchBase.ptr
                             .advanced(by: wave0Scratch.top10IDsOffset)
@@ -5537,6 +6037,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     } catch {
                         slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
                     }
+                    if Self.k0ProfileEnabled {
+                        let dt = V2Trace.continuousTimeMicroseconds() - resolveT0
+                        slotResolveUsA.withLock { $0 += dt }
+                    }
                 },
                 postSignal: { handshake in
                     // Dispatch 3-layer AMX lookahead asynchronously onto `P-Core 3` (`tryDispatchIfIdle`: `< 50 ns`
@@ -5579,6 +6083,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     event: encodedB.slotEvent,
                     ringEngine: ringEngine,
                     resolve: { handshake in
+                        let resolveT0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         do {
                             let topIDs = scratchBase.ptr
                                 .advanced(by: wave1Scratch.top10IDsOffset)
@@ -5638,6 +6143,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         } catch {
                             slotErrorBox.withLock { if $0 == nil { $0 = "\(error)" } }
                         }
+                        if Self.k0ProfileEnabled {
+                            let dt = V2Trace.continuousTimeMicroseconds() - resolveT0
+                            slotResolveUsB.withLock { $0 += dt }
+                        }
                     }
                 )
             }
@@ -5674,7 +6183,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 event: ringEventA,
                 ringEngine: ringEngine,
                 bufferFor: { _ in ringPtrA },
-                onCompleted: { idx in ringFinishedA.withLock { $0 = idx } }
+                onCompleted: { idx in
+                    ringFinishedA.withLock { $0 = idx }
+                    if Self.k0ProfileEnabled {
+                        let w = self.ringEngine.lastPollWaitMicroseconds
+                        let c = self.ringEngine.lastCollectiveMicroseconds
+                        ringPollWaitUs.withLock { $0 += w }
+                        ringCollectiveUs.withLock { $0 += c }
+                    }
+                }
             )
         }
 
@@ -5702,7 +6219,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "commit_us": epCommitted - epEncoded,
                 "pump_us": epPumped - epCommitted,
                 "slot_wait_us": epSlotsDone - epPumped,
-                "tail_wait_us": epEnd - epSlotsDone
+                "tail_wait_us": epEnd - epSlotsDone,
+                "slot_resolve_us": slotResolveUsA.withLock { $0 } + slotResolveUsB.withLock { $0 },
+                "ring_poll_wait_us": ringPollWaitUs.withLock { $0 },
+                "ring_collective_us": ringCollectiveUs.withLock { $0 }
             ])
         }
 

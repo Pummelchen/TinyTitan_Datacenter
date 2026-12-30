@@ -428,6 +428,67 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         )
     }
 
+    /// Prefetch-only insertion: stages a predicted cold expert slice into Tier-2 only,
+    /// without occupying a protected Dynamic Tier-1 slot (prefetch must not crowd out
+    /// the current decode step's 370-slot T1 working set; lookupOrPromote copies it
+    /// into T1 on the real route hit).
+    public func insertPrefetchWarm(
+        blockIdx: Int,
+        expertID: Int,
+        sliceData: UnsafeRawPointer?,
+        epoch: UInt64
+    ) throws {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
+            throw CacheError.invalidBlockOrExpert(block: blockIdx, expert: expertID)
+        }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
+        if pinnedArenaOffset[key] >= 0 { return }
+        if posixTier2Base != nil {
+            guard sliceData != nil else {
+                throw CacheError.cacheInvariant("prefetch insertion with a real arena requires sliceData")
+            }
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if Int(keyToT1Slot[key]) >= 0 {
+            let t1 = Int(keyToT1Slot[key])
+            if t1 >= 0 && t1Key[t1] == Int32(key) && epoch > t1PinnedEpoch[t1] {
+                t1PinnedEpoch[t1] = epoch
+            }
+            return
+        }
+        let curT2 = Int(keyToT2Slot[key])
+        if curT2 >= 0 {
+            if curT2 < tier2SlotCapacity && t2Key[curT2] == Int32(key) && epoch > t2PinnedEpoch[curT2] {
+                t2PinnedEpoch[curT2] = epoch
+            }
+            return
+        }
+        let wasGhost = hasGhostBitLocked(key)
+        let useMain = wasGhost
+        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: useMain, currentEpoch: epoch)
+        let destinationCount = useMain ? mainQueue.count : smallQueue.count
+        let destinationCapacity = useMain ? mainQueueCapacity : smallQueueCapacity
+        guard destinationCount < destinationCapacity, t2Key[t2Slot] < 0 else {
+            if t2Key[t2Slot] < 0 { freeT2Slots.append(t2Slot) }
+            throw CacheError.cacheInvariant("prefetch Tier-2 destination capacity exceeded for key \(key)")
+        }
+        t2Key[t2Slot] = Int32(key)
+        t2Freq[t2Slot] = 0
+        t2PinnedEpoch[t2Slot] = epoch
+        keyToT2Slot[key] = Int16(t2Slot)
+        if let src = sliceData, let t2Base = posixTier2Base {
+            memcpy(t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
+        }
+        if useMain {
+            clearGhostBitLocked(key)
+            mainQueue.append(t2Slot)
+        } else {
+            smallQueue.append(t2Slot)
+        }
+    }
+
     /// Scan-proof prefill cold staging (`V2-M5.1`):
     /// Stages a DMA-fetched `557,056 B` cold slice directly into `Dynamic Tier-1` (`freq = 0`, demoting to `Small`
     /// FIFO if displaced later) WITHOUT bypassing `Small` into `Tier-2 Main` even if `Ghost` has a stale bit,

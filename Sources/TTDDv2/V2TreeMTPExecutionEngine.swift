@@ -20,6 +20,8 @@ import Package
 /// 3. **`Profile 0` (`100%` Lossless `MXFP4`) Cold-Expert Streamer & `2,048`-Token `V2QualityGate` Evaluator** (`V2-M3.3` / `V2-M4.4`).
 internal final class V2TreeMTPPipelines: @unchecked Sendable {
     let rmsNormBF16PSO: MTLComputePipelineState
+    let copyDualRmsNormPSO: MTLComputePipelineState
+    let addRmsNormPSO: MTLComputePipelineState
     let eagleInputSlicePSO: MTLComputePipelineState
     let residualAddBF16PSO: MTLComputePipelineState
     let layerNormBF16PSO: MTLComputePipelineState
@@ -70,6 +72,96 @@ internal final class V2TreeMTPPipelines: @unchecked Sendable {
             const float v = v2_bf16_to_f32(xRow[c]);
             const float w = v2_bf16_to_f32(wBF16[c]);
             yRow[c] = v2_f32_to_bf16_rne(v * inv * w);
+        }
+    }
+
+    struct V2MTPFusedNormParams {
+        uint cols;
+        uint batchM;
+        float eps;
+    };
+
+    kernel void v2_mtp_copy_dual_rmsnorm_bf16(
+        device const ushort*                 xRing    [[buffer(0)]],
+        device const ushort*                 wSc      [[buffer(1)]],
+        device const ushort*                 wAttn    [[buffer(2)]],
+        device ushort*                       h0Out    [[buffer(3)]],
+        device ushort*                       xScOut   [[buffer(4)]],
+        device ushort*                       xAttnOut [[buffer(5)]],
+        constant V2MTPFusedNormParams&       p        [[buffer(6)]],
+        uint m    [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint nSg [[simdgroups_per_threadgroup]]
+    ) {
+        if (m >= p.batchM) return;
+        const uint nThreads = nSg << 5u;
+        threadgroup float tg_partial[8];
+        device const ushort* xRow = xRing + ulong(m) * ulong(p.cols);
+        device ushort* hRow = h0Out + ulong(m) * ulong(p.cols);
+        device ushort* sRow = xScOut + ulong(m) * ulong(p.cols);
+        device ushort* aRow = xAttnOut + ulong(m) * ulong(p.cols);
+        float sumSq = 0.0f;
+        for (uint c = tid; c < p.cols; c += nThreads) {
+            const ushort b = xRow[c];
+            hRow[c] = b;
+            const float v = v2_bf16_to_f32(b);
+            sumSq = fma(v, v, sumSq);
+        }
+        const float sg = simd_sum(sumSq);
+        if (laneId == 0u) tg_partial[simdId] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float totalSq = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) totalSq += tg_partial[s];
+        const float inv = rsqrt(totalSq / float(p.cols) + p.eps);
+        for (uint c = tid; c < p.cols; c += nThreads) {
+            const float v = v2_bf16_to_f32(xRow[c]);
+            const float ws = v2_bf16_to_f32(wSc[c]);
+            const float wa = v2_bf16_to_f32(wAttn[c]);
+            sRow[c] = v2_f32_to_bf16_rne(v * inv * ws);
+            aRow[c] = v2_f32_to_bf16_rne(v * inv * wa);
+        }
+    }
+
+    kernel void v2_mtp_add_rmsnorm_bf16(
+        device const ushort*                 aBF16    [[buffer(0)]],
+        device const ushort*                 bBF16    [[buffer(1)]],
+        device const ushort*                 wBF16    [[buffer(2)]],
+        device ushort*                       addOut   [[buffer(3)]],
+        device ushort*                       normOut  [[buffer(4)]],
+        constant V2MTPFusedNormParams&       p        [[buffer(5)]],
+        uint m    [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint simdId [[simdgroup_index_in_threadgroup]],
+        uint laneId [[thread_index_in_simdgroup]],
+        uint nSg [[simdgroups_per_threadgroup]]
+    ) {
+        if (m >= p.batchM) return;
+        const uint nThreads = nSg << 5u;
+        threadgroup float tg_partial[8];
+        device const ushort* aRow = aBF16 + ulong(m) * ulong(p.cols);
+        device const ushort* bRow = bBF16 + ulong(m) * ulong(p.cols);
+        device ushort* addRow = addOut + ulong(m) * ulong(p.cols);
+        device ushort* normRow = normOut + ulong(m) * ulong(p.cols);
+        float sumSq = 0.0f;
+        for (uint c = tid; c < p.cols; c += nThreads) {
+            const ushort h = v2_f32_to_bf16_rne(v2_bf16_to_f32(aRow[c]) + v2_bf16_to_f32(bRow[c]));
+            addRow[c] = h;
+            const float v = v2_bf16_to_f32(h);
+            sumSq = fma(v, v, sumSq);
+        }
+        const float sg = simd_sum(sumSq);
+        if (laneId == 0u) tg_partial[simdId] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float totalSq = 0.0f;
+        for (uint s = 0u; s < nSg; ++s) totalSq += tg_partial[s];
+        const float inv = rsqrt(totalSq / float(p.cols) + p.eps);
+        for (uint c = tid; c < p.cols; c += nThreads) {
+            const ushort h = v2_f32_to_bf16_rne(v2_bf16_to_f32(aRow[c]) + v2_bf16_to_f32(bRow[c]));
+            const float v = v2_bf16_to_f32(h);
+            const float w = v2_bf16_to_f32(wBF16[c]);
+            normRow[c] = v2_f32_to_bf16_rne(v * inv * w);
         }
     }
 
@@ -551,6 +643,8 @@ internal final class V2TreeMTPPipelines: @unchecked Sendable {
             return try device.makeComputePipelineState(function: fn)
         }
         self.rmsNormBF16PSO = try makePSO("v2_mtp_rmsnorm_bf16")
+        self.copyDualRmsNormPSO = try makePSO("v2_mtp_copy_dual_rmsnorm_bf16")
+        self.addRmsNormPSO = try makePSO("v2_mtp_add_rmsnorm_bf16")
         self.eagleInputSlicePSO = try makePSO("v2_mtp_eagle_norm_slice1536_bf16")
         self.residualAddBF16PSO = try makePSO("v2_mtp_residual_add_bf16")
         self.layerNormBF16PSO = try makePSO("v2_aux_layernorm_bf16")

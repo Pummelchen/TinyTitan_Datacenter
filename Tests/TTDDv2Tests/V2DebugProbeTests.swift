@@ -28,8 +28,14 @@ final class V2DebugProbeTests: XCTestCase {
         )
 
         // Session 0: prefill + 4 K0 steps.
+        let usePrompt = (ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_CANONICAL"] == "1")
+            ? try V2TestSupport.canonicalBenchmarkPromptTokens(
+                sourcePackagesRoot: home.appending(path: "Downloads/TTDD/models/mistral5nano-fast", directoryHint: .isDirectory),
+                rank: rank
+            )
+            : prompt
         try runner.openSession(0, seed: 0x2026_1229_4300)
-        let p0 = try runner.prefillSession(sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
+        let p0 = try runner.prefillSession(sessionID: 0, promptTokens: usePrompt, captureAlignedPrefixCheckpoint: false)
         print("[DEBUG] rank=\(rank) s0 prefill=\(p0)")
         try runner.openSession(2)
         let p2 = try runner.prefillSession(sessionID: 2, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
