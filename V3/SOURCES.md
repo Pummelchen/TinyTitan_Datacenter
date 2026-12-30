@@ -69,3 +69,10 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 - `V3/Sources/TTDDv3/V2MacroBlockExecutor.swift`: split MoE barrier records (`moeAttnAllReduce3072`, `latentAllReduce768`), split shared/up callback plumbing, split-MoE CPU-shortcut ordering (attention first, slot wait, routed), 100-barrier blocking pump sequence.
 - Tests: `V3/Tests/TTDDv3Tests/V3CPUWideParityTests.swift`, `V3/Tests/TTDDv3Tests/V3CPUShortcutParityTests.swift`.
 - Prototype report (NO-GO): `V3/prototypes/mxfp4_tile/report.md` and results.
+
+
+## Quality-policy / fallback additions
+
+- `TTDD_V3_PROFILE0=1` runtime fallback in `V2DistributedModelRunner.stepDecodeK0` routes single-session K0 decode through `V2Profile0MXFP4Streamer` (lossless MXFP4 reference path).
+- `V3/Tests/TTDDv3Tests/V3QualityGateTests.swift` runs the four-rank holdout gate (diagnostic subset via `TTDD_V3_QUALITY_DIAG_COUNT`; default 2048); `V3FusedMultiParityTests.swift` verifies M1 fused-multi GEMV bit parity.
+- `V2Profile0MXFP4Streamer` now disables manifest pinned-MXFP4 offsets in all-HOBBIT arena mode so Profile 0 streams lossless MXFP4 instead of reading HOBBIT bytes.

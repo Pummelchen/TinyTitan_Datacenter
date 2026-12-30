@@ -936,6 +936,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
         return 0xFF
@@ -2932,7 +2933,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         defer { ringEngine.setHelperPause(false) }
         return try stepDecodeK0Locked(
             activeSessions: activeSessions,
-            useProfile0LosslessMXFP4: false,
+            useProfile0LosslessMXFP4: Self.v3Profile0,
             recordEaglePair: true
         )
     }

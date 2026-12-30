@@ -2903,6 +2903,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let useCoalescedBK128ForM17To24: Bool
     public let useM1To4MMA: Bool
     public let useFusedM4MMA: Bool
+    public let useFusedM4MMALe4: Bool
     public let useM4BK128: Bool
     public let useM4Warp: Bool
     public let useM4BK32: Bool
@@ -2976,6 +2977,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         self.useCoalescedBK128ForM17To24 = ProcessInfo.processInfo.environment["TTDD_V2_TRUNK_MMA_M20"] == "bk128"
         self.useM1To4MMA = ProcessInfo.processInfo.environment["TTDD_V2_M4_MMA"] != "0"
         self.useFusedM4MMA = ProcessInfo.processInfo.environment["TTDD_V2_M4_FUSED_MMA"] != "0"
+        self.useFusedM4MMALe4 = ProcessInfo.processInfo.environment["TTDD_V2_M4_FUSED_MMA_LE4"] == "1"
         self.useM4BK128 = ProcessInfo.processInfo.environment["TTDD_V2_M4_BK128"] == "1"
         self.useM4Warp = ProcessInfo.processInfo.environment["TTDD_V2_M4_WARP"] == "1"
         self.useM4BK32 = ProcessInfo.processInfo.environment["TTDD_V2_M4_BK32"] != "0"
@@ -3112,7 +3114,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-        } else if useFusedM4MMA && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
+        } else if useFusedM4MMA && (batchM == 4 || (useFusedM4MMALe4 && batchM <= 4)) && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4PSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),

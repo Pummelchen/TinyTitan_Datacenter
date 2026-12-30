@@ -153,3 +153,12 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 | baseline default flags | 32 | +4.60% | 71.88% | FAIL |
 | all-HOBBIT baseline before Profile0 fix | 64-step attempted | non-finite log-prob | — | FAIL (Profile0 offset bug, fixed) |
 | Fused-multi M=1 vs separate linear parity | 4,608 rows | maxAbs 0 | 100% | PASS |
+
+
+## Full quality gate + Profile-0 fallback (2026-12-30 later)
+
+| Config | Samples | ppl delta | greedy agreement | Timing | Result |
+|---|---:|---:|---:|---|---|
+| default pinned-MXFP4 + HOBBIT tail, fast flags | 2048 | +5.0795% | 92.8711% | 569–570 s/rank | FAIL (hard gate) |
+| all-HOBBIT + prefetch + shortcut/split | 128 diag | +15.86% | 81.25–82.81% | — | FAIL (hard gate) |
+| Profile-0 runtime fallback (`TTDD_V3_PROFILE0=1`) | 3 S1 / 1 S4 probe | lossless (reference) | lossless | S1 173–184 ms (5.43–5.78 tok/s); S4 244 ms (16.39 tok/s agg) | quality-safe but timing far below target |

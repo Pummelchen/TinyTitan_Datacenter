@@ -259,3 +259,12 @@ Logs (node1): `~/Downloads/TTDD/logs/v3_final_static.log`, `v3_final_real.log`, 
 - Per `TASK_PLAN.md` T2.1 stop/go rule, all-HOBBIT is **not allowed** for production quality until format/quality is fixed (variant G `2.75 bpw` / variant E `3.0 bpw` or Profile 0), and the 2,048-token quality gate remains open.
 - `V3FusedMultiParityTests` added: M=1 fused-multi GEMV is bit-exact with four separate `encodeLinear` calls (`diff=0/4608`, `maxAbs=0`), ruling out the M1 GEMV switch as the quality cause.
 - Timing status unchanged from section 9: static S1 63.8–64.9 ms / S4 84.16 ms; real all-HOBBIT S1 76.7–78.1 ms / S4 90.72 ms; timing targets still unmet.
+
+
+## 11. Full 2,048-token quality gate and Profile-0 fallback check (2026-12-30 later)
+
+- **Full 2,048-token gate run (default pinned-MXFP4 + HOBBIT-tail candidate, all fast flags, `swapouts_delta=0`):** completed on all four ranks in 569–570 s/rank:
+  - **`ppl_delta_pct = +5.0795%`**, **`greedy_agreement_pct = 92.8711%`** → **FAIL** (`≤0.65%`, `≥98.0%`). All four ranks identical; log `~/Downloads/TTDD/logs/v3_qdef_rank*.log` (summary in `/tmp/q_def_rank0.log` on node1 at run time).
+- Profile-0 fallback is now runtime-selectable with `TTDD_V3_PROFILE0=1` (`stepDecodeK0` routes through `V2Profile0MXFP4Streamer`). Because the quality gate compares against Profile 0, this is the lossless fallback policy if G/E fail; however on the four-node probe it runs at **S1 173–184 ms (5.43–5.78 tok/s)**, **S4 244 ms (16.38–16.39 tok/s aggregate)** — far below the K0 timing targets (requires variant G/E codec for quality + speed).
+- `TTDD_V2_M4_FUSED_MMA_LE4=1` diagnostic switch added to compare the old M=1 MMA fused path vs the new GEMV path; on a 32-token diagnostic it changed only the noisy small-sample estimate (`ppl Δ +1.75%` vs `+4.60%`), confirming the quality failure is dominated by the Variant-D HOBBIT codec, not the M1 GEMV switch.
+- **Quality policy status:** T2.1 hard gate is **FAIL**; all-HOBBIT is disallowed; next required implementation is Variant G (`2.75 bpw`, `606,208 B`) / Variant E (`3.0 bpw`, `655,360 B`) codec+shader+arena support, or accepting Profile 0 with its ~5.7 tok/s S1 speed.
