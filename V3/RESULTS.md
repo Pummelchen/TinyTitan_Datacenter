@@ -331,3 +331,32 @@ Started the T2.1 format-policy fallback implementation:
   - Clean timing: `warmup=8, S1 steps=16, S4 steps=8` → S1 **77.48–77.49 ms (12.91 tok/s)**, S4 **89.62 ms (44.63 tok/s aggregate)**; `S1 steps=32, S4 steps=16` → S1 **85.19–85.20 ms (11.74 tok/s)**, S4 **98.33–98.35 ms (40.67–40.68 tok/s aggregate)**; Swapouts unchanged on all four nodes (`node1 2160355→2160355`, `node2 150484→150484`, `node3 153572→153572`, `node4 150156→150156`). Logs: `~/Downloads/TTDD/logs/v3_final5_probe{16,32}_rank*.log`.
   - Full 2,048-token quality gate on tuned defaults (`49,152` GPU rows build): **PASS** all four ranks (`holdout_tokens=2048, ppl_delta_pct=0, greedy_agreement_pct=100, swapouts_delta=0`, 459.33–459.37 s/rank), log `~/Downloads/TTDD/logs/v3_final4_q2048_rank*.log`; 128-token diagnostic on final5 build with 16,384 GPU rows PASS `0%/100%/0 swap` (`~/Downloads/TTDD/logs/v3_final5_qdiag128_rank*.log`).
 - **Status versus targets:** 512-token exact-mode Tree-MTP parity is **PASS**; full 2,048-token quality gate is **PASS** (`0.0% / 100.0%`, zero swap). Timing targets remain unmet (S1 ~77.5–85.2 ms vs `≤45 ms`; S4 ~89.6–98.4 ms vs `≤67 ms`). Remaining gap is dominated by unavoidable serial raw-L2 collectives (~18–19 ms / 100 barriers), exact-MXFP4 synchronous cache/DMA resolve (~14 ms S1), CPU shortcut (~6.7 ms) and GPU compute floor (~40 ms mock static), all currently under-exploited for overlap.
+
+## V3 locked-prompt benchmark results (fast-MXFP4 M1 + distinct 4-session baseline)
+
+Benchmark prompts are fixed in `V3/BENCHMARK_PROMPTS.md`:
+- S1 prompt 0: `difference swift vs c++ in detail in 10 chapters`
+- S4-distinct prompts 0..3: Swift/C++, Python/C#, Rust/Go, Java/Kotlin (`difference <A> vs <B> in detail in 10 chapters`, tokenized `[1]+encode`, token counts 12/12/11/11).
+
+Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAIT=1 TTDD_V3_SLOT_FLAG_SYNC=1 TTDD_V3_RING_FLAG_SYNC=1 TTDD_V3_CPU_WIDE=1 TTDD_V3_CPU_SHORTCUT=1 TTDD_V3_SPLIT_MOE=1`) and zero swapouts verified on timing probes.
+
+| Probe | Step time | Throughput | Notes |
+|---|---:|---:|---|
+| S1 K0 (prompt 0) | **72.61–72.62 ms** | **13.77 tok/s** | `V3-PROBE`; fast exact MXFP4 M=1 MoE PSO (`w1/w2MXFP4OnlyPSO`) reduced S1 from ~77.5 ms by ~4.5 ms |
+| S4 fork probe (4 identical rows) | **90.07–90.10 ms** | **44.40 tok/s aggregate** | `V3-PROBE`; fork shares routing/cache |
+| S4 distinct prompts | **189.42–189.44 ms** | **21.11 tok/s aggregate** | `V3-PROBE-S4-DISTINCT`, warmup 8/steps 8; improved from 227.1 ms (17.61 tok/s) via adaptive M>1 prefetch topK=4 + await-prefetch |
+| Tree-MTP single session | 282.53 ms | 5.84 tok/s | `accept_per_step=1.65`, exact 32-token probe; not a speed win |
+
+### Distinct-prompt S4 bottleneck evidence
+- Profile (`K0_PROFILE=1 SLOT_PROFILE=1`): `slot_resolve_us` **80–97 ms/step** with ~**127–151 synchronous cold misses/step** (≈106–126 MB/step at 835,584 B/MXFP4 slice), `ring_collective_us` **28–34 ms** (after await-prefetch reduced rank skew), `ring_poll_own_us` **52–56 ms**, GPU/compute tail ~5 ms. Across the four ranks slot-resolve varied 79–150 ms/step before await-prefetch.
+- Exact working set per node is 28 layers × 512 experts × 835,584 B = **11.98 GB** (`experts.bin`), larger than the 8 GB node RAM (4.23 GB wired + 0.78 GB POSIX arenas already allocated). Even with 2,529 T1 + 800 T2 slots, the 4-session decode working set exceeds cache capacity and sustains ~150 sync misses/step. Expanding T2 by +600 POSIX slots (~0.5 GB) caused swapouts and slowed distinct S4 to 224 ms, so it is not viable under the zero-swap gate.
+- Even with **zero cache misses and zero ring time**, the mock-static S4 GPU/CPU floor is **~55.4 ms/step** (S1 ~37.6 ms/step), already above the 44.4 ms/step needed for 90 tok/s aggregate. Reaching 90 tok/s requires both a <40 ms compute floor and eliminating nearly all expert DMA exposure; 25 tok/s S1 requires hiding ~18.7 ms ring collectives + ~21 ms slot resolve behind a ~37.6 ms compute floor.
+
+### Experiments that did not help (reverted or opt-in only)
+- Single-slice NVMe split across 2 FDs: neutral (S1 72.65 ms, distinct 190.05 ms).
+- OS page cache (`TTDD_V2_NVME_NOCACHE=0`): worse (distinct 232 ms).
+- Prefetch direct-to-T1 (`TTDD_V3_PREFETCH_T1=1`): S1 worsened to 81 ms.
+- Defer T2 copy on cold insert: neutral short probe, worse longer S4 (99.3 vs 98.3 ms).
+- Hybrid fast+coalesced M=2..4 MoE PSO: distinct worsened 196.8 ms and fork S4 93.0 ms.
+- Ring helper parallel (`TTDD_V2_RING_PARALLEL=1`) even on E-core/QoS: S1 78.3–79.3 ms, S4 94 ms (worse).
+- Tree-MTP/CPU lmhead/CPU shortcut overlap/keep-latest prefetch queue retained only where measured helpful.

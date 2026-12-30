@@ -57,6 +57,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
     public static let dynamicTier1Capacity: Int = V2Constants.dynamicTier1HobbitSlots // 370 (baseline)
     public static let tier2Capacity: Int = V2Constants.tier2PosixExpertSlots          // 1,200 (baseline)
+    private static let newColdT1Freq: UInt8 = UInt8(min(3, max(0, Int(
+        ProcessInfo.processInfo.environment["TTDD_V3_T1_NEW_FREQ"] ?? ""
+    ) ?? 0)))
     public static let smallCapacity: Int = 240                                        // 20% of 1,200 (baseline)
     public static let mainCapacity: Int = 960                                         // 80% of 1,200 (baseline)
     public static let ghostCapacity: Int = V2Constants.totalTargetExperts             // 14,336
@@ -450,7 +453,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             }
         }
         t1Key[dynSlot] = Int32(key)
-        t1Freq[dynSlot] = 0
+        t1Freq[dynSlot] = Self.newColdT1Freq
         t1PinnedEpoch[dynSlot] = epoch
         keyToT1Slot[key] = Int16(dynSlot)
 
@@ -603,7 +606,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             memcpy(t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
         }
         t1Key[dynSlot] = Int32(key)
-        t1Freq[dynSlot] = 0
+        t1Freq[dynSlot] = Self.newColdT1Freq
         t1PinnedEpoch[dynSlot] = epoch
         keyToT1Slot[key] = Int16(dynSlot)
 

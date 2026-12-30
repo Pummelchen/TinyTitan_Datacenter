@@ -554,7 +554,8 @@ public enum V2ArtifactLoader {
         )
 
         var preloadedTier2 = 0
-        if options.preloadTier2WarmExperts {
+        if options.preloadTier2WarmExperts
+            && ProcessInfo.processInfo.environment["TTDD_V3_NO_T2_PRELOAD"] != "1" {
             let maxCount = min(
                 arena.tier2PosixExpertSlots,
                 options.maxTier2PreloadCount ?? arena.tier2PosixExpertSlots

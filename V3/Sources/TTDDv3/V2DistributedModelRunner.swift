@@ -951,6 +951,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3ForceSplitK: Int? = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_FORCE_SPLITK"], let v = Int(raw), v >= 1, v <= 16 {
+            return v
+        }
+        return nil
+    }()
     private static let v3AwaitPrefetch: Bool = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_AWAIT_PREFETCH"] {
             return raw == "1"
@@ -5492,7 +5498,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             "moeInterm+moePairLatent alias region too small for Split-K partAccV"
         )
 
-        let splitK = clampedU >= 512 ? 16 : (clampedU >= 128 ? 8 : 4)
+        let splitK = Self.v3ForceSplitK ?? (clampedU >= 512 ? 16 : (clampedU >= 128 ? 8 : 4))
         return PreparedWaveContext(
             sessionCount: effSessions,
             treeWidthV: treeWidthV,

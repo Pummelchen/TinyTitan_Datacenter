@@ -139,6 +139,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     public static let hiddenColumns = 3_072
     public static let gateRows = 512
     public static let maxSpineRows = 16
+    private static let t2MainNew: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_T2_MAIN_NEW"] == "1"
     private static let predictedExpertsPerRowOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
             return v
@@ -668,7 +670,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 let expert = decision.coldExpertIDs[batchStart + index]
                 try cache.insertPrefetchWarm(
                     blockIdx: block, expertID: expert,
-                    sliceData: request.destination, epoch: epoch
+                    sliceData: request.destination, epoch: epoch,
+                    intoMain: Self.t2MainNew
                 )
             }
         }
@@ -819,7 +822,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                         resolved = try cache.insertColdMiss(
                             blockIdx: blockIndex, expertID: cold.expertID,
                             sliceData: request.destination, epoch: epoch,
-                            activeGPUEpoch: activeGPUEpoch
+                            activeGPUEpoch: activeGPUEpoch,
+                            intoMain: Self.t2MainNew
                         )
                     }
                     descriptors[cold.expertID] = Self.makeDescriptor(resolved)
