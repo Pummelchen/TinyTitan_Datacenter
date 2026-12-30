@@ -44,7 +44,7 @@ BUILD_CMD = (
     "-Xcc -O2 -Xcc -mcpu=apple-m2 -Xcxx -O2 -Xcxx -mcpu=apple-m2"
 )
 DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
-REPAIR_MODEL = "deepseek-chat"
+REPAIR_MODEL = "deepseek-v4-flash"
 PEAK_RAM_LIMIT_KB = cg.PEAK_RAM_LIMIT_KB
 GOLDEN_PATH = TASK_DIR / "benchmark_gate" / "golden_baseline.json"
 BASELINE_METRICS_PATH = TASK_DIR / "baseline_metrics.json"

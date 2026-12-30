@@ -35,8 +35,9 @@ WEBUI_LOG_PATH = LOG_DIR / "shinka_visualize.log"
 EMBED_PORT = 8765
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 EMBED_MODEL_ID = f"local/{EMBED_MODEL}@http://127.0.0.1:{EMBED_PORT}/v1"
-LLM_REASONING = "deepseek-v4-pro"
-LLM_FAST = "deepseek-chat"
+FLASH_MODEL = "deepseek-v4-flash"
+LLM_REASONING = FLASH_MODEL
+LLM_FAST = FLASH_MODEL
 MAX_API_USD = 20.0
 MAX_WALL_SEC = 10 * 3600  # 10 hours
 BATCH_SIZE = 25
@@ -231,7 +232,7 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
             "max_novelty_attempts": 1,
             "job_type": "local",
             "language": "swift",
-            "llm_models": [LLM_REASONING, LLM_FAST],
+            "llm_models": [FLASH_MODEL],
             "llm_dynamic_selection": "ucb1",
             "llm_dynamic_selection_kwargs": {"exploration_coef": 1.0, "cost_aware_coef": 1.0},
             "llm_kwargs": {
