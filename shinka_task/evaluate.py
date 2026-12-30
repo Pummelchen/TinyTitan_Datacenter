@@ -43,8 +43,9 @@ BUILD_CMD = (
     "-Xswiftc -O -Xswiftc -enable-testing -Xswiftc -target-cpu -Xswiftc apple-m2 "
     "-Xcc -O2 -Xcc -mcpu=apple-m2 -Xcxx -O2 -Xcxx -mcpu=apple-m2"
 )
-DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
-REPAIR_MODEL = "deepseek-v4-flash"
+LOCAL_LLM_BASE_URL = "http://127.0.0.1:8888/v1"
+LOCAL_LLM_MODEL_ID = "dendriteholdings/Ingot-VIII-35B"
+LOCAL_LLM_API_KEY_ENV = "LOCAL_LLM_API_KEY"
 PEAK_RAM_LIMIT_KB = cg.PEAK_RAM_LIMIT_KB
 GOLDEN_PATH = TASK_DIR / "benchmark_gate" / "golden_baseline.json"
 BASELINE_METRICS_PATH = TASK_DIR / "baseline_metrics.json"
@@ -155,9 +156,12 @@ def _referenced_files(stderr: str, files: Dict[str, str]) -> List[str]:
 
 def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> bool:
     load_dotenv()
-    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    key = (os.environ.get("LOCAL_LLM_API_KEY") or os.environ.get("LOCAL_OPENAI_API_KEY") or "").strip()
     if not key:
+        stage_log("REPAIR", "missing LOCAL_LLM_API_KEY / LOCAL_OPENAI_API_KEY for local LLM endpoint")
         return False
+    base_url = os.environ.get("LOCAL_LLM_BASE_URL", LOCAL_LLM_BASE_URL).rstrip("/")
+    model_id = os.environ.get("LOCAL_LLM_MODEL_ID", LOCAL_LLM_MODEL_ID)
     try:
         files, errors = gc.parse_genome(program_path)
         if errors:
@@ -182,28 +186,30 @@ def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> 
         import requests
 
         body = {
-            "model": REPAIR_MODEL,
+            "model": model_id,
             "messages": [
                 {"role": "system", "content": "You are a compiler error repair assistant. Output only the requested file blocks."},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": 16384,
+            "max_tokens": 8192,
             "temperature": 0,
+            "enable_thinking": False,
+            "reasoning_effort": "none",
         }
         t0 = time.time()
-        stage_log("REPAIR", f"attempt={attempt} files={refs} prompt_chars={len(prompt)}")
+        stage_log("REPAIR", f"attempt={attempt} endpoint={base_url} model={model_id} files={refs} prompt_chars={len(prompt)}")
         r = requests.post(
-            DEEPSEEK_URL,
+            base_url + "/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=body,
-            timeout=180,
+            timeout=600,
         )
         r.raise_for_status()
         data = r.json()
         content = data["choices"][0]["message"].get("content") or ""
         usage = data.get("usage", {})
-        # Approximate cost using deepseek-chat catalog pricing ($0.14/M in, $0.28/M out).
-        cost = usage.get("prompt_tokens", 0) * 0.14 / 1e6 + usage.get("completion_tokens", 0) * 0.28 / 1e6
+        # Local hosted LLM: zero external API cost.
+        cost = 0.0
         REPAIR_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with REPAIR_LOG_PATH.open("a") as f:
             f.write(json.dumps({

@@ -32,10 +32,13 @@ EVENTS_PATH = RESULTS_DIR / "monitor_events.jsonl"
 STATUS_PATH = RESULTS_DIR / "live_status.json"
 WEBUI_PID_PATH = TASK_DIR / "webui.pid"
 WEBUI_LOG_PATH = LOG_DIR / "shinka_visualize.log"
+LOCAL_LLM_BASE_URL = "http://127.0.0.1:8888/v1"
+LOCAL_LLM_MODEL_ID = "dendriteholdings/Ingot-VIII-35B"
 EMBED_PORT = 8765
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
-EMBED_MODEL_ID = f"local/{EMBED_MODEL}@http://127.0.0.1:{EMBED_PORT}/v1"
-FLASH_MODEL = "deepseek-v4-flash"
+EMBED_MODEL_ID = f"local/bge-small-en-v1.5@{LOCAL_LLM_BASE_URL}"
+LOCAL_MODEL_SPEC = f"local/{LOCAL_LLM_MODEL_ID}@{LOCAL_LLM_BASE_URL}"
+FLASH_MODEL = LOCAL_MODEL_SPEC
 LLM_REASONING = FLASH_MODEL
 LLM_FAST = FLASH_MODEL
 MAX_API_USD = 20.0
@@ -84,33 +87,21 @@ def load_env() -> Dict[str, str]:
 
 
 def ensure_embed_server() -> None:
+    """Verify the local Unsloth Studio OpenAI-compatible endpoint (Chat + Embeddings)."""
+    key = os.environ.get("LOCAL_LLM_API_KEY") or os.environ.get("LOCAL_OPENAI_API_KEY", "")
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{EMBED_PORT}/health", timeout=3) as r:
-            if r.status == 200:
+        req = urllib.request.Request(
+            LOCAL_LLM_BASE_URL.rstrip("/") + "/models",
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = r.read().decode("utf-8", "replace")
+            if r.status == 200 and LOCAL_LLM_MODEL_ID in body:
+                log(f"local LLM endpoint ready: {LOCAL_LLM_BASE_URL} model={LOCAL_LLM_MODEL_ID}")
                 return
-    except Exception:
-        pass
-    log("starting local embedding daemon")
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    out = (LOG_DIR / "embed_server.log").open("a")
-    proc = subprocess.Popen(
-        [str(VENV_PY), str(TASK_DIR / "embed_server.py"), "--port", str(EMBED_PORT)],
-        stdin=subprocess.DEVNULL,
-        stdout=out,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    (TASK_DIR / "embed_server.pid").write_text(str(proc.pid))
-    for _ in range(90):
-        time.sleep(1)
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{EMBED_PORT}/health", timeout=2) as r:
-                if r.status == 200:
-                    log(f"embedding daemon live pid={proc.pid}")
-                    return
-        except Exception:
-            continue
-    raise RuntimeError("embedding daemon failed to start")
+    except Exception as e:
+        raise RuntimeError(f"local LLM endpoint unavailable at {LOCAL_LLM_BASE_URL}: {e}")
+    raise RuntimeError(f"local LLM model {LOCAL_LLM_MODEL_ID} not listed at {LOCAL_LLM_BASE_URL}")
 
 
 def run_baseline_measurement(env: Dict[str, str]) -> Dict[str, Any]:
@@ -445,17 +436,27 @@ def summarize_diff_with_api(row: Dict[str, Any], baseline: Dict[str, Any], env: 
             f"structural changed lines: {stats['structural_changed_lines']}.\n\nDiff excerpt:\n" + "\n\n".join(diff_chunks)[:12000]
         )
         r = requests.post(
-            "https://api.deepseek.com/chat/completions",
-            headers={"Authorization": f"Bearer {env.get('DEEPSEEK_API_KEY','')}", "Content-Type": "application/json"},
-            json={"model": LLM_FAST, "messages": [{"role": "user", "content": prompt}], "max_tokens": 400, "temperature": 0},
-            timeout=90,
+            LOCAL_LLM_BASE_URL.rstrip("/") + "/chat/completions",
+            headers={
+                "Authorization": f"Bearer {env.get('LOCAL_LLM_API_KEY') or env.get('LOCAL_OPENAI_API_KEY','')}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": LOCAL_LLM_MODEL_ID,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 800,
+                "temperature": 0,
+                "enable_thinking": False,
+                "reasoning_effort": "none",
+            },
+            timeout=600,
         )
         r.raise_for_status()
         data = r.json()
         usage = data.get("usage", {})
-        cost = usage.get("prompt_tokens", 0) * 0.14 / 1e6 + usage.get("completion_tokens", 0) * 0.28 / 1e6
+        cost = 0.0
         with (LOG_DIR / "autopilot_spend.jsonl").open("a") as f:
-            f.write(json.dumps({"ts": time.time(), "kind": "champion_summary", "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0), "est_cost_usd": cost}) + "\n")
+            f.write(json.dumps({"ts": time.time(), "kind": "champion_summary_local", "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0), "est_cost_usd": cost}) + "\n")
         text = (data["choices"][0]["message"].get("content") or "").strip()
         return text or "- Structural changes detected; summary unavailable."
     except Exception as e:
@@ -784,8 +785,11 @@ def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     env = load_env()
-    os.environ["DEEPSEEK_API_KEY"] = env.get("DEEPSEEK_API_KEY", "")
-    env["DEEPSEEK_API_KEY"] = env.get("DEEPSEEK_API_KEY", "")
+    local_key = env.get("LOCAL_LLM_API_KEY") or env.get("LOCAL_OPENAI_API_KEY", "")
+    env["LOCAL_LLM_API_KEY"] = local_key
+    env["LOCAL_OPENAI_API_KEY"] = local_key
+    os.environ["LOCAL_LLM_API_KEY"] = local_key
+    os.environ["LOCAL_OPENAI_API_KEY"] = local_key
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_TRIES", "3")
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_VALUE", "5")
     env.setdefault("SHINKA_LLM_MAX_RETRIES", "1")
