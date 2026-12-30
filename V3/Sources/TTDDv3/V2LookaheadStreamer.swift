@@ -206,6 +206,10 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     private var coldDMAReads: UInt64 = 0
     private var offSpineColdSkips: UInt64 = 0
     private var spineColdSkips: UInt64 = 0
+    private var resolveLookupMicroseconds: Double = 0
+    private var resolveDMAMicroseconds: Double = 0
+    private var resolveInsertMicroseconds: Double = 0
+    private var resolveTotalMicroseconds: Double = 0
 
     public init(
         moeBlockIndices: [Int],
@@ -367,6 +371,17 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         projectionLock.lock()
         defer { projectionLock.unlock() }
         return lastLookaheadMicroseconds
+    }
+
+    public var resolveProfileSnapshot: (lookupUs: Double, dmaUs: Double, insertUs: Double, totalUs: Double) {
+        projectionLock.lock()
+        defer { projectionLock.unlock() }
+        return (
+            resolveLookupMicroseconds,
+            resolveDMAMicroseconds,
+            resolveInsertMicroseconds,
+            resolveTotalMicroseconds
+        )
     }
 
     public var prefetchRequestsValue: UInt64 {
@@ -736,6 +751,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         var localColdReads: UInt64 = 0
         var localOffSpineSkips: UInt64 = 0
         var pendingColdSpineExperts: [V2LookaheadColdExpert] = []
+        let resolveProfileStart = V2Trace.continuousTimeMicroseconds()
+        let lookupStart = resolveProfileStart
 
         // Fast lock-free-of-`ioLock` RAM Tier-1 / Tier-2 hit resolution (`V2S3FIFOExpertCache` has its own `os_unfair_lock`,
         // so background `P-Core 3` prefetch NVMe `pread`s holding `ioLock` NEVER block `P-Core 2` on cache hits!).
@@ -768,6 +785,9 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
         }
 
+        let lookupEnd = V2Trace.continuousTimeMicroseconds()
+        var dmaMicroseconds = 0.0
+        var insertMicroseconds = 0.0
         // V3: exact cold misses use their own lock + DMA window and never wait on
         // the background prefetch reader/window (removes per-layer slot stalls).
         if !pendingColdSpineExperts.isEmpty {
@@ -793,8 +813,54 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
             stillCold.sort { $0.fileOffset < $1.fileOffset }
+            let useDirectT1DMA = !transientPrefillScan && cache.supportsDirectColdDMA
             for batchStart in stride(from: 0, to: stillCold.count, by: dmaWindowSlices) {
                 let batchEnd = min(batchStart + dmaWindowSlices, stillCold.count)
+                if useDirectT1DMA {
+                    var reservations: [
+                        (cold: V2LookaheadColdExpert, res: V2S3FIFOExpertCache.ColdMissReservation)
+                    ] = []
+                    reservations.reserveCapacity(batchEnd - batchStart)
+                    var requests: [V2NVMeReader.ReadRequest] = []
+                    requests.reserveCapacity(batchEnd - batchStart)
+                    do {
+                        for idx in batchStart..<batchEnd {
+                            let cold = stillCold[idx]
+                            let res = try cache.reserveColdMiss(
+                                blockIdx: blockIndex, expertID: cold.expertID,
+                                epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                            )
+                            reservations.append((cold, res))
+                            if res.needsDMA, let destination = res.destination {
+                                requests.append(
+                                    V2NVMeReader.ReadRequest(
+                                        fileOffset: cold.fileOffset,
+                                        destination: destination,
+                                        byteCount: V2Constants.hobbitSliceBytes
+                                    )
+                                )
+                            }
+                        }
+                        let dmaStart = V2Trace.continuousTimeMicroseconds()
+                        if !requests.isEmpty {
+                            try dma.performBatchLBASortedRead(requests)
+                        }
+                        let dmaEnd = V2Trace.continuousTimeMicroseconds()
+                        dmaMicroseconds += dmaEnd - dmaStart
+                    } catch {
+                        for item in reservations where item.res.needsDMA {
+                            cache.cancelColdMissReservation(item.res)
+                        }
+                        throw error
+                    }
+                    let insertStart = V2Trace.continuousTimeMicroseconds()
+                    for item in reservations {
+                        descriptors[item.cold.expertID] = Self.makeDescriptor(item.res.resolved)
+                        localColdReads += 1
+                    }
+                    insertMicroseconds += V2Trace.continuousTimeMicroseconds() - insertStart
+                    continue
+                }
                 var requests: [V2NVMeReader.ReadRequest] = []
                 requests.reserveCapacity(batchEnd - batchStart)
                 for idx in batchStart..<batchEnd {
@@ -808,7 +874,10 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                         )
                     )
                 }
+                let dmaStart = V2Trace.continuousTimeMicroseconds()
                 try dma.performBatchLBASortedRead(requests)
+                let dmaEnd = V2Trace.continuousTimeMicroseconds()
+                dmaMicroseconds += dmaEnd - dmaStart
                 for (localIdx, request) in requests.enumerated() {
                     let cold = stillCold[batchStart + localIdx]
                     let resolved: V2S3FIFOExpertCache.ResolvedSlot
@@ -829,6 +898,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     descriptors[cold.expertID] = Self.makeDescriptor(resolved)
                     localColdReads += 1
                 }
+                insertMicroseconds += V2Trace.continuousTimeMicroseconds() - dmaEnd
             }
         }
         for uIdx in 0..<uniqueExperts.count where expertSpineReq[uIdx] {
@@ -842,9 +912,14 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 throw V2LookaheadError.invalidRoute("spine expert \(expert) was skipped")
             }
         }
+        let resolveProfileEnd = V2Trace.continuousTimeMicroseconds()
         projectionLock.lock()
         coldDMAReads &+= localColdReads
         offSpineColdSkips &+= localOffSpineSkips
+        resolveLookupMicroseconds += lookupEnd - lookupStart
+        resolveDMAMicroseconds += dmaMicroseconds
+        resolveInsertMicroseconds += insertMicroseconds
+        resolveTotalMicroseconds += resolveProfileEnd - resolveProfileStart
         let result = V2ResolvedMoESlots(
             blockIndex: blockIndex, moeOrdinal: moeOrdinal,
             descriptors: descriptors, spineColdSkips: spineColdSkips,

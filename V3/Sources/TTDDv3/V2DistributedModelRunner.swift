@@ -943,7 +943,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] {
             return raw == "1"
         }
-        return V3ExactMXFP4Runtime.enabled
+        // M=1-specialized Q8 GEMV makes the full-GPU exact LM head faster than
+        // splitting 16,384 rows onto CPU (measured 67.51 ms vs 68.33 ms S1).
+        return false
     }()
     private static let v3CPULmheadGPURows: Int = {
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD_GPU_ROWS"] ?? "")
@@ -7568,7 +7570,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "prefetch_requests": lookaheadLocal.prefetchRequestsValue,
                 "lookahead_last_us": lookaheadLocal.lastLookaheadMicrosecondsValue,
                 "ring_decode_us": ringDecodeUs.withLock { $0 },
-                "ring_cpu_wide_us": ringCpuWideUs.withLock { $0 }
+                "ring_cpu_wide_us": ringCpuWideUs.withLock { $0 },
+                "resolve_lookup_us": lookaheadLocal.resolveProfileSnapshot.lookupUs,
+                "resolve_dma_us": lookaheadLocal.resolveProfileSnapshot.dmaUs,
+                "resolve_insert_us": lookaheadLocal.resolveProfileSnapshot.insertUs,
+                "resolve_total_us": lookaheadLocal.resolveProfileSnapshot.totalUs
             ])
         }
 

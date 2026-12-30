@@ -60,6 +60,23 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private static let newColdT1Freq: UInt8 = UInt8(min(3, max(0, Int(
         ProcessInfo.processInfo.environment["TTDD_V3_T1_NEW_FREQ"] ?? ""
     ) ?? 0)))
+    private static let deferT2OnColdMiss = ProcessInfo.processInfo.environment["TTDD_V3_DEFER_T2_ON_COLD"] != "0"
+    private static let directT1DMAEnabled = ProcessInfo.processInfo.environment["TTDD_V3_DIRECT_T1_DMA"] != "0"
+
+    /// Reservation for direct NVMe DMA into the Dynamic Tier-1 slot (zero extra
+    /// host memcpy into T1); caller must either complete the DMA or cancel it.
+    public struct ColdMissReservation: @unchecked Sendable {
+        public let blockIdx: Int
+        public let expertID: Int
+        public let resolved: ResolvedSlot
+        public let destination: UnsafeMutableRawPointer?
+        public let needsDMA: Bool
+    }
+
+    public var supportsDirectColdDMA: Bool {
+        dynamicTier1Base != nil && posixTier2Base != nil
+            && Self.deferT2OnColdMiss && Self.directT1DMAEnabled
+    }
     public static let smallCapacity: Int = 240                                        // 20% of 1,200 (baseline)
     public static let mainCapacity: Int = 960                                         // 80% of 1,200 (baseline)
     public static let ghostCapacity: Int = V2Constants.totalTargetExperts             // 14,336
@@ -413,38 +430,42 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             )
         }
 
-        // 1. Insert into Tier-2 S3-FIFO (Main if present in Ghost or preloading warm set, else Small).
-        // Acquisition uses the prefetch epoch for T2 pin protection, independently of the GPU epoch.
-        let wasGhost = hasGhostBitLocked(key)
-        let useMain = wasGhost || intoMain
-        let t2Slot = try acquireTier2SlotLocked(insertIntoMain: useMain, currentEpoch: epoch)
-        let destinationCount = useMain ? mainQueue.count : smallQueue.count
-        let destinationCapacity = useMain ? mainQueueCapacity : smallQueueCapacity
-        guard destinationCount < destinationCapacity, t2Key[t2Slot] < 0 else {
-            if t2Key[t2Slot] < 0 { freeT2Slots.append(t2Slot) }
-            throw CacheError.cacheInvariant("Tier-2 destination capacity exceeded for key \(key)")
-        }
-        t2Key[t2Slot] = Int32(key)
-        t2Freq[t2Slot] = 0
-        t2PinnedEpoch[t2Slot] = epoch
-        keyToT2Slot[key] = Int16(t2Slot)
-        if let src = sliceData, let t2Base = posixTier2Base {
-            memcpy(t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
-        }
-        if useMain {
-            clearGhostBitLocked(key)
-            mainQueue.append(t2Slot)
-        } else {
-            smallQueue.append(t2Slot)
-        }
-
-        // 2. Stage into Dynamic Tier-1 IOGPU. If this fails, the new expert remains
-        // consistently resident and queued in T2; a later lookup can promote it.
+        // 1. Insert into Dynamic Tier-1 first (when deferring T2, the victim
+        // demotion path populates T2 later; this avoids copying every cold miss
+        // into both tiers and reduces T2 churn from one-token experts).
         let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+        if Self.deferT2OnColdMiss { clearGhostBitLocked(key) }
+        if !Self.deferT2OnColdMiss {
+            // Insert into Tier-2 S3-FIFO (Main if present in Ghost or preloading warm set, else Small).
+            // Acquisition uses the prefetch epoch for T2 pin protection, independently of the GPU epoch.
+            let wasGhost = hasGhostBitLocked(key)
+            let useMain = wasGhost || intoMain
+            let t2Slot = try acquireTier2SlotLocked(insertIntoMain: useMain, currentEpoch: epoch)
+            let destinationCount = useMain ? mainQueue.count : smallQueue.count
+            let destinationCapacity = useMain ? mainQueueCapacity : smallQueueCapacity
+            guard destinationCount < destinationCapacity, t2Key[t2Slot] < 0 else {
+                if t2Key[t2Slot] < 0 { freeT2Slots.append(t2Slot) }
+                throw CacheError.cacheInvariant("Tier-2 destination capacity exceeded for key \(key)")
+            }
+            t2Key[t2Slot] = Int32(key)
+            t2Freq[t2Slot] = 0
+            t2PinnedEpoch[t2Slot] = epoch
+            keyToT2Slot[key] = Int16(t2Slot)
+            if let src = sliceData, let t2Base = posixTier2Base {
+                memcpy(t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
+            }
+            if useMain {
+                clearGhostBitLocked(key)
+                mainQueue.append(t2Slot)
+            } else {
+                smallQueue.append(t2Slot)
+            }
+        }
         if let t1Base = dynamicTier1Base {
             if let src = sliceData {
                 memcpy(t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
-            } else if let t2Base = posixTier2Base {
+            } else if !Self.deferT2OnColdMiss, let t2Base = posixTier2Base,
+                      let t2Slot = Int(keyToT2Slot[key]) >= 0 ? Int(keyToT2Slot[key]) : nil {
                 memcpy(
                     t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes),
                     t2Base.advanced(by: t2Slot * V2Constants.hobbitSliceBytes),
@@ -463,6 +484,121 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             tier1DynamicIndex: dynSlot,
             source: .nvmeInserted
         )
+    }
+
+    /// Direct-to-Tier-1 cold miss reservation for zero-copy DMA into the GPU
+    /// `expertArenaBuffer`. Metadata is published before the DMA; on failure the
+    /// caller MUST call `cancelColdMissReservation` to free the T1 slot/key.
+    public func reserveColdMiss(
+        blockIdx: Int,
+        expertID: Int,
+        epoch: UInt64,
+        activeGPUEpoch: UInt64
+    ) throws -> ColdMissReservation {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
+            throw CacheError.invalidBlockOrExpert(block: blockIdx, expert: expertID)
+        }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
+        if pinnedArenaOffset[key] >= 0 {
+            return ColdMissReservation(
+                blockIdx: blockIdx, expertID: expertID,
+                resolved: ResolvedSlot(
+                    tier1ArenaOffset: pinnedArenaOffset[key],
+                    format: pinnedFormat[key],
+                    tier1DynamicIndex: -1,
+                    source: .tier1Pinned
+                ),
+                destination: nil, needsDMA: false
+            )
+        }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let curT1 = Int(keyToT1Slot[key])
+        if curT1 >= 0 {
+            guard t1Key[curT1] == Int32(key) else {
+                throw CacheError.cacheInvariant("reserve found a T1 key mismatch for key \(key)")
+            }
+            t1Freq[curT1] = min(3, t1Freq[curT1] &+ 1)
+            if epoch > t1PinnedEpoch[curT1] { t1PinnedEpoch[curT1] = epoch }
+            return ColdMissReservation(
+                blockIdx: blockIdx, expertID: expertID,
+                resolved: ResolvedSlot(
+                    tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + curT1 * V2Constants.hobbitSliceBytes,
+                    format: targetFormat,
+                    tier1DynamicIndex: curT1,
+                    source: .tier1Dynamic
+                ),
+                destination: nil, needsDMA: false
+            )
+        }
+        let curT2 = Int(keyToT2Slot[key])
+        if curT2 >= 0 {
+            guard t2Key[curT2] == Int32(key) else {
+                throw CacheError.cacheInvariant("reserve found a T2 key mismatch for key \(key)")
+            }
+            if epoch > t2PinnedEpoch[curT2] { t2PinnedEpoch[curT2] = epoch }
+            clearGhostBitLocked(key)
+            let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+            if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
+                memcpy(
+                    t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes),
+                    t2Base.advanced(by: curT2 * V2Constants.hobbitSliceBytes),
+                    V2Constants.hobbitSliceBytes
+                )
+            }
+            t1Key[dynSlot] = Int32(key)
+            t1Freq[dynSlot] = 1
+            t1PinnedEpoch[dynSlot] = epoch
+            keyToT1Slot[key] = Int16(dynSlot)
+            return ColdMissReservation(
+                blockIdx: blockIdx, expertID: expertID,
+                resolved: ResolvedSlot(
+                    tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
+                    format: targetFormat,
+                    tier1DynamicIndex: dynSlot,
+                    source: .tier2PosixPromoted
+                ),
+                destination: nil, needsDMA: false
+            )
+        }
+        let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+        clearGhostBitLocked(key)
+        t1Key[dynSlot] = Int32(key)
+        t1Freq[dynSlot] = Self.newColdT1Freq
+        t1PinnedEpoch[dynSlot] = epoch
+        keyToT1Slot[key] = Int16(dynSlot)
+        let destination = dynamicTier1Base?.advanced(by: dynSlot * V2Constants.hobbitSliceBytes)
+        return ColdMissReservation(
+            blockIdx: blockIdx, expertID: expertID,
+            resolved: ResolvedSlot(
+                tier1ArenaOffset: V2MemoryArena.adaptiveTier1Offset + dynSlot * V2Constants.hobbitSliceBytes,
+                format: targetFormat,
+                tier1DynamicIndex: dynSlot,
+                source: .nvmeInserted
+            ),
+            destination: destination, needsDMA: true
+        )
+    }
+
+    /// Rolls back a reservation whose direct DMA failed. Only slots that were
+    /// freshly reserved (`needsDMA`) are touched.
+    public func cancelColdMissReservation(_ reservation: ColdMissReservation) {
+        guard reservation.needsDMA else { return }
+        let ord = moeOrdinal(forBlock: reservation.blockIdx)
+        guard ord >= 0, reservation.expertID >= 0,
+              reservation.expertID < V2Constants.routedExpertsPerBlock else { return }
+        let key = ord * V2Constants.routedExpertsPerBlock + reservation.expertID
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let slot = Int(keyToT1Slot[key])
+        guard slot >= 0, slot < dynamicTier1SlotCapacity,
+              slot == reservation.resolved.tier1DynamicIndex,
+              t1Key[slot] == Int32(key) else { return }
+        keyToT1Slot[key] = -1
+        t1Key[slot] = -1
+        t1Freq[slot] = 0
+        t1PinnedEpoch[slot] = 0
     }
 
     /// Prefetch-only insertion: stages a predicted cold expert slice into Tier-2 only,

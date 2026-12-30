@@ -372,3 +372,13 @@ Measured with exact all-MXFP4 fast flags (`TTDD_V3_ALL_MXFP4=1 TTDD_V3_BLOCK_WAI
 - Hardware test (`TTDD_V2_HARDWARE=1` on node1): `testPhysicalArenaTier3DiskKVSpillRoundTrip` PASS (`kv_ssd_spills=2`, `kv_ssd_reads=1`, `tier3_loads=1`), byte pattern survived the disk round trip.
 - Four-node 80-token exact Tree-MTP parity PASS; S1/S4 fork probe 69.25 ms / 90.96 ms (all ranks), swap usage unchanged on all four nodes (before = after) and sparse `run/v3-kv-rankN/v3-kv-pages.bin` created.
 - Two-worker async ring/slot pump experiment (`TTDD_V3_ASYNC_PUMP=1`) was reverted: S1 68.28 ms vs 67.92 ms, S4 fork 94.54 ms vs 90.09 ms; CPU contention offset the overlap.
+
+### Direct Tier-1 cold-miss DMA + deferred T2 staging (2026-12-30)
+- Phase profiling of S4-distinct showed slot resolve dominated by synchronous NVMe DMA (54–71 ms/step), with insert copies 7–18 ms/step and lookups 3–6 ms/step; S1 showed ~20–23 ms DMA and ~3–5 ms insert.
+- Implemented deferred T2 insertion and direct NVMe DMA into reserved Dynamic Tier-1 slots; M=1 CPU LM-head split default changed to off.
+- Four-node timing on final defaults (swap usage unchanged before/after on all 4 nodes):
+  - S1: **65.53 ms** (`15.26 tok/s`) vs 69.25 ms before (≈−5.4%).
+  - S4 fork: **89.63 ms** (`44.63 tok/s`) vs 90.96 ms before.
+  - S4-distinct locked prompts: **178.90 ms** (`22.36 tok/s`) vs 189.42 ms before (≈−5.6%); best direct-DMA run 176.95 ms.
+- Failed/reverted A/Bs: 4-worker NVMe reader (S4-distinct 187.86 ms vs 189.42 ms, phase timing unchanged, no reproducible gain); early lookahead dispatch before slot resolve (S1 71.59 ms worse, S4-distinct 223.4 ms much worse due prefetch/await interleaving); `TOPK_MULTI=2/8` (208/213 ms) and `AWAIT_PREFETCH=0` (216 ms) worse than default topK=4 await-on.
+- Correctness: 80-token exact Tree-MTP greedy parity PASS on all ranks; 128-token and full 2,048-token holdout quality gates PASS on all ranks (`ppl_delta_pct=0, greedy_agreement_pct=100, swapouts_delta=0`; 2048 gate 406.3–406.4 s/rank).
