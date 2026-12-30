@@ -226,18 +226,18 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
             "task_sys_msg": TASK_SYS_MSG,
             "patch_types": ["diff", "full", "cross"],
             "patch_type_probs": probs,
-            "max_patch_resamples": 2,
+            "max_patch_resamples": 1,
             "max_patch_attempts": 1,
-            "max_novelty_attempts": 3,
+            "max_novelty_attempts": 1,
             "job_type": "local",
             "language": "swift",
             "llm_models": [LLM_REASONING, LLM_FAST],
             "llm_dynamic_selection": "ucb1",
-            "llm_dynamic_selection_kwargs": {"exploration_coef": 1.0, "cost_aware_coef": 0.5},
+            "llm_dynamic_selection_kwargs": {"exploration_coef": 1.0, "cost_aware_coef": 1.0},
             "llm_kwargs": {
                 "temperatures": temps,
-                "reasoning_efforts": ["low", "high"],
-                "max_tokens": 16384,
+                "reasoning_efforts": ["disabled"],
+                "max_tokens": 4096,
             },
             "meta_rec_interval": tuning["meta_rec_interval"],
             "meta_llm_models": [LLM_FAST],
@@ -247,7 +247,7 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
             "novelty_llm_models": [LLM_FAST],
             "novelty_llm_kwargs": {"temperatures": [0.0], "max_tokens": 4096},
             "embedding_model": EMBED_MODEL_ID,
-            "code_embed_sim_threshold": 0.99,
+            "code_embed_sim_threshold": 1.01,
             "use_text_feedback": True,
             "max_api_costs": MAX_API_USD,
         },
@@ -502,9 +502,11 @@ def notify(title: str, body: str) -> None:
 def next_batch_target(current_target: int, total_gens: int) -> int:
     programs = load_programs()
     max_gen = max([int(p.get("generation") or 0) for p in programs] or [0])
-    completed = max(len([p for p in programs if p.get("id")]), max_gen + 1)
+    completed = max_gen + 1 if programs else 0
     base = max(current_target, completed)
-    return min(total_gens, base + BATCH_SIZE)
+    # Shinka counts generation 0 (initial evaluation) as one of num_generations;
+    # a 25-generation continuation batch therefore advances the target by 25.
+    return min(total_gens, max(1, base) + BATCH_SIZE)
 
 
 def launch_batch(batch_idx: int, target_gens: int, env: Dict[str, str]) -> subprocess.Popen:
@@ -741,6 +743,10 @@ def main() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     env = load_env()
     os.environ["DEEPSEEK_API_KEY"] = env.get("DEEPSEEK_API_KEY", "")
+    env["DEEPSEEK_API_KEY"] = env.get("DEEPSEEK_API_KEY", "")
+    env.setdefault("SHINKA_LLM_BACKOFF_MAX_TRIES", "3")
+    env.setdefault("SHINKA_LLM_BACKOFF_MAX_VALUE", "5")
+    env.setdefault("SHINKA_LLM_MAX_RETRIES", "1")
     ensure_embed_server()
 
     baseline = load_baseline()

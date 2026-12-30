@@ -21,7 +21,15 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-TASK_DIR = Path(__file__).resolve().parent
+def _find_task_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    candidates = [here] + list(here.parents) + [Path.cwd() / "shinka_task"]
+    for cand in candidates:
+        if (cand / "genome_codec.py").exists() and (cand / "benchmark_gate" / "collect_gate.py").exists():
+            return cand.resolve()
+    raise RuntimeError(f"cannot locate shinka_task harness directory from {__file__}")
+
+TASK_DIR = _find_task_dir()
 REPO_ROOT = TASK_DIR.parent
 sys.path.insert(0, str(TASK_DIR))
 sys.path.insert(0, str(TASK_DIR / "benchmark_gate"))
