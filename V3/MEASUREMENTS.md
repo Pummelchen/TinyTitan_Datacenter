@@ -72,3 +72,19 @@ Canonical K0 probe (`TTDD_V2_K0_PROFILE=1`, `MTP_PROFILE=1`):
 - `ring_poll_wait_us` 173–220 ms; `ring_collective_us` 69–117 ms; `slot_resolve_us` 26–46 ms.
 - NVMe traffic 49–145 MB/step, 47–87 expert misses/step, hit rate ~80% with static top-96 pinning.
 - `M4_FUSED_MMA=0` worsened K0 to 481–800 ms/step.
+
+## V3 implementation benches (2026-12-30)
+
+| Bench | Measurement | Notes |
+|---|---:|---|
+| Dedup packer `V3-T0.1` | 8,395,948,032 B/node; 21.7–29.3 s | PASS all four nodes; 1,497,366,528 B saved/node; slice parity PASS |
+| Runner event round-trip (`V3-EVENT-BENCH`) | ~6 µs/event via `pollAndResolveEvent` | 28 events: 166–240 µs on slots/ring events |
+| Raw-L2 ring all-reduce buffer (`V3-RING-BUF-BENCH`) | 156 µs/barrier scratch MTLBuffer; 126 µs malloc | 72 barriers = 11.3 ms; BF16 parity PASS |
+| Loaded event bench (`fills_events` − `fills_only`) | +4.5–7.6 ms over 28 events | 0.16–0.27 ms/event under 64 MiB fill load |
+| 40-block synthetic Macro-CB (`V2-M2.4`) | M6 52.6 ms; M20 106.2 ms | 72 ring barriers + 28 slot handshakes |
+| Serial 10-CB compute-only (no ring/slot waits) | S1 46.6–48.4 ms; S4 52.3–54.2 ms | real callbacks/static descriptors; fusion improved ~1.7 ms but production regressed, reverted |
+| Compute-only overlapped single CB | S1 43.5–45 ms; S4 49.3–51.1 ms | reference only, not production serialized |
+| Evented mock-ring/bypass with real callbacks | S1 301.8 ms; S4 pump 1179–1437 ms* | `TTDD_V3_MOCK_RING=1 TTDD_V3_BYPASS_RESOLVE=1 TTDD_V3_STATIC_DESC=1`; *S4 V3-PROBE includes collective desync artifact; see RESULTS.md |
+| Evented no-compute (`TTDD_V3_NO_COMPUTE=1`) | S1 0.74 ms; S4 1.12 ms | proves event plumbing is cheap without GPU callbacks |
+| V3 production fast probe (default) | S1 249.7 ms (4.00 tok/s), S4 223.5 ms (17.90 agg tok/s) | exact cache reads, combined event pump; targets open |
+| V3-M4.1 Block-40 hop | 2.54–2.69 ms batchM=4 | 4 ring ops, 0 NVMe; gate ≤1.999 ms still open |

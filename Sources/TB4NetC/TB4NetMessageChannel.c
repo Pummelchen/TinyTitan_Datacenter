@@ -3706,7 +3706,11 @@ static void *tb4_v2_ccw_helper_main(void *arg) {
     uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_acquire);
     if (job == last_job) {
       if (atomic_load_explicit(&ch->helper_pause, memory_order_relaxed)) {
-        usleep(1000U);
+        /* V3: when explicitly paused (single-frame K0/MTP steps), park the
+         * helper for 10 ms instead of waking every 1 ms; it is not used for
+         * counts <= TB4_V2_FRAME_ELEMS and frequent wakes perturb the ring
+         * poller's P-core scheduling. */
+        usleep(10000U);
       } else {
         static int idle_sleep_us = -1;
         if (idle_sleep_us < 0) {

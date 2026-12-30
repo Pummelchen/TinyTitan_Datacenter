@@ -22,6 +22,7 @@ V3/
   DESIGN.md                 V3 packing/distribution/runtime plan, gates, estimates
   TASK_PLAN.md              detailed phased task plan with timing/quality targets
   MEASUREMENTS.md           fresh 4-node component timings
+  RESULTS.md                measured V3 implementation status, passing gates, and gaps
   V1/Sources/               copied V1 production engine modules
   V1/Tests/                 V1 tests
   V2/Sources/               copied V2 engine/packer/ring/shader modules
@@ -34,4 +35,4 @@ Copied modules keep their original table-of-contents layout so they can be compa
 
 ## Status
 
-Planning and source consolidation only. No V3 engine is implemented or claimed qualified yet. Phase 0 objectives and go/no-go gates are in `DESIGN.md`.
+V3 implementation work is in `V3/Sources/TTDDv3` + `V3/Sources/TTDDv3Packer` with tests in `V3/Tests/TTDDv3Tests`. The deduplicated packer gate (`V3-T0.1`) passes on all four nodes: 8,395,948,032 B/node, `14,336 × 24 B` directory, exact slice parity, 21.7–29.3 s pack time. Adaptive cache changes are implemented. K0 throughput targets are **not yet met**; see `RESULTS.md` for clean four-node timings and the measured event-serialized kernel-launch bottleneck (40-block compute overlaps to ~45 ms un-evented, but ~300 ms with 100 MTLSharedEvent stage barriers).

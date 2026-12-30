@@ -1,0 +1,813 @@
+import Accelerate
+import Darwin
+import Foundation
+import MetalBackendV2
+import TTDDMemoryBandwidth
+
+@_silgen_name("BNNSMatMulWorkspaceSize")
+private func bnnsMatMulWorkspaceSize(
+    _ transA: Bool,
+    _ transB: Bool,
+    _ alpha: Float,
+    _ inputA: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ inputB: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ output: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ filterParams: OpaquePointer?
+) -> Int
+
+@_silgen_name("BNNSMatMul")
+private func bnnsMatMul(
+    _ transA: Bool,
+    _ transB: Bool,
+    _ alpha: Float,
+    _ inputA: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ inputB: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ output: UnsafePointer<BNNSNDArrayDescriptor>,
+    _ workspace: UnsafeMutableRawPointer?,
+    _ filterParams: OpaquePointer?
+) -> Int32
+
+/// Borrowed BF16 gate weights `[512, 3072]` and FP32 router bias `[512]`.
+/// The caller keeps both allocations alive for the streamer's lifetime.
+public struct V2LookaheadGateLayer: @unchecked Sendable {
+    public let gateBF16: UnsafePointer<UInt16>
+    public let routerBias: UnsafePointer<Float>
+
+    public init(gateBF16: UnsafePointer<UInt16>, routerBias: UnsafePointer<Float>) {
+        self.gateBF16 = gateBF16
+        self.routerBias = routerBias
+    }
+}
+
+/// DMA abstraction keeps correctness tests independent of a physical SSD.
+/// `V2NVMeReader` conforms and supplies the production two-fd LBA-sorted path.
+public protocol V2LookaheadDMA: AnyObject {
+    func performBatchLBASortedRead(_ requests: [V2NVMeReader.ReadRequest]) throws
+}
+
+extension V2NVMeReader: V2LookaheadDMA {
+    public func performBatchLBASortedRead(_ requests: [V2NVMeReader.ReadRequest]) throws {
+        _ = try self.readBatchLBASorted(requests)
+    }
+}
+
+public struct V2LookaheadColdExpert: Equatable, Sendable {
+    public let moeOrdinal: Int
+    public let blockIndex: Int
+    public let expertID: Int
+    public let fileOffset: UInt64
+
+    public init(moeOrdinal: Int, blockIndex: Int, expertID: Int) {
+        self.moeOrdinal = moeOrdinal
+        self.blockIndex = blockIndex
+        self.expertID = expertID
+        self.fileOffset = UInt64(moeOrdinal * 512 + expertID) * UInt64(Hobbit2D32Layout.sliceBytes)
+    }
+}
+
+public struct V2LookaheadDecision: Equatable, Sendable {
+    public let targetMoEOrdinal: Int?
+    public let predictedExpertIDs: [Int]
+    public let coldExpertIDs: [Int]
+    public let lookaheadMicroseconds: Double
+
+    public init(
+        targetMoEOrdinal: Int?,
+        predictedExpertIDs: [Int],
+        coldExpertIDs: [Int],
+        lookaheadMicroseconds: Double
+    ) {
+        self.targetMoEOrdinal = targetMoEOrdinal
+        self.predictedExpertIDs = predictedExpertIDs
+        self.coldExpertIDs = coldExpertIDs
+        self.lookaheadMicroseconds = lookaheadMicroseconds
+    }
+}
+
+public struct V2ResolvedMoESlots: Equatable, Sendable {
+    public let blockIndex: Int
+    public let moeOrdinal: Int
+    public let descriptors: [BimodalLatentMoEShaders.ExpertSlotDescriptor]
+    public let spineColdSkips: UInt64
+    public let offSpineColdSkips: UInt64
+    public let coldDMAReads: UInt64
+
+    public init(
+        blockIndex: Int,
+        moeOrdinal: Int,
+        descriptors: [BimodalLatentMoEShaders.ExpertSlotDescriptor],
+        spineColdSkips: UInt64,
+        offSpineColdSkips: UInt64,
+        coldDMAReads: UInt64
+    ) {
+        self.blockIndex = blockIndex
+        self.moeOrdinal = moeOrdinal
+        self.descriptors = descriptors
+        self.spineColdSkips = spineColdSkips
+        self.offSpineColdSkips = offSpineColdSkips
+        self.coldDMAReads = coldDMAReads
+    }
+}
+
+public enum V2LookaheadError: Error, Equatable, Sendable {
+    case invalidGeometry(String)
+    case invalidRoute(String)
+    case projectionFailed(Int32)
+    case dmaUnavailable
+    case cacheUnavailable
+    case allocationFailed(Int)
+
+    public var description: String {
+        switch self {
+        case .invalidGeometry(let message), .invalidRoute(let message): return message
+        case .projectionFailed(let status): return "BNNS BF16 lookahead failed: \(status)"
+        case .dmaUnavailable: return "cold spine expert requires NVMe DMA, but no reader is configured"
+        case .cacheUnavailable: return "cold expert resolution requires the S3-FIFO cache"
+        case .allocationFailed(let bytes): return "lookahead allocation failed: \(bytes) B"
+        }
+    }
+}
+
+public typealias V2LookaheadProject = (
+    UnsafePointer<UInt16>, Int, V2LookaheadGateLayer, UnsafeMutablePointer<Float>
+) -> Void
+
+/// Three-MoE-block residual lookahead, off-spine cold filtering, and exact
+/// spine-first slot resolution (`V2-M3.2`).  Prediction never changes the
+/// exact top-10 route; it only attempts to have cold experts resident earlier.
+public final class V2LookaheadStreamer: @unchecked Sendable {
+    public static let hiddenColumns = 3_072
+    public static let gateRows = 512
+    public static let maxSpineRows = 16
+    public static let predictedExpertsPerRow: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
+            return v
+        }
+        return 12
+    }()
+
+    private let moeBlockIndices: [Int]
+    private let gateLayers: [V2LookaheadGateLayer]
+    private let cache: V2S3FIFOExpertCache?
+    private let dma: (any V2LookaheadDMA)?
+    private let prefetchDMA: (any V2LookaheadDMA)?
+    private let customProject: V2LookaheadProject?
+    private let dmaWindowSlices: Int
+
+    private let projectionLock = NSLock()
+    private let ioLock = NSLock()
+    private let exactLock = NSLock()
+    private var workspace: UnsafeMutableRawPointer?
+    private var projectionBF16: UnsafeMutablePointer<UInt16>?
+    private var logitsScratch: UnsafeMutablePointer<Float>?
+    private var gateI8Tables: [UnsafeMutablePointer<Int8>] = []
+    private var gateScaleTables: [UnsafeMutablePointer<Float>] = []
+    private var xI8Scratch: UnsafeMutablePointer<Int8>?
+    private var xScaleScratch: UnsafeMutablePointer<Float>?
+    private let useQ8SDOTFastPath: Bool
+    private var dmaWindow: UnsafeMutableRawPointer?
+    private var prefetchWindow: UnsafeMutableRawPointer?
+
+    private var lastLookaheadMicroseconds: Double = 0
+    private var prefetchRequests: UInt64 = 0
+    private var coldDMAReads: UInt64 = 0
+    private var offSpineColdSkips: UInt64 = 0
+    private var spineColdSkips: UInt64 = 0
+
+    public init(
+        moeBlockIndices: [Int],
+        gateLayers: [V2LookaheadGateLayer],
+        cache: V2S3FIFOExpertCache? = nil,
+        dma: (any V2LookaheadDMA)? = nil,
+        prefetchDMA: (any V2LookaheadDMA)? = nil,
+        dmaWindowSlices: Int = 32,
+        project: V2LookaheadProject? = nil
+    ) throws {
+        guard !moeBlockIndices.isEmpty,
+              moeBlockIndices.count == gateLayers.count,
+              moeBlockIndices.allSatisfy({ (0..<40).contains($0) }),
+              Set(moeBlockIndices).count == moeBlockIndices.count
+        else {
+            throw V2LookaheadError.invalidGeometry("expected one gate layer per unique MoE block")
+        }
+        self.moeBlockIndices = moeBlockIndices
+        self.gateLayers = gateLayers
+        self.cache = cache
+        self.dma = dma
+        self.prefetchDMA = prefetchDMA ?? dma
+        self.customProject = project
+        self.dmaWindowSlices = max(2, dmaWindowSlices)
+        self.useQ8SDOTFastPath = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_BNNS"] != "1"
+
+        let projection = UnsafeMutablePointer<UInt16>.allocate(
+            capacity: Self.maxSpineRows * Self.gateRows
+        )
+        let logitsBuf = UnsafeMutablePointer<Float>.allocate(
+            capacity: Self.maxSpineRows * Self.gateRows
+        )
+        logitsBuf.initialize(repeating: 0, count: Self.maxSpineRows * Self.gateRows)
+        let xI8 = UnsafeMutablePointer<Int8>.allocate(
+            capacity: Self.maxSpineRows * Self.hiddenColumns
+        )
+        xI8.initialize(repeating: 0, count: Self.maxSpineRows * Self.hiddenColumns)
+        let xSc = UnsafeMutablePointer<Float>.allocate(capacity: Self.maxSpineRows)
+        xSc.initialize(repeating: 0, count: Self.maxSpineRows)
+
+        var q8Tables: [UnsafeMutablePointer<Int8>] = []
+        var scTables: [UnsafeMutablePointer<Float>] = []
+        var uniqueByBF16Ptr: [UnsafePointer<UInt16>: (UnsafeMutablePointer<Int8>, UnsafeMutablePointer<Float>)] = [:]
+        var allocatedQ8Pairs: [(UnsafeMutablePointer<Int8>, UnsafeMutablePointer<Float>)] = []
+        var workspacePointer: UnsafeMutableRawPointer?
+        var dmaPointer: UnsafeMutableRawPointer?
+        var prefetchPointer: UnsafeMutableRawPointer?
+        do {
+            if project == nil {
+                if self.useQ8SDOTFastPath {
+                    // Pre-quantize each unique BF16 gate matrix (`[512, 3072]`) into per-row INT8 (`1.5 MiB/unique layer`;
+                    // `42 MiB` unwired POSIX across all 28 layers, `12/12` top-12 recall, `33..55 us/layer` via ARMv8.4 `SDOT`!).
+                    // Deduplicating identical `gateBF16` pointers also avoids redundant work in unit tests.
+                    for gLayer in gateLayers {
+                        if let existing = uniqueByBF16Ptr[gLayer.gateBF16] {
+                            q8Tables.append(existing.0)
+                            scTables.append(existing.1)
+                        } else {
+                            let i8Ptr = UnsafeMutablePointer<Int8>.allocate(capacity: Self.gateRows * Self.hiddenColumns)
+                            let scPtr = UnsafeMutablePointer<Float>.allocate(capacity: Self.gateRows)
+                            ttdd_v2_quantize_bf16_to_q8_rows(
+                                gLayer.gateBF16,
+                                Int32(Self.gateRows),
+                                Int32(Self.hiddenColumns),
+                                i8Ptr,
+                                scPtr
+                            )
+                            allocatedQ8Pairs.append((i8Ptr, scPtr))
+                            uniqueByBF16Ptr[gLayer.gateBF16] = (i8Ptr, scPtr)
+                            q8Tables.append(i8Ptr)
+                            scTables.append(scPtr)
+                        }
+                    }
+                } else {
+                    var a = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.hiddenColumns, rows: Self.maxSpineRows,
+                        stride1: Self.hiddenColumns
+                    )
+                    var b = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.hiddenColumns, rows: Self.gateRows,
+                        stride1: Self.hiddenColumns
+                    )
+                    var out = Self.descriptor(
+                        data: nil, layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+                        columns: Self.gateRows, rows: Self.maxSpineRows,
+                        stride1: Self.gateRows
+                    )
+                    let workspaceSize = bnnsMatMulWorkspaceSize(
+                        false, true, 1.0, &a, &b, &out, nil
+                    )
+                    guard workspaceSize >= 0 else {
+                        throw V2LookaheadError.projectionFailed(Int32(workspaceSize))
+                    }
+                    if workspaceSize > 0 {
+                        workspacePointer = .allocate(byteCount: workspaceSize, alignment: 64)
+                    }
+                }
+            }
+            if dma != nil {
+                let bytes = self.dmaWindowSlices * Hobbit2D32Layout.sliceBytes
+                var raw: UnsafeMutableRawPointer?
+                guard posix_memalign(&raw, V2Constants.pageSize, bytes) == 0, let raw else {
+                    throw V2LookaheadError.allocationFailed(bytes)
+                }
+                dmaPointer = raw
+                var praw: UnsafeMutableRawPointer?
+                guard posix_memalign(&praw, V2Constants.pageSize, bytes) == 0, let praw else {
+                    free(raw)
+                    throw V2LookaheadError.allocationFailed(bytes)
+                }
+                prefetchPointer = praw
+            }
+        } catch {
+            projection.deallocate()
+            logitsBuf.deallocate()
+            xI8.deallocate()
+            xSc.deallocate()
+            for pair in allocatedQ8Pairs {
+                pair.0.deallocate()
+                pair.1.deallocate()
+            }
+            workspacePointer?.deallocate()
+            dmaPointer?.deallocate()
+            prefetchPointer?.deallocate()
+            throw error
+        }
+        self.projectionBF16 = projection
+        self.logitsScratch = logitsBuf
+        self.xI8Scratch = xI8
+        self.xScaleScratch = xSc
+        self.gateI8Tables = q8Tables
+        self.gateScaleTables = scTables
+        self.workspace = workspacePointer
+        self.dmaWindow = dmaPointer
+        self.prefetchWindow = prefetchPointer
+    }
+
+    deinit {
+        projectionBF16?.deallocate()
+        logitsScratch?.deallocate()
+        xI8Scratch?.deallocate()
+        xScaleScratch?.deallocate()
+        var freed: Set<UnsafeMutablePointer<Int8>> = []
+        for idx in gateI8Tables.indices {
+            let p = gateI8Tables[idx]
+            if freed.insert(p).inserted {
+                p.deallocate()
+                gateScaleTables[idx].deallocate()
+            }
+        }
+        workspace?.deallocate()
+        dmaWindow?.deallocate()
+        prefetchWindow?.deallocate()
+    }
+
+    public var lastLookaheadMicrosecondsValue: Double {
+        projectionLock.lock()
+        defer { projectionLock.unlock() }
+        return lastLookaheadMicroseconds
+    }
+
+    public var spineColdSkipsValue: UInt64 {
+        projectionLock.lock()
+        defer { projectionLock.unlock() }
+        return spineColdSkips
+    }
+
+    public var offSpineColdSkipsValue: UInt64 {
+        projectionLock.lock()
+        defer { projectionLock.unlock() }
+        return offSpineColdSkips
+    }
+
+    /// Exact Rev-8 mapping: initial blocks 0...2 prefetch MoE ordinals 0...2;
+    /// a current MoE ordinal `o` prefetches `o + 3`.
+    public static func targetMoEOrdinal(
+        currentBlock: Int,
+        moeBlockIndices: [Int]
+    ) -> Int? {
+        if (0...2).contains(currentBlock) {
+            return (0..<moeBlockIndices.count).contains(currentBlock) ? currentBlock : nil
+        }
+        guard let ordinal = moeBlockIndices.firstIndex(of: currentBlock) else { return nil }
+        let target = ordinal + 3
+        return target < moeBlockIndices.count ? target : nil
+    }
+
+    private static func descriptor(
+        data: UnsafeMutableRawPointer?,
+        layout: BNNSDataLayout,
+        type: BNNSDataType,
+        columns: Int,
+        rows: Int,
+        stride1: Int
+    ) -> BNNSNDArrayDescriptor {
+        var result = BNNSNDArrayDescriptor()
+        result.layout = layout
+        result.data = data
+        result.data_type = type
+        result.size.0 = columns
+        result.size.1 = rows
+        result.stride.0 = 1
+        result.stride.1 = stride1
+        return result
+    }
+
+    /// Runs the real ARMv8.4 `SDOT` Q8 (`<= 50 us/layer`) or `BNNS` BF16 (`TTDD_V2_LOOKAHEAD_BNNS=1`)
+    /// `[S,3072] × [512,3072]^T` projection when no test projector is supplied.
+    private func projectLogits(
+        targetOrdinal: Int,
+        hidden: UnsafePointer<UInt16>,
+        rowCount: Int,
+        gate: V2LookaheadGateLayer,
+        output: UnsafeMutablePointer<Float>
+    ) throws {
+        if let customProject {
+            customProject(hidden, rowCount, gate, output)
+            return
+        }
+        if useQ8SDOTFastPath,
+           targetOrdinal < gateI8Tables.count,
+           let xI8 = xI8Scratch,
+           let xSc = xScaleScratch
+        {
+            ttdd_v2_project_q8_gate_sdot(
+                gateI8Tables[targetOrdinal],
+                gateScaleTables[targetOrdinal],
+                gate.routerBias,
+                hidden,
+                Int32(rowCount),
+                xI8,
+                xSc,
+                output
+            )
+            return
+        }
+        guard let workspace, let projectionBF16 else {
+            throw V2LookaheadError.projectionFailed(-1)
+        }
+        var a = Self.descriptor(
+            data: UnsafeMutableRawPointer(mutating: hidden),
+            layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+            columns: Self.hiddenColumns, rows: rowCount,
+            stride1: Self.hiddenColumns
+        )
+        var b = Self.descriptor(
+            data: UnsafeMutableRawPointer(mutating: gate.gateBF16),
+            layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+            columns: Self.hiddenColumns, rows: Self.gateRows,
+            stride1: Self.hiddenColumns
+        )
+        var out = Self.descriptor(
+            data: UnsafeMutableRawPointer(projectionBF16),
+            layout: BNNSDataLayoutRowMajorMatrix, type: BNNSDataTypeBFloat16,
+            columns: Self.gateRows, rows: rowCount,
+            stride1: Self.gateRows
+        )
+        var filterParams = BNNSFilterParameters()
+        filterParams.flags = BNNSFlags.useClientPointer.rawValue
+        filterParams.n_threads = 1
+        let status = withUnsafePointer(to: &filterParams) { fpPtr in
+            fpPtr.withMemoryRebound(to: UInt8.self, capacity: MemoryLayout<BNNSFilterParameters>.size) { _ in
+                bnnsMatMul(false, true, 1.0, &a, &b, &out, workspace, OpaquePointer(fpPtr))
+            }
+        }
+        guard status == 0 else { throw V2LookaheadError.projectionFailed(status) }
+        for row in 0..<rowCount {
+            let rowBase = row * Self.gateRows
+            for column in 0..<Self.gateRows {
+                let bits = projectionBF16[rowBase + column]
+                let value = Float(bitPattern: UInt32(bits) << 16)
+                output[rowBase + column] = value + gate.routerBias[column]
+            }
+        }
+    }
+
+    /// Predicts top-12 experts for each supplied primary-spine row and returns
+    /// only cold misses.  Tier-1 and Tier-2 residents are filtered without a
+    /// promotion or telemetry side effect.
+    public func planLookahead(
+        currentBlock: Int,
+        hiddenSpineBF16: UnsafePointer<UInt16>,
+        spineRowCount: Int
+    ) throws -> V2LookaheadDecision {
+        guard (1...Self.maxSpineRows).contains(spineRowCount) else {
+            throw V2LookaheadError.invalidRoute("spineRowCount must be 1...16")
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard let target = Self.targetMoEOrdinal(
+            currentBlock: currentBlock, moeBlockIndices: moeBlockIndices
+        ) else {
+            return V2LookaheadDecision(
+                targetMoEOrdinal: nil, predictedExpertIDs: [], coldExpertIDs: [],
+                lookaheadMicroseconds: 0
+            )
+        }
+
+        // Zero-heap-alloc in-place partial top-12 selection (`512 * 12` scalar register insertion instead of `Set<Int>` + `Array.contains`!).
+        var chosenMask = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        @inline(__always)
+        func markExpert(_ e: Int) {
+            let word = e >> 6
+            let bit = UInt64(1) << UInt64(e & 63)
+            switch word {
+            case 0: chosenMask.0 |= bit
+            case 1: chosenMask.1 |= bit
+            case 2: chosenMask.2 |= bit
+            case 3: chosenMask.3 |= bit
+            case 4: chosenMask.4 |= bit
+            case 5: chosenMask.5 |= bit
+            case 6: chosenMask.6 |= bit
+            default: chosenMask.7 |= bit
+            }
+        }
+
+        projectionLock.lock()
+        guard let output = logitsScratch else {
+            projectionLock.unlock()
+            throw V2LookaheadError.projectionFailed(-2)
+        }
+        do {
+            try projectLogits(
+                targetOrdinal: target,
+                hidden: hiddenSpineBF16, rowCount: spineRowCount,
+                gate: gateLayers[target], output: output
+            )
+        } catch {
+            projectionLock.unlock()
+            throw error
+        }
+
+        let kTop = Self.predictedExpertsPerRow // 12
+        var topVals = (
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
+            -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity
+        )
+        var topIDs = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+
+        withUnsafeMutablePointer(to: &topVals) { vTuplePtr in
+            withUnsafeMutablePointer(to: &topIDs) { iTuplePtr in
+                let vals = UnsafeMutableRawPointer(vTuplePtr).assumingMemoryBound(to: Float.self)
+                let ids = UnsafeMutableRawPointer(iTuplePtr).assumingMemoryBound(to: Int.self)
+                for row in 0..<spineRowCount {
+                    for i in 0..<kTop {
+                        vals[i] = -Float.infinity
+                        ids[i] = -1
+                    }
+                    let rowPtr = output.advanced(by: row * Self.gateRows)
+                    for expert in 0..<Self.gateRows {
+                        let score = rowPtr[expert]
+                        if score > vals[kTop - 1] {
+                            var pos = kTop - 1
+                            while pos > 0 && score > vals[pos - 1] {
+                                vals[pos] = vals[pos - 1]
+                                ids[pos] = ids[pos - 1]
+                                pos -= 1
+                            }
+                            vals[pos] = score
+                            ids[pos] = expert
+                        }
+                    }
+                    for i in 0..<kTop where ids[i] >= 0 {
+                        markExpert(ids[i])
+                    }
+                }
+            }
+        }
+        projectionLock.unlock()
+
+        var predictedIDs: [Int] = []
+        predictedIDs.reserveCapacity(min(Self.gateRows, spineRowCount * kTop))
+        let maskWords: [UInt64] = [
+            chosenMask.0, chosenMask.1, chosenMask.2, chosenMask.3,
+            chosenMask.4, chosenMask.5, chosenMask.6, chosenMask.7
+        ]
+        for (wIdx, var word) in maskWords.enumerated() {
+            while word != 0 {
+                let bit = word.trailingZeroBitCount
+                predictedIDs.append((wIdx << 6) + bit)
+                word &= word &- 1
+            }
+        }
+
+        var cold: [Int] = []
+        cold.reserveCapacity(predictedIDs.count)
+        let block = moeBlockIndices[target]
+        for expert in predictedIDs {
+            let residence = try cache?.residence(forBlock: block, expertID: expert) ?? .cold
+            if residence == .cold { cold.append(expert) }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000.0
+        projectionLock.lock()
+        lastLookaheadMicroseconds = elapsed
+        projectionLock.unlock()
+        return V2LookaheadDecision(
+            targetMoEOrdinal: target,
+            predictedExpertIDs: predictedIDs,
+            coldExpertIDs: cold,
+            lookaheadMicroseconds: elapsed
+        )
+    }
+
+    /// Issues cold predicted misses through the two-fd LBA-sorted reader and
+    /// inserts completed slices into Tier 2 + Dynamic Tier 1.  Call this on the
+    /// P-Core 3 side of the pipeline; `ioLock` prevents window reuse while a
+    /// batch is in flight.
+    @discardableResult
+    public func prefetch(
+        currentBlock: Int,
+        hiddenSpineBF16: UnsafePointer<UInt16>,
+        spineRowCount: Int,
+        epoch: UInt64,
+        activeGPUEpoch: UInt64
+    ) throws -> V2LookaheadDecision {
+        let decision = try planLookahead(
+            currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
+            spineRowCount: spineRowCount
+        )
+        guard let target = decision.targetMoEOrdinal, !decision.coldExpertIDs.isEmpty else {
+            return decision
+        }
+        guard let cache else { throw V2LookaheadError.cacheUnavailable }
+        guard let prefetchDMA = self.prefetchDMA, let window = prefetchWindow ?? dmaWindow else {
+            throw V2LookaheadError.dmaUnavailable
+        }
+        let block = moeBlockIndices[target]
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        for batchStart in stride(from: 0, to: decision.coldExpertIDs.count, by: dmaWindowSlices) {
+            let end = min(batchStart + dmaWindowSlices, decision.coldExpertIDs.count)
+            var requests: [V2NVMeReader.ReadRequest] = []
+            requests.reserveCapacity(end - batchStart)
+            for index in batchStart..<end {
+                let expert = decision.coldExpertIDs[index]
+                let cold = V2LookaheadColdExpert(
+                    moeOrdinal: target, blockIndex: block, expertID: expert
+                )
+                let destination = window.advanced(
+                    by: (index - batchStart) * Hobbit2D32Layout.sliceBytes
+                )
+                requests.append(
+                    V2NVMeReader.ReadRequest(
+                        fileOffset: cold.fileOffset, destination: destination,
+                        byteCount: Hobbit2D32Layout.sliceBytes
+                    )
+                )
+            }
+            try prefetchDMA.performBatchLBASortedRead(requests)
+            for (index, request) in requests.enumerated() {
+                let expert = decision.coldExpertIDs[batchStart + index]
+                try cache.insertPrefetchWarm(
+                    blockIdx: block, expertID: expert,
+                    sliceData: request.destination, epoch: epoch
+                )
+            }
+        }
+        projectionLock.lock()
+        prefetchRequests &+= UInt64(decision.coldExpertIDs.count)
+        projectionLock.unlock()
+        return decision
+    }
+
+    /// Resolves the exact GPU top-10 route.  A cold expert is skipped only when
+    /// no primary-spine row requires it.  Any spine requirement forces a
+    /// synchronous priority DMA (batched in `dmaWindowSlices`-wide LBA-sorted
+    /// 2-FD parallel reads!) and makes failure fatal rather than zero-filling.
+    public func resolveExactSlots(
+        blockIndex: Int,
+        top10IDs: UnsafePointer<UInt16>,
+        isPrimarySpine: UnsafePointer<UInt8>,
+        rowCount: Int,
+        epoch: UInt64,
+        activeGPUEpoch: UInt64,
+        transientPrefillScan: Bool = false
+    ) throws -> V2ResolvedMoESlots {
+        guard (1...32).contains(rowCount),
+              let moeOrdinal = moeBlockIndices.firstIndex(of: blockIndex)
+        else {
+            throw V2LookaheadError.invalidRoute("invalid MoE block or row count")
+        }
+        var requiresSpine: [Int: Bool] = [:]
+        for row in 0..<rowCount {
+            let spine = isPrimarySpine[row] != 0
+            for slot in 0..<10 {
+                let expert = Int(top10IDs[row * 10 + slot])
+                guard (0..<512).contains(expert) else {
+                    throw V2LookaheadError.invalidRoute("expert ID out of range: \(expert)")
+                }
+                requiresSpine[expert] = (requiresSpine[expert] ?? false) || spine
+            }
+        }
+
+        var descriptors = [BimodalLatentMoEShaders.ExpertSlotDescriptor](
+            repeating: BimodalLatentMoEShaders.ExpertSlotDescriptor(
+                arenaByteOffset: 0,
+                format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
+            ), count: 512
+        )
+        var localColdReads: UInt64 = 0
+        var localOffSpineSkips: UInt64 = 0
+        var pendingColdSpineExperts: [V2LookaheadColdExpert] = []
+
+        // Fast lock-free-of-`ioLock` RAM Tier-1 / Tier-2 hit resolution (`V2S3FIFOExpertCache` has its own `os_unfair_lock`,
+        // so background `P-Core 3` prefetch NVMe `pread`s holding `ioLock` NEVER block `P-Core 2` on cache hits!).
+        for (expert, spineRequired) in requiresSpine.keys.sorted().map({ ($0, requiresSpine[$0]!) }) {
+            let residence = try cache?.residence(forBlock: blockIndex, expertID: expert) ?? .cold
+            if residence != .cold {
+                guard let cache else { throw V2LookaheadError.cacheUnavailable }
+                if let resolved = try cache.lookupOrPromote(
+                    blockIdx: blockIndex, expertID: expert,
+                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                ) {
+                    descriptors[expert] = Self.makeDescriptor(resolved)
+                    continue
+                }
+            }
+            if spineRequired {
+                guard cache != nil else { throw V2LookaheadError.cacheUnavailable }
+                guard dma != nil, dmaWindow != nil else {
+                    // Never convert a spine miss into a skip or zero-fill.
+                    throw V2LookaheadError.dmaUnavailable
+                }
+                // Count the cold miss in S3-FIFO telemetry (matching `lookupOrPromote -> nil`) unless just promoted by prefetch
+                if let resolvedRace = try cache?.lookupOrPromote(
+                    blockIdx: blockIndex, expertID: expert,
+                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                ) {
+                    descriptors[expert] = Self.makeDescriptor(resolvedRace)
+                    continue
+                }
+                pendingColdSpineExperts.append(
+                    V2LookaheadColdExpert(
+                        moeOrdinal: moeOrdinal, blockIndex: blockIndex, expertID: expert
+                    )
+                )
+            } else {
+                localOffSpineSkips += 1
+            }
+        }
+
+        // V3: exact cold misses use their own lock + DMA window and never wait on
+        // the background prefetch reader/window (removes per-layer slot stalls).
+        if !pendingColdSpineExperts.isEmpty {
+            exactLock.lock()
+            defer { exactLock.unlock() }
+            guard let cache else { throw V2LookaheadError.cacheUnavailable }
+            guard let dma, let window = dmaWindow else {
+                throw V2LookaheadError.dmaUnavailable
+            }
+            // Re-check residence under `ioLock` in case an in-flight background prefetch just inserted one of our targets!
+            var stillCold: [V2LookaheadColdExpert] = []
+            stillCold.reserveCapacity(pendingColdSpineExperts.count)
+            for cold in pendingColdSpineExperts {
+                if (try cache.residence(forBlock: blockIndex, expertID: cold.expertID)) != .cold,
+                   let resolvedAfterPrefetch = try cache.lookupOrPromote(
+                       blockIdx: blockIndex, expertID: cold.expertID,
+                       epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                   )
+                {
+                    descriptors[cold.expertID] = Self.makeDescriptor(resolvedAfterPrefetch)
+                } else {
+                    stillCold.append(cold)
+                }
+            }
+            stillCold.sort { $0.fileOffset < $1.fileOffset }
+            for batchStart in stride(from: 0, to: stillCold.count, by: dmaWindowSlices) {
+                let batchEnd = min(batchStart + dmaWindowSlices, stillCold.count)
+                var requests: [V2NVMeReader.ReadRequest] = []
+                requests.reserveCapacity(batchEnd - batchStart)
+                for idx in batchStart..<batchEnd {
+                    let cold = stillCold[idx]
+                    let destination = window.advanced(by: (idx - batchStart) * Hobbit2D32Layout.sliceBytes)
+                    requests.append(
+                        V2NVMeReader.ReadRequest(
+                            fileOffset: cold.fileOffset,
+                            destination: destination,
+                            byteCount: Hobbit2D32Layout.sliceBytes
+                        )
+                    )
+                }
+                try dma.performBatchLBASortedRead(requests)
+                for (localIdx, request) in requests.enumerated() {
+                    let cold = stillCold[batchStart + localIdx]
+                    let resolved: V2S3FIFOExpertCache.ResolvedSlot
+                    if transientPrefillScan {
+                        resolved = try cache.insertPrefillScanColdMiss(
+                            blockIdx: blockIndex, expertID: cold.expertID,
+                            sliceData: request.destination, epoch: epoch,
+                            activeGPUEpoch: activeGPUEpoch
+                        )
+                    } else {
+                        resolved = try cache.insertColdMiss(
+                            blockIdx: blockIndex, expertID: cold.expertID,
+                            sliceData: request.destination, epoch: epoch,
+                            activeGPUEpoch: activeGPUEpoch
+                        )
+                    }
+                    descriptors[cold.expertID] = Self.makeDescriptor(resolved)
+                    localColdReads += 1
+                }
+            }
+        }
+        for (expert, spineRequired) in requiresSpine where spineRequired {
+            guard descriptors[expert].format !=
+                    BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
+            else {
+                projectionLock.lock()
+                spineColdSkips &+= 1
+                projectionLock.unlock()
+                throw V2LookaheadError.invalidRoute("spine expert \(expert) was skipped")
+            }
+        }
+        projectionLock.lock()
+        coldDMAReads &+= localColdReads
+        offSpineColdSkips &+= localOffSpineSkips
+        let result = V2ResolvedMoESlots(
+            blockIndex: blockIndex, moeOrdinal: moeOrdinal,
+            descriptors: descriptors, spineColdSkips: spineColdSkips,
+            offSpineColdSkips: offSpineColdSkips, coldDMAReads: coldDMAReads
+        )
+        projectionLock.unlock()
+        return result
+    }
+
+    private static func makeDescriptor(
+        _ resolved: V2S3FIFOExpertCache.ResolvedSlot
+    ) -> BimodalLatentMoEShaders.ExpertSlotDescriptor {
+        let format: UInt16 = resolved.format == .mxfp4
+            ? BimodalLatentMoEShaders.ExpertSlotDescriptor.formatMXFP4_816K
+            : BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
+        return BimodalLatentMoEShaders.ExpertSlotDescriptor(
+            arenaByteOffset: UInt64(resolved.tier1ArenaOffset), format: format
+        )
+    }
+}

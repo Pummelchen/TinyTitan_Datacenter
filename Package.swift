@@ -39,8 +39,10 @@ let package = Package(
         .library(name: "Runtime", targets: ["Runtime"]),
         .library(name: "TB4NetSwift", targets: ["TB4NetSwift"]),
         .library(name: "TTDDv2", targets: ["TTDDv2"]),
+        .library(name: "TTDDv3", targets: ["TTDDv3"]),
         .executable(name: "ttdd", targets: ["CLI"]),
         .executable(name: "ttdd-pack-v2", targets: ["TTDDv2Packer"]),
+        .executable(name: "ttdd-pack-v3", targets: ["TTDDv3Packer"]),
         .executable(name: "ttdd-swift-l2", targets: ["SwiftL2Probe"]),
         .executable(name: "ttdd-swift-saturation", targets: ["SwiftSaturationProbe"]),
         .executable(name: "ttdd-monitor", targets: ["TTDDMonitor"]),
@@ -142,6 +144,28 @@ let package = Package(
                 .linkedFramework("CoreVideo")
             ]
         ),
+        .target(
+            name: "TTDDv3",
+            dependencies: [
+                "Core", "Package", "Mistral5Nano", "MetalBackend", "MetalBackendV2",
+                "Transport", "TB4Net", "TB4NetC", "TTDDMemoryBandwidth", "Runtime"
+            ],
+            path: "V3/Sources/TTDDv3",
+            swiftSettings: swiftSettings,
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreVideo")
+            ]
+        ),
+        .executableTarget(
+            name: "TTDDv3Packer",
+            dependencies: ["Core", "Package", "Mistral5Nano", "TTDDv3"],
+            path: "V3/Sources/TTDDv3Packer",
+            swiftSettings: swiftSettings,
+            linkerSettings: [.linkedFramework("Accelerate")]
+        ),
         .executableTarget(
             name: "TTDDv2Packer",
             dependencies: ["Core", "Package", "Mistral5Nano", "TTDDv2"],
@@ -228,6 +252,15 @@ let package = Package(
                 .product(name: "XGrammar", package: "swift-xgrammar"),
             ],
             resources: [.copy("Fixtures")],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "TTDDv3Tests",
+            dependencies: [
+                "TTDDv3", "TTDDv3Packer", "MetalBackendV2", "Mistral5Nano", "Package", "Core",
+                "Runtime", .product(name: "XGrammar", package: "swift-xgrammar")
+            ],
+            path: "V3/Tests/TTDDv3Tests",
             swiftSettings: swiftSettings
         ),
         .testTarget(

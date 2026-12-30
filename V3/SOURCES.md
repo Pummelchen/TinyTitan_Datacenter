@@ -45,3 +45,11 @@ Copied from the current repository at commit `07cca5a2` (plus the existing V1/V2
 `V3/tools/`
 
 - Mistral conversion, Nano lockstep/Shared-KV verification, V2 4-node test harness, 24-gate runner, release build helper, router-trace capture, and Nano quality/multistream benchmark scripts.
+
+## V3 implementation (added in this workspace)
+
+- `V3/Sources/TTDDv3/` — V3 engine copy evolved from V2: combined adaptive HOBBIT Tier-1 cache (`V2S3FIFOExpertCache`), Tier-2-only warm preload, separated exact/prefetch DMA windows, V3 arena profile helpers, combined single-wave ring+slot pump, default exact on-demand cold reads, and diagnostic hooks used for the measurements in `RESULTS.md`.
+- `V3/Sources/TTDDv3Packer/` — added `V3DedupWriter` (`repack-v2` mode) producing the deduplicated `experts_v3.bin` + `expert_directory_v3.bin` + `manifest_v3.json`.
+- `V3/Tests/TTDDv3Tests/` — V3 hardware probes and gates: `V3PackerGateTests`, `V3PerformanceProbeTests`, `V3WideFusionParityTests`, plus the copied/renamed V2 regression tests.
+- `V3/RESULTS.md` — measured status (packer gate PASS on all four nodes; K0 performance targets open with measured root cause).
+- Shared supporting edits: `Sources/MetalBackendV2/V2ShaderLibrary.swift` (added verified fused wide write/read kernel; not enabled in production path), `Sources/TB4NetC/TB4NetMessageChannel.c` (longer helper pause sleep while parked for single-frame K0 steps).

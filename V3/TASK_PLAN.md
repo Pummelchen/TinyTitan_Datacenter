@@ -1,6 +1,6 @@
 # TTDD V3 — Detailed Task Plan with Timing Targets
 
-Status: planning document, 2026-12-30. Targets below are measured-baseline-derived and must be proven by the listed hardware gates before moving to the next phase. See `DESIGN.md` and `MEASUREMENTS.md` for the measured basis.
+Status: planning document, 2026-12-30. Targets below are measured-baseline-derived and must be proven by the listed hardware gates before moving to the next phase. See `DESIGN.md` and `MEASUREMENTS.md` for the measured basis, and `RESULTS.md` for implemented V3 gates/measurements (V3-T0.1 packer PASS on all four nodes; K0 performance targets remain open).
 
 ## 0. Program-level targets
 
