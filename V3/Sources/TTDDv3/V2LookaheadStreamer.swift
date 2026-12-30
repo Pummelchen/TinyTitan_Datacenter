@@ -682,7 +682,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         // Tree-MTP target logits diverge from K0 (and from run to run depending on
         // cache/prefetch state). Load cold experts for all rows in exact mode.
         let requireAllRows = V3ExactMXFP4Runtime.enabled
-        var requiresSpine: [Int: Bool] = [:]
+        // Fixed small arrays avoid per-layer Dictionary allocation/sort on the hot
+        // slot-resolve path (`<= 40` assignments for `rowCount <= 4`).
+        var uniqueExperts: [Int] = []
+        uniqueExperts.reserveCapacity(rowCount * 10)
+        var expertSpineReq: [Bool] = []
+        expertSpineReq.reserveCapacity(rowCount * 10)
         for row in 0..<rowCount {
             let spine = (isPrimarySpine[row] != 0) || requireAllRows
             for slot in 0..<10 {
@@ -690,7 +695,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 guard (0..<512).contains(expert) else {
                     throw V2LookaheadError.invalidRoute("expert ID out of range: \(expert)")
                 }
-                requiresSpine[expert] = (requiresSpine[expert] ?? false) || spine
+                if let idx = uniqueExperts.firstIndex(of: expert) {
+                    if spine { expertSpineReq[idx] = true }
+                } else {
+                    uniqueExperts.append(expert)
+                    expertSpineReq.append(spine)
+                }
             }
         }
 
@@ -706,17 +716,16 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
 
         // Fast lock-free-of-`ioLock` RAM Tier-1 / Tier-2 hit resolution (`V2S3FIFOExpertCache` has its own `os_unfair_lock`,
         // so background `P-Core 3` prefetch NVMe `pread`s holding `ioLock` NEVER block `P-Core 2` on cache hits!).
-        for (expert, spineRequired) in requiresSpine.keys.sorted().map({ ($0, requiresSpine[$0]!) }) {
-            let residence = try cache?.residence(forBlock: blockIndex, expertID: expert) ?? .cold
-            if residence != .cold {
-                guard let cache else { throw V2LookaheadError.cacheUnavailable }
-                if let resolved = try cache.lookupOrPromote(
+        for uIdx in 0..<uniqueExperts.count {
+            let expert = uniqueExperts[uIdx]
+            let spineRequired = expertSpineReq[uIdx]
+            if let cache,
+               let resolved = try cache.lookupOrPromote(
                     blockIdx: blockIndex, expertID: expert,
                     epoch: epoch, activeGPUEpoch: activeGPUEpoch
-                ) {
-                    descriptors[expert] = Self.makeDescriptor(resolved)
-                    continue
-                }
+               ) {
+                descriptors[expert] = Self.makeDescriptor(resolved)
+                continue
             }
             if spineRequired {
                 guard cache != nil else { throw V2LookaheadError.cacheUnavailable }
@@ -804,7 +813,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
         }
-        for (expert, spineRequired) in requiresSpine where spineRequired {
+        for uIdx in 0..<uniqueExperts.count where expertSpineReq[uIdx] {
+            let expert = uniqueExperts[uIdx]
             guard descriptors[expert].format !=
                     BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
             else {
