@@ -224,5 +224,79 @@ extension V3PerformanceProbeTests {
         try benchLoadedEvents(withEvents: false, label: "fills_only")
         try benchLoadedEvents(withEvents: true, label: "fills_events")
 
+        func benchFlagWake(mode: String) throws {
+            let n = 28
+            let scratch = runner.artifacts.arena.scratchRingBuffer
+            let fillLen = 64 * 1024 * 1024
+            let flagBuf = device.makeBuffer(length: 64, options: .storageModeShared)!
+            let flagPtr = flagBuf.contents().assumingMemoryBound(to: UInt8.self)
+            memset(flagPtr, 0, 64)
+            let ev = device.makeSharedEvent()!
+            ev.signaledValue = 0
+            var worker: V2ThreadTopology.DedicatedWorkerHandle?
+            if mode == "event" || mode == "event_between" {
+                worker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
+                    name: "ttdd.v3.flagwake.event",
+                    qos: QOS_CLASS_USER_INTERACTIVE,
+                    affinityTag: 1
+                ) {
+                    var exp: UInt64 = 1
+                    for _ in 0..<n {
+                        while ev.signaledValue < exp {}
+                        ev.signaledValue = exp &+ 1
+                        exp &+= 2
+                    }
+                }
+            }
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            for i in 0..<n {
+                guard let cb = runner.queueA.makeCommandBuffer() else { throw XCTSkip("cb") }
+                if let blit = cb.makeBlitCommandEncoder() {
+                    blit.fill(buffer: scratch, range: 0..<fillLen, value: UInt8(i & 1))
+                    if mode == "flag" || mode == "flag_wait_event" {
+                        blit.fill(buffer: flagBuf, range: 0..<1, value: UInt8(i + 1))
+                    }
+                    blit.endEncoding()
+                }
+                if mode == "event" || mode == "event_between" {
+                    let sig = UInt64(i * 2 + 1)
+                    cb.encodeSignalEvent(ev, value: sig)
+                    cb.encodeWaitForEvent(ev, value: sig &+ 1)
+                } else if mode == "flag_wait_event" {
+                    let sig = UInt64(i * 2 + 2)
+                    ev.signaledValue = sig &- 1
+                    cb.encodeWaitForEvent(ev, value: sig)
+                }
+                cb.commit()
+                if mode == "flag" {
+                    let want = UInt8(i + 1)
+                    while flagPtr[0] != want {}
+                } else if mode == "flag_wait_event" {
+                    let want = UInt8(i + 1)
+                    while flagPtr[0] != want {}
+                    ev.signaledValue = UInt64(i * 2 + 2)
+                    cb.waitUntilCompleted()
+                } else if mode == "none" {
+                    cb.waitUntilCompleted()
+                } else {
+                    // event worker acks; wait completion to progress to next iteration
+                    cb.waitUntilCompleted()
+                }
+            }
+            let t1 = V2Trace.continuousTimeMicroseconds()
+            worker?.join()
+            V2Trace.emit([
+                "task": "V3-FLAG-WAKE",
+                "rank": rank,
+                "mode": mode,
+                "total_us": t1 - t0
+            ])
+        }
+        try benchFlagWake(mode: "none")
+        try benchFlagWake(mode: "flag")
+        try benchFlagWake(mode: "flag_wait_event")
+        try benchFlagWake(mode: "event")
+        try benchFlagWake(mode: "event_between")
+
     }
 }
