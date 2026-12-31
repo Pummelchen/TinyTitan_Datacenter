@@ -296,7 +296,7 @@ cat shinka_task/logs/sessions/unsloth-latest-handover.md
 
 - Compiled V3 engine target (`Package.swift` target `TTDDv3`, path `V3/Sources/TTDDv3/`): all `.swift` files there, including `V2DistributedModelRunner.swift`, `V2MacroBlockExecutor.swift`, `V2MemoryArena.swift`, `V2ArtifactLoader.swift`, `V2S3FIFOExpertCache.swift`, `V2LookaheadStreamer.swift`, `V2NVMeReader.swift`, `V2RadixCoWStatePool.swift`, `V2PrefixDiskCache.swift`, `V2PolledRingEngine.swift`, `V2SequentialPrefill.swift`, `V2AdaptiveWaveEngine.swift`, `V2TreeMTPExecutionEngine.swift`, `V2OpenAIServingAdapter.swift`, `V2Formats.swift`, `V2Codecs.swift`.
 - Other compiled sources linked into `TTDDv3`/tests:
-  - `Sources/TB4NetC/TB4NetMessageChannel.c`, `Sources/TB4NetC/TTDDCPUQ8.c`, `Sources/TB4NetC/include/TB4NetMessageChannel.h` (raw-L2 ring and CPU NEON/Q8 helpers).
+  - `V3/Sources/TB4NetC/TB4NetMessageChannel.c`, `V3/Sources/TB4NetC/TTDDCPUQ8.c`, `V3/Sources/TB4NetC/include/TB4NetMessageChannel.h` (raw-L2 ring and CPU NEON/Q8 helpers).
   - `Sources/MetalBackendV2/*.swift` (Metal shader sources/kernels incl. `BimodalLatentMoEShaders.swift`, `Q8G32LinearShaders.swift`, `TreeGDPAndSparseMQAShaders.swift`).
   - `Sources/Mistral5Nano/`, `Sources/Core/` (`TTDDCacheStore.swift`, `TTDDExpertHotness.swift`), `Sources/Package/`, `Sources/MetalBackend/`, `Sources/Transport/`, `Sources/TB4Net/`, `Sources/TTDDMemoryBandwidth/`, `Sources/Runtime/`.
   - Packer executable target `TTDDv3Packer` (`V3/Sources/TTDDv3Packer/`, product `ttdd-pack-v3`).

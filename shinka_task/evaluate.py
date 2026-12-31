@@ -38,9 +38,10 @@ import genome_codec as gc  # noqa: E402
 import collect_gate as cg  # noqa: E402
 import provider_config as pc  # noqa: E402
 
-REMOTE_ROOT = "~/Downloads/TTDD/src-v2"
+REMOTE_REPO_ROOT = "~/Downloads/TTDD"
+REMOTE_PACKAGE_ROOT = "~/Downloads/TTDD/V3"
 BUILD_CMD = (
-    "cd ~/Downloads/TTDD/src-v2 && swift build -c release --build-tests "
+    "cd ~/Downloads/TTDD/V3 && swift build -c release --build-tests "
     "-Xswiftc -O -Xswiftc -enable-testing -Xswiftc -target-cpu -Xswiftc apple-m2 "
     "-Xcc -O2 -Xcc -mcpu=apple-m2 -Xcxx -O2 -Xcxx -mcpu=apple-m2"
 )
@@ -112,7 +113,7 @@ def sync_candidate_to_remote(changed: List[str], added: List[str], deleted: List
         list_path = TASK_DIR / "build_cache" / "upload_files.txt"
         list_path.write_text("\n".join(upload_paths) + "\n")
         tar_cmd = ["tar", "-cf", "-", "-C", str(workspace), "-T", str(list_path)]
-        ssh_cmd = ["ssh", "-o", "BatchMode=yes", "node1", f"tar xf - -C {REMOTE_ROOT}"]
+        ssh_cmd = ["ssh", "-o", "BatchMode=yes", "node1", f"tar xf - -C {REMOTE_REPO_ROOT}"]
         p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p2 = subprocess.Popen(ssh_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p1.stdout:
@@ -124,7 +125,7 @@ def sync_candidate_to_remote(changed: List[str], added: List[str], deleted: List
             raise RuntimeError(f"remote source sync failed: tar={p1.returncode} ssh={p2.returncode} {err1[-500:]!r} {err2[-500:]!r}")
     if deleted:
         args = " ".join(shlex.quote(p) for p in sorted(set(deleted)))
-        cmd = f"cd {REMOTE_ROOT} && rm -f -- {args}"
+        cmd = f"cd {REMOTE_REPO_ROOT} && rm -f -- {args}"
         p = cg.ssh("node1", cmd, timeout=60)
         if p.returncode != 0:
             raise RuntimeError(f"remote delete sync failed: {p.stderr[-500:]}")
@@ -184,7 +185,7 @@ def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> 
             "The Swift/C/Metal package failed to compile. Fix the compiler errors with minimal, exact edits. "
             "Return ONLY full corrected contents for the files you change, using this exact format per file:\n"
             "=== FILE: <relative/path> ===\n<full corrected file content>\n=== END FILE: <relative/path> ===\n"
-            "Paths must be under V3/Sources/TTDDv3/, Sources/MetalBackendV2/, Sources/TB4NetC/ or Sources/TTDDMemoryBandwidth/.\n\n"
+            "Paths must be under V3/Sources/TTDDv3/, V3/Sources/MetalBackendV2/, V3/Sources/TB4NetC/ or V3/Sources/TTDDMemoryBandwidth/.\n\n"
             f"Compile stderr tail:\n{stderr[-12000:]}\n\nRelevant current files:\n" + "\n\n".join(snippets)
         )
         import requests
@@ -281,7 +282,7 @@ def build_with_repair(program_path: Path) -> Tuple[bool, str, int]:
         sync_candidate_to_remote(changed, added, deleted)
         if os.environ.get("SHINKA_CALIBRATE_BUILD") == "1" and attempt == 0:
             # Touch one mutable engine file to include a representative incremental compile in baseline timing.
-            cg.ssh("node1", f"touch {REMOTE_ROOT}/V3/Sources/TTDDv3/V2ThreadTopology.swift", timeout=30)
+            cg.ssh("node1", f"touch {REMOTE_PACKAGE_ROOT}/Sources/TTDDv3/V3ThreadTopology.swift", timeout=30)
         try:
             p = compile_release()
         except subprocess.TimeoutExpired:

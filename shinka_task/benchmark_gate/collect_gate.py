@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 NODES = ["node1", "node2", "node3", "node4"]
-REMOTE_ROOT = "~/Downloads/TTDD/src-v2"
+REMOTE_REPO_ROOT = "~/Downloads/TTDD"
+REMOTE_PACKAGE_ROOT = "~/Downloads/TTDD/V3"
 TEST_BUNDLE_REL = ".build/out/Products/Release/TTDDv3Tests.xctest"
 TEST_BIN_REL = TEST_BUNDLE_REL + "/Contents/MacOS/TTDDv3Tests"
 XCTEST = "/Applications/Xcode.app/Contents/Developer/usr/bin/xctest"
@@ -142,8 +143,8 @@ def kill_sweep() -> None:
 def deploy_test_bundle() -> Dict[str, str]:
     """Copy TTDDv3Tests.xctest from node1 to nodes 2..4 without MacBook disk copy."""
     results: Dict[str, str] = {}
-    src = f"{REMOTE_ROOT}/{TEST_BUNDLE_REL}"
-    dst_dir = f"{REMOTE_ROOT}/.build/out/Products/Release"
+    src = f"{REMOTE_PACKAGE_ROOT}/{TEST_BUNDLE_REL}"
+    dst_dir = f"{REMOTE_PACKAGE_ROOT}/.build/out/Products/Release"
 
     def one(node: str) -> str:
         if node == "node1":
@@ -151,8 +152,8 @@ def deploy_test_bundle() -> Dict[str, str]:
         # Ensure destination parent exists and extract tar stream from node1.
         script = (
             f"mkdir -p {dst_dir} && "
-            f"ssh -o BatchMode=yes node1 'cd {REMOTE_ROOT} && tar cf - {TEST_BUNDLE_REL}' | "
-            f"tar xf - -C {REMOTE_ROOT}"
+            f"ssh -o BatchMode=yes node1 'cd {REMOTE_PACKAGE_ROOT} && tar cf - {TEST_BUNDLE_REL}' | "
+            f"tar xf - -C {REMOTE_PACKAGE_ROOT}"
         )
         p = ssh(node, script, timeout=180)
         if p.returncode != 0:
@@ -177,7 +178,7 @@ def _remote_run_script(rank: int, tag: str, timeout_s: int, env_extra: Dict[str,
     kvok = f"/tmp/shinka_{tag}_kvok{rank}.txt"
     kvfile = f"$HOME/Downloads/TTDD/run/v3-kv-rank{rank}/v3-kv-pages.bin"
     return f"""
-cd {REMOTE_ROOT}
+cd {REMOTE_PACKAGE_ROOT}
 rm -f {log} {rss} {status} {vm_before} {vm_after} {kvok}
 if [ "${{TTDD_V3_KV_DISK:-1}}" != "0" ] && [ -f "{kvfile}" ]; then echo 1 > {kvok}; else echo 0 > {kvok}; fi
 vm_stat > {vm_before} 2>&1 || true

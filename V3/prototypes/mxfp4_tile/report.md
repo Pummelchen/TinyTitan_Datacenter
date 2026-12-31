@@ -7,7 +7,7 @@ Node1 copy lives at `/Users/node1/Downloads/TTDD/mxfp4_tile_proto/`.
 
 ## 1. Inspected V2 MXFP4 format and current kernels
 
-### Raw slice layout (confirmed in `V3/Sources/TTDDv3/V2Codecs.swift`, `V2Formats.swift`, and `Sources/MetalBackendV2/BimodalLatentMoEShaders.swift`)
+### Raw slice layout (confirmed in `V3/Sources/TTDDv3/V3Codecs.swift`, `V3Formats.swift`, and `V3/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift`)
 
 `mxfp4SliceBytes = 835,584` (`816 KiB`, `51 × 16,384 B`), one `moeOrdinal` rank-local expert slice:
 

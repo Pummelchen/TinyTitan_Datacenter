@@ -19,7 +19,7 @@ This document records what was actually built and measured on `node1`–`node4` 
 
 ### V3 adaptive expert-cache changes (implemented)
 
-`V3/Sources/TTDDv3/V2S3FIFOExpertCache.swift`, `V2MemoryArena.swift`, `V2ArtifactLoader.swift`, `V2LookaheadStreamer.swift`:
+`V3/Sources/TTDDv3/V3S3FIFOExpertCache.swift`, `V3MemoryArena.swift`, `V3ArtifactLoader.swift`, `V3LookaheadStreamer.swift`:
 
 - Coalesced the 1,216 warm HOBBIT slots with the 370 dynamic slots into one runtime-managed adaptive IOGPU Tier-1 region: **1,586 wired HOBBIT slots** baseline (1,827 with `shifted-4160`) instead of 1,216 static + 370 dynamic.
 - Kept the 1,472 hot MXFP4 slots static (format-specific wide slots).
@@ -209,8 +209,8 @@ All numbers below are clean four-node runs on `node1`–`node4` (release build o
 
 ### Implemented V3 optimizations
 
-1. **M=1..3 fused-multi Q8 uses the GEMV path instead of the M=4 MMA path** (`Sources/MetalBackendV2/Q8G32LinearShaders.swift`): `encodeFusedMultiLinear` previously dispatched `multi4MMAM4PSO` for every `batchM <= 4`, including M=1. Restricting the M4 fused-MMA branches to `batchM == 4` lets M=1..3 use `multi4GemvPSO`. Attention-only no-sync probe dropped from **23.8 ms** to **12.4–15.9 ms** (S1, noisy masked runs; S4 unchanged). This changes floating-point reduction order on M=1, so V3 greedy token traces were re-recorded (see below).
-2. **CPU NEON shortcut/gate/router offload** (`TTDDCPUQ8.c`, `V2DistributedModelRunner.swift`, `V2MacroBlockExecutor.swift`): M1–M4 shortcut down-projection, BF16 gate, and router top-10 run on 4 CPU threads concurrently with GPU attention when `TTDD_V3_CPU_SHORTCUT=1`. NEON dot16 matches the GPU pairwise `dot(float4)` ordering via `vaddvq_f32` and reuses weight loads across M tokens; `V3CPUShortcutParityTests` PASS (M=1/2/4: `zDiff=logitDiff=idDiff=wtDiff=0`). Measured gain: **~4–8 ms S1, ~6 ms S4**; token traces are identical to the GPU-shortcut trace for the tested probes.
+1. **M=1..3 fused-multi Q8 uses the GEMV path instead of the M=4 MMA path** (`V3/V3/Sources/MetalBackendV2/Q8G32LinearShaders.swift`): `encodeFusedMultiLinear` previously dispatched `multi4MMAM4PSO` for every `batchM <= 4`, including M=1. Restricting the M4 fused-MMA branches to `batchM == 4` lets M=1..3 use `multi4GemvPSO`. Attention-only no-sync probe dropped from **23.8 ms** to **12.4–15.9 ms** (S1, noisy masked runs; S4 unchanged). This changes floating-point reduction order on M=1, so V3 greedy token traces were re-recorded (see below).
+2. **CPU NEON shortcut/gate/router offload** (`TTDDCPUQ8.c`, `V3DistributedModelRunner.swift`, `V3MacroBlockExecutor.swift`): M1–M4 shortcut down-projection, BF16 gate, and router top-10 run on 4 CPU threads concurrently with GPU attention when `TTDD_V3_CPU_SHORTCUT=1`. NEON dot16 matches the GPU pairwise `dot(float4)` ordering via `vaddvq_f32` and reuses weight loads across M tokens; `V3CPUShortcutParityTests` PASS (M=1/2/4: `zDiff=logitDiff=idDiff=wtDiff=0`). Measured gain: **~4–8 ms S1, ~6 ms S4**; token traces are identical to the GPU-shortcut trace for the tested probes.
 3. **Split MoE attention/latent synchronization** (`TTDD_V3_SPLIT_MOE=1`): MoE block barrier 1 is split into an attention `[3072,M]` barrier published immediately after attention (allreduce overlaps GPU routed experts) and a latent `[768,M]` barrier published after routed experts. Shared expert W1/W2 runs on GPU while the latent allreduce completes; then `routedNormShardedUpAdd` runs in a separate encoder after the latent event. This increases ring collectives from 72 to 100 per token but hides attention+latent latency behind routed/shared GPU work. Separate publish buffer (`v3RingPublishOffset + 1 MiB`) prevents attention/latent publish overwrite; tagged publish words are polled per word (`(word >> 16) == tag`) rather than trusting a single flag word, because GPU shared-buffer stores can become host-visible out of order.
 4. **Separate CPU reduce buffer for CPU-wide/split path** (`v3RingPublishOffset + 2 MiB`): decoded ring partials and CPU wide-residual writes use this CPU-owned scratch region instead of overwriting the GPU `ringBufferOffset` region while GPU routed/shared stages run. Latent reduced output is read by the split up-proj callback at this offset. This removed nondeterministic token divergence in the split path.
 5. **CPU wide-residual determinism/parity** (already present in working tree): deterministic `simd_shuffle_xor` + precise sqrt in the GPU wide shader and matching NEON CPU `wideWrite/wideRead`; `V3CPUWideParityTests` PASS (80 M=1/4 cases).
@@ -273,7 +273,7 @@ Logs (node1): `~/Downloads/TTDD/logs/v3_final_static.log`, `v3_final_real.log`, 
 
 Started the T2.1 format-policy fallback implementation:
 
-- Added `HobbitVariantLayout` (`V3/Sources/TTDDv3/V2Formats.swift`) parameterizing Variant D/G/E layouts:
+- Added `HobbitVariantLayout` (`V3/Sources/TTDDv3/V3Formats.swift`) parameterizing Variant D/G/E layouts:
   - D: 10-bit indices, 1,024 centroids, 8,192 B/layer codebook, `557,056 B` slice (unchanged default)
   - G: 11-bit indices, 2,048 centroids, 16,384 B/layer codebook, `606,208 B` slice
   - E: 12-bit indices, 4,096 centroids, 32,768 B/layer codebook, `655,360 B` slice

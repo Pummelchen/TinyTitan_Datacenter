@@ -5,7 +5,7 @@ Candidate format (language=swift):
     // EVOLVE-BLOCK-START
     === FILE: V3/Sources/TTDDv3/Foo.swift ===
     <file content>
-    === FILE: Sources/TB4NetC/Bar.c ===
+    === FILE: V3/Sources/TB4NetC/Bar.c ===
     <file content>
     // EVOLVE-BLOCK-END
 
@@ -24,9 +24,9 @@ from typing import Dict, Iterable, List, Tuple
 # Vendor/TB4Net, CLI, monitor, packer and legacy trees are intentionally immutable.
 MUTABLE_ROOTS: Tuple[str, ...] = (
     "V3/Sources/TTDDv3/",
-    "Sources/MetalBackendV2/",
-    "Sources/TB4NetC/",
-    "Sources/TTDDMemoryBandwidth/",
+    "V3/Sources/MetalBackendV2/",
+    "V3/Sources/TB4NetC/",
+    "V3/Sources/TTDDMemoryBandwidth/",
 )
 ALLOWED_EXTENSIONS = {".swift", ".c", ".h", ".metal"}
 
@@ -173,7 +173,7 @@ def materialize_baseline(repo_root: Path, task_dir: Path) -> int:
     import shutil
     workspace = task_dir / "build_cache" / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
-    include = ["Package.swift", "Package.resolved", "Sources", "V3/Sources", "V3/Tests", "Tests", "Vendor"]
+    include = ["V3/Package.swift", "V3/Package.resolved", "V3/Sources", "V3/Tests", "V3/tools"]
     for name in include:
         src = repo_root / name
         dst = workspace / name

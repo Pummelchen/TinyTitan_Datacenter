@@ -17,21 +17,25 @@ V2's throughput failure was traced to packing/cache policy and per-layer pipelin
 ## Layout
 
 ```text
-V3/
+V1/                         original TTDD (V1) source snapshot and tests
+V2/                         failed V2 project source snapshot and tests
+V3/                         self-contained V3 Swift package
+  Package.swift             V3-only package manifest (V3 engine + packer + V3 tests)
+  Package.resolved
   README.md                 this file
   DESIGN.md                 V3 packing/distribution/runtime plan, gates, estimates
   TASK_PLAN.md              detailed phased task plan with timing/quality targets
   MEASUREMENTS.md           fresh 4-node component timings
   RESULTS.md                measured V3 implementation status, passing gates, and gaps
-  V1/Sources/               copied V1 production engine modules
-  V1/Tests/                 V1 tests
-  V2/Sources/               copied V2 engine/packer/ring/shader modules
-  V2/Tests/                 V2 tests
+  SOURCES.md                V3 source inventory
+  Sources/                  V3 engine, packer, and all V1/V2-derived modules V3 links against
+  Tests/TTDDv3Tests/        V3 hardware probes, quality gates, and unit tests
   docs/                     selected source design/reference documents
   tools/                    selected conversion, packing, ring and qualification tools
 ```
 
-Copied modules keep their original table-of-contents layout so they can be compared directly with the current V1/V2 sources. See `V3/SOURCES.md` for the exact copy list.
+The V1 and V2 snapshots are archived at the repository top level. `V3/` contains
+the active, self-contained V3 package; build it from `V3/` with `swift build`.
 
 ## Status
 

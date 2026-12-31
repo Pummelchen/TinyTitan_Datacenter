@@ -31,7 +31,7 @@ Sources inspected: `V3/V1/Sources/Core/TTDDCacheStore.swift`,
 
 ## Implemented: V3 Tier-3 SSD KV page cache
 
-`V3/Sources/TTDDv3/V2RadixCoWStatePool.swift` now has a third KV tier after
+`V3/Sources/TTDDv3/V3RadixCoWStatePool.swift` now has a third KV tier after
 Tier-1 `IOGPU` and Tier-2 POSIX RAM:
 
 - `PhysicalKVLocation.tier3Disk(slot:isQ4:)` and a fixed-stride `F_NOCACHE`
@@ -97,7 +97,7 @@ Tier-1 `IOGPU` and Tier-2 POSIX RAM:
 
 All planned V3 cache layers are now coded and wired:
 
-1. **Persistent prefix snapshot (`.prefixSnapshot`) / block prefix trie (`.prefixTrie`) / expert warm (`.expertWarm`)** — `V3/Sources/TTDDv3/V2PrefixDiskCache.swift` implements the checksummed `TTDV3PX1` SSD codec and `TTDDCacheStore` bridge; `V2RadixCoWStatePool` exports/restores aligned q8 KV pages + wired q8 indexer rows + full GDP slot across T1/T2/T3; `V2DistributedModelRunner` persists pinned system prefixes as `.prefixSnapshot`, aligned 2048-token blocks as `.prefixTrie`, and resident expert IDs as `.expertWarm`, restores longest persistent prefixes in `prefillSession` and the lockstep serving coordinator, and queues `.expertWarm` IDs to background Tier-2 prefetch (`V2LookaheadStreamer.prefetchKnownExperts`). Disabled with `TTDD_V3_PERSISTENT_PREFIX=0`.
+1. **Persistent prefix snapshot (`.prefixSnapshot`) / block prefix trie (`.prefixTrie`) / expert warm (`.expertWarm`)** — `V3/Sources/TTDDv3/V3PrefixDiskCache.swift` implements the checksummed `TTDV3PX1` SSD codec and `TTDDCacheStore` bridge; `V2RadixCoWStatePool` exports/restores aligned q8 KV pages + wired q8 indexer rows + full GDP slot across T1/T2/T3; `V2DistributedModelRunner` persists pinned system prefixes as `.prefixSnapshot`, aligned 2048-token blocks as `.prefixTrie`, and resident expert IDs as `.expertWarm`, restores longest persistent prefixes in `prefillSession` and the lockstep serving coordinator, and queues `.expertWarm` IDs to background Tier-2 prefetch (`V2LookaheadStreamer.prefetchKnownExperts`). Disabled with `TTDD_V3_PERSISTENT_PREFIX=0`.
 2. **Tokenization / template cache (`.tokenization`)** — the shared `Mistral5NanoServeCommand.encodeChatPrompt` / `tokenizePromptDetailed` caches are active in `V2ServeCommand` once runtime identity is configured (`configureCacheIdentity` before runner creation; runner adds V3 engine tag without overwriting model/tokenizer identity).
 3. **Grammar (`.grammar`) / tool catalog (`.toolCatalog`)** — shared `TokenConstraints.swift` and `OpenAIToolCatalog.swift` cache paths are active in the V3 serving path.
 4. **Exact response cache (`.exactResponse`)** — `V2ServeCommand` now caches deterministic responses (strict eligibility: temp 0 or explicit stochastic opt-in, no attachments/constraint/logprobs, seed normalized) with single-flight coalescing, binary plist payloads, no historical cache token billing on replay, and `TTDD_RESPONSE_CACHE=0` disable.

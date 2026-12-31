@@ -56,7 +56,7 @@ import provider_config as pc  # noqa: E402
 import proxy_control  # noqa: E402
 
 TASK_SYS_MSG = """You are evolving the TTDD V3 distributed inference engine on a 4-node Apple M2 cluster.
-The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, Sources/MetalBackendV2/, Sources/TB4NetC/, Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent.
+The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, V3/Sources/MetalBackendV2/, V3/Sources/TB4NetC/, V3/Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent.
 
 Physical platform facts (roofline charter, no architectural direction prescribed):
 - 4x Apple M2 nodes, 8 GiB unified memory each; evaluator hard gate is peak process RSS <= 6.00 GB/node (valid only when the Tier-3 KV disk page cache is active/working) and zero macOS swapout delta. Exceeding stalls or disqualifies.

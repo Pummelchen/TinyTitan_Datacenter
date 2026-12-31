@@ -1,5 +1,5 @@
 // EVOLVE-BLOCK-START
-=== FILE: Sources/MetalBackendV2/BimodalLatentMoEShaders.swift ===
+=== FILE: V3/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift ===
 import Foundation
 import Metal
 
@@ -5025,7 +5025,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         encoder.dispatchThreadgroups(gW2, threadsPerThreadgroup: tg)
     }
 }
-=== FILE: Sources/MetalBackendV2/Q8G32LinearShaders.swift ===
+=== FILE: V3/Sources/MetalBackendV2/Q8G32LinearShaders.swift ===
 import Foundation
 import Metal
 
@@ -8545,7 +8545,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         }
     }
 }
-=== FILE: Sources/MetalBackendV2/TreeGDPAndSparseMQAShaders.swift ===
+=== FILE: V3/Sources/MetalBackendV2/TreeGDPAndSparseMQAShaders.swift ===
 import Foundation
 import Metal
 
@@ -9510,7 +9510,7 @@ public final class TreeGDPAndSparseMQAPipelines: @unchecked Sendable {
         self.sparseMQANoPEUnionedQ8PSO = try makePSO("v2_sparse_mqa_nope_unioned_q8")
     }
 }
-=== FILE: Sources/MetalBackendV2/V2ShaderLibrary.swift ===
+=== FILE: V3/Sources/MetalBackendV2/V3ShaderLibrary.swift ===
 import Foundation
 import Metal
 
@@ -9745,7 +9745,7 @@ public final class V2ShaderLibrary: @unchecked Sendable {
         self.library = try device.makeLibrary(source: combined, options: options)
     }
 }
-=== FILE: Sources/TB4NetC/TB4NetMessageChannel.c ===
+=== FILE: V3/Sources/TB4NetC/TB4NetMessageChannel.c ===
 #include "TB4NetMessageChannel.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -14850,7 +14850,7 @@ cleanup:
   pthread_mutex_unlock(&ch->mutex);
   return status;
 }
-=== FILE: Sources/TB4NetC/TTDDCPUQ8.c ===
+=== FILE: V3/Sources/TB4NetC/TTDDCPUQ8.c ===
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
@@ -16021,7 +16021,7 @@ void ttdd_cpu_router_topk10(
     }
   }
 }
-=== FILE: Sources/TB4NetC/include/TB4NetMessageChannel.h ===
+=== FILE: V3/Sources/TB4NetC/include/TB4NetMessageChannel.h ===
 #ifndef TTDD_TB4NET_MESSAGE_CHANNEL_H
 #define TTDD_TB4NET_MESSAGE_CHANNEL_H
 
@@ -16258,7 +16258,7 @@ void ttdd_cpu_q8_gemv_m4_sdot_pre3(const char *qs, const uint16_t *scales,
 #endif
 
 #endif
-=== FILE: Sources/TTDDMemoryBandwidth/TTDDMemoryBandwidth.c ===
+=== FILE: V3/Sources/TTDDMemoryBandwidth/TTDDMemoryBandwidth.c ===
 #include "TTDDMemoryBandwidth.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -16443,7 +16443,7 @@ void ttdd_bandwidth_sampler_destroy(TTDDBandwidthSampler *sampler) {
     }
     free(sampler);
 }
-=== FILE: Sources/TTDDMemoryBandwidth/V2GateLookaheadNEON.c ===
+=== FILE: V3/Sources/TTDDMemoryBandwidth/V3GateLookaheadNEON.c ===
 #include "TTDDMemoryBandwidth.h"
 
 #include <arm_neon.h>
@@ -16588,7 +16588,7 @@ void ttdd_v2_project_q8_gate_sdot(
         }
     }
 }
-=== FILE: Sources/TTDDMemoryBandwidth/include/TTDDMemoryBandwidth.h ===
+=== FILE: V3/Sources/TTDDMemoryBandwidth/include/TTDDMemoryBandwidth.h ===
 #ifndef TTDDMemoryBandwidth_h
 #define TTDDMemoryBandwidth_h
 
@@ -16637,7 +16637,7 @@ void ttdd_v2_project_q8_gate_sdot(
 #endif
 
 #endif
-=== FILE: V3/Sources/TTDDv3/V2ANEPrefillHelper.swift ===
+=== FILE: V3/Sources/TTDDv3/V3ANEPrefillHelper.swift ===
 import Foundation
 
 /// Fixed-shape ANE prefill layout and pre-load fallback policy (`V2-M5.2`).
@@ -16792,7 +16792,7 @@ public enum V2ANEPrefillHelper {
         return FallbackDecision(reason: .none, projectedFootprintMiB: projected)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2ANERelayout.swift ===
+=== FILE: V3/Sources/TTDDv3/V3ANERelayout.swift ===
 import CoreML
 import Darwin
 import Foundation
@@ -17084,7 +17084,7 @@ public final class V2ANISurfacePair: @unchecked Sendable {
         )
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2AdaptiveWaveEngine.swift ===
+=== FILE: V3/Sources/TTDDv3/V3AdaptiveWaveEngine.swift ===
 import Darwin
 import Foundation
 import Metal
@@ -17690,7 +17690,7 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         Int64(after.swapouts) - Int64(before.swapouts)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2ArtifactLoader.swift ===
+=== FILE: V3/Sources/TTDDv3/V3ArtifactLoader.swift ===
 import CryptoKit
 import Darwin
 import Foundation
@@ -18768,7 +18768,7 @@ public enum V2ArtifactLoader {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2Codecs.swift ===
+=== FILE: V3/Sources/TTDDv3/V3Codecs.swift ===
 import Accelerate
 import Foundation
 
@@ -19564,7 +19564,7 @@ public enum Hobbit2D32Codec {
         return (w1, w2)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2DistributedModelRunner.swift ===
+=== FILE: V3/Sources/TTDDv3/V3DistributedModelRunner.swift ===
 import Core
 import CoreML
 import Darwin
@@ -28787,7 +28787,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         )
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2Engine.swift ===
+=== FILE: V3/Sources/TTDDv3/V3Engine.swift ===
 import Foundation
 
 /// One M4.4 qualification cell. This type describes work; it does not imply that a backend has
@@ -28936,7 +28936,7 @@ private struct UnavailableBackend: V2QualificationBackend {
         )
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2Formats.swift ===
+=== FILE: V3/Sources/TTDDv3/V3Formats.swift ===
 import Foundation
 
 // MARK: - V2 Page & File Format Constants (Rev 9 Locked Spec)
@@ -29617,7 +29617,7 @@ public struct V2NodeManifest: Codable, Equatable, Sendable {
         self.hotExpertSlots = hotExpertSlots
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2LookaheadStreamer.swift ===
+=== FILE: V3/Sources/TTDDv3/V3LookaheadStreamer.swift ===
 import Accelerate
 import Core
 import Darwin
@@ -30663,7 +30663,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         )
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2MacroBlockExecutor.swift ===
+=== FILE: V3/Sources/TTDDv3/V3MacroBlockExecutor.swift ===
 import Foundation
 import Metal
 import MetalBackendV2
@@ -31584,7 +31584,7 @@ public final class V2SplitPassController: @unchecked Sendable {
         wallEndUptime = ProcessInfo.processInfo.systemUptime
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2MemoryArena.swift ===
+=== FILE: V3/Sources/TTDDv3/V3MemoryArena.swift ===
 import Darwin
 import Foundation
 import Metal
@@ -32406,7 +32406,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2MetricsWriter.swift ===
+=== FILE: V3/Sources/TTDDv3/V3MetricsWriter.swift ===
 import Darwin
 import Foundation
 
@@ -32593,7 +32593,7 @@ public final class V2MetricsWriter: @unchecked Sendable {
         try? data.write(to: path, options: .atomic)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2NVMeReader.swift ===
+=== FILE: V3/Sources/TTDDv3/V3NVMeReader.swift ===
 import Darwin
 import Foundation
 
@@ -33015,7 +33015,7 @@ public final class V2NVMeReader: @unchecked Sendable {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2OpenAIServingAdapter.swift ===
+=== FILE: V3/Sources/TTDDv3/V3OpenAIServingAdapter.swift ===
 import Darwin
 import Foundation
 import Runtime
@@ -33959,7 +33959,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2PixtralBridge.swift ===
+=== FILE: V3/Sources/TTDDv3/V3PixtralBridge.swift ===
 import Darwin
 import Foundation
 import Runtime
@@ -34050,7 +34050,7 @@ public final class V2PixtralBridge: @unchecked Sendable {
     /// callers retain explicit ownership of their scratch allocation.
     public func releaseResidentPages() { store.releaseResidentPages() }
 }
-=== FILE: V3/Sources/TTDDv3/V2PolledRingEngine.swift ===
+=== FILE: V3/Sources/TTDDv3/V3PolledRingEngine.swift ===
 import Foundation
 import Metal
 
@@ -34695,7 +34695,7 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         tb4BF16AddInplace(destination, source, count)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2PrefixDiskCache.swift ===
+=== FILE: V3/Sources/TTDDv3/V3PrefixDiskCache.swift ===
 import Core
 import CryptoKit
 import Foundation
@@ -34996,7 +34996,7 @@ public enum V2PrefixDiskCache {
         cache.discard(.expertWarm, key: key)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2RadixCoWStatePool.swift ===
+=== FILE: V3/Sources/TTDDv3/V3RadixCoWStatePool.swift ===
 import Darwin
 import Foundation
 import MetalBackend
@@ -37582,7 +37582,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2S3FIFOExpertCache.swift ===
+=== FILE: V3/Sources/TTDDv3/V3S3FIFOExpertCache.swift ===
 import Darwin
 import Foundation
 
@@ -38787,7 +38787,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         inGhostBitmap[w] |= (UInt64(1) << UInt64(key & 63))
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2SequentialPrefill.swift ===
+=== FILE: V3/Sources/TTDDv3/V3SequentialPrefill.swift ===
 import Darwin
 import Foundation
 
@@ -39382,7 +39382,7 @@ public enum V2SequentialExpertSweep {
         defaultRingBytes - 2 * bufferStrideSlices * V2Constants.hobbitSliceBytes
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2SpeculativeTree.swift ===
+=== FILE: V3/Sources/TTDDv3/V3SpeculativeTree.swift ===
 import Foundation
 
 /// Verbatim speculative tree templates for `Continuous-16` (`V2-M4.2`).
@@ -39589,7 +39589,7 @@ public enum V2SpeculativeTree: Sendable {
         return true
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2TekkenDraftHead.swift ===
+=== FILE: V3/Sources/TTDDv3/V3TekkenDraftHead.swift ===
 import Darwin
 import Foundation
 
@@ -40270,7 +40270,7 @@ public final class V2SlidingSinkMTPKV: @unchecked Sendable {
         try validateSession(sessionID)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2ThreadTopology.swift ===
+=== FILE: V3/Sources/TTDDv3/V3ThreadTopology.swift ===
 import Darwin
 import Foundation
 import SQLite3
@@ -40708,7 +40708,7 @@ public enum V2ThreadTopology {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2Tier2Promotion.swift ===
+=== FILE: V3/Sources/TTDDv3/V3Tier2Promotion.swift ===
 import Foundation
 
 /// Plan-only `+128 MiB` Tier-2 POSIX to Dynamic-Tier-1 working-set mapping
@@ -40789,7 +40789,7 @@ public enum V2Tier2Promotion {
         }
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2Trace.swift ===
+=== FILE: V3/Sources/TTDDv3/V3Trace.swift ===
 import Darwin
 import Foundation
 
@@ -40831,7 +40831,7 @@ public enum V2Trace {
         fflush(stdout)
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2TreeMTPExecutionEngine.swift ===
+=== FILE: V3/Sources/TTDDv3/V3TreeMTPExecutionEngine.swift ===
 import Darwin
 import Foundation
 import Metal
@@ -41793,7 +41793,7 @@ internal final class V2Profile0MXFP4Streamer: @unchecked Sendable {
         return descriptors
     }
 }
-=== FILE: V3/Sources/TTDDv3/V2TreeRejectionSampler.swift ===
+=== FILE: V3/Sources/TTDDv3/V3TreeRejectionSampler.swift ===
 import Darwin
 import Foundation
 

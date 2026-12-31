@@ -91,3 +91,14 @@ shinka_task/shinka_overnight.yaml
 shinka_task/autopilot_config.yaml
 shinka_task/baseline_metrics.json
 EVOLUTION_REPORT.md
+
+# Optimizer pipeline runtime state and local secrets
+optimizer_pipeline/llm_backends.yaml
+optimizer_pipeline/llm_backends.local.yaml
+optimizer_pipeline/.optimizer.lock
+optimizer_pipeline/logs/
+optimizer_pipeline/tasks/
+optimizer_pipeline/cycles/
+optimizer_pipeline/state.db
+optimizer_pipeline/state.db-*
+optimizer_pipeline/bin/

@@ -3,8 +3,8 @@
 into a standalone .metal file for the side prototype.
 
 Reads (read-only):
-  <src-root>/Sources/MetalBackendV2/V2ShaderLibrary.swift
-  <src-root>/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift
+  <src-root>/V3/Sources/MetalBackendV2/V3ShaderLibrary.swift
+  <src-root>/V3/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift
 Writes:
   <out.metal>
 """
@@ -42,8 +42,8 @@ def main() -> int:
     ap.add_argument("--src-root", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    shader_lib = os.path.join(args.src_root, "Sources/MetalBackendV2/V2ShaderLibrary.swift")
-    bimodal = os.path.join(args.src_root, "Sources/MetalBackendV2/BimodalLatentMoEShaders.swift")
+    shader_lib = os.path.join(args.src_root, "V3/Sources/MetalBackendV2/V3ShaderLibrary.swift")
+    bimodal = os.path.join(args.src_root, "V3/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift")
     bootstrap = extract_multiline_string(shader_lib, "public static let bootstrapSource: String")
     moe = extract_multiline_string(bimodal, "public static let source: String")
     combined = bootstrap + "\n\n" + moe + "\n"

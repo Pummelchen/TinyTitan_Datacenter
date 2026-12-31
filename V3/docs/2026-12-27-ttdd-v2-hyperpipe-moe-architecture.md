@@ -223,7 +223,7 @@ flowchart TB
 | **`V2-M1.2`** | **Two-Tier `S3-FIFO` (`3,058` `IOGPU` + `1,200` POSIX Tier-2 = `4,258` Target Slots) Cache Manager** (`Sources/TTDDv2/V2S3FIFOExpertCache.swift`) | Lock-free per-block `Small(20%)/Main(80%)/Ghost(512)` queues + atomic `PINNED_THIS_STEP` DMA guard. | 4-stream router trace replay combined (`T1 + T2`) hit rate: **`≥ 86.5%` (`S=4`)** and **`≥ 89.3%` (`S=1`)**. |
 | **`V2-M1.3`** | **Decoupled `65,536`-Tok Wired `FP8` Indexer + Two-Tier (`42.7K–64.7K`-Tok RAM) Radix-CoW KV + Circular Sliding-Sink MTP KV + `32`-Layer `BF16` `GDP` Pool** (`Sources/TTDDv2/V2RadixCoWStatePool.swift`) | Permanent `66.0 MiB` (`65,536`-tok) `FP8` Indexer + `82.0 MiB` T1 `IOGPU` KV (`19,712` tok) + `95.5 MiB` unwired POSIX T2 KV (`23,040` `8`-bit / `45,056` `4`-bit-demoted tok) + `2.80 MiB` (`64` sink + `256`/sess × `16`) circular MTP Block-40 KV + `216 MiB` GDP pool. | `16`-session `8,800`-tok fork **`≤ 1.50 ms` total**; **`40,500`-physical-token 4-stream test records `0` KV SSD reads, `0` Indexer SSD reads, and `≤ 2.80 MiB` bounded MTP KV!** |
 | **`V2-M1.4`** | **E-Core Frontend Isolation & 16-Session Zero-Swap Torture Gate** (`Sources/TTDDv2/V2ThreadTopology.swift`) | Pin HTTP/Tokenizer/XGrammar/SQLite (`4 MiB` cap) to `QOS_CLASS_UTILITY`; run 30-min 4-node 16-session memory churn soak. | **`swapouts_delta == 0` and `swapins_delta == 0`** across all 4 nodes; `0` Rank-0 P-core steals (`p99` barrier jitter **`≤ 35 µs`**). |
-| **`V2-M2.1`** | **M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels** (`Sources/MetalBackendV2/Q8G32LinearShaders.swift` (Metal source string, compiled at startup per Section 6.1.A)) | `M=1..4` `char16` GEMV + `M=5..32` `8×8` MMA; parallel pre-attention `down_proj [768,3072]` & post-norm 4-way column-sharded `up_proj [3072,192]`. | Cosine vs `BF16` **`≥ 0.9998`**; effective kernel DRAM **`66 .. 76 GB/s`**; 40-block trunk linear GPU time: **`17.2..20.0 ms` (`M=6`)**, **`19.0..22.2 ms` (`M=20`)**. |
+| **`V2-M2.1`** | **M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels** (`V3/Sources/MetalBackendV2/Q8G32LinearShaders.swift` (Metal source string, compiled at startup per Section 6.1.A)) | `M=1..4` `char16` GEMV + `M=5..32` `8×8` MMA; parallel pre-attention `down_proj [768,3072]` & post-norm 4-way column-sharded `up_proj [3072,192]`. | Cosine vs `BF16` **`≥ 0.9998`**; effective kernel DRAM **`66 .. 76 GB/s`**; 40-block trunk linear GPU time: **`17.2..20.0 ms` (`M=6`)**, **`19.0..22.2 ms` (`M=20`)**. |
 | **`V2-M2.2`** | **`12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels** (`BimodalLatentMoEShaders.swift`) | Reads CPU-populated `slotDescriptor[]` (written during parallel `Attention` after `gateReady`) + `1..3`-row GEMV & `≥4`-row `8×8` MMA (`816 KiB` `MXFP4` & `544 KiB` `HOBBIT-2D32` Variant D `4D-1024` w/ row gain $\gamma$). | Radix bucket **`≤ 18 µs/layer`**; bit-exact Metal == CPU `decodeReference` & routed-latent cosine **`≥ 0.990`** on real activations; 28-layer resident MoE GPU time: **`6.2..7.8 ms` (`M=6`)**, **`14.5..17.2 ms` (`M=20`)**. |
 | **`V2-M2.3`** | **Ancestor-Indexed `4`-Tap `conv1d` + In-SRAM `[128×64]` `Tree-GDP` + Per-Session Unioned Replicated Sparse MQA** (`TreeGDPAndSparseMQAShaders.swift`) | `gdp_tree_conv1d_prep_v2` gathers `[anc3[v], anc2[v], anc1[v], v]` taps (zero sibling leakage!) + single-load `16.0 KiB` per-V-head in-SRAM `Tree-GDP` (`max |diff| < 1e-3` vs per-branch rollout!) + per-session unioned top-`2048` KV gather. | `32`-layer ancestor-`conv1d` & in-SRAM `Tree-GDP` + `8`-layer unioned Sparse MQA (`16K` ctx): **`≤ 2.3 ms` (`M=6`)**, **`≤ 3.9 ms` (`M=20`)**. |
 | **`V2-M2.4`** | **`10 × 4`-Block Macro-CB GPU + Early `gateReady -> slotsReady` Handshake Gate** (`Sources/TTDDv2/V2MacroBlockExecutor.swift`) | `4` blocks per `MTLCommandBuffer`: `gate -> signal(gateReady) -> Attention + down_proj -> wait(slotsReady) -> RoutedMoE -> signal(attnLatentReady)` (`72` block ring barriers: `4` Dense × 2 + `8` attention-only × 1 + `28` MoE × 2). | Full 40-block GPU+handshake step (`16K` ctx, `100%` RAM/Tier-2 hits, local mocked ring): **`25.5..29.2 ms` (`M=6`)**, **`37.5..42.8 ms` (`M=20`)**, `0` allocations. |
@@ -619,7 +619,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 #### Task Card `V2-M2.1` — M2-Native `Q8_G32` Trunk GEMV & `8×8` `simdgroup_matrix` Kernels
 - **Goal:** Sustain `66..76 GB/s` effective DRAM bandwidth (`~89%` of the M2 `8` GPU-core ceiling) across all `Q8_G32` trunk projections for both small batches (`M = 1..4` GEMV) and multi-node speculative batches (`M = 5..32` `8×8` `simdgroup_matrix` MMA), including parallel pre-attention `down_proj [768, 3072]` and post-norm 4-way column-sharded `up_proj [3072, 192]`.
 - **Files to Create / Edit:**
-  - Create `Sources/MetalBackendV2/Q8G32LinearShaders.swift` (Metal source string, compiled at startup per Section 6.1.A) (and Swift pipeline loader `Sources/MetalBackendV2/V2ShaderLibrary.swift` using `MTLCompileOptions` `.languageVersion = .version3_1`).
+  - Create `V3/Sources/MetalBackendV2/Q8G32LinearShaders.swift` (Metal source string, compiled at startup per Section 6.1.A) (and Swift pipeline loader `V3/Sources/MetalBackendV2/V3ShaderLibrary.swift` using `MTLCompileOptions` `.languageVersion = .version3_1`).
   - Create `Tests/TTDDv2Tests/V2Q8G32LinearKernelTests.swift`.
 - **Exact Metal Kernel Specifications:**
   1. **`q8_g32_gemv_m1_to_4` (`M in 1..4`, `threadsPerThreadgroup = 128 = 4 simdgroups`, `8` output rows per threadgroup, `2` rows per simdgroup):**
@@ -648,7 +648,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 #### Task Card `V2-M2.2` — `12 µs` Radix-Bucket + Bimodal 2-Matrix Squared-ReLU Latent-MoE Kernels
 - **Goal:** Dispatch all `M × 10` routed expert assignments per MoE layer (`60` pairs at `M = 6`, `200` pairs at `M = 20`) in `2` GPU launches (`radix_bucket` + `bimodal_moe_w1_sqrelu_w2`) supporting mixed `816 KiB` `MXFP4` hot slots and `544 KiB` `HOBBIT-2D32` Tier-1 slots in the same `expertArenaBuffer`.
 - **Files to Create / Edit:**
-  - Create `Sources/MetalBackendV2/BimodalLatentMoEShaders.swift` (Metal source string, compiled at startup per Section 6.1.A).
+  - Create `V3/Sources/MetalBackendV2/BimodalLatentMoEShaders.swift` (Metal source string, compiled at startup per Section 6.1.A).
   - Create `Tests/TTDDv2Tests/V2BimodalLatentMoETests.swift`.
 - **Exact Descriptor Struct & Dual-Codec Kernel Math:**
   1. **CPU-Populated `V2ExpertSlotDescriptor` (`16 B` per expert `0..<512` per MoE block, stored in `scratchRingBuffer` as `2` waves × `29` tables (`28` target + `1` MTP) × `512` × `16 B` = `475,136 B`, NOT in `expertArenaBuffer`; written by `P-Core 2` during parallel `Attention` before signaling `slotsReady`):**
@@ -686,7 +686,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 #### Task Card `V2-M2.3` — Ancestor-Indexed `4`-Tap `conv1d` + In-SRAM `[128×64]` `Tree-GDP` + Per-Session Unioned NoPE Sparse MQA
 - **Goal:** Run speculative trees (`V = 1..6` nodes per session, `S = 1..16` sessions) through all `32` `GDP` recurrent blocks and all `8` `Sparse MQA (DSA)` blocks in `<= 2.3 ms` (`M = 6`) / `<= 3.9 ms` (`M = 20`) with **zero sibling leakage** in `conv1d` or `GDP` state and **zero RoPE corruption**.
 - **Files to Create / Edit:**
-  - Create `Sources/MetalBackendV2/TreeGDPAndSparseMQAShaders.swift` (Metal source string, compiled at startup per Section 6.1.A).
+  - Create `V3/Sources/MetalBackendV2/TreeGDPAndSparseMQAShaders.swift` (Metal source string, compiled at startup per Section 6.1.A).
   - Create `Tests/TTDDv2Tests/V2TreeGDPAndSparseMQATests.swift`.
 - **Exact Kernel Designs & Mathematical Guardrails:**
   1. **Kernel 1 (`gdp_tree_conv1d_prep_v2`) — Ancestor-Indexed `4`-Tap Causal Depthwise `conv1d` + `SiLU`:**
@@ -752,12 +752,12 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
 #### Task Card `V2-M3.1` — `< 2 µs` C99-Fenced Userland-Polled `MTLSharedEvent` Chained Raw-L2 Ring (`P-Core 1`)
 - **Goal:** Eliminate all `72` per-block `MTLSharedEventListener` / IOKit Mach-port round-trips (`~6.4 ms/step` overhead in naive event listeners) and drive 4-node Thunderbolt 4 raw-L2 (`EtherType 0x88B5`) `FP16`/`BF16` AllReduces in `140..175 µs` (`M = 1`), `160..195 µs` (`M = 6`), and `225..270 µs` (`M = 20`) from a dedicated `P-Core 1` spin-poller.
 - **Files to Create / Edit:**
-  - Edit `Sources/TB4NetC/include/TB4NetMessageChannel.h` and `Sources/TB4NetC/TB4NetMessageChannel.c` (compiled with `-O2 -std=c99` per `Package.swift`; do **NOT** touch `Vendor/TB4Net/`!).
+  - Edit `V3/Sources/TB4NetC/include/TB4NetMessageChannel.h` and `V3/Sources/TB4NetC/TB4NetMessageChannel.c` (compiled with `-O2 -std=c99` per `Package.swift`; do **NOT** touch `Vendor/TB4Net/`!).
   - Create `Sources/TTDDv2/V2PolledRingEngine.swift`.
   - Create `Tests/TTDDv2Tests/V2PolledRingTests.swift`.
   - Create **`tools/run_v2_4node_test.sh`** (used by `V2-M3.1`, `V2-M3.3`, `V2-M4.1`, `V2-M4.3`, `V2-M5.1`, `V2-M5.2`, `V2-M5.3`; argument = XCTest filter): `set -euo pipefail`; (1) refuse to start unless `tinytitan-ring.sh` reports all 4 TB4 peers and every node has `≥ 4.3 GiB` free (`vm_stat`); (2) refuse while production `ttdd` holds wired memory, unless the operator passes `--pause-prod`, which stops `com.pummelchen.tinytitan-watchdog` and restores it in an `EXIT` trap; (3) on `node1` run `swift build -c release --build-tests`, then `rsync -a --delete` `~/Downloads/TTDD/src-v2/` (including `.build/`) to `node2`–`node4`; (4) start `swift test -c release --skip-build --filter <filter>` on all 4 nodes in parallel over `ssh` with `TTDD_V2_RANK=0..3`, write logs to `~/Downloads/TTDD/logs/v2-tests/<filter>-<UTC timestamp>/`, and exit non-zero if any rank fails or any `[V2-TRACE]` line is outside its bounds. It never touches `bin/ttdd-test` or `mistral-run/ttdd-test`.
 - **Exact C99 & Swift Implementation:**
-  1. Add these exact C99 inline fences & ARM64 `yield` hint to `Sources/TB4NetC/include/TB4NetMessageChannel.h`:
+  1. Add these exact C99 inline fences & ARM64 `yield` hint to `V3/Sources/TB4NetC/include/TB4NetMessageChannel.h`:
      ```c
      #include <stdatomic.h>
      static inline void tb4_arm64_yield(void) {
@@ -768,7 +768,7 @@ ssh node1 'cd ~/Downloads/TTDD/src-v2 && swift test -c release --filter TTDDv2Te
      static inline void tb4_fence_acquire(void) { atomic_thread_fence(memory_order_acquire); }
      static inline void tb4_fence_release(void) { atomic_thread_fence(memory_order_release); }
      ```
-  2. Add C99 cut-through chained bidirectional/ring `BF16` AllReduce `int tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch, uint16_t *inout_bf16, size_t count, uint32_t step_seq)` in `Sources/TB4NetC/TB4NetMessageChannel.c`:
+  2. Add C99 cut-through chained bidirectional/ring `BF16` AllReduce `int tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch, uint16_t *inout_bf16, size_t count, uint32_t step_seq)` in `V3/Sources/TB4NetC/TB4NetMessageChannel.c`:
      - Split `count * 2` bytes (`12..150 KiB` for `[3072..3840, M]`) into `<= 8,800 B` raw-L2 BPF jumbo/standard frames (`EtherType 0x88B5`, preserving existing stall-recovery sequence numbers from commit `7b828404`).
      - Pipeline `3` Reduce-Scatter ring hops + `3` AllGather ring hops using ARM NEON `BF16 -> FP32 -> BF16` vector addition (`vcvtq_f32_bf16` / shift-left-16 `vshll_n_u16` + `vaddq_f32` + round-to-nearest-even `BF16`) as each `8.8 KiB` chunk arrives on BPF (`2,500 µs` spin window) rather than waiting for the entire `150 KiB` message before forwarding hop 2!
   3. On `P-Core 1` (`V2PolledRingEngine.swift`), poll `ringEvent.signaledValue` with **mandatory acquire/release fences** (learned from `39c298d5` AGX coherency fix):
