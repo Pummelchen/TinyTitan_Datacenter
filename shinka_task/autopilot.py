@@ -45,7 +45,7 @@ FLASH_MODEL = LOCAL_MODEL_SPEC
 LLM_REASONING = FLASH_MODEL
 LLM_FAST = FLASH_MODEL
 MAX_API_USD = 20.0
-MAX_WALL_SEC = 10 * 3600  # 10 hours
+MAX_WALL_SEC = int(os.environ.get("SHINKA_MAX_WALL_SEC", str(7 * 24 * 3600)))  # multi-day default
 BATCH_SIZE = 25
 
 sys.path.insert(0, str(TASK_DIR))
@@ -56,15 +56,20 @@ import provider_config as pc  # noqa: E402
 import proxy_control  # noqa: E402
 
 TASK_SYS_MSG = """You are evolving the TTDD V3 distributed inference engine on a 4-node Apple M2 cluster.
-The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, V3/Sources/MetalBackendV2/, V3/Sources/TB4NetC/, V3/Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent.
+
+The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, V3/Sources/MetalBackendV2/, V3/Sources/TB4NetC/, V3/Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent. Do not edit tests, prompts, model files, manifests, Package.swift flags, or quantization formats.
+
+HARD TARGETS (both must be reached):
+- S1 single-session decode >= 25.0 tok/s (<= 40.0 ms/step) on canonical prompt "difference swift vs c++ in detail in 10 chapters"
+- S4 four-session distinct-prompt continuous batching >= 90.0 tok/s aggregate (<= 44.4 ms/step) on the locked V3/BENCHMARK_PROMPTS.md prompts
+- Exact all-MXFP4 / TP4 quality gate PASS (ppl_delta_pct <= 0.65%, greedy_agreement_pct >= 98.0%), zero NaN/Inf, zero swapout delta on all four nodes, peak RSS <= 6.00 GB/node with Tier-3 KV disk cache active.
+No quantization downgrade of Nano and no quality-losing format change.
 
 Physical platform facts (roofline charter, no architectural direction prescribed):
-- 4x Apple M2 nodes, 8 GiB unified memory each; evaluator hard gate is peak process RSS <= 6.00 GB/node (valid only when the Tier-3 KV disk page cache is active/working) and zero macOS swapout delta. Exceeding stalls or disqualifies.
-- Raw-L2 Thunderbolt ring (EtherType 0x88B5; no TCP/UDP for tensor traffic). Nominal unified memory bandwidth ~100 GB/s per node.
-- Fixed workload: deterministic greedy inference; golden greedy token outputs, held-out logit/perplexity gate, and zero-swap gate are mandatory.
-- Evaluator reports prefill tok/s, single-stream decode tok/s (S1), 4-session shared/forked decode tok/s (S4), 4-session distinct-prompt decode tok/s (S4-distinct), Tree-MTP single/four-session tok/s, cache hit rate / misses per token / NVMe MB per token / prefetch precision / resolve latency, compute % vs inter-node sync wait %, M2 memory-bandwidth utilization %, peak RSS per node.
-- Objective to maximize: combined_score = 0.49*(decode_tok_s/baseline_decode_tok_s) + 0.21*(prefill_tok_s/baseline_prefill_tok_s) + 0.10*(s4_distinct_tok_s/baseline_s4_distinct_tok_s) + 0.10*(tree_mtp_tok_s/baseline_tree_mtp_tok_s) + 0.10*(cache_budget_ratio), baseline 1.000.
-No optimization idea or technique is prescribed; any valid restructuring within the mutable engine tree that compiles and passes correctness/hardware gates is allowed."""
+- 4x Apple M2 nodes, 8 GiB unified memory each; raw-L2 Thunderbolt ring (EtherType 0x88B5; no TCP/UDP for tensor traffic), nominal unified memory bandwidth ~100 GB/s per node.
+- Fixed workload: deterministic greedy inference; evaluator reports S1, S4 fork, S4-distinct, Tree-MTP, cache hit/miss/NVMe/prefetch/resolve telemetry, sync-wait/compute %, bandwidth utilization %, peak RSS per node.
+
+Objective to maximize: combined_score = 0.40*(s1_tok_s/25.0) + 0.60*(s4_distinct_tok_s/90.0); score is NOT a speedup-vs-baseline ratio. Success requires BOTH hard targets plus quality/zero-swap gates. Improve decode tok/s through structural changes: reduce sync/event barriers, overlap CPU/GPU work, hide cache/NVMe/DMA latency, fuse/offload tiny kernels, improve ring scheduling and cache residency while preserving exactness. No optimization idea or technique is prescribed; any valid restructuring within the mutable engine tree that compiles and passes gates is allowed."""
 
 
 def log(msg: str) -> None:
@@ -171,7 +176,7 @@ def run_baseline_measurement(env: Dict[str, str]) -> Dict[str, Any]:
     ]
     t0 = time.time()
     calib_sec = None
-    p = subprocess.run(cmd, env=eval_env, capture_output=True, text=True, timeout=600)
+    p = subprocess.run(cmd, env=eval_env, capture_output=True, text=True, timeout=1800)
     if p.returncode != 0:
         raise RuntimeError(f"baseline evaluator failed rc={p.returncode}: {p.stderr[-2000:]}")
     correct = json.loads((BASELINE_EVAL_DIR / "correct.json").read_text())
@@ -550,7 +555,9 @@ def write_report(
         "",
         "| Metric | Baseline | Current Champion |",
         "|---|---:|---:|",
-        f"| Combined score | {base_score:.4f} | {cur_score:.4f} |",
+        f"| Target score (0.4*S1/25+0.6*S4d/90) | {base_score:.4f} | {cur_score:.4f} |",
+        f"| HARD TARGETS | S1>=25 / S4d>=90 | S1={cur_metrics.get('s1_tok_s', baseline.get('s1_tok_s'))} / S4d={cur_metrics.get('s4_distinct_tok_s', baseline.get('s4_distinct_tok_s'))} |",
+        f"| Target success | 0 | {cur_metrics.get('target_success', 0)} |",
         f"| Speedup % | 0.00% | {speedup_pct:.2f}% |",
         f"| Decode tok/s (S1) | {baseline.get('s1_tok_s', 0):.3f} | {decode if decode is not None else 'n/a'} |",
         f"| Decode tok/s (S4 aggregate) | {baseline.get('s4_tok_s', 0):.3f} | {cur_metrics.get('s4_tok_s', 'n/a')} |",
@@ -713,6 +720,22 @@ def monitor_and_drive(
             rejected = len([p for p in programs if not p.get("correct_bool")])
             spend = total_api_spend()
             max_gen = max([int(p.get("generation") or 0) for p in programs] or [0])
+            # Hard-target success check on the current champion.
+            cm_check = state.get("champion_metrics") or {}
+            if not cm_check:
+                cm_check = baseline
+            c_s1 = cm_check.get("s1_tok_s")
+            c_s4 = cm_check.get("s4_distinct_tok_s")
+            c_q = cm_check.get("quality_passed", cm_check.get("quality_passed"))
+            if (
+                isinstance(c_s1, (int, float)) and c_s1 >= 25.0
+                and isinstance(c_s4, (int, float)) and c_s4 >= 90.0
+                and bool(cm_check.get("target_success", 0))
+            ):
+                outcome = "target_reached"
+                log(f"TARGET REACHED: S1={c_s1:.3f} tok/s >= 25.0 and S4-distinct={c_s4:.3f} tok/s >= 90.0")
+                notify("TTDD target reached", f"S1={c_s1:.2f} tok/s, S4-distinct={c_s4:.2f} tok/s")
+                break
             # Best verified non-baseline candidate
             if valid:
                 best = max(valid, key=lambda p: float(p.get("combined_score") or -1e9))
@@ -776,16 +799,17 @@ def monitor_and_drive(
                 state["exploration_mode"] = True
                 log(f"stagnation shake-up triggered at gen {max_gen} (>=40 gens without 1% gain); next batch exploration mix")
                 append_event("shakeup", {"generation": max_gen, "score": current_best})
-            if stagnation_gens >= 80:
-                outcome = "stagnation_stop"
-                log(f"stopping early: 80 generations without >=1% gain at gen {max_gen}")
-                break
+            if stagnation_gens >= 80 and not exploration:
+                exploration = True
+                state["exploration_mode"] = True
+                log(f"deep stagnation at gen {max_gen} (>=80 gens without >=1% gain); switching to exploration, not stopping")
+                append_event("deep_shakeup", {"generation": max_gen, "score": current_best})
             # Roofline saturation stop (champion metrics)
             cm = state.get("champion_metrics") or {}
             bw = cm.get("bandwidth_util_pct")
-            if isinstance(bw, (int, float)) and best_score_or_base(state, baseline) >= baseline_score and bw >= 80.0:
+            if bool(cm.get("target_success", 0)) and isinstance(bw, (int, float)) and bw >= 80.0:
                 outcome = "roofline_saturation"
-                log(f"stopping early: bandwidth roofline utilization {bw:.2f}% >= 80%")
+                log(f"stopping: target reached with bandwidth roofline utilization {bw:.2f}% >= 80%")
                 break
             # Envelope checks
             if now >= deadline:

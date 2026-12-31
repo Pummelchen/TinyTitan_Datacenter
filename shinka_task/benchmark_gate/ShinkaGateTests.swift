@@ -77,8 +77,8 @@ final class ShinkaGateTests: XCTestCase {
         }
 
         let warm = Int(env["TTDD_V3_PROBE_WARMUP"] ?? "") ?? 8
-        let s1Steps = Int(env["TTDD_V3_PROBE_S1_STEPS"] ?? "") ?? 16
-        let s4Steps = Int(env["TTDD_V3_PROBE_S4_STEPS"] ?? "") ?? 8
+        let s1Steps = Int(env["TTDD_V3_PROBE_S1_STEPS"] ?? "") ?? 32
+        let s4Steps = Int(env["TTDD_V3_PROBE_S4_STEPS"] ?? "") ?? 16
         let s1 = try measure(sessions: 1, warmup: warm, steps: s1Steps)
         let s4 = try measure(sessions: 4, warmup: warm, steps: s4Steps)
         V2Trace.emit([
@@ -109,8 +109,8 @@ final class ShinkaGateTests: XCTestCase {
         for s in 0..<4 {
             cur[s] = try runner.prefillSession(sessionID: s, promptTokens: prompts[s], captureAlignedPrefixCheckpoint: false)
         }
-        let distinctWarm = Int(env["TTDD_V3_PROBE_DISTINCT_WARMUP"] ?? "") ?? 4
-        let distinctSteps = Int(env["TTDD_V3_PROBE_DISTINCT_STEPS"] ?? "") ?? 4
+        let distinctWarm = Int(env["TTDD_V3_PROBE_DISTINCT_WARMUP"] ?? "") ?? 8
+        let distinctSteps = Int(env["TTDD_V3_PROBE_DISTINCT_STEPS"] ?? "") ?? 8
         for _ in 0..<distinctWarm {
             cur = try runner.stepDecodeK0(activeSessions: (0..<4).map { ($0, cur[$0]) })
         }
@@ -194,7 +194,7 @@ final class ShinkaGateTests: XCTestCase {
         ])
 
         // Logit/perplexity drift gate against profile-0 reference on fixed held-out tokens.
-        let qualityCount = Int(env["TTDD_SHINKA_QUALITY_TOKENS"] ?? "") ?? 16
+        let qualityCount = Int(env["TTDD_SHINKA_QUALITY_TOKENS"] ?? "") ?? 128
         let holdout = try V2TestSupport.realHoldoutTokenSequence(
             sourcePackagesRoot: srcRoot, rank: rank, targetEvalTokens: qualityCount
         )

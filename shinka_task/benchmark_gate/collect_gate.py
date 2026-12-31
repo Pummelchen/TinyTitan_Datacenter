@@ -39,13 +39,13 @@ BASE_ENV = {
     "TTDD_V3_PREFETCH_QOS": "utility",
     "TTDD_SHINKA_GATE": "1",
     "TTDD_V3_PROBE_WARMUP": "8",
-    "TTDD_V3_PROBE_S1_STEPS": "16",
-    "TTDD_V3_PROBE_S4_STEPS": "8",
-    "TTDD_V3_PROBE_DISTINCT_WARMUP": "4",
+    "TTDD_V3_PROBE_S1_STEPS": "32",
+    "TTDD_V3_PROBE_S4_STEPS": "16",
+    "TTDD_V3_PROBE_DISTINCT_WARMUP": "8",
     "TTDD_V3_PROBE_DISTINCT_STEPS": "8",
     "TTDD_SHINKA_TREE_WARMUP": "2",
     "TTDD_SHINKA_TREE_STEPS": "4",
-    "TTDD_SHINKA_QUALITY_TOKENS": "16",
+    "TTDD_SHINKA_QUALITY_TOKENS": "128",
     "TTDD_V2_K0_PROFILE": "1",
 }
 
@@ -273,9 +273,24 @@ def _clean_env() -> Dict[str, str]:
     return dict(os.environ)
 
 
+def _ensure_production_inactive() -> None:
+    """Fail closed if a production ttdd serve process is active on any node."""
+    def one(node: str) -> Optional[str]:
+        p = ssh(node, "pgrep -fl '^\\./(mistral-run|bin)/ttdd serve' || true", timeout=20)
+        out = (p.stdout or "").strip()
+        return f"{node}: {out}" if out else None
+    active = [x for x in _parallel(one, NODES) if x]
+    if active:
+        raise RuntimeError(
+            "production ttdd serve is active; pause production explicitly before running V3 optimizer gate: "
+            + "; ".join(active)
+        )
+
+
 def run_fixed_gate(tag: str, timeout_s: int, env_extra: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Run fixed 4-rank gate with hard wall timeout and unconditional cleanup."""
     env_extra = env_extra or {}
+    _ensure_production_inactive()
     vm_before = collect_vm_states()
     start = time.time()
     deadline = start + timeout_s

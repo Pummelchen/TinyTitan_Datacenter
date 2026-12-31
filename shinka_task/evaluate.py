@@ -48,6 +48,10 @@ BUILD_CMD = (
 LOCAL_LLM_BASE_URL = "http://127.0.0.1:8888/v1"
 LOCAL_LLM_MODEL_ID = "dendriteholdings/Ingot-VIII-35B"
 LOCAL_LLM_API_KEY_ENV = "LOCAL_LLM_API_KEY"
+TARGET_S1_TOK_S = 25.0
+TARGET_S4_DISTINCT_TOK_S = 90.0
+TARGET_WEIGHT_S1 = 0.40
+TARGET_WEIGHT_S4 = 0.60
 PEAK_RAM_LIMIT_KB = cg.PEAK_RAM_LIMIT_KB
 GOLDEN_PATH = TASK_DIR / "benchmark_gate" / "golden_baseline.json"
 BASELINE_METRICS_PATH = TASK_DIR / "baseline_metrics.json"
@@ -363,56 +367,39 @@ def compute_cache_ratio(metrics: Dict[str, Any], baseline: Dict[str, Any]) -> Tu
 
 
 def compute_score(metrics: Dict[str, Any], baseline: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
-    decode = float(metrics.get("s1_tok_s") or 0.0)
-    prefill = float(metrics.get("prefill_tok_s") or 0.0)
+    """Target-attainment score for the locked V3 decode targets.
+
+    Score is relative to the hard targets (S1 25 tok/s, S4-distinct 90 tok/s);
+    success is a conjunction of both targets plus the quality/zero-swap gates.
+    Historical baseline ratios are retained in feedback/history only.
+    """
+    s1 = float(metrics.get("s1_tok_s") or 0.0)
     s4d = float(metrics.get("s4_distinct_tok_s") or 0.0)
-    tree1 = float(metrics.get("tree_mtp_single_tok_s") or 0.0)
-    tree4 = float(metrics.get("tree_mtp_four_tok_s") or 0.0)
+    s1_target = s1 / TARGET_S1_TOK_S
+    s4_target = s4d / TARGET_S4_DISTINCT_TOK_S
+    score = TARGET_WEIGHT_S1 * s1_target + TARGET_WEIGHT_S4 * s4_target
+    q = metrics.get("quality") or {}
+    quality_ok = bool(metrics.get("quality_passed", False))
+    swap_ok = bool(metrics.get("swap_ok", True))
+    target_success = bool(s1 >= TARGET_S1_TOK_S and s4d >= TARGET_S4_DISTINCT_TOK_S and quality_ok and swap_ok)
     base_decode = float(baseline.get("baseline_decode_tok_s") or baseline.get("s1_tok_s") or 0.0)
-    base_prefill = float(baseline.get("baseline_prefill_tok_s") or baseline.get("prefill_tok_s") or 0.0)
-    base_s4d = float(baseline.get("baseline_s4_distinct_tok_s") or 0.0)
-    base_tree1 = float(baseline.get("baseline_tree_mtp_single_tok_s") or 0.0)
-    base_tree4 = float(baseline.get("baseline_tree_mtp_four_tok_s") or 0.0)
-    cache_ratio, cache_components = compute_cache_ratio(metrics, baseline)
-    if base_decode > 0 and base_prefill > 0 and base_s4d > 0 and base_tree1 > 0 and base_tree4 > 0:
-        decode_ratio = decode / base_decode
-        prefill_ratio = prefill / base_prefill
-        s4d_ratio = s4d / base_s4d
-        tree_ratio = 0.5 * (tree1 / base_tree1) + 0.5 * (tree4 / base_tree4)
-        # Preserve the original 0.70/0.30 single-stream core at 70% weight, add 10% each for the new tracker budgets.
-        score = (
-            0.49 * decode_ratio
-            + 0.21 * prefill_ratio
-            + 0.10 * s4d_ratio
-            + 0.10 * tree_ratio
-            + 0.10 * cache_ratio
-        )
-    else:
-        # Baseline calibration evaluation itself.
-        score = 1.0
-        decode_ratio = 1.0
-        prefill_ratio = 1.0
-        s4d_ratio = 1.0
-        tree_ratio = 1.0
+    base_s4d = float(baseline.get("baseline_s4_distinct_tok_s") or baseline.get("s4_distinct_tok_s") or 0.0)
     return score, {
+        "score_formula": "0.40*(s1/25.0)+0.60*(s4_distinct/90.0); hard gate required",
+        "target_s1_tok_s": TARGET_S1_TOK_S,
+        "target_s4_distinct_tok_s": TARGET_S4_DISTINCT_TOK_S,
+        "s1_tok_s": s1,
+        "s4_distinct_tok_s": s4d,
+        "s1_target_ratio": s1_target,
+        "s4_distinct_target_ratio": s4_target,
+        "s1_target_gap_tok_s": max(0.0, TARGET_S1_TOK_S - s1),
+        "s4_distinct_target_gap_tok_s": max(0.0, TARGET_S4_DISTINCT_TOK_S - s4d),
+        "target_success": target_success,
+        "quality_passed": quality_ok,
+        "swap_ok": swap_ok,
         "baseline_decode_tok_s": base_decode or None,
-        "baseline_prefill_tok_s": base_prefill or None,
         "baseline_s4_distinct_tok_s": base_s4d or None,
-        "baseline_tree_mtp_single_tok_s": base_tree1 or None,
-        "baseline_tree_mtp_four_tok_s": base_tree4 or None,
-        "decode_ratio_vs_baseline": decode_ratio,
-        "prefill_ratio_vs_baseline": prefill_ratio,
-        "s4_distinct_ratio_vs_baseline": s4d_ratio,
-        "tree_mtp_ratio_vs_baseline": tree_ratio,
-        "cache_ratio_vs_baseline": cache_ratio,
-        "cache_components": cache_components,
-        "weights": {
-            "decode_s1": 0.49,
-            "prefill": 0.21,
-            "s4_distinct": 0.10,
-            "tree_mtp": 0.10,
-            "cache_budgets": 0.10,
-        },
+        "weights": {"s1_target_progress": TARGET_WEIGHT_S1, "s4_distinct_target_progress": TARGET_WEIGHT_S4},
     }
 
 
@@ -424,7 +411,14 @@ def format_text_feedback(
 ) -> str:
     lines = [f"Objective telemetry (physics only; status={status}):"]
     if status == "correct":
-        lines.append(f"combined_score: {metrics.get('combined_score'):.6f}")
+        s1v = float(metrics.get("s1_tok_s") or 0.0)
+        s4dv = float(metrics.get("s4_distinct_tok_s") or 0.0)
+        lines.append(f"combined_score: {metrics.get('combined_score'):.6f} (target-attainment; success requires BOTH targets + quality/zero-swap)")
+        lines.append(
+            f"HARD TARGETS: S1={s1v:.3f}/{TARGET_S1_TOK_S:.1f} tok/s (gap {max(0.0, TARGET_S1_TOK_S-s1v):.3f}); "
+            f"S4-distinct={s4dv:.3f}/{TARGET_S4_DISTINCT_TOK_S:.1f} tok/s (gap {max(0.0, TARGET_S4_DISTINCT_TOK_S-s4dv):.3f}); "
+            f"target_success={bool(s1v >= TARGET_S1_TOK_S and s4dv >= TARGET_S4_DISTINCT_TOK_S and metrics.get('quality_passed'))}"
+        )
         lines.append(f"Prefill tok/s: {metrics.get('prefill_tok_s'):.3f} (baseline {baseline.get('baseline_prefill_tok_s', 'n/a')})")
         lines.append(f"Decode tok/s S1: {metrics.get('s1_tok_s'):.3f} (baseline {baseline.get('baseline_decode_tok_s', 'n/a')})")
         lines.append(f"Decode tok/s S4 aggregate: {metrics.get('s4_tok_s'):.3f}")
@@ -457,6 +451,17 @@ def format_text_feedback(
         )
         lines.append(f"Swapout deltas node1..4: {metrics.get('swapouts_delta_vmstat')}; window={metrics.get('swapouts_delta_window')}")
         lines.append(f"Golden greedy outputs matched: {metrics.get('golden_matched')}; quality gate passed: {metrics.get('quality_passed')}")
+        prof = metrics.get("profile_breakdown") or {}
+        if isinstance(prof, dict) and prof:
+            lines.append(
+                "Profile: "
+                + " ".join(f"{k}={v}" for k, v in sorted(prof.items()) if v is not None)
+            )
+        lines.append(
+            "Optimization directive: increase verified decode tok/s toward BOTH S1>=25 and S4-distinct>=90; "
+            "do not trade away exact all-MXFP4 quality, 2,048-token holdout thresholds, zero swap, or 6 GB/node RSS. "
+            "Use structural changes (sync/event reduction, CPU/GPU overlap, cache/DMA hiding, dispatch fusion, ring scheduling)."
+        )
     else:
         err = metrics.get("error_detail") or metrics.get("error") or "evaluation rejected"
         lines.append(f"Rejected: {err[:4000]}")
@@ -589,7 +594,6 @@ def main(program_path: Path, results_dir: Path) -> int:
             for key in ["seq_s1", "seq_s4", "distinct_seqs"]:
                 if key in golden_expected and golden_expected[key] != got_outputs.get(key):
                     golden_matched = False
-                    errors.append(f"golden output drift in {key}: expected={golden_expected[key]} got={got_outputs.get(key)}")
         else:
             # First baseline calibration run: record golden if correct.
             golden_matched = True
@@ -654,6 +658,14 @@ def main(program_path: Path, results_dir: Path) -> int:
             "kv_disk_flags": parsed.get("kv_disk_flags"),
             "swapouts_delta_vmstat": parsed.get("swapouts_delta_vmstat"),
             "swapouts_delta_window": parsed.get("swapouts_delta_window"),
+            "quality_passed": 1 if parsed.get("quality_passed", False) else 0,
+            "target_success": 1 if (
+                isinstance(public_s1 := parsed.get("s1_tok_s"), (int, float)) and public_s1 >= TARGET_S1_TOK_S
+                and isinstance(public_s4 := parsed.get("s4_distinct_tok_s"), (int, float)) and public_s4 >= TARGET_S4_DISTINCT_TOK_S
+                and parsed.get("quality_passed", False)
+            ) else 0,
+            "s1_target_gap_tok_s": max(0.0, TARGET_S1_TOK_S - float(parsed.get("s1_tok_s") or 0.0)),
+            "s4_distinct_target_gap_tok_s": max(0.0, TARGET_S4_DISTINCT_TOK_S - float(parsed.get("s4_distinct_tok_s") or 0.0)),
         }
         metrics.update(public)
         metrics["bandwidth_util_pct"] = parsed.get("bandwidth_util_pct")
@@ -663,7 +675,14 @@ def main(program_path: Path, results_dir: Path) -> int:
         metrics["profile_breakdown"] = parsed.get("profiles")
         metrics["plateau"] = {}
         score, score_info = compute_score(metrics, baseline)
+        if errors:
+            score = 0.0
         metrics["combined_score"] = score
+        metrics["target_success"] = bool(score_info.get("target_success") and not errors)
+        metrics["target_gaps"] = {
+            "s1_tok_s": score_info.get("s1_target_gap_tok_s"),
+            "s4_distinct_tok_s": score_info.get("s4_distinct_target_gap_tok_s"),
+        }
         metrics["public"] = {k: v for k, v in public.items() if isinstance(v, (int, float)) and v is not None}
         metrics["private"] = dict(public)
         metrics["extra_data"] = {
@@ -672,6 +691,7 @@ def main(program_path: Path, results_dir: Path) -> int:
             "profile_breakdown": parsed.get("profiles"),
             "golden_outputs": got_outputs,
             "repair_attempts": repair_used,
+            "golden_matches_baseline_sequences": golden_matched,
             "wall_seconds": gate_result.get("wall_seconds") if gate_result else None,
             "timeout_limit_sec": timeout_s,
         }

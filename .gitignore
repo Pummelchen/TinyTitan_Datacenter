@@ -102,3 +102,4 @@ optimizer_pipeline/cycles/
 optimizer_pipeline/state.db
 optimizer_pipeline/state.db-*
 optimizer_pipeline/bin/
+optimizer_pipeline/v3_state/
