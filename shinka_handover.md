@@ -22,14 +22,7 @@ All Shinka chat/repair/summary calls must go through the context-safe proxy at `
 
 ## Section 1 — LLM Providers: Colab G4 Nano (Option 1) & Unsloth Local (Option 2)
 
-You are taking over the **ShinkaEvolve** setup in `~/Downloads/TinyTitan_Datacenter` for TTDD V3 evolution. Your job is to keep Shinka working smoothly and error-free with **two switchable LLM providers**:
-
-1. **Option 1 — Nano:** Mistral 5 Nano on a **Colab G4** runtime, reached over **Tailscale** through the OpenCode gateway.
-2. **Option 2 — Unsloth:** the local **Unsloth Studio** model `dendriteholdings/Ingot-VIII-35B` (4-bit-quantized Qwen4 35B A3B; only quantization differs from the original model). It has a **hard 131,072-token context window**.
-
-This single handover prompt covers both LLM providers and the TTDD V3 operational facts in Sections 2–6. Start with this section; both provider options are defined here.
-
----
+Section 1 gives the complete operating rules for both providers; Sections 2–6 give the TTDD V3 operational facts.
 
 ### Hard rules
 
