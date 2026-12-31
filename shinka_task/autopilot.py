@@ -52,6 +52,8 @@ sys.path.insert(0, str(TASK_DIR))
 sys.path.insert(0, str(TASK_DIR / "benchmark_gate"))
 import genome_codec as gc  # noqa: E402
 import collect_gate as cg  # noqa: E402
+import provider_config as pc  # noqa: E402
+import proxy_control  # noqa: E402
 
 TASK_SYS_MSG = """You are evolving the TTDD V3 distributed inference engine on a 4-node Apple M2 cluster.
 The candidate file is a multi-file genome container. Each file begins with a literal line `=== FILE: <relative/path> ===` and the whole container is enclosed by `// EVOLVE-BLOCK-START` and `// EVOLVE-BLOCK-END`. Allowed mutable paths are under V3/Sources/TTDDv3/, Sources/MetalBackendV2/, Sources/TB4NetC/, Sources/TTDDMemoryBandwidth/ with .swift/.c/.h/.metal extensions. Preserve the container format and keep all files compile-consistent.
@@ -90,43 +92,21 @@ def load_env() -> Dict[str, str]:
 
 
 def ensure_context_proxy(env: Dict[str, str]) -> None:
-    """Start/verify the 256K context-fitting shim in front of the local LLM endpoint."""
+    """Start/verify the context-safe policy proxy and log the active provider rules."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8899/health", timeout=3) as r:
-            if r.status == 200:
-                return
-    except Exception:
-        pass
-    log("starting 256K context-fitting proxy on 127.0.0.1:8899")
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    out = (LOG_DIR / "context_proxy.log").open("a")
-    proxy_env = env.copy()
-    proxy_env["SHINKA_CONTEXT_MAX_TOKENS"] = SHIM_CONTEXT_MAX_TOKENS
-    proxy_env["LOCAL_LLM_UPSTREAM_URL"] = LOCAL_LLM_BASE_URL
-    proxy_env["LOCAL_LLM_API_KEY"] = env.get("LOCAL_LLM_API_KEY") or env.get("LOCAL_OPENAI_API_KEY", "")
-    proc = subprocess.Popen(
-        [str(VENV_PY), str(TASK_DIR / "context_proxy.py"), "--port", "8899"],
-        stdin=subprocess.DEVNULL,
-        stdout=out,
-        stderr=subprocess.STDOUT,
-        env=proxy_env,
-        start_new_session=True,
+        h = proxy_control.ensure_proxy(env)
+    except Exception as e:
+        raise RuntimeError(f"context proxy failed to start on 127.0.0.1:8899: {e}")
+    log(
+        "context proxy live "
+        f"policy={h.get('policy_version')} provider={h.get('provider')} model={h.get('model_id')} "
+        f"upstream={h.get('base_url')} context_window={h.get('context_window')} "
+        f"session_budget={h.get('session_budget_tokens')} prompt_budget={h.get('prompt_budget_tokens')}"
     )
-    CONTEXT_PROXY_PID_PATH.write_text(str(proc.pid))
-    for _ in range(30):
-        time.sleep(0.5)
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8899/health", timeout=2) as r:
-                if r.status == 200:
-                    log(f"context proxy live pid={proc.pid} max_tokens={SHIM_CONTEXT_MAX_TOKENS}")
-                    return
-        except Exception:
-            continue
-    raise RuntimeError("context proxy failed to start on 127.0.0.1:8899")
 
 
 def ensure_embed_server() -> None:
-    """Verify the local Unsloth Studio OpenAI-compatible endpoint (Chat + Embeddings)."""
+    """Verify the local Unsloth Studio endpoint (used for embeddings; also provider Option 2)."""
     key = os.environ.get("LOCAL_LLM_API_KEY") or os.environ.get("LOCAL_OPENAI_API_KEY", "")
     try:
         req = urllib.request.Request(
@@ -136,11 +116,46 @@ def ensure_embed_server() -> None:
         with urllib.request.urlopen(req, timeout=5) as r:
             body = r.read().decode("utf-8", "replace")
             if r.status == 200 and LOCAL_LLM_MODEL_ID in body:
-                log(f"local LLM endpoint ready: {LOCAL_LLM_BASE_URL} model={LOCAL_LLM_MODEL_ID}")
+                log(f"local embedding/Unsloth endpoint ready: {LOCAL_LLM_BASE_URL} model={LOCAL_LLM_MODEL_ID}")
                 return
     except Exception as e:
-        raise RuntimeError(f"local LLM endpoint unavailable at {LOCAL_LLM_BASE_URL}: {e}")
+        raise RuntimeError(
+            f"local Unsloth API unavailable at {LOCAL_LLM_BASE_URL}: {e}. "
+            "Start Unsloth Studio (needed for embeddings and for --provider unsloth)."
+        )
     raise RuntimeError(f"local LLM model {LOCAL_LLM_MODEL_ID} not listed at {LOCAL_LLM_BASE_URL}")
+
+
+def ensure_provider_ready() -> Dict[str, Any]:
+    """Verify the active Shinka provider (unsloth or nano) is reachable before launching."""
+    prof = pc.resolve_profile()
+    base = (prof.get("base_url") or "").rstrip("/")
+    if not base:
+        raise RuntimeError(
+            f"active provider {prof['name']!r} has no base_url. "
+            "Use ./shinka_switch unsloth or start/recover G4 Nano and try ./shinka_switch nano."
+        )
+    key = pc.get_api_key(prof)
+    try:
+        req = urllib.request.Request(base + "/models", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            body = r.read().decode("utf-8", "replace")
+            if r.status == 200 and prof["model_id"] in body:
+                log(
+                    f"LLM provider ready: {prof['name']} endpoint={base} model={prof['model_id']} "
+                    f"context_window={prof['context_window']} session_budget={prof['session_budget']} "
+                    f"({int(prof['session_utilization'] * 100)}% of context)"
+                )
+                return prof
+    except Exception as e:
+        raise RuntimeError(
+            f"active provider {prof['name']} endpoint unavailable at {base}: {e}. "
+            "Use ./shinka_switch unsloth|nano to select an available provider."
+        )
+    raise RuntimeError(
+        f"active provider model {prof['model_id']} not listed at {base}; "
+        "check the provider endpoint or run ./shinka_switch status"
+    )
 
 
 def run_baseline_measurement(env: Dict[str, str]) -> Dict[str, Any]:
@@ -270,6 +285,8 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
     probs = [0.30, 0.50, 0.20] if exploration else tuning["patch_type_probs"]
     temps = [0.95] if exploration else tuning["default_temperatures"]
     import yaml
+    prof = pc.resolve_profile()
+    model_spec = pc.active_model_spec(prof)
     cfg = {
         "max_evaluation_jobs": 1,
         "max_proposal_jobs": 3,
@@ -296,7 +313,7 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
             "max_novelty_attempts": 1,
             "job_type": "local",
             "language": "swift",
-            "llm_models": [FLASH_MODEL],
+            "llm_models": [model_spec],
             "llm_dynamic_selection": "ucb1",
             "llm_dynamic_selection_kwargs": {"exploration_coef": 1.0, "cost_aware_coef": 1.0},
             "llm_kwargs": {
@@ -305,13 +322,13 @@ def write_config(tuning: Dict[str, Any], exploration: bool = False) -> None:
                 "max_tokens": 4096,
             },
             "meta_rec_interval": tuning["meta_rec_interval"],
-            "meta_llm_models": [LLM_FAST],
+            "meta_llm_models": [model_spec],
             "meta_llm_kwargs": {"temperatures": [0.0], "max_tokens": 4096},
             "meta_max_recommendations": 5,
             "sample_single_meta_rec": True,
-            "novelty_llm_models": [LLM_FAST],
+            "novelty_llm_models": [model_spec],
             "novelty_llm_kwargs": {"temperatures": [0.0], "max_tokens": 4096},
-            "embedding_model": EMBED_MODEL_ID,
+            "embedding_model": pc.EMBED_MODEL_SPEC,
             "code_embed_sim_threshold": 1.01,
             "use_text_feedback": True,
             "max_api_costs": MAX_API_USD,
@@ -474,21 +491,20 @@ def summarize_diff_with_api(row: Dict[str, Any], baseline: Dict[str, Any], env: 
             f"Changed files: {stats['changed_files']}; added: {stats['added_files']}; deleted: {stats['deleted_files']}; "
             f"structural changed lines: {stats['structural_changed_lines']}.\n\nDiff excerpt:\n" + "\n\n".join(diff_chunks)[:12000]
         )
+        prof = pc.resolve_profile()
         r = requests.post(
-            LOCAL_LLM_BASE_URL.rstrip("/") + "/chat/completions",
+            pc.PROXY_URL.rstrip("/") + "/chat/completions",
             headers={
-                "Authorization": f"Bearer {env.get('LOCAL_LLM_API_KEY') or env.get('LOCAL_OPENAI_API_KEY','')}",
+                "Authorization": f"Bearer {pc.get_api_key(prof)}",
                 "Content-Type": "application/json",
             },
             json={
-                "model": LOCAL_LLM_MODEL_ID,
+                "model": prof["model_id"],
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 800,
                 "temperature": 0,
-                "enable_thinking": False,
-                "reasoning_effort": "none",
             },
-            timeout=600,
+            timeout=1800,
         )
         r.raise_for_status()
         data = r.json()
@@ -836,6 +852,7 @@ def main() -> int:
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_TIME", "7200")
     ensure_embed_server()
     ensure_context_proxy(env)
+    ensure_provider_ready()
 
     baseline = load_baseline()
     tuning = compute_tuning(baseline)

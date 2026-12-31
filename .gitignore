@@ -86,6 +86,7 @@ shinka_task/logs/
 shinka_task/autopilot.pid
 shinka_task/webui.pid
 shinka_task/embed_server.pid
+shinka_task/context_proxy.pid
 shinka_task/shinka_overnight.yaml
 shinka_task/autopilot_config.yaml
 shinka_task/baseline_metrics.json

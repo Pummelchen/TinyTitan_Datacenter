@@ -36,6 +36,7 @@ sys.path.insert(0, str(TASK_DIR / "benchmark_gate"))
 
 import genome_codec as gc  # noqa: E402
 import collect_gate as cg  # noqa: E402
+import provider_config as pc  # noqa: E402
 
 REMOTE_ROOT = "~/Downloads/TTDD/src-v2"
 BUILD_CMD = (
@@ -156,12 +157,12 @@ def _referenced_files(stderr: str, files: Dict[str, str]) -> List[str]:
 
 def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> bool:
     load_dotenv()
-    key = (os.environ.get("LOCAL_LLM_API_KEY") or os.environ.get("LOCAL_OPENAI_API_KEY") or "").strip()
-    if not key:
-        stage_log("REPAIR", "missing LOCAL_LLM_API_KEY / LOCAL_OPENAI_API_KEY for local LLM endpoint")
-        return False
-    base_url = os.environ.get("LOCAL_LLM_BASE_URL", LOCAL_LLM_BASE_URL).rstrip("/")
-    model_id = os.environ.get("LOCAL_LLM_MODEL_ID", LOCAL_LLM_MODEL_ID)
+    # Route repair through the Shinka context-safe proxy so it uses the active
+    # provider (unsloth or nano) and obeys the 90% session budget.
+    prof = pc.resolve_profile()
+    key = pc.get_api_key(prof)
+    base_url = (os.environ.get("SHINKA_LLM_SHIM_URL") or pc.PROXY_URL).rstrip("/")
+    model_id = prof["model_id"]
     try:
         files, errors = gc.parse_genome(program_path)
         if errors:
@@ -170,11 +171,14 @@ def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> 
         if not refs:
             # Include the smallest few files as fallback context without exceeding context budget.
             refs = sorted(files, key=lambda r: len(files[r]))[:3]
+        max_refs = max(1, int(os.environ.get("SHINKA_REPAIR_MAX_FILES", "4")))
+        max_file_chars = max(4000, int(os.environ.get("SHINKA_REPAIR_FILE_CHARS", "50000")))
+        refs = refs[:max_refs]
         snippets = []
         for rel in refs:
             text = files[rel]
-            if len(text) > 350_000:
-                text = text[:350_000] + "\n// [truncated]\n"
+            if len(text) > max_file_chars:
+                text = text[:max_file_chars] + "\n// [truncated by repair budget]\n"
             snippets.append(f"=== FILE: {rel} ===\n{text}\n=== END FILE: {rel} ===")
         prompt = (
             "The Swift/C/Metal package failed to compile. Fix the compiler errors with minimal, exact edits. "
@@ -193,16 +197,18 @@ def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> 
             ],
             "max_tokens": 8192,
             "temperature": 0,
-            "enable_thinking": False,
-            "reasoning_effort": "none",
         }
         t0 = time.time()
-        stage_log("REPAIR", f"attempt={attempt} endpoint={base_url} model={model_id} files={refs} prompt_chars={len(prompt)}")
+        stage_log(
+            "REPAIR",
+            f"attempt={attempt} provider={prof['name']} endpoint={base_url} model={model_id} "
+            f"files={refs} prompt_chars={len(prompt)}",
+        )
         r = requests.post(
             base_url + "/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=body,
-            timeout=600,
+            timeout=int(prof.get("request_timeout") or 600),
         )
         r.raise_for_status()
         data = r.json()

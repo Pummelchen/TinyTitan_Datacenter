@@ -1,5 +1,13 @@
 # TTDD Shinka Handover — Operational Facts
 
+## Section 0 — LLM provider switch & context policy (2026-12-31)
+
+- **Simple switch:** `./shinka_switch status`, `./shinka_switch unsloth`, `./shinka_switch nano` (aliases `local`/`option2` and `g4`/`colab`/`option1`).
+- **Option 2 (unsloth):** local Unsloth Studio `http://127.0.0.1:8888/v1`, model `dendriteholdings/Ingot-VIII-35B`, **131072-token** context. Hard session rule: **90% of 131072 = 117964 tokens total** (prompt + completion). Prompt budget is 112844 tokens for 4096-output calls and 108748 for 8192-output repair calls; exact `/tokenize` is used at `http://127.0.0.1:8888/tokenize` (verified; `/v1/tokenize` returns 405). Unsloth `Message too long` (e.g. 132143 > 131072) must never reach Shinka.
+- **Option 1 (nano):** Colab G4 Mistral 5 Nano over Tailscale. The proxy reads the current OpenCode `colab-mistral` baseURL from `~/.config/opencode/opencode.jsonc` (typically `http://<colab-tailscale-ip>:8001/v1`, model `mistral-nano`), so it follows Tailscale IP changes after G4 recovery. Gateway key is read from `~/.config/opencode/mistral-gateway-key`; never stored in `.env` or logs. Context 1048576 → 90% session budget = 943718 tokens.
+- **Context-safe proxy:** `shinka_task/context_proxy.py` listens on `http://127.0.0.1:8899/v1` (policy `shinka-context-policy-v1`). It auto-compacts oversized genome prompts by rotating complete files under the session budget, writes a compact omitted-file index, tracks per-provider sessions in `shinka_task/logs/sessions/`, and on true context overflow writes a proper handover (`<provider>-session-<N>-handover.md` / `-latest-handover.md`), starts a new logical session, retries with a tighter budget, and never lets a context-too-long 400 escape to Shinka. `/health` reports provider, model, context window, 90% session budget, prompt budget and session id.
+- **State/config:** `shinka_switch` writes `shinka_task/logs/provider_state.json`, updates `shinka_task/.env` (`SHINKA_PROVIDER`, `SHINKA_CONTEXT_MAX_TOKENS`, `SHINKA_SESSION_UTILIZATION`, active model/base URL) and `shinka_task/shinka_overnight.yaml`; the running proxy picks up switches on the next request. Embeddings stay on local Unsloth Studio `http://127.0.0.1:8888/v1` (`bge-small-en-v1.5`) and require Unsloth Studio running. Autopilot and `evaluate.py` repair/summary calls route through the proxy and verify the active provider before launching.
+
 ## Section 1 — Build & Packaging Mechanics
 
 - Repository path (MacBook): `/Users/andreborchert/Downloads/TinyTitan_Datacenter`; git branch at handover: `shinka-baseline`, HEAD `fdf88233` (parent `4308baa3`).
