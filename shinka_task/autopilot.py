@@ -504,7 +504,7 @@ def summarize_diff_with_api(row: Dict[str, Any], baseline: Dict[str, Any], env: 
                 "max_tokens": 800,
                 "temperature": 0,
             },
-            timeout=1800,
+            timeout=prof.get("request_timeout"),
         )
         r.raise_for_status()
         data = r.json()
@@ -848,8 +848,8 @@ def main() -> int:
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_TRIES", "3")
     env.setdefault("SHINKA_LLM_BACKOFF_MAX_VALUE", "5")
     env.setdefault("SHINKA_LLM_MAX_RETRIES", "1")
-    env.setdefault("SHINKA_LLM_TIMEOUT", "7200")
-    env.setdefault("SHINKA_LLM_BACKOFF_MAX_TIME", "7200")
+    env.setdefault("SHINKA_LLM_TIMEOUT", "604800")
+    env.setdefault("SHINKA_LLM_BACKOFF_MAX_TIME", "604800")
     ensure_embed_server()
     ensure_context_proxy(env)
     ensure_provider_ready()

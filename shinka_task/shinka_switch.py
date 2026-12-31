@@ -55,6 +55,8 @@ def print_profile(prof: Dict[str, Any], reach: Dict[str, Any]) -> None:
           f"{prof.get('session_budget')} tokens total (prompt+completion)")
     print(f"Prompt budget:  {prof.get('prompt_budget')} tokens "
           f"(reserve {prof.get('max_output_reserve')} output + {prof.get('template_overhead')} template)")
+    timeout = prof.get("request_timeout")
+    print(f"Request timeout: {'none (unlimited)' if timeout is None else str(timeout) + 's'}")
     print(f"Endpoint:       {'REACHABLE' if reach['reachable'] else 'UNREACHABLE'} — {reach['detail']}")
     sess = pc.load_session_state(prof["name"])
     if sess:
@@ -112,9 +114,9 @@ def do_switch(name: str, strict: bool = False) -> int:
             "SHINKA_ACTIVE_MODEL_SPEC": spec,
             "SHINKA_ACTIVE_BASE_URL": prof.get("base_url") or "",
             "LOCAL_LLM_SHIM_URL": pc.PROXY_URL,
-            # Long local prefills (100k+ tokens can take several minutes on M2) need generous timeouts.
-            "SHINKA_LLM_TIMEOUT": "7200",
-            "SHINKA_LLM_BACKOFF_MAX_TIME": "7200",
+            # Local Unsloth prefill/decode can be very slow; use effectively no timeout.
+            "SHINKA_LLM_TIMEOUT": "604800",
+            "SHINKA_LLM_BACKOFF_MAX_TIME": "604800",
             "SHINKA_LLM_BACKOFF_MAX_TRIES": "3",
             "SHINKA_LLM_BACKOFF_MAX_VALUE": "5",
             "SHINKA_LLM_MAX_RETRIES": "1",

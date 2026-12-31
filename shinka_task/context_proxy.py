@@ -83,6 +83,7 @@ class TokenCounter:
         self.tokenize_url = profile.get("tokenize_url")
         self.api_key = pc.get_api_key(profile)
         self.fallback_cpt = float(profile.get("chars_per_token_fallback") or 2.2)
+        self.timeout = profile.get("request_timeout")
         self._cache: Dict[str, int] = {}
         self._lock = threading.Lock()
         self.session = requests.Session()
@@ -105,7 +106,7 @@ class TokenCounter:
                         "Content-Type": "application/json",
                     },
                     json={"content": text},
-                    timeout=120,
+                    timeout=self.timeout,
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -674,7 +675,7 @@ class ProxyState:
             if key:
                 break
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        r = self.session.post(pc.EMBED_BASE_URL.rstrip("/") + "/embeddings", headers=headers, data=body, timeout=120)
+        r = self.session.post(pc.EMBED_BASE_URL.rstrip("/") + "/embeddings", headers=headers, data=body, timeout=None)
         return r.status_code, r.content, r.headers.get("Content-Type", "application/json")
 
 
@@ -740,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
                 r = STATE.session.get(
                     base + "/models",
                     headers={"Authorization": f"Bearer {pc.get_api_key(prof)}"},
-                    timeout=20,
+                    timeout=prof.get("request_timeout"),
                 )
                 self._send_raw(r.status_code, r.content, r.headers.get("Content-Type", "application/json"))
             except Exception as exc:
@@ -778,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
             "Authorization": f"Bearer {pc.get_api_key(profile)}",
             "Content-Type": "application/json",
         }
-        timeout = int(profile.get("request_timeout") or 1800)
+        timeout = profile.get("request_timeout")
         with upstream_lock(profile["name"]):
             return STATE.session.post(
                 base + "/chat/completions",

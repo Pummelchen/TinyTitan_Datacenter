@@ -208,7 +208,7 @@ def repair_candidate_with_api(program_path: Path, stderr: str, attempt: int) -> 
             base_url + "/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=body,
-            timeout=int(prof.get("request_timeout") or 600),
+            timeout=prof.get("request_timeout"),
         )
         r.raise_for_status()
         data = r.json()

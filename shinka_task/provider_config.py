@@ -40,7 +40,8 @@ DEFAULT_PROFILES: Dict[str, Dict[str, Any]] = {
         "max_output_reserve": 8192,
         "template_overhead": 1024,
         "chars_per_token_fallback": 2.2,
-        "request_timeout": 1800,
+        # Local Unsloth/Qwen prefill can be very slow; never impose a client-side timeout.
+        "request_timeout": None,
     },
     "nano": {
         "label": "Colab G4 Mistral 5 Nano over Tailscale",
@@ -312,6 +313,7 @@ def policy_summary(profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "prompt_budget_tokens": prof.get("prompt_budget"),
         "max_output_reserve_tokens": prof.get("max_output_reserve"),
         "template_overhead_tokens": prof.get("template_overhead"),
+        "request_timeout_seconds": prof.get("request_timeout"),
         "policy_version": POLICY_VERSION,
         "proxy_url": PROXY_URL,
     }
