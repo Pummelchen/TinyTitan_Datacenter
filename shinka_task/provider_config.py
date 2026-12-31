@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -160,6 +161,43 @@ def resolve_opencode_colab_base_url() -> Optional[str]:
     return None
 
 
+_CONTEXT_PROBE_CACHE: Dict[str, tuple[float, Optional[int]]] = {}
+
+
+def probe_server_context_window(profile: Dict[str, Any], timeout: float = 1.5) -> Optional[int]:
+    """Read the actual loaded context length from an OpenAI-compatible /v1/models response.
+
+    Unsloth Studio reports context_length (the loaded llama-server -c value) and larger
+    native/VRAM-fit fields; we only trust context_length/max_model_len. Results cached 60s.
+    """
+    base = (profile.get("base_url") or "").rstrip("/")
+    if not base:
+        return None
+    now = time.time()
+    cached = _CONTEXT_PROBE_CACHE.get(base)
+    if cached and now - cached[0] < 60.0:
+        return cached[1]
+    got: Optional[int] = None
+    try:
+        key = get_api_key(profile)
+        req = urllib.request.Request(base + "/models", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status == 200:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+                items = data.get("data") if isinstance(data, dict) else None
+                if isinstance(items, list) and items:
+                    item = items[0] if isinstance(items[0], dict) else {}
+                    for field in ("context_length", "max_model_len"):
+                        val = item.get(field)
+                        if isinstance(val, (int, float)) and val > 0:
+                            got = int(val)
+                            break
+    except Exception:
+        got = None
+    _CONTEXT_PROBE_CACHE[base] = (now, got)
+    return got
+
+
 def get_active_profile_name() -> str:
     if STATE_PATH.exists():
         try:
@@ -212,7 +250,13 @@ def resolve_profile(name: Optional[str] = None) -> Dict[str, Any]:
     if prof.get("base_url"):
         prof["base_url"] = str(prof["base_url"]).rstrip("/")
 
-    ctx = int(prof.get("context_window") or 131072)
+    configured_ctx = int(prof.get("context_window") or 131072)
+    probed_ctx = probe_server_context_window(prof) if profile_name == "unsloth" and prof.get("base_url") else None
+    prof["configured_context_window"] = configured_ctx
+    prof["server_context_window"] = probed_ctx
+    # Never exceed either the configured limit or the server's loaded context.
+    ctx = min(configured_ctx, probed_ctx) if probed_ctx else configured_ctx
+    prof["context_window"] = ctx
     util = float(prof.get("session_utilization") or SESSION_UTILIZATION)
     prof["session_utilization"] = util
     prof["session_budget"] = max(1, int(ctx * util))
@@ -261,6 +305,8 @@ def policy_summary(profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "model_id": prof.get("model_id"),
         "base_url": prof.get("base_url"),
         "context_window": prof.get("context_window"),
+        "configured_context_window": prof.get("configured_context_window"),
+        "server_context_window": prof.get("server_context_window"),
         "session_utilization": prof.get("session_utilization"),
         "session_budget_tokens": prof.get("session_budget"),
         "prompt_budget_tokens": prof.get("prompt_budget"),
@@ -295,6 +341,8 @@ def write_provider_state(profile_name: str) -> Dict[str, Any]:
         "base_url": prof.get("base_url"),
         "model_id": prof.get("model_id"),
         "context_window": prof.get("context_window"),
+        "configured_context_window": prof.get("configured_context_window"),
+        "server_context_window": prof.get("server_context_window"),
         "session_utilization": prof.get("session_utilization"),
         "session_budget_tokens": prof.get("session_budget"),
         "prompt_budget_tokens": prof.get("prompt_budget"),

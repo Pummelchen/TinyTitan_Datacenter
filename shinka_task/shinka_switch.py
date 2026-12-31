@@ -49,7 +49,8 @@ def print_profile(prof: Dict[str, Any], reach: Dict[str, Any]) -> None:
     print(f"Provider:       {prof['name']} — {prof.get('label')}")
     print(f"Model:          {prof.get('model_id')}")
     print(f"Upstream:       {prof.get('base_url') or '(unresolved)'}")
-    print(f"Context window: {prof.get('context_window')} tokens")
+    print(f"Context window: {prof.get('context_window')} tokens"
+          + (f" (loaded server reports {prof.get('server_context_window')})" if prof.get('server_context_window') else ""))
     print(f"Session rule:   {int(float(prof.get('session_utilization', 0.90)) * 100)}% of context = "
           f"{prof.get('session_budget')} tokens total (prompt+completion)")
     print(f"Prompt budget:  {prof.get('prompt_budget')} tokens "
@@ -111,6 +112,12 @@ def do_switch(name: str, strict: bool = False) -> int:
             "SHINKA_ACTIVE_MODEL_SPEC": spec,
             "SHINKA_ACTIVE_BASE_URL": prof.get("base_url") or "",
             "LOCAL_LLM_SHIM_URL": pc.PROXY_URL,
+            # Long local prefills (100k+ tokens can take several minutes on M2) need generous timeouts.
+            "SHINKA_LLM_TIMEOUT": "7200",
+            "SHINKA_LLM_BACKOFF_MAX_TIME": "7200",
+            "SHINKA_LLM_BACKOFF_MAX_TRIES": "3",
+            "SHINKA_LLM_BACKOFF_MAX_VALUE": "5",
+            "SHINKA_LLM_MAX_RETRIES": "1",
         }
     )
     update_yaml(prof)
