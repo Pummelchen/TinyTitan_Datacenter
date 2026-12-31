@@ -1,14 +1,226 @@
-# TTDD Shinka Handover — Operational Facts
+# ShinkaEvolve Handover Prompt — TTDD V3 with Dual LLM Providers
 
-## Section 0 — LLM provider switch & context policy (2026-12-31)
+You are taking over the **ShinkaEvolve** setup in `~/Downloads/TinyTitan_Datacenter` for TTDD V3 evolution. This is the single consolidated handover prompt covering both switchable LLM providers and the TTDD/Shinka operational facts.
 
-- **Simple switch:** `./shinka_switch status`, `./shinka_switch unsloth`, `./shinka_switch nano` (aliases `local`/`option2` and `g4`/`colab`/`option1`).
-- **Option 2 (unsloth):** local Unsloth Studio `http://127.0.0.1:8888/v1`, model `dendriteholdings/Ingot-VIII-35B` (4-bit Qwen4 35B A3B; only quantization differs from upstream), **131072-token** loaded context (verified from `/v1/models` `context_length`). Hard session rule: **90% of 131072 = 117964 tokens total** (prompt + completion). Prompt budget is 112844 tokens for 4096-output calls and 108748 for 8192-output repair calls; exact `/tokenize` is used at `http://127.0.0.1:8888/tokenize` (verified; `/v1/tokenize` returns 405). Unsloth `Message too long` (e.g. 132143 > 131072) must never reach Shinka. **No client-side generation timeout:** proxy `request_timeout=None` for unsloth, tokenize/embeddings also unbounded, and Shinka `SHINKA_LLM_TIMEOUT`/backoff are 604800 s so slow local prefill/completion cannot trigger retries/timeouts.
-- **Option 1 (nano):** Colab G4 Mistral 5 Nano over Tailscale. The proxy reads the current OpenCode `colab-mistral` baseURL from `~/.config/opencode/opencode.jsonc` (typically `http://<colab-tailscale-ip>:8001/v1`, model `mistral-nano`), so it follows Tailscale IP changes after G4 recovery. Gateway key is read from `~/.config/opencode/mistral-gateway-key`; never stored in `.env` or logs. Context 1048576 → 90% session budget = 943718 tokens.
-- **Context-safe proxy:** `shinka_task/context_proxy.py` listens on `http://127.0.0.1:8899/v1` (policy `shinka-context-policy-v1`). It auto-compacts oversized genome prompts by rotating complete files under the session budget, writes a compact omitted-file index, tracks per-provider sessions in `shinka_task/logs/sessions/`, and on true context overflow writes a proper handover (`<provider>-session-<N>-handover.md` / `-latest-handover.md`), starts a new logical session, retries with a tighter budget, and never lets a context-too-long 400 escape to Shinka. `/health` reports provider, model, context window, 90% session budget, prompt budget and session id.
-- **State/config:** `shinka_switch` writes `shinka_task/logs/provider_state.json`, updates `shinka_task/.env` (`SHINKA_PROVIDER`, `SHINKA_CONTEXT_MAX_TOKENS`, `SHINKA_SESSION_UTILIZATION`, active model/base URL) and `shinka_task/shinka_overnight.yaml`; the running proxy picks up switches on the next request. Embeddings stay on local Unsloth Studio `http://127.0.0.1:8888/v1` (`bge-small-en-v1.5`) and require Unsloth Studio running. Autopilot and `evaluate.py` repair/summary calls route through the proxy and verify the active provider before launching.
+**The two LLM providers (read this first):**
 
-## Section 1 — Build & Packaging Mechanics
+1. **Option 1 — Colab G4 Mistral 5 Nano:** Mistral 5 Nano on a manually started **Colab G4** runtime, reached over **Tailscale** through the OpenCode gateway (current URL is read dynamically from `~/.config/opencode/opencode.jsonc` → `colab-mistral` → `baseURL`). Model ID: `mistral-nano`; context 1,048,576 tokens; 90% session budget 943,718 tokens.
+2. **Option 2 — Local Unsloth Studio:** `dendriteholdings/Ingot-VIII-35B` (4-bit-quantized Qwen4 35B A3B; only quantization differs from upstream) at `http://127.0.0.1:8888/v1`. Hard loaded context **131,072 tokens**; hard session rule **90% of 131,072 = 117,964 tokens total** (prompt + completion + template overhead). No client-side generation timeout.
+
+**Simple user switch (both directions):**
+
+```bash
+cd ~/Downloads/TinyTitan_Datacenter
+./shinka_switch status      # show active provider, limits, endpoint reachability, proxy/session
+./shinka_switch unsloth     # Option 2: local Unsloth Studio
+./shinka_switch nano        # Option 1: Colab G4 Mistral 5 Nano over Tailscale
+```
+
+All Shinka chat/repair/summary calls must go through the context-safe proxy at `http://127.0.0.1:8899/v1`; never point Shinka directly at `127.0.0.1:8888` or the Colab gateway. The sections below are the complete handover: Section 1 covers provider switching, context policy, sessions/handover, validation and troubleshooting; Sections 2–6 cover TTDD build mechanics, cluster topology, mutable engine boundaries, baseline telemetry and the crash/swap graveyard.
+
+---
+
+## Section 1 — LLM Providers: Colab G4 Nano (Option 1) & Unsloth Local (Option 2)
+
+You are taking over the **ShinkaEvolve** setup in `~/Downloads/TinyTitan_Datacenter` for TTDD V3 evolution. Your job is to keep Shinka working smoothly and error-free with **two switchable LLM providers**:
+
+1. **Option 1 — Nano:** Mistral 5 Nano on a **Colab G4** runtime, reached over **Tailscale** through the OpenCode gateway.
+2. **Option 2 — Unsloth:** the local **Unsloth Studio** model `dendriteholdings/Ingot-VIII-35B` (4-bit-quantized Qwen4 35B A3B; only quantization differs from the original model). It has a **hard 131,072-token context window**.
+
+This single handover prompt covers both LLM providers and the TTDD V3 operational facts in Sections 2–6. Start with this section; both provider options are defined here.
+
+---
+
+### Hard rules
+
+- **Never allocate, replace, restart, or stop a Colab GPU yourself.** GPU allocation is human-only. G4 is primary, H100 backup only, **A100 is forbidden**. Do not touch running instances or Nano services unless the user explicitly asks.
+- **Never print, log, or commit secrets:** `~/.config/opencode/mistral-gateway-key`, `~/Downloads/Colab/.secrets/*`, `shinka_task/.env` values (API keys), or Tailscale auth keys. Read keys via files/`$()` only.
+- **Do not run or start Shinka evolution/autopilot jobs unless the user asks.** This handover is about operating the LLM plumbing safely.
+- **Never let an Unsloth request exceed the 90% session rule:** 90% of 131,072 = **117,964 tokens total** (prompt + completion + template overhead). The proxy enforces this; do not bypass it by editing `.env` URLs to point directly at `127.0.0.1:8888`.
+- **Do not impose client-side timeouts on Unsloth generation.** Local prefill/decode can be very slow; the proxy uses `request_timeout=None` for Unsloth and Shinka uses a 7-day timeout.
+- Keep changes made by `shinka_switch` in sync; do not hand-edit `.env` model/URL settings unless diagnosing.
+
+---
+
+### Where everything is
+
+- Repo root: `/Users/andreborchert/Downloads/TinyTitan_Datacenter`
+- Shinka task dir: `shinka_task/`
+- `./shinka_switch` — simple user switch at repo root (`status | unsloth | nano`)
+- `shinka_task/shinka_switch.py` — switch implementation (updates state, `.env`, YAML, restarts/verifies proxy)
+- `shinka_task/provider_config.py` — provider profiles, dynamic OpenCode/Tailscale URL resolution, context probing, 90% budget math
+- `shinka_task/context_proxy.py` — **required** context-safe OpenAI-compatible proxy on `http://127.0.0.1:8899/v1`
+- `shinka_task/proxy_control.py` — start/verify/restart helper for the proxy
+- `shinka_task/autopilot.py` — supervisor; verifies embeddings/proxy/active provider, writes YAML from active provider
+- `shinka_task/evaluate.py` — evaluator; compiler-repair LLM calls go through the proxy with capped snippets
+- `shinka_task/logs/provider_state.json` — active provider state (no secrets; gitignored)
+- `shinka_task/logs/sessions/` — per-provider logical LLM session state + handover documents
+- `shinka_task/context_proxy.pid` — running proxy PID
+- `shinka_task/logs/context_proxy.log` — proxy log (one line per request with token counts/provider/session)
+- `shinka_task/.env` — secrets + active provider env (gitignored; mode 600)
+- `shinka_task/shinka_overnight.yaml` — generated/updated Shinka config (gitignored; points to proxy model spec `local/<model>@http://127.0.0.1:8899/v1`)
+
+OpenCode config (source of truth for the Nano URL): `~/.config/opencode/opencode.jsonc`, provider block `colab-mistral` → `baseURL` (e.g. `http://<colab-tailscale-ip>:8001/v1`). Nano gateway key file: `~/.config/opencode/mistral-gateway-key`.
+
+---
+
+### Provider profiles and context rules
+
+| | Option 2 — Unsloth (local) | Option 1 — Colab G4 Nano |
+|---|---|---|
+| Switch command | `./shinka_switch unsloth` | `./shinka_switch nano` |
+| Upstream | `http://127.0.0.1:8888/v1` | OpenCode `colab-mistral` baseURL (Tailscale) |
+| Model ID | `dendriteholdings/Ingot-VIII-35B` | `mistral-nano` |
+| Context window | **131,072** loaded (server reports `context_length`) | **1,048,576** |
+| 90% session budget | **117,964 tokens** (prompt+completion) | **943,718 tokens** |
+| Prompt budget (worst case) | 108,748 tokens (8,192 reserve + 1,024 template) | 933,478 tokens (8,192 + 2,048) |
+| Generation timeout | **none/unlimited** | 7,200 s |
+| Auth | `.env` `LOCAL_LLM_API_KEY` | `~/.config/opencode/mistral-gateway-key` (file read by proxy) |
+
+- `provider_config.resolve_profile()` probes Unsloth `/v1/models` and uses `min(configured_context, server_context_length)`, so if Unsloth restarts with a smaller context, the budget auto-shrinks.
+- Unsloth's real tokenizer is at root `http://127.0.0.1:8888/tokenize` (NOT `/v1/tokenize`, which returns 405). The proxy uses exact tokenization with a conservative 2.2 chars/token fallback.
+- For Unsloth the proxy sets `enable_thinking=False`, `reasoning_effort="none"` so Qwen reasoning does not consume output tokens or break patch formatting. For Nano it does not force llama.cpp-only fields.
+- Chat calls are **serialized per provider** in the proxy (`upstream_lock`) because Unsloth uses unified KV cache (`--parallel 4 --kv-unified`); never bypass the proxy for chat.
+- Embeddings stay on local Unsloth Studio `http://127.0.0.1:8888/v1` (`local/bge-small-en-v1.5@http://127.0.0.1:8888/v1`). **Keep Unsloth Studio running even while using Nano**, otherwise Shinka embedding calls fail.
+
+---
+
+### Standard workflow for a new AI
+
+#### 1) Inspect current state (read-only)
+
+```bash
+cd ~/Downloads/TinyTitan_Datacenter
+./shinka_switch status
+```
+
+Healthy status shows:
+- active provider + endpoint reachability
+- `Context window: 131072 tokens (loaded server reports 131072)` for Unsloth
+- `Session rule: 90% of context = 117964 tokens`
+- `Request timeout: none (unlimited)` for Unsloth
+- proxy running with `policy=shinka-context-policy-v1` and current provider/session id
+
+Check proxy health directly:
+
+```bash
+curl -sS http://127.0.0.1:8899/health | python3 -m json.tool
+```
+
+#### 2) Switch provider (normal user operation)
+
+```bash
+./shinka_switch unsloth    # local Unsloth only
+./shinka_switch nano       # Colab G4 Mistral 5 Nano over Tailscale
+```
+
+What the switch does:
+- writes `logs/provider_state.json`
+- updates `shinka_task/.env` (`SHINKA_PROVIDER`, `SHINKA_CONTEXT_MAX_TOKENS`, `SHINKA_SESSION_UTILIZATION`, active model/base URL, 7-day LLM timeouts)
+- updates `shinka_task/shinka_overnight.yaml` model entries to `local/<active-model>@http://127.0.0.1:8899/v1`
+- checks endpoint reachability (warns if offline but still configures)
+- starts/restarts the proxy if needed
+
+The running proxy reads the active provider per request, so a switch takes effect on the next Shinka request. If switching to `nano` while G4 is offline, status warns `Endpoint UNREACHABLE`; start/recover the G4 runtime manually (human), wait for OpenCode `colab-mistral` baseURL to be updated, then switch to nano. **Do not use T4 or A100.**
+
+If Unsloth Studio is not running, start it (user-owned app) before using `unsloth` or embeddings. Never start/stop/restart Unsloth's llama-server from scripts here.
+
+#### 3) Validate proxy behavior before a real evolution run
+
+```bash
+cd ~/Downloads/TinyTitan_Datacenter
+# Tiny live test (fast)
+.venv-shinka/bin/python - <<'PY'
+import requests
+r=requests.post('http://127.0.0.1:8899/v1/chat/completions',json={
+  'model':'local/test@http://127.0.0.1:8899/v1',
+  'messages':[{'role':'system','content':'test'},{'role':'user','content':'Reply OK.'}],
+  'max_tokens':4,'temperature':0}, timeout=None)
+print(r.status_code, r.json()['choices'][0]['message'].get('content'))
+PY
+```
+
+Check the last log line has `provider=unsloth` (or nano), `original_tokens`, `fitted_tokens`, `session_budget=117964`, and `status=200`.
+
+#### 4) Run Shinka using the active provider
+
+- Use `autopilot.py` (it calls `ensure_embed_server()`, `ensure_context_proxy()`, `ensure_provider_ready()` before launching). `autopilot.py` loads `shinka_task/.env` and sets `SHINKA_LLM_TIMEOUT=604800`.
+- If launching `shinka_run` manually from repo root, ensure env vars from `shinka_task/.env` are exported first (Shinka loads `.env` only from its launch directory).
+- Do not modify `shinka_task/shinka_overnight.yaml` model URLs directly; `shinka_switch` and `autopilot.write_config()` own those fields.
+
+---
+
+### How context safety works (do not break it)
+
+`context_proxy.py` enforces `shinka-context-policy-v1`:
+
+1. Before every chat request it resolves the active profile and computes:
+   - `session_budget = floor(context_window * 0.90)` (Unsloth: 117,964; Nano: 943,718)
+   - `prompt_budget = session_budget - output_reserve - template_overhead`
+2. If the prompt is over budget, it **auto-compacts**: replaces genome containers with a rotating subset of complete files fitting the budget, plus an omitted-file index header. It records exact token counts.
+3. Requests are sent with `max_tokens` clamped so prompt + completion + template never exceeds the 90% session budget.
+4. If the upstream still returns a context error (`Message too long`, `exceeds ... context window`, etc.), the proxy:
+   - writes a handover document under `shinka_task/logs/sessions/<provider>-session-<N>-handover.md` and `-latest-handover.md`
+   - increments the logical session (`session_id`)
+   - retries with tighter budget factors (0.72, 0.52, 0.36 of prompt budget)
+   - logs `context-overflow` and never lets the 400 context error reach Shinka
+5. Each response updates `logs/sessions/<provider>.json` with request/compaction counts and actual token usage.
+
+If a test/mock needs to force a context error, return HTTP 400 with a message matching the patterns above; expect a new session id and handover file, not a failed Shinka proposal.
+
+---
+
+### Auditing Unsloth compatibility (what was verified)
+
+- `/v1/models` shows `context_length: 131072` (the actual loaded `-c 131072`); larger `native_context_length`/`vram_fit_context_length` fields are informational only — do not raise the budget above 131,072.
+- Token-count accuracy: a live 13.8k-token proxy request produced `original_tokens=13824` vs Unsloth `prompt_tokens=13820` (+4 conservative tokens), status 200.
+- The model has no internal modifications besides 4-bit quantization; Shinka uses it as a standard OpenAI-compatible local model. No special model-internal hooks are required.
+- Unsloth can be slow: a 13.8k-token prompt took ~65 s on this M2; a full ~112k prompt can take ~8–9 min. The proxy has **no timeout** for Unsloth chat/tokenize/embeddings, and Shinka timeout is 604,800 s, so slow generations wait instead of retrying/timing out.
+- The proxy serializes chat requests to protect the single unified KV cache; do not run a second chat client directly against `127.0.0.1:8888` during Shinka operation.
+
+---
+
+### Troubleshooting
+
+| Symptom | Check / action |
+|---|---|
+| `./shinka_switch status` says Proxy not running | Run `./shinka_switch unsloth` (or nano) or restart via `shinka_task/proxy_control.ensure_proxy(force=True)`. Check `shinka_task/logs/context_proxy.log`. |
+| Unsloth endpoint unreachable | Ensure Unsloth Studio is running; check `curl -H "Authorization: Bearer <key>" http://127.0.0.1:8888/v1/models` without printing key. |
+| Nano endpoint unreachable | G4 runtime offline or OpenCode baseURL stale. Human must start/recover G4; verify `~/.config/opencode/opencode.jsonc` `colab-mistral` baseURL and `tailscale status \| grep colab-mistral-nano`. Do not allocate GPU yourself. |
+| `Message too long ... exceeds context window` appears in Shinka logs | It should be impossible via proxy. Check that YAML/logs point to `http://127.0.0.1:8899/v1`, not `8888`. Check proxy health `policy_version=shinka-context-policy-v1` and log for `context-overflow` + handover; report findings. |
+| Proxy stuck/slow | Expected for Unsloth long prefill; inspect `context_proxy.log` for last progress and `ps` for proxy PID. Do not kill Unsloth Studio; if proxy needs restart, use `proxy_control` (kills only PID in `context_proxy.pid`). |
+| Token counts drift / context shrinks | `./shinka_switch status` shows loaded server context; provider_config probes `/v1/models` every 60 s and caps at `min(configured, server)`. |
+| Spotting an old/handover session | Read `shinka_task/logs/sessions/<provider>.json` and `<provider>-latest-handover.md`. |
+| Need to switch mid-run | `./shinka_switch <provider>` writes state; running proxy uses new profile on the next request. Existing in-flight request finishes with its old provider. |
+
+---
+
+### Do not do these
+
+- Do not point `shinka_overnight.yaml` model specs directly at `127.0.0.1:8888` or at the Colab gateway; always use the proxy `http://127.0.0.1:8899/v1`.
+- Do not change Unsloth's `context_length`/`-c` or Nano `max_model_len` to bypass budgets.
+- Do not edit installed `shinka` package `local_openai.py` unless absolutely necessary; proxy/config layer handles context/retries/switching.
+- Do not print secrets or paste gateway keys/API keys into chat, logs, or commits.
+- Do not allocate/stop Colab runtimes or touch T4/A100; ask the human for G4/H100.
+
+---
+
+### Quick command summary
+
+```bash
+cd ~/Downloads/TinyTitan_Datacenter
+./shinka_switch status
+./shinka_switch unsloth
+./shinka_switch nano
+curl -sS http://127.0.0.1:8899/health | python3 -m json.tool
+tail -20 shinka_task/logs/context_proxy.log
+cat shinka_task/logs/sessions/unsloth.json
+cat shinka_task/logs/sessions/unsloth-latest-handover.md
+```
+
+---
+
+## Section 2 — Build & Packaging Mechanics
 
 - Repository path (MacBook): `/Users/andreborchert/Downloads/TinyTitan_Datacenter`; git branch at handover: `shinka-baseline`, HEAD `fdf88233` (parent `4308baa3`).
 - Node1 build mirror: `/Users/node1/Downloads/TTDD/src-v2/` (full Swift package tree; edits are synced from MacBook before building).
@@ -40,7 +252,7 @@
 - Optional env switches introduced/verified in working tree: `TTDD_V3_CPU_SHORTCUT_FAST=1`, `TTDD_V3_T2_EXCLUSIVE=1`, `TTDD_V3_PREFETCH_QOS=utility`, `TTDD_V3_T1_HOT_TO_MAIN=1`, `TTDD_V3_PREFETCH_QOS=background`, `TTDD_V3_CPU_SHORTCUT_TASKS=N`, `TTDD_V3_T2_EXTRA_SLOTS=N`, `TTDD_V3_ASYNC_PUMP=1`, `TTDD_V3_EXEC_WORKER=1`, `TTDD_V3_RING_REALTIME=1`, `TTDD_V3_GPU_PROFILE=1`, `TTDD_V2_K0_PROFILE=1`, `TTDD_V2_RING_TRACE=1` (+ `TTDD_V2_RING_TRACE_SKIP=N`).
 - Release receipt tool `tools/build_m2_release.py` requires clean git tree on branch `main`, Swift 6.4.4, swiftlint; it writes `bin/ttdd` and `bin/ttdd.build-receipt.json`. Not run at handover (branch is `shinka-baseline`).
 
-## Section 2 — 4x Mac mini M2 Cluster Topology & Execution
+## Section 3 — 4x Mac mini M2 Cluster Topology & Execution
 
 - SSH config aliases (`~/.ssh/config`, key `~/.ssh/id_ed25519`, `BatchMode=yes` works):
   | Rank | Alias | Hostname | Tailscale IP | SSH user | Wi-Fi `en1` | TB `en2` | TB `en3` | lo0 alias |
@@ -87,7 +299,7 @@
   done
   ```
 
-## Section 3 — Mutable Engine Boundary vs. Black-Box Invocation
+## Section 4 — Mutable Engine Boundary vs. Black-Box Invocation
 
 - Compiled V3 engine target (`Package.swift` target `TTDDv3`, path `V3/Sources/TTDDv3/`): all `.swift` files there, including `V2DistributedModelRunner.swift`, `V2MacroBlockExecutor.swift`, `V2MemoryArena.swift`, `V2ArtifactLoader.swift`, `V2S3FIFOExpertCache.swift`, `V2LookaheadStreamer.swift`, `V2NVMeReader.swift`, `V2RadixCoWStatePool.swift`, `V2PrefixDiskCache.swift`, `V2PolledRingEngine.swift`, `V2SequentialPrefill.swift`, `V2AdaptiveWaveEngine.swift`, `V2TreeMTPExecutionEngine.swift`, `V2OpenAIServingAdapter.swift`, `V2Formats.swift`, `V2Codecs.swift`.
 - Other compiled sources linked into `TTDDv3`/tests:
@@ -106,7 +318,7 @@
   - CPU shortcut kernel parity: `TTDDv3Tests.V3CPUShortcutParityTests` (node1-only, prints `V3-CPU-SHORTCUT M=1/2/4 ...`).
 - Packer CLI: `ttdd-pack-v3 --mode repack-v2-variant --source-model models/mistral5nano-fast --input-v2 models/mistral5nano-v2 --out models/mistral5nano-v3g --variant G|E --rank R [--verify-slices]` (from `V3/Sources/TTDDv3Packer`).
 
-## Section 4 — Latest Verified Baseline Telemetry
+## Section 5 — Latest Verified Baseline Telemetry
 
 All measurements on 4 nodes (`node1`–`node4`) with release test bundle built from `shinka-baseline` HEAD `fdf88233`, unless noted.
 
@@ -127,7 +339,7 @@ All measurements on 4 nodes (`node1`–`node4`) with release test bundle built f
 - Profiled breakdown (K0_PROFILE, M=4, same fast env, `prof_best` run): `pump_us=75.69 ms`, `ring_collective_us=19.45 ms`, `ring_poll_own_us=41.45 ms`, `ring_cpu_wide_us=3.03 ms`, `slot_worker_resolve_us=11.25 ms`, `slot_cpu_shortcut_us=5.11 ms`, `tail_wait_us=5.19 ms`; cumulative cache counters at end: `t1_dynamic_hits=3976`, `t2_hits=268`, `nvme_misses=1796`, `prefetch_inserts=450`, `prefetch_t2_hits=268`, `prefetch_t2_evictions=257`.
 - Prefill hardware gate (`V2SequentialPrefillTests/testHardwareFourRank2048TokenPrefillCachedTTFTAndDecodeITLGate`): not completed on current build. First attempt failed at startup with raw-L2 errors (`status=-3 count=98304 seq=1` ranks 0–2; `status=-4 count=36864 seq=1` rank3). Second attempt started at 01:06:38 UTC on all four ranks and was terminated during cleanup after running ~2 minutes without emitting `V2-M5.1`; no `cold_prefill_tok_s` / `cached_prefix_ttft_ms` / `decode_p99_itl_ms` values were produced. Probe prefill of the 12-token canonical prompt completes on all runs; measured prefill tok/s is not recorded in this handover.
 
-## Section 5 — Confirmed Hardware/OS Crash & Swap Graveyard
+## Section 6 — Confirmed Hardware/OS Crash & Swap Graveyard
 
 - Node memory: `hw.memsize=8,589,934,592 B` (8 GiB), `hw.memsize_usable=8,065,368,064 B`; `iogpu.wired_limit_mb=4480`, `iogpu.wired_lwm_mb=4224`. Idle before load: free pages ~347k–355k (16 KiB pages), wired down ~89k–92k pages.
 - V3 arena allocation (exact bytes): wired `MTLBuffer`s sum `4,227,891,200 B = 4,032.03125 MiB` (`trunkBuffer 1,335,885,824 B`, `expertArenaBuffer 2,398,748,672 B`, `stateAndKVBuffer 385,875,968 B`, `scratchRingBuffer 107,380,736 B`); POSIX unwired `822,083,584 B = 784.0 MiB` (`posixTier2Experts 668,467,200 B`, `posixTier2KV 100,139,008 B`, `posixTop16KEmbed 53,477,376 B`); total arena `5,049,974,784 B = 4,816.03125 MiB`.
