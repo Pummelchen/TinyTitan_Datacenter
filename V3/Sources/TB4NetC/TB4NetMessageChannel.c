@@ -3435,6 +3435,11 @@ struct tb4_v2_ring {
   size_t work_elements;
   uint16_t *peer_slices[4];
   size_t slice_elements;
+  uint16_t *pipe_slices[2][3];
+  int pipe_active[2];
+  int pipe_relayed[2];
+  uint32_t pipe_seq[2];
+  size_t pipe_count[2];
   uint64_t rx_occ_next;
   uint64_t rx_occ_prev;
   tb4_v2_header_t rx_hdr_next[TB4_V2_RX_RING_SLOTS];
@@ -3487,6 +3492,37 @@ int32_t tb4_v2_wait_ring_publish(const uint32_t *src, uint32_t tag16, size_t cou
     }
     spins++;
     if (sleep_us > 0U) {
+      if ((spins & 15U) == 0U) (void)usleep(sleep_us);
+    } else if ((spins & 7U) == 0U) {
+      tb4_arm64_yield();
+    }
+    if ((spins & 0xFFFU) == 0U && wt_now_us() > deadline) return -1;
+  }
+  return 0;
+}
+static int32_t tb4_v2_pipeline_pump_locked(tb4_msg_channel_t *ch);
+
+int32_t tb4_v2_wait_ring_publish_pump(tb4_msg_channel_t *ring,
+                                      const uint32_t *src, uint32_t tag16,
+                                      size_t count, uint32_t timeout_ms,
+                                      uint32_t sleep_us) {
+  if (src == NULL || count > 131072U) return -1;
+  size_t i = 0U;
+  uint32_t spins = 0U;
+  const uint64_t deadline = wt_now_us() + (uint64_t)timeout_ms * 1000ULL;
+  while (i < count) {
+    const uint32_t word = __atomic_load_n(src + i, __ATOMIC_RELAXED);
+    if ((word >> 16) == tag16) {
+      i++;
+      continue;
+    }
+    spins++;
+    if (ring != NULL && (spins & 15U) == 0U &&
+        (ring->pipe_active[0] || ring->pipe_active[1])) {
+      pthread_mutex_lock(&ring->mutex);
+      (void)tb4_v2_pipeline_pump_locked(ring);
+      pthread_mutex_unlock(&ring->mutex);
+    } else if (sleep_us > 0U) {
       if ((spins & 15U) == 0U) (void)usleep(sleep_us);
     } else if ((spins & 7U) == 0U) {
       tb4_arm64_yield();
@@ -4672,6 +4708,15 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
                                 &ring->peer_slices_mlocked[r]);
     }
     ring->slice_elements = TB4_V2_FRAME_ELEMS;
+    for (size_t s = 0U; s < 2U; s++) {
+      for (size_t p = 0U; p < 3U; p++) {
+        uint16_t *pbuf = (uint16_t *)calloc(TB4_V2_FRAME_ELEMS, sizeof(uint16_t));
+        if (pbuf != NULL) {
+          ring->pipe_slices[s][p] = pbuf;
+          tb4_v2_prefault_and_mlock(pbuf, (size_t)TB4_V2_FRAME_ELEMS * sizeof(uint16_t), NULL);
+        }
+      }
+    }
     tb4_v2_prefault_and_mlock(ring->bpf_buf_next, ring->bpf_len_next,
                               &ring->bpf_next_mlocked);
     tb4_v2_prefault_and_mlock(ring->bpf_buf_prev, ring->bpf_len_prev,
@@ -4787,6 +4832,11 @@ void tb4_v2_ring_destroy(tb4_msg_channel_t *ring) {
       (void)munlock(ring->peer_slices[r], ring->slice_elements * sizeof(uint16_t));
     }
     free(ring->peer_slices[r]);
+  }
+  for (size_t s = 0U; s < 2U; s++) {
+    for (size_t p = 0U; p < 3U; p++) {
+      free(ring->pipe_slices[s][p]);
+    }
   }
   wt_tb4_message_channel_destroy(ring->next);
   wt_tb4_message_channel_destroy(ring->previous);
@@ -5745,6 +5795,140 @@ int32_t tb4_v2_allreduce_bf16_pair_chained(tb4_msg_channel_t *ch,
 
 cleanup:
   if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+/* Non-blocking Hop-1 relay & BPF drain for in-flight pipelined single-frame
+ * BF16 allreduces (`V3-IDEA-02` / `V3-IDEA-08`). Caller holds `ch->mutex`. */
+static int32_t tb4_v2_pipeline_pump_locked(tb4_msg_channel_t *ch) {
+  if (!ch->pipe_active[0] && !ch->pipe_active[1]) return WT_OK;
+  const uint8_t prev_rank = (uint8_t)((ch->rank + 3U) & 3U);
+  int32_t rc0 = tb4_v2_poll_bpf_once(ch, 0, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, NULL);
+  if (rc0 != WT_OK) return rc0;
+  int32_t rc1 = tb4_v2_poll_bpf_once(ch, 1, 0, 0U, 0U, 0U, 0U, 0U, 0U, NULL, 0U, NULL);
+  if (rc1 != WT_OK) return rc1;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!ch->pipe_active[slot] || ch->pipe_relayed[slot]) continue;
+    const size_t bytes = ch->pipe_count[slot] * sizeof(uint16_t);
+    uint16_t *b_prev = ch->pipe_slices[slot][0];
+    if (tb4_v2_try_pop_stash(ch, 1, TB4_V2_OP_ALLREDUCE, ch->pipe_seq[slot],
+                             0U, 0U, prev_rank, prev_rank,
+                             (uint8_t *)b_prev, bytes)) {
+      int32_t st = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, ch->pipe_seq[slot],
+                                   0U, 1U, prev_rank, (const uint8_t *)b_prev, bytes);
+      if (st != WT_OK) return st;
+      ch->pipe_relayed[slot] = 1;
+    }
+  }
+  return WT_OK;
+}
+
+int32_t tb4_v2_allreduce_bf16_pipelined_submit(tb4_msg_channel_t *ch,
+                                               uint16_t *inout_bf16,
+                                               size_t count,
+                                               uint32_t step_seq) {
+  if (ch == NULL || inout_bf16 == NULL || count == 0U ||
+      count > (size_t)TB4_V2_FRAME_ELEMS) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int slot = -1;
+  for (int s = 0; s < 2; ++s) {
+    if (!ch->pipe_active[s] && ch->pipe_slices[s][0] != NULL &&
+        ch->pipe_slices[s][1] != NULL && ch->pipe_slices[s][2] != NULL) {
+      slot = s;
+      break;
+    }
+  }
+  if (slot < 0) {
+    pthread_mutex_unlock(&ch->mutex);
+    return WT_ERR_PROTOCOL;
+  }
+  const size_t bytes = count * sizeof(uint16_t);
+  int32_t status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                                   ch->rank, (const uint8_t *)inout_bf16, bytes);
+  if (status == WT_OK) {
+    status = tb4_v2_send_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                             ch->rank, (const uint8_t *)inout_bf16, bytes);
+  }
+  if (status == WT_OK) {
+    ch->pipe_active[slot] = 1;
+    ch->pipe_relayed[slot] = 0;
+    ch->pipe_seq[slot] = step_seq;
+    ch->pipe_count[slot] = count;
+    (void)tb4_v2_pipeline_pump_locked(ch);
+  } else {
+    ch->stats.protocol_errors++;
+  }
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+int32_t tb4_v2_allreduce_bf16_pipelined_finish(tb4_msg_channel_t *ch,
+                                               uint16_t *inout_bf16,
+                                               size_t count,
+                                               uint32_t step_seq) {
+  if (ch == NULL || inout_bf16 == NULL || count == 0U ||
+      count > (size_t)TB4_V2_FRAME_ELEMS) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int slot = -1;
+  for (int s = 0; s < 2; ++s) {
+    if (ch->pipe_active[s] && ch->pipe_seq[s] == step_seq &&
+        ch->pipe_count[s] == count) {
+      slot = s;
+      break;
+    }
+  }
+  if (slot < 0) {
+    pthread_mutex_unlock(&ch->mutex);
+    return WT_ERR_PROTOCOL;
+  }
+  int32_t status = WT_OK;
+  const uint8_t rank = ch->rank;
+  const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+  const uint8_t prev_rank = (uint8_t)((rank + 3U) & 3U);
+  const size_t bytes = count * sizeof(uint16_t);
+  uint16_t *b_prev = ch->pipe_slices[slot][0];
+  uint16_t *b_next = ch->pipe_slices[slot][1];
+  uint16_t *b_opp  = ch->pipe_slices[slot][2];
+
+  if (!ch->pipe_relayed[slot]) {
+    status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                             prev_rank, prev_rank, (uint8_t *)b_prev,
+                             TB4_V2_FRAME_BYTES, bytes);
+    if (status == WT_OK) {
+      status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                               prev_rank, (const uint8_t *)b_prev, bytes);
+    }
+    if (status == WT_OK) ch->pipe_relayed[slot] = 1;
+  }
+  /* Also opportunistically relay the other active slot if its Hop-0 arrived! */
+  if (status == WT_OK) {
+    (void)tb4_v2_pipeline_pump_locked(ch);
+    status = tb4_v2_recv_two_raw(
+        ch, step_seq,
+        0, 0U, (uint32_t)next_rank, next_rank, (uint8_t *)b_next,
+        1, 1U, (uint32_t)((rank + 2U) & 3U), prev_rank, (uint8_t *)b_opp,
+        bytes);
+  }
+  if (status == WT_OK) {
+    const uint16_t *p0 = NULL, *p1 = NULL, *p2 = NULL, *p3 = NULL;
+    switch (rank) {
+      case 0U: p0 = inout_bf16; p1 = b_next; p2 = b_opp; p3 = b_prev; break;
+      case 1U: p0 = b_prev; p1 = inout_bf16; p2 = b_next; p3 = b_opp; break;
+      case 2U: p0 = b_opp; p1 = b_prev; p2 = inout_bf16; p3 = b_next; break;
+      default: p0 = b_next; p1 = b_opp; p2 = b_prev; p3 = inout_bf16; break;
+    }
+    tb4_v2_bf16_reduce4(inout_bf16, p0, p1, p2, p3, count);
+    ch->stats.allreduces++;
+  } else {
+    ch->stats.protocol_errors++;
+  }
+  ch->pipe_active[slot] = 0;
+  ch->pipe_relayed[slot] = 0;
   pthread_mutex_unlock(&ch->mutex);
   return status;
 }

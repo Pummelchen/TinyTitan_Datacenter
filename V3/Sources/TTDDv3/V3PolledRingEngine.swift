@@ -57,6 +57,32 @@ private func tb4AllReduceBF16Pair(
     _ stepSequence: UInt32
 ) -> Int32
 
+@_silgen_name("tb4_v2_allreduce_bf16_pipelined_submit")
+private func tb4AllReduceBF16PipeSubmit(
+    _ ring: OpaquePointer,
+    _ buffer: UnsafeMutablePointer<UInt16>,
+    _ count: Int,
+    _ stepSequence: UInt32
+) -> Int32
+
+@_silgen_name("tb4_v2_allreduce_bf16_pipelined_finish")
+private func tb4AllReduceBF16PipeFinish(
+    _ ring: OpaquePointer,
+    _ buffer: UnsafeMutablePointer<UInt16>,
+    _ count: Int,
+    _ stepSequence: UInt32
+) -> Int32
+
+@_silgen_name("tb4_v2_wait_ring_publish_pump")
+private func tb4WaitRingPublishPump(
+    _ ring: OpaquePointer?,
+    _ src: UnsafePointer<UInt32>,
+    _ tag16: UInt32,
+    _ count: Int,
+    _ timeoutMs: UInt32,
+    _ sleepUs: UInt32
+) -> Int32
+
 @_silgen_name("tb4_v2_broadcast_bf16")
 private func tb4BroadcastBF16(
     _ ring: OpaquePointer,
@@ -574,6 +600,50 @@ public final class V2PolledRingEngine: @unchecked Sendable {
             lastPollWaitMicroseconds = 0
             lastCollectiveMicroseconds = doneAt - start
         }
+    }
+
+    public func waitRingPublishPumping(
+        src: UnsafePointer<UInt32>,
+        tag16: UInt32,
+        count: Int,
+        timeoutMs: UInt32,
+        sleepUs: UInt32
+    ) -> Int32 {
+        tb4WaitRingPublishPump(ring, src, tag16, count, timeoutMs, sleepUs)
+    }
+
+    public func submitPipelinedAllReduceBF16(
+        ptr: UnsafeMutablePointer<UInt16>,
+        count: Int,
+        seq: UInt32
+    ) {
+        tb4AcquireFence()
+        let status: Int32
+        if mockReduce != nil {
+            status = 0
+        } else if let ring {
+            status = tb4AllReduceBF16PipeSubmit(ring, ptr, count, seq)
+        } else {
+            status = -1
+        }
+        precondition(status == 0, "TB4 raw-L2 Pipelined Submit failed: status=\(status) count=\(count) seq=\(seq)")
+    }
+
+    public func finishPipelinedAllReduceBF16(
+        ptr: UnsafeMutablePointer<UInt16>,
+        count: Int,
+        seq: UInt32
+    ) {
+        let status: Int32
+        if let mockReduce {
+            status = mockReduce(ptr, count, seq)
+        } else if let ring {
+            status = tb4AllReduceBF16PipeFinish(ring, ptr, count, seq)
+        } else {
+            status = -1
+        }
+        precondition(status == 0, "TB4 raw-L2 Pipelined Finish failed: status=\(status) count=\(count) seq=\(seq)")
+        tb4ReleaseFence()
     }
 
     /// Polls a generic slot handshake with the same C99 fence discipline as

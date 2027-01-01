@@ -977,6 +977,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] != "0"
+    private static let v3RingPipeMoE = ProcessInfo.processInfo.environment["TTDD_V3_RING_PIPE_MOE"] != "0"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
     private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] != "0"
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
@@ -7489,8 +7490,115 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
             let ringWorkerBox = V3AsyncSlotBox {
                 var ringIdxA = 0
-                for ri in 0..<ringBarriersA.count {
+                let pipeMoE = Self.v3RingPipeMoE && splitMoESyncActive && useSeparateReduce && !Self.v3SharedBeforeSlot
+                let cpuReduceAttnPtr = scratchBase.ptr
+                    .advanced(by: V2MemoryArena.v3RingPublishOffset + 3_145_728)
+                    .assumingMemoryBound(to: UInt16.self)
+                var ri = 0
+                while ri < ringBarriersA.count {
                     let bar = ringBarriersA[ri]
+                    if pipeMoE,
+                       bar.kind == .moeAttnAllReduce3072,
+                       ri + 1 < ringBarriersA.count,
+                       ringBarriersA[ri + 1].kind == .latentAllReduce768,
+                       ringBarriersA[ri + 1].blockIndex == bar.blockIndex,
+                       bar.bf16ElementCount <= 32_704,
+                       ringBarriersA[ri + 1].bf16ElementCount <= 32_704 {
+                        let barLat = ringBarriersA[ri + 1]
+                        let pubAttn = self.artifacts.arena.scratchRingBuffer.contents()
+                            .advanced(by: V2MemoryArena.v3RingPublishOffset)
+                            .assumingMemoryBound(to: UInt32.self)
+                        let pubLat = self.artifacts.arena.scratchRingBuffer.contents()
+                            .advanced(by: V2MemoryArena.v3RingPublishOffset + 1_048_576)
+                            .assumingMemoryBound(to: UInt32.self)
+                        let countA = bar.bf16ElementCount
+                        let countB = barLat.bf16ElementCount
+                        let tagA = UInt32(truncatingIfNeeded: bar.signalValue) & 0xFFFF
+                        let tagB = UInt32(truncatingIfNeeded: barLat.signalValue) & 0xFFFF
+                        let seqA = UInt32(truncatingIfNeeded: bar.signalValue)
+                        let seqB = UInt32(truncatingIfNeeded: barLat.signalValue)
+
+                        let tPollA0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        let stA = tb4V2WaitRingPublish(pubAttn, tagA, countA, 5_000, Self.v3PumpSleepUs)
+                        if stA != 0 {
+                            let got = tb4V2FlagLoadAcquire(pubAttn)
+                            throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(bar.blockIndex) tag=\(tagA) got=\(got >> 16)")
+                        }
+                        if Self.k0ProfileEnabled {
+                            ringPollOwnUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tPollA0 }
+                        }
+
+                        var latentSubmittedEarly = false
+                        if tb4V2TryRingPublish(pubLat, tagB, countB) != 0 {
+                            tb4V2FenceAcquire()
+                            tb4V2DecodeRingPublish(pubLat, cpuReducePtr, countB)
+                            self.ringEngine.submitPipelinedAllReduceBF16(ptr: cpuReducePtr, count: countB, seq: seqB)
+                            latentSubmittedEarly = true
+                        }
+
+                        tb4V2FenceAcquire()
+                        tb4V2DecodeRingPublish(pubAttn, cpuReduceAttnPtr, countA)
+                        let tCollA0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                        self.ringEngine.submitPipelinedAllReduceBF16(ptr: cpuReduceAttnPtr, count: countA, seq: seqA)
+
+                        if !latentSubmittedEarly && tb4V2TryRingPublish(pubLat, tagB, countB) != 0 {
+                            tb4V2FenceAcquire()
+                            tb4V2DecodeRingPublish(pubLat, cpuReducePtr, countB)
+                            self.ringEngine.submitPipelinedAllReduceBF16(ptr: cpuReducePtr, count: countB, seq: seqB)
+                            latentSubmittedEarly = true
+                        }
+
+                        self.ringEngine.finishPipelinedAllReduceBF16(ptr: cpuReduceAttnPtr, count: countA, seq: seqA)
+                        if Self.k0ProfileEnabled {
+                            ringCollectiveUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tCollA0 }
+                        }
+
+                        if cpuWideActive {
+                            let tWide0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            cpuWideAfterBarrier(bar, batchM: waveABatchM, updatePtr: UnsafePointer(cpuReduceAttnPtr))
+                            tb4V2FenceRelease()
+                            if Self.k0ProfileEnabled {
+                                ringCpuWideUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tWide0 }
+                            }
+                        }
+                        // Wake GPU `sharedW1 + sharedW2` immediately!
+                        self.ringEventA.signaledValue = bar.waitValue
+                        ringFinishedA.withLock { $0 = ringIdxA }
+
+                        if !latentSubmittedEarly {
+                            let tPollB0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            let stB = self.ringEngine.waitRingPublishPumping(
+                                src: pubLat, tag16: tagB, count: countB, timeoutMs: 5_000, sleepUs: Self.v3PumpSleepUs
+                            )
+                            if stB != 0 {
+                                let got = tb4V2FlagLoadAcquire(pubLat)
+                                throw RunnerError.gpuExecutionFailed("ring publish timeout block=\(barLat.blockIndex) tag=\(tagB) got=\(got >> 16)")
+                            }
+                            if Self.k0ProfileEnabled {
+                                ringPollOwnUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tPollB0 }
+                            }
+                            tb4V2FenceAcquire()
+                            tb4V2DecodeRingPublish(pubLat, cpuReducePtr, countB)
+                            let tCollB0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            self.ringEngine.submitPipelinedAllReduceBF16(ptr: cpuReducePtr, count: countB, seq: seqB)
+                            self.ringEngine.finishPipelinedAllReduceBF16(ptr: cpuReducePtr, count: countB, seq: seqB)
+                            if Self.k0ProfileEnabled {
+                                ringCollectiveUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tCollB0 }
+                            }
+                        } else {
+                            let tCollB0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
+                            self.ringEngine.finishPipelinedAllReduceBF16(ptr: cpuReducePtr, count: countB, seq: seqB)
+                            if Self.k0ProfileEnabled {
+                                ringCollectiveUs.withLock { $0 += V2Trace.continuousTimeMicroseconds() - tCollB0 }
+                            }
+                        }
+                        tb4V2FenceRelease()
+                        self.ringEventA.signaledValue = barLat.waitValue
+                        ringFinishedA.withLock { $0 = ringIdxA + 1 }
+                        ringIdxA += 2
+                        ri += 2
+                        continue
+                    }
                     let publishBase = V2MemoryArena.v3RingPublishOffset + (bar.kind == .latentAllReduce768 ? 1_048_576 : 0)
                     let pubPtr = self.artifacts.arena.scratchRingBuffer.contents()
                         .advanced(by: publishBase)
@@ -7563,6 +7671,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     }
                     ringFinishedA.withLock { $0 = ringIdxA }
                     ringIdxA += 1
+                    ri += 1
                 }
             }
             persistentSlotWorkerA.dispatch {

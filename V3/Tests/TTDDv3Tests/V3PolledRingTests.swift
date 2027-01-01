@@ -422,6 +422,32 @@ final class V2PolledRingTests: XCTestCase {
         summary["pair_3072_768_mean_us"] = Double(String(format: "%.2f", pairMean)) ?? pairMean
         summary["twoseq_3072_768_mean_us"] = Double(String(format: "%.2f", twoSeqMean)) ?? twoSeqMean
 
+        // V3-IDEA-02 / V3-IDEA-08: 2-slot pipelined AllReduce skew-robustness + latency bench.
+        var pipeSamples = [Double]()
+        for it in 0..<120 {
+            memset_pattern4(pairA.pointer, [UInt32(0x3F80_3F80)], 3_072 * 2)
+            memset_pattern4(pairB.pointer, [UInt32(0x3F80_3F80)], 768 * 2)
+            let seqA = seqCursor &+ 1
+            let seqB = seqCursor &+ 2
+            seqCursor &+= 2
+            let p0 = V2Trace.continuousTimeMicroseconds()
+            // Simulate asymmetric rank arrival: even ranks submit B before A!
+            if ((rankInt + it) & 1) == 0 {
+                ring.submitPipelinedAllReduceBF16(ptr: pairB.pointer, count: 768, seq: seqB)
+                ring.submitPipelinedAllReduceBF16(ptr: pairA.pointer, count: 3_072, seq: seqA)
+            } else {
+                ring.submitPipelinedAllReduceBF16(ptr: pairA.pointer, count: 3_072, seq: seqA)
+                ring.submitPipelinedAllReduceBF16(ptr: pairB.pointer, count: 768, seq: seqB)
+            }
+            ring.finishPipelinedAllReduceBF16(ptr: pairA.pointer, count: 3_072, seq: seqA)
+            ring.finishPipelinedAllReduceBF16(ptr: pairB.pointer, count: 768, seq: seqB)
+            pipeSamples.append(V2Trace.elapsedMicroseconds(since: p0))
+            XCTAssertEqual(pairA.pointer[0], 0x4080)
+            XCTAssertEqual(pairB.pointer[0], 0x4080)
+        }
+        let pipeMean = pipeSamples.reduce(0, +) / Double(pipeSamples.count)
+        summary["pipe2_3072_768_mean_us"] = Double(String(format: "%.2f", pipeMean)) ?? pipeMean
+
         V2Trace.emit([
             "task": "V3-RING-MF-BENCH",
             "rank": rankInt,
