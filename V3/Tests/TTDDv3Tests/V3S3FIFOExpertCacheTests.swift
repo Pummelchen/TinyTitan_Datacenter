@@ -218,6 +218,44 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         try cache.validateInvariants()
     }
 
+    func testTier2PromotionMarksWarmAndDemotesToMainOnEviction() throws {
+        let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
+        let block = Self.moeBlocks[0]
+        // Seed the key into Tier-2 Main, then promote it into Dynamic Tier-1.
+        try cache.insertPrefetchWarm(blockIdx: block, expertID: 100, sliceData: nil, epoch: 0, intoMain: true)
+        let promoted = try cache.lookupOrPromote(blockIdx: block, expertID: 100, epoch: 0, activeGPUEpoch: 0)
+        XCTAssertEqual(promoted?.source, .tier2PosixPromoted)
+        // t2ExclusiveEnabled (default) removed the T2 slot on promotion.
+        XCTAssertEqual(try cache.residence(forBlock: block, expertID: 100), .tier1)
+        // Fill Dynamic T1 with distinct cold inserts (epoch-0 sentinels allow eviction,
+        // cf. testZeroEpochSentinelsAlsoAllowTier2Eviction) until the promoted slot is
+        // evicted. The promoted slot has t1Freq = 1, so it survives the first clock
+        // pass and is evicted on the second.
+        var evicted = false
+        var index = 0
+        while index < Self.moeBlocks.count * 512 && !evicted {
+            let ord = index % Self.moeBlocks.count
+            let expertID = index / Self.moeBlocks.count
+            index += 1
+            if ord == 0 && expertID == 100 { continue }
+            _ = try cache.insertColdMiss(
+                blockIdx: Self.moeBlocks[ord],
+                expertID: expertID,
+                sliceData: nil,
+                epoch: 0,
+                activeGPUEpoch: 0
+            )
+            if try cache.residence(forBlock: block, expertID: 100) == .tier2Posix { evicted = true }
+        }
+        XCTAssertTrue(evicted, "promoted slot was never evicted within the iteration cap")
+        // Regression gate for the t1Warm promotion bug (V3-IDEA-29): a promoted slice has
+        // prior-use history, so its T1 victim must demote into Main (TTDD_V3_T1_HOT_TO_MAIN
+        // default on) — before the fix it demoted into the fast-eviction Small queue with
+        // t2Freq = 0 and dropped out of cache sooner.
+        XCTAssertEqual(cache.tier2Queue(forBlock: block, expertID: 100), .main)
+        try cache.validateInvariants()
+    }
+
     func testIdleZeroGPUEpochDoesNotBlockTier1Eviction() throws {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
         for step in 1...371 {

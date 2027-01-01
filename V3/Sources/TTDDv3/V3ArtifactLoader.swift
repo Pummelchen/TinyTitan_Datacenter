@@ -936,7 +936,7 @@ public enum V2ArtifactLoader {
             candidatesByLayer.append(ordered)
         }
 
-        var selected: [(moeOrdinal: Int, blockIndex: Int, expertID: Int, fileOffset: UInt64)] = []
+        var selected: [(moeOrdinal: Int, blockIndex: Int, expertID: Int, fileOffset: UInt64, intoMain: Bool)] = []
         selected.reserveCapacity(targetCount)
         var rankCursor = 0
         while selected.count < targetCount {
@@ -945,7 +945,7 @@ public enum V2ArtifactLoader {
                 if rankCursor < candidatesByLayer[ord].count {
                     let eid = candidatesByLayer[ord][rankCursor]
                     let fileOff = UInt64(ord * 512 + eid) * UInt64(V2Constants.hobbitSliceBytes)
-                    selected.append((ord, moeBlockIndices[ord], eid, fileOff))
+                    selected.append((ord, moeBlockIndices[ord], eid, fileOff, false))
                     addedInRound = true
                 }
             }
@@ -953,15 +953,26 @@ public enum V2ArtifactLoader {
             rankCursor += 1
         }
 
-        // Sort globally by physical LBA fileOffset so the startup preload sweeps `experts_tail_v2.bin` sequentially!
-        selected.sort { $0.fileOffset < $1.fileOffset }
-
         // Distribute the warm Tier-2 preload across Main (80% = 960 slots) and Small (20% = 240 slots)
         // so every MoE layer keeps ~34 main + ~9 small warmed experts instead of churning one tiny FIFO!
+        // Quotas are assigned in RANK order (hottest first) HERE, before the LBA sort below reorders
+        // `selected` for the sequential NVMe sweep — queue placement must follow hotness, not file offset
+        // (previously the quotas were applied after the LBA sort, so placement correlated with
+        // expertID instead of hotness and the hottest experts could land in the evicted-first Small queue).
         let mainTotal = (selected.count * 4) / 5
         let mainQuotaBase = mainTotal / max(1, V2Constants.moeBlockCount)
         let mainQuotaRemainder = mainTotal - mainQuotaBase * V2Constants.moeBlockCount
-        var perLayerWarmInserted = [Int](repeating: 0, count: V2Constants.moeBlockCount)
+        var perLayerRankSeen = [Int](repeating: 0, count: V2Constants.moeBlockCount)
+        for i in selected.indices {
+            let ord = selected[i].moeOrdinal
+            let mainQuota = mainQuotaBase + (ord < mainQuotaRemainder ? 1 : 0)
+            selected[i].intoMain = perLayerRankSeen[ord] < mainQuota
+            perLayerRankSeen[ord] += 1
+        }
+
+        // Sort globally by physical LBA fileOffset so the startup preload sweeps `experts_tail_v2.bin` sequentially!
+        selected.sort { $0.fileOffset < $1.fileOffset }
+
         let window = nvmeReader.bounceWindowSlices
         var loaded = 0
         for batchStart in stride(from: 0, to: selected.count, by: window) {
@@ -985,10 +996,7 @@ public enum V2ArtifactLoader {
             for idx in batchStart..<batchEnd {
                 let item = selected[idx]
                 let req = reqs[idx - batchStart]
-                let ord = item.moeOrdinal
-                let mainQuota = mainQuotaBase + (ord < mainQuotaRemainder ? 1 : 0)
-                let intoMain = perLayerWarmInserted[ord] < mainQuota
-                perLayerWarmInserted[ord] += 1
+                let intoMain = item.intoMain
                 // V3: preload the warm tier-2 set into POSIX only. The coalesced
                 // adaptive IOGPU pool starts with the 1,216 hot HOBBIT slices and
                 // must not be churned at startup; real routes promote T2 on demand.

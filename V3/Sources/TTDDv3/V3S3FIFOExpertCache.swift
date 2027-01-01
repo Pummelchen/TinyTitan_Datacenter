@@ -322,6 +322,24 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         return .cold
     }
 
+    /// S3-FIFO queue membership for a key's Tier-2 slot (test/telemetry accessor).
+    public enum Tier2Queue: Equatable, Sendable { case small, main }
+
+    /// Returns which S3-FIFO queue currently holds the key's Tier-2 slot, or nil when
+    /// the key is not Tier-2-resident. Does not promote or change counters.
+    public func tier2Queue(forBlock blockIdx: Int, expertID: Int) -> Tier2Queue? {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else { return nil }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let slot = Int(keyToT2Slot[key])
+        guard slot >= 0, slot < t2Key.count, t2Key[slot] == Int32(key) else { return nil }
+        if mainQueue.contains(slot) { return .main }
+        if smallQueue.contains(slot) { return .small }
+        return nil
+    }
+
     /// Looks up `(blockIdx, expertID)` at step `epoch` without blocking on NVMe:
     /// - Returns `.tier1Pinned` or `.tier1Dynamic` immediately on Tier-1 hit.
     /// - On Tier-2 POSIX hit, stages `557,056 B` (`~8 us` `memcpy`) into an unpinned Dynamic Tier-1 slot (`pinnedStepEpoch < activeGPUEpoch`) and returns `.tier2PosixPromoted`.
@@ -414,7 +432,11 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if Self.t2ExclusiveEnabled { removeTier2SlotOnPromotionLocked(existingT2) }
             t1Key[dynSlot] = Int32(key)
             t1Freq[dynSlot] = 1
-            t1Warm[dynSlot] = false
+            // Promoted slices have prior-use history (they survived in Tier-2), so mark them
+            // warm like every other hit path (:368/:471/:600). Leaving this false stripped
+            // eviction protection (:1112) and demoted victims into the fast-eviction Small
+            // queue with t2Freq = 0 instead of Main with freq 1 (:1121-1145) -> demotion-loss.
+            t1Warm[dynSlot] = true
             t1PinnedEpoch[dynSlot] = epoch
             keyToT1Slot[key] = Int16(dynSlot)
             tier2PosixHits &+= 1
@@ -495,7 +517,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if Self.t2ExclusiveEnabled { removeTier2SlotOnPromotionLocked(curT2) }
             t1Key[dynSlot] = Int32(key)
             t1Freq[dynSlot] = 1
-            t1Warm[dynSlot] = false
+            // Promoted from T2: prior-use history — mark warm like every hit path (see lookupOrPromote).
+            t1Warm[dynSlot] = true
             t1PinnedEpoch[dynSlot] = epoch
             keyToT1Slot[key] = Int16(dynSlot)
             return ResolvedSlot(
@@ -628,7 +651,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if Self.t2ExclusiveEnabled { removeTier2SlotOnPromotionLocked(curT2) }
             t1Key[dynSlot] = Int32(key)
             t1Freq[dynSlot] = 1
-            t1Warm[dynSlot] = false
+            // Promoted from T2: prior-use history — mark warm like every hit path (see lookupOrPromote).
+            t1Warm[dynSlot] = true
             t1PinnedEpoch[dynSlot] = epoch
             keyToT1Slot[key] = Int16(dynSlot)
             return ColdMissReservation(
@@ -889,7 +913,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if Self.t2ExclusiveEnabled { removeTier2SlotOnPromotionLocked(curT2) }
             t1Key[dynSlot] = Int32(key)
             t1Freq[dynSlot] = 1
-            t1Warm[dynSlot] = false
+            // Promoted from T2: prior-use history — mark warm like every hit path (see lookupOrPromote).
+            t1Warm[dynSlot] = true
             t1PinnedEpoch[dynSlot] = epoch
             keyToT1Slot[key] = Int16(dynSlot)
             return ResolvedSlot(
