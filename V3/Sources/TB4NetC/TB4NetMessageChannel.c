@@ -3464,6 +3464,24 @@ static uint32_t tb4_v2_load_u32(const uint8_t *in) {
          ((uint32_t)in[3] << 24);
 }
 
+/* Opt-in CRC32C bypass for the raw-L2 v2 ring wire header
+ * (TTDD_V2_RING_NO_CRC=1). Default off: CRC is computed on TX and verified on
+ * RX for every frame. When enabled, TX writes 0 in the CRC field and RX skips
+ * verification. ALL ranks must use the same setting — a CRC-verifying rank
+ * rejects zero-CRC frames. Ethernet FCS still validates each hop in NIC
+ * hardware. Intended for latency measurement on the measured 0-error TB4
+ * link; not recommended as a permanent production default. */
+static pthread_once_t tb4_v2_no_crc_once = PTHREAD_ONCE_INIT;
+static int tb4_v2_no_crc_flag = 0;
+static void tb4_v2_no_crc_init(void) {
+  const char *env = getenv("TTDD_V2_RING_NO_CRC");
+  tb4_v2_no_crc_flag = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+}
+static int tb4_v2_no_crc_enabled(void) {
+  (void)pthread_once(&tb4_v2_no_crc_once, tb4_v2_no_crc_init);
+  return tb4_v2_no_crc_flag;
+}
+
 static void tb4_v2_encode_wire_header(uint8_t out[TB4_V2_WIRE_HEADER_BYTES],
                                       uint32_t operation, uint32_t step_seq,
                                       uint32_t group, uint32_t hop,
@@ -3479,6 +3497,10 @@ static void tb4_v2_encode_wire_header(uint8_t out[TB4_V2_WIRE_HEADER_BYTES],
   tb4_v2_store_u32(out + 24U, chunk);
   tb4_v2_store_u32(out + 28U, (uint32_t)sender_rank);
   tb4_v2_store_u32(out + 32U, (uint32_t)payload_bytes);
+  if (tb4_v2_no_crc_enabled()) {
+    tb4_v2_store_u32(out + 36U, 0U);
+    return;
+  }
   uint32_t crc = wt_crc32c_partial(0xFFFFFFFFU, out, 36U);
   if (payload_bytes > 0U && payload != NULL) {
     crc = wt_crc32c_partial(crc, payload, payload_bytes);
@@ -3505,6 +3527,7 @@ static int tb4_v2_decode_and_verify_frame(const uint8_t *body,
       body_bytes < TB4_V2_WIRE_HEADER_BYTES + (size_t)out->payload_bytes) {
     return 0;
   }
+  if (tb4_v2_no_crc_enabled()) return 1;
   uint32_t expected_crc = tb4_v2_load_u32(body + 36U);
   uint32_t crc = wt_crc32c_partial(0xFFFFFFFFU, body, 36U);
   if (out->payload_bytes > 0U) {
