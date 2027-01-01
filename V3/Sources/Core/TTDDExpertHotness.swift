@@ -38,7 +38,10 @@ public final class TTDDExpertHotness: @unchecked Sendable {
     private var activated = false
     private var persistQueued = false
     private let flushQueue = DispatchQueue(label: "ttdd.expertHotness.flush", qos: .utility)
-    private let maxExpertsPerBlock = 64
+    private let maxExpertsPerBlock: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_HOTNESS_SEEDS_PER_BLOCK"] ?? "") ?? 64
+        return max(1, min(256, raw))
+    }()
     private let halfLifeSeconds: Double = 30 * 60
     private static let minRecordDecayIntervalSeconds: TimeInterval = 5.0
     private static let liveMetricsPushIntervalSeconds: TimeInterval = 2.0
