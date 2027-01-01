@@ -7478,16 +7478,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     case .none:
                         isLastBarrier = true
                     }
-                    // Trigger the next block's slot resolution as soon as this block's routed
-                    // experts are done (latent barrier) rather than waiting for the shared-expert
-                    // barrier, overlapping slot resolution latency with the remaining GPU work.
-                    let triggersNextSlot: Bool
-                    if splitMoESyncActive {
-                        triggersNextSlot = (bar.kind == .latentAllReduce768)
-                    } else {
-                        triggersNextSlot = isLastBarrier
-                    }
-                    if triggersNextSlot, bar.blockIndex + 1 < topoBlocks.count,
+                    if isLastBarrier, bar.blockIndex + 1 < topoBlocks.count,
                        topoBlocks[bar.blockIndex + 1].ffn == .moe {
                         slotReadySem.signal()
                     }

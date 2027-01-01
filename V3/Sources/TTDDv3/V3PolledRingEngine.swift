@@ -442,15 +442,11 @@ public final class V2PolledRingEngine: @unchecked Sendable {
         let profile = Self.profileEnabled
         let waitStart = profile ? V2Trace.continuousTimeMicroseconds() : 0
         var spins = 0
-        // Yield less aggressively: only issue a yield hint every 32 spins when
-        // not in tight-spin mode. Excessive yields in the S4 inter-wait path
-        // steal cycles from the ring poller and NVMe reader threads, raising
-        // the measured sync-wait fraction without helping latency.
         while event.signaledValue < waitVal {
             spins &+= 1
             if Self.pollSleepUs > 0 {
                 if (spins & 15) == 0 { usleep(Self.pollSleepUs) }
-            } else if !Self.ringTightSpin && (spins & 31) == 0 {
+            } else if !Self.ringTightSpin && (spins & 7) == 0 {
                 tb4Yield()
             }
         }
@@ -474,12 +470,7 @@ public final class V2PolledRingEngine: @unchecked Sendable {
     ) {
         let profile = Self.profileEnabled
         let start = profile ? V2Trace.continuousTimeMicroseconds() : 0
-        // The ring-pump site already performs an acquire fence on the observed
-        // `event.signaledValue` transition and a release fence afterwards when
-        // it releases the GPU; the extra pair here is redundant for the hot
-        // flag-polling path. Skipping it removes 56 barriers per step while
-        // keeping the raw-L2 send/receive ordering intact (the C helper does
-        // its own ordering against the send syscall).
+        tb4AcquireFence()
         let status: Int32
         if let mockReduce {
             status = mockReduce(ptr, count, seq)
@@ -493,6 +484,7 @@ public final class V2PolledRingEngine: @unchecked Sendable {
             fflush(stderr)
         }
         precondition(status == 0, "TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)")
+        tb4ReleaseFence()
         if profile {
             let doneAt = V2Trace.continuousTimeMicroseconds()
             lastPollWaitMicroseconds = 0

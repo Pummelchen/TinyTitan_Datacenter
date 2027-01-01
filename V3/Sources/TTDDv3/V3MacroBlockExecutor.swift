@@ -379,12 +379,6 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         precondition(blocks.count == 40 && batchM >= 1 && batchM <= 32)
         let signalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
         let ringEvery = max(1, Int(ProcessInfo.processInfo.environment["TTDD_V3_RING_EVERY"] ?? "1") ?? 1)
-        // Coalesce pairs of adjacent Macro-CBs (`4` blocks each -> `8` blocks per CB) when
-        // enabled; this halves commit/document overhead and CPU→GPU round-trips while
-        // keeping the exact same barrier sequence and event monotonicity. Off by default
-        // for A/B testing; enabled when `TTDD_V3_MACRO_COALESCE=1`.
-        let macroCoalesce = ProcessInfo.processInfo.environment["TTDD_V3_MACRO_COALESCE"] == "1"
-        let blocksPerMacro = macroCoalesce ? 8 : 4
         var ringOrdinal = 0
         var ringSyncGate: Bool { ringSync && (ringOrdinal % ringEvery) == 0 }
         func encodeWait(_ cb: MTLCommandBuffer, _ event: MTLSharedEvent, _ value: UInt64) {
@@ -471,14 +465,13 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         var rSeq = initialRingSeq
         var sSeq = initialSlotSeq
         var macroCBs: [MTLCommandBuffer] = []
-        let macroCount = (blocks.count + blocksPerMacro - 1) / blocksPerMacro
-        macroCBs.reserveCapacity(macroCount)
+        macroCBs.reserveCapacity(10)
         var ringBarriers: [BarrierEventRecord] = []
         ringBarriers.reserveCapacity(72)
         var slotHandshakes: [SlotHandshakeRecord] = []
         slotHandshakes.reserveCapacity(28)
 
-        for macroIdx in 0..<macroCount {
+        for macroIdx in 0..<10 {
             guard let cb = queue.makeCommandBuffer() else {
                 throw NSError(domain: "V2MacroBlockExecutor", code: 2, userInfo: [NSLocalizedDescriptionKey: "failed to create Macro-CB #\(macroIdx)"])
             }
@@ -490,8 +483,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 cb.encodeWaitForEvent(ringEvent, value: rSeq &- 1)
             }
 
-            let blockStart = macroIdx * blocksPerMacro
-            let blockEnd = min(blocks.count, blockStart + blocksPerMacro)
+            let blockStart = macroIdx * 4
+            let blockEnd = blockStart + 4
             for bIdx in blockStart..<blockEnd {
                 let blk = blocks[bIdx]
                 switch blk.ffn {
@@ -647,7 +640,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 }
             }
 
-            if blockEnd >= blocks.count {
+            if macroIdx == 9 {
                 try withEncoder(cb) { encoder in callbacks.encodeFinalReadoutAndLMHead(encoder, batchM) }
             }
             if commitImmediately {
