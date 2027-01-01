@@ -9318,5 +9318,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             swapoutsDelta: swapOutDelta,
             swapinsDelta: swapInDelta
         )
+        let diskBytes: Int64 = statePool.diskEnabled
+            ? Int64(statePool.tier3DiskPages) * Int64(V2RadixCoWStatePool.tier3PageStrideBytes)
+            : 0
+        TTDDCacheStore.shared.updateKVStats(TTDDKVStatsFile(
+            kvBits: 8,
+            indexerBits: 8,
+            sessions: activeSessions,
+            contextLimit: V2RadixCoWStatePool.maxWiredIndexerTokens,
+            hotBytes: Int64(V2RadixCoWStatePool.tier1KVPoolBytes),
+            indexerBytes: Int64(V2RadixCoWStatePool.indexerPoolBytes),
+            diskBytes: diskBytes,
+            diskFiles: statePool.diskEnabled ? 1 : 0,
+            maxContextBytes: Int64(V2RadixCoWStatePool.tier3MaxPages * V2RadixCoWStatePool.tier3PageStrideBytes),
+            sharedMode: false,
+            updatedAt: Date().timeIntervalSince1970
+        ))
     }
 }

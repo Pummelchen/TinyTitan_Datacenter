@@ -3,6 +3,7 @@ import Foundation
 /// Optional V2 sidecar schema. All fields are decoded defensively so older or
 /// partially written producer builds cannot crash the monitor.
 struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
+    let engine: String?
     let rank: Int
     let pid: Int32
     let activeSessions: Int
@@ -21,6 +22,7 @@ struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
     let updatedAt: Double
 
     enum CodingKeys: String, CodingKey {
+        case engine = "engine"
         case rank = "rank"
         case pid = "pid"
         case activeSessions = "active_sessions"
@@ -40,6 +42,7 @@ struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
     }
 
     init(
+        engine: String? = nil,
         rank: Int,
         pid: Int32,
         activeSessions: Int,
@@ -57,6 +60,7 @@ struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
         swapinsDelta: Int = 0,
         updatedAt: Double
     ) {
+        self.engine = engine
         self.rank = rank
         self.pid = pid
         self.activeSessions = activeSessions
@@ -77,6 +81,7 @@ struct TTDDV2MetricsFile: Codable, Equatable, Sendable {
 
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try c.decodeIfPresent(String.self, forKey: .engine)
         rank = try c.decodeIfPresent(Int.self, forKey: .rank) ?? 0
         pid = try c.decodeIfPresent(Int32.self, forKey: .pid) ?? 0
         activeSessions = try c.decodeIfPresent(Int.self, forKey: .activeSessions) ?? 0

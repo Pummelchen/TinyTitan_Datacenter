@@ -4,6 +4,7 @@ import Foundation
 /// Engine-produced V2 telemetry sidecar. Values are supplied by the real engine;
 /// absent optional measurements remain `nil` and are rendered as `n/a` by monitor.
 public struct V2MetricsSnapshot: Codable, Equatable, Sendable {
+    public let engine: String?
     public let rank: Int
     public let pid: Int32
     public let activeSessions: Int
@@ -22,6 +23,7 @@ public struct V2MetricsSnapshot: Codable, Equatable, Sendable {
     public let updatedAt: Double
 
     enum CodingKeys: String, CodingKey {
+        case engine = "engine"
         case rank = "rank"
         case pid = "pid"
         case activeSessions = "active_sessions"
@@ -41,6 +43,7 @@ public struct V2MetricsSnapshot: Codable, Equatable, Sendable {
     }
 
     public init(
+        engine: String? = "v3-exact-mxfp4",
         rank: Int,
         pid: Int32,
         activeSessions: Int,
@@ -58,6 +61,7 @@ public struct V2MetricsSnapshot: Codable, Equatable, Sendable {
         swapinsDelta: Int,
         updatedAt: Double
     ) {
+        self.engine = engine
         self.rank = rank
         self.pid = pid
         self.activeSessions = activeSessions
@@ -120,6 +124,7 @@ public final class V2MetricsWriter: @unchecked Sendable {
         swapinsDelta: Int
     ) {
         let snapshot = V2MetricsSnapshot(
+            engine: "v3-exact-mxfp4",
             rank: rank,
             pid: getpid(),
             activeSessions: activeSessions,
@@ -156,6 +161,7 @@ public final class V2MetricsWriter: @unchecked Sendable {
             return
         }
         snapshot = V2MetricsSnapshot(
+            engine: snapshot.engine,
             rank: snapshot.rank,
             pid: snapshot.pid,
             activeSessions: snapshot.activeSessions,

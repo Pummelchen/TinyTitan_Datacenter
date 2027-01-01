@@ -83,7 +83,7 @@ func usage() -> String {
       --config-file PATH       dynamic gauge/cache maxima JSON, SHA-256 checked every 60 s (default: run/ttdd-monitor-config.json)
       --tb4-gbps N             aggregate TB4 capacity for the % gauge (default 80)
       --ssd-max-gb-s N         SSD read peak for the % gauge (default 1.5)
-      --view now|history|cache|v2 start in live NOW, 5-minute HISTORY, CACHE, or V2 view (default now)
+      --view now|history|cache|v2|v3 start in live NOW, 5-minute HISTORY, CACHE, V2, or V3 view (default now)
       --history-metric M       HISTORY metric: ram, soc, gpu, ane, pcpu, ecpu, tb4, ssd (default pcpu)
       --ane-max-gb-s N         ANE bandwidth ceiling used only when PMP/power signals are absent (default 64)
       --soc-max-gb-s N         SoC unified memory bandwidth ceiling for the % gauge (default 100)
@@ -98,6 +98,7 @@ func usage() -> String {
       h                        HISTORY view (large 5-minute vertical chart)
       c                        CACHE view (9 cache layers + KV stats, disk KV, free disk per node)
       v                        V2 HYPERPIPE-16 telemetry view
+      x                        V3 EXACT MXFP4 telemetry view
       1-8                      HISTORY metric: 1 RAM, 2 SOC, 3 GPU, 4 ANE, 5 P-CPU, 6 E-CPU, 7 TB4Net, 8 SSD
       r                        clear history and reset rolling usage
       t                        toggle black-neon-green / truecolor theme
@@ -219,7 +220,7 @@ func parseArguments(_ arguments: [String]) throws -> MonitorOptions {
                 throw MonitorArgumentError.message("missing value for --view")
             }
             guard let view = MonitorView(rawValue: arguments[index].uppercased()) else {
-                throw MonitorArgumentError.message("view must be now, history, cache, or v2")
+                throw MonitorArgumentError.message("view must be now, history, cache, v2, or v3")
             }
             options.view = view
             index += 1
@@ -635,6 +636,8 @@ func runMonitor(_ options: MonitorOptions) throws {
                     view = .cache
                 case 118, 86:
                     view = .v2
+                case 120, 88:
+                    view = .v3
                 case 49...56:
                     let index = Int(key - 49)
                     let metrics = HistoryMetric.allCases

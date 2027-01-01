@@ -5,6 +5,7 @@ enum MonitorView: String, Sendable {
     case history = "HISTORY"
     case cache = "CACHE"
     case v2 = "V2"
+    case v3 = "V3"
 }
 
 enum MonitorTheme: String, Sendable {
@@ -205,7 +206,7 @@ enum MonitorRenderer {
                 nodes: nodes, servedModel: servedModel, columns: columns, width: width,
                 rows: rows, options: options, margin: margin)
         }
-        if options.view == .v2 {
+        if options.view == .v2 || options.view == .v3 {
             return renderV2View(
                 nodes: nodes, columns: columns, width: width, rows: rows,
                 options: options, margin: margin)
@@ -241,6 +242,9 @@ enum MonitorRenderer {
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
         let servedLabel: String? = servedModel.map { model in
             let normalized = model.lowercased()
+            if normalized.contains("mistral-v3") || normalized.contains("nano-v3") || normalized.contains("v3-exact") {
+                return "Mistral 5 Nano V3"
+            }
             if normalized.contains("mistral-v2") || normalized.contains("nano-v2") {
                 return "Mistral 5 Nano V2"
             }
@@ -443,8 +447,10 @@ enum MonitorRenderer {
         }
         func integer(_ value: Int) -> String { String(value) }
 
+        let isV3 = options.view == .v3 || nodes.contains { ($0.v2?.engine ?? "").lowercased().contains("v3") }
+        let pageTitle = isV3 ? "TTDD / V3 EXACT MXFP4" : "TTDD / V2 HYPERPIPE-16"
         var lines: [String] = [
-            MonitorANSI.paint("TTDD / V2 HYPERPIPE-16", MonitorPalette.title, bold: true)
+            MonitorANSI.paint(pageTitle, MonitorPalette.title, bold: true)
                 + " " + MonitorANSI.paint(MonitorVersion.current, MonitorPalette.muted),
             MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule),
             "",
@@ -458,7 +464,7 @@ enum MonitorRenderer {
             let fresh = snapshot?.isFresh == true
             let status = valid ? "LIVE" : (fresh ? "INVALID" : "n/a")
             lines.append(
-                MonitorANSI.paint("[HYPERPIPE-16] node\(rank + 1)", MonitorPalette.headerLabel, bold: true)
+                MonitorANSI.paint(isV3 ? "[V3-EXACT] node\(rank + 1)" : "[HYPERPIPE-16] node\(rank + 1)", MonitorPalette.headerLabel, bold: true)
                     + " " + MonitorANSI.paint(status, valid ? MonitorPalette.green : MonitorPalette.amber)
             )
             if valid, let file = node.v2 {
@@ -483,7 +489,7 @@ enum MonitorRenderer {
             lines.append("")
         }
         lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule))
-        lines.append("[n] NOW  [h] HISTORY  [c] CACHE  [v] V2  [q] Quit")
+        lines.append("[n] NOW  [h] HISTORY  [c] CACHE  [v] V2  [x] V3  [q] Quit")
         if !options.color {
             lines = lines.map { stripANSI($0) }
         }
@@ -1077,7 +1083,7 @@ enum MonitorRenderer {
             content = historyContent(
                 display: display, history: history, inner: inner, contentRows: contentRows,
                 options: options)
-        case .cache, .v2:
+        case .cache, .v2, .v3:
             content = []
         }
 

@@ -99,6 +99,14 @@ enum NanoKVDiskScanner {
             .appending(path: "Downloads/TTDD/run/nano-kv-rank\(rank)", directoryHint: .isDirectory)
     }
 
+    static func v3Directory(rank: Int) -> URL {
+        if let custom = ProcessInfo.processInfo.environment["TTDD_V3_KV_DISK_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/run/v3-kv-rank\(rank)", directoryHint: .isDirectory)
+    }
+
     static func scan(
         rank: Int,
         minIntervalSeconds: TimeInterval = NanoKVDiskScanner.minimumScanIntervalSeconds
@@ -114,11 +122,19 @@ enum NanoKVDiskScanner {
             cacheLock.unlock()
         }
         let dir = directory(rank: rank)
-        let sample = scanDirectory(dir)
+        let sample = scanDirectory(dir) ?? scanV3Directory(v3Directory(rank: rank))
         cacheLock.lock()
         cachedSamples[rank] = (sample, nowNs)
         cacheLock.unlock()
         return sample
+    }
+
+    static func scanV3Directory(_ dir: URL) -> NanoKVDiskSample? {
+        let path = dir.appending(path: "v3-kv-pages.bin")
+        var st = stat()
+        guard stat(path.path, &st) == 0 else { return nil }
+        let allocated = Int64(st.st_blocks) * 512
+        return NanoKVDiskSample(diskBytes: allocated, diskFiles: 1)
     }
 
     static func scanDirectory(_ dir: URL) -> NanoKVDiskSample? {
