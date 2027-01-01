@@ -941,17 +941,17 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3SignalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
     private static let v3PreAck = ProcessInfo.processInfo.environment["TTDD_V3_PREACK"] == "1"
     private static let v3SplitCB = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_CB"] == "1"
-    private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] == "1"
-    private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] == "1"
-    private static let v3RingFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_RING_FLAG_SYNC"] == "1"
+    private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] != "0"
+    private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] != "0"
+    private static let v3RingFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_RING_FLAG_SYNC"] != "0"
     private static func envHotnessT1Preload() -> Int? {
         let raw = ProcessInfo.processInfo.environment["TTDD_V3_HOTNESS_T1_PRELOAD"] ?? "64"
         guard let value = Int(raw), value > 0 else { return nil }
         return min(128, value)
     }
-    private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
+    private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] != "0"
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
-    private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
+    private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] != "0"
     private static let v3CPUShortcutFast = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_FAST"] != "0"
     private static func shortcutTaskCount(batchM: Int) -> Int {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"], let v = Int(raw) {
@@ -976,7 +976,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             ?? (V3ExactMXFP4Runtime.enabled ? 16_384 : 49_152)
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
-    private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] != "0"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
     private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] != "0"
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
