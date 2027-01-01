@@ -33,10 +33,19 @@ private func bnnsMatMul(
 public struct V2LookaheadGateLayer: @unchecked Sendable {
     public let gateBF16: UnsafePointer<UInt16>
     public let routerBias: UnsafePointer<Float>
+    public let shortcutReadLogitBF16: UnsafePointer<UInt16>?
+    public let shortcutNormWeightBF16: UnsafePointer<UInt16>?
 
-    public init(gateBF16: UnsafePointer<UInt16>, routerBias: UnsafePointer<Float>) {
+    public init(
+        gateBF16: UnsafePointer<UInt16>,
+        routerBias: UnsafePointer<Float>,
+        shortcutReadLogitBF16: UnsafePointer<UInt16>? = nil,
+        shortcutNormWeightBF16: UnsafePointer<UInt16>? = nil
+    ) {
         self.gateBF16 = gateBF16
         self.routerBias = routerBias
+        self.shortcutReadLogitBF16 = shortcutReadLogitBF16
+        self.shortcutNormWeightBF16 = shortcutNormWeightBF16
     }
 }
 
@@ -160,7 +169,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             return min(12, v)
         }
         if let v = predictedExpertsPerRowOverride { return min(12, v) }
-        return V3ExactMXFP4Runtime.enabled ? 4 : predictedExpertsPerRow
+        return V3ExactMXFP4Runtime.enabled ? 8 : predictedExpertsPerRow
     }()
     private static let lookaheadDepthOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_DEPTH"], let v = Int(raw), v >= 1, v <= 12 {
@@ -194,6 +203,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     private var workspace: UnsafeMutableRawPointer?
     private var projectionBF16: UnsafeMutablePointer<UInt16>?
     private var logitsScratch: UnsafeMutablePointer<Float>?
+    private var streamHiddenScratch: UnsafeMutablePointer<UInt16>?
     private var gateI8Tables: [UnsafeMutablePointer<Int8>] = []
     private var gateScaleTables: [UnsafeMutablePointer<Float>] = []
     private var xI8Scratch: UnsafeMutablePointer<Int8>?
@@ -253,6 +263,11 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             capacity: Self.maxSpineRows * Self.gateRows
         )
         logitsBuf.initialize(repeating: 0, count: Self.maxSpineRows * Self.gateRows)
+        let streamHiddenBuf = UnsafeMutablePointer<UInt16>.allocate(
+            capacity: Self.maxSpineRows * Self.hiddenColumns
+        )
+        streamHiddenBuf.initialize(repeating: 0, count: Self.maxSpineRows * Self.hiddenColumns)
+        self.streamHiddenScratch = streamHiddenBuf
         let xI8 = UnsafeMutablePointer<Int8>.allocate(
             capacity: Self.maxSpineRows * Self.hiddenColumns
         )
@@ -511,7 +526,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             for column in 0..<Self.gateRows {
                 let bits = projectionBF16[rowBase + column]
                 let value = Float(bitPattern: UInt32(bits) << 16)
-                output[rowBase + column] = value + gate.routerBias[column]
+                output[rowBase + column] = 1.0 / (1.0 + expf(-value)) + gate.routerBias[column]
             }
         }
     }
@@ -523,15 +538,24 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         currentBlock: Int,
         hiddenSpineBF16: UnsafePointer<UInt16>,
         spineRowCount: Int,
-        depth: Int? = nil
+        depth: Int? = nil,
+        hiddenIsStreams: Bool = false,
+        targetOrdinalOverride: Int? = nil,
+        kTopOverride: Int? = nil
     ) throws -> V2LookaheadDecision {
         guard (1...Self.maxSpineRows).contains(spineRowCount) else {
             throw V2LookaheadError.invalidRoute("spineRowCount must be 1...16")
         }
         let start = DispatchTime.now().uptimeNanoseconds
-        guard let target = Self.targetMoEOrdinal(
-            currentBlock: currentBlock, moeBlockIndices: moeBlockIndices, depth: depth
-        ) else {
+        let targetOpt: Int?
+        if let targetOrdinalOverride {
+            targetOpt = (0..<moeBlockIndices.count).contains(targetOrdinalOverride) ? targetOrdinalOverride : nil
+        } else {
+            targetOpt = Self.targetMoEOrdinal(
+                currentBlock: currentBlock, moeBlockIndices: moeBlockIndices, depth: depth
+            )
+        }
+        guard let target = targetOpt else {
             return V2LookaheadDecision(
                 targetMoEOrdinal: nil, predictedExpertIDs: [], coldExpertIDs: [],
                 lookaheadMicroseconds: 0
@@ -561,10 +585,24 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             projectionLock.unlock()
             throw V2LookaheadError.projectionFailed(-2)
         }
+        let projectionInput: UnsafePointer<UInt16>
+        if hiddenIsStreams,
+           let readLogit = gateLayers[target].shortcutReadLogitBF16,
+           let normWeight = gateLayers[target].shortcutNormWeightBF16,
+           let streamHidden = streamHiddenScratch
+        {
+            ttddCPUWideReadNormBF16(
+                hiddenSpineBF16, readLogit, normWeight, streamHidden,
+                Int32(spineRowCount), 1e-5
+            )
+            projectionInput = UnsafePointer(streamHidden)
+        } else {
+            projectionInput = hiddenSpineBF16
+        }
         do {
             try projectLogits(
                 targetOrdinal: target,
-                hidden: hiddenSpineBF16, rowCount: spineRowCount,
+                hidden: projectionInput, rowCount: spineRowCount,
                 gate: gateLayers[target], output: output
             )
         } catch {
@@ -572,7 +610,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             throw error
         }
 
-        let kTop = spineRowCount <= 1 ? Self.predictedExpertsPerRow : Self.predictedExpertsPerRowMulti
+        let kTop = kTopOverride ?? (spineRowCount <= 1 ? Self.predictedExpertsPerRow : Self.predictedExpertsPerRowMulti)
         var topVals = (
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
             -Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity,
@@ -676,56 +714,162 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         hiddenSpineBF16: UnsafePointer<UInt16>,
         spineRowCount: Int,
         epoch: UInt64,
-        activeGPUEpoch: UInt64
+        activeGPUEpoch: UInt64,
+        hiddenIsStreams: Bool = false
     ) throws -> V2LookaheadDecision {
+        let dual = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_DUAL"] == "1"
+        let baseDepth = Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
+        let currentOrdinal = moeBlockIndices.firstIndex(of: currentBlock)
+        let currentLayerEpoch = epoch >= 3 ? (epoch &- 3) : epoch
         let decision = try planLookahead(
             currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
             spineRowCount: spineRowCount,
-            depth: Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
+            depth: baseDepth,
+            hiddenIsStreams: hiddenIsStreams
         )
-        guard let target = decision.targetMoEOrdinal, !decision.coldExpertIDs.isEmpty else {
-            return decision
+        if !dual || spineRowCount > 1 {
+            return try prefetchDecisions(
+                [decision], prefetchEpoch: epoch, cache: cache, prefetchDMA: prefetchDMA,
+                window: prefetchWindow ?? dmaWindow, spineRowCount: spineRowCount,
+                currentOrdinal: currentOrdinal, currentLayerEpoch: currentLayerEpoch,
+                activeGPUEpoch: activeGPUEpoch
+            )
         }
+        // Also plan the nearest next MoE target with a smaller top-K (higher
+        // prediction precision, shorter lead) and prefetch the union in one
+        // LBA-sorted batch.
+        let currentOrd = moeBlockIndices.firstIndex(of: currentBlock)
+        var decisions: [V2LookaheadDecision] = [decision]
+        if let currentOrd {
+            let nearOrd = currentOrd + 1
+            if nearOrd < moeBlockIndices.count && nearOrd != decision.targetMoEOrdinal {
+                let dualK = max(1, min(12, Int(ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK_DUAL"] ?? "") ?? 5))
+                if let near = try? planLookahead(
+                    currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
+                    spineRowCount: spineRowCount, depth: baseDepth,
+                    hiddenIsStreams: hiddenIsStreams,
+                    targetOrdinalOverride: nearOrd, kTopOverride: dualK
+                ) {
+                    decisions.insert(near, at: 0)
+                }
+            }
+        }
+        return try prefetchDecisions(
+            decisions, prefetchEpoch: epoch, cache: cache, prefetchDMA: prefetchDMA,
+            window: prefetchWindow ?? dmaWindow, spineRowCount: spineRowCount,
+            currentOrdinal: currentOrdinal, currentLayerEpoch: currentLayerEpoch,
+            activeGPUEpoch: activeGPUEpoch
+        )
+    }
+
+    private func prefetchDecisions(
+        _ decisions: [V2LookaheadDecision],
+        prefetchEpoch: UInt64,
+        cache: V2S3FIFOExpertCache?,
+        prefetchDMA: (any V2LookaheadDMA)?,
+        window: UnsafeMutableRawPointer?,
+        spineRowCount: Int = 1,
+        currentOrdinal: Int? = nil,
+        currentLayerEpoch: UInt64 = 0,
+        activeGPUEpoch: UInt64 = 0
+    ) throws -> V2LookaheadDecision {
+        var items: [(block: Int, expert: Int, offset: UInt64, pinEpoch: UInt64)] = []
+        var totalCold = 0
+        for d in decisions {
+            guard let target = d.targetMoEOrdinal, !d.coldExpertIDs.isEmpty else { continue }
+            let block = moeBlockIndices[target]
+            let pinEpoch: UInt64
+            if let currentOrdinal, target >= currentOrdinal {
+                pinEpoch = currentLayerEpoch &+ UInt64(target - currentOrdinal)
+            } else {
+                pinEpoch = prefetchEpoch
+            }
+            for expert in d.coldExpertIDs {
+                totalCold += 1
+                items.append((
+                    block: block,
+                    expert: expert,
+                    offset: UInt64(target * 512 + expert) * UInt64(V2Constants.hobbitSliceBytes),
+                    pinEpoch: pinEpoch
+                ))
+            }
+        }
+        guard !items.isEmpty else { return decisions.last ?? decisions[0] }
         guard let cache else { throw V2LookaheadError.cacheUnavailable }
-        guard let prefetchDMA = self.prefetchDMA, let window = prefetchWindow ?? dmaWindow else {
+        guard let prefetchDMA, let window else {
             throw V2LookaheadError.dmaUnavailable
         }
-        let block = moeBlockIndices[target]
+        items.sort { $0.offset < $1.offset }
         ioLock.lock()
         defer { ioLock.unlock() }
-        for batchStart in stride(from: 0, to: decision.coldExpertIDs.count, by: dmaWindowSlices) {
-            let end = min(batchStart + dmaWindowSlices, decision.coldExpertIDs.count)
+        let directSetting = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_T1_DIRECT"] ?? "multi"
+        let directT1 = cache.supportsDirectPrefetchT1
+            && (directSetting == "1" || directSetting == "all"
+                || (directSetting == "multi" && spineRowCount > 1))
+        for batchStart in stride(from: 0, to: items.count, by: dmaWindowSlices) {
+            let end = min(batchStart + dmaWindowSlices, items.count)
+            if directT1 {
+                var reserved: [(item: (block: Int, expert: Int, offset: UInt64, pinEpoch: UInt64), res: V2S3FIFOExpertCache.PrefetchT1Reservation)] = []
+                reserved.reserveCapacity(end - batchStart)
+                var requests: [V2NVMeReader.ReadRequest] = []
+                requests.reserveCapacity(end - batchStart)
+                do {
+                    for index in batchStart..<end {
+                        let item = items[index]
+                        guard let res = try cache.reservePrefetchT1(
+                            blockIdx: item.block, expertID: item.expert,
+                            pinEpoch: item.pinEpoch, activeGPUEpoch: activeGPUEpoch
+                        ) else { continue }
+                        reserved.append((item, res))
+                        requests.append(
+                            V2NVMeReader.ReadRequest(
+                                fileOffset: item.offset, destination: res.destination,
+                                byteCount: V2Constants.hobbitSliceBytes
+                            )
+                        )
+                    }
+                    if !requests.isEmpty {
+                        try prefetchDMA.performBatchLBASortedRead(requests)
+                    }
+                    for (_, res) in reserved {
+                        cache.commitPrefetchT1(res)
+                    }
+                } catch {
+                    for (_, res) in reserved {
+                        cache.cancelPrefetchT1(res)
+                    }
+                    throw error
+                }
+                continue
+            }
             var requests: [V2NVMeReader.ReadRequest] = []
             requests.reserveCapacity(end - batchStart)
             for index in batchStart..<end {
-                let expert = decision.coldExpertIDs[index]
-                let cold = V2LookaheadColdExpert(
-                    moeOrdinal: target, blockIndex: block, expertID: expert
-                )
+                let item = items[index]
                 let destination = window.advanced(
                     by: (index - batchStart) * V2Constants.hobbitSliceBytes
                 )
                 requests.append(
                     V2NVMeReader.ReadRequest(
-                        fileOffset: cold.fileOffset, destination: destination,
+                        fileOffset: item.offset, destination: destination,
                         byteCount: V2Constants.hobbitSliceBytes
                     )
                 )
             }
             try prefetchDMA.performBatchLBASortedRead(requests)
             for (index, request) in requests.enumerated() {
-                let expert = decision.coldExpertIDs[batchStart + index]
+                let item = items[batchStart + index]
                 try cache.insertPrefetchWarm(
-                    blockIdx: block, expertID: expert,
-                    sliceData: request.destination, epoch: epoch,
-                    intoMain: Self.t2MainNew
+                    blockIdx: item.block, expertID: item.expert,
+                    sliceData: request.destination, epoch: prefetchEpoch,
+                    intoMain: Self.t2MainNew || spineRowCount > 1
                 )
             }
         }
         projectionLock.lock()
-        prefetchRequests &+= UInt64(decision.coldExpertIDs.count)
+        prefetchRequests &+= UInt64(totalCold)
         projectionLock.unlock()
-        return decision
+        return decisions.last ?? decisions[0]
     }
 
     /// Prefetches a known list of expert IDs (e.g. `.expertWarm` metadata restored

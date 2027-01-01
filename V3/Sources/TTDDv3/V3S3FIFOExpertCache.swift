@@ -62,9 +62,11 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     ) ?? 0)))
     private static let deferT2OnColdMiss = ProcessInfo.processInfo.environment["TTDD_V3_DEFER_T2_ON_COLD"] != "0"
     private static let directT1DMAEnabled = ProcessInfo.processInfo.environment["TTDD_V3_DIRECT_T1_DMA"] != "0"
-    private static let t2ExclusiveEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T2_EXCLUSIVE"] == "1"
+    private static let t2ExclusiveEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T2_EXCLUSIVE"] != "0"
     private static let t1VictimIntoMainEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_VICTIM_MAIN"] == "1"
-    private static let t1HotVictimToMainEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_HOT_TO_MAIN"] == "1"
+    private static let t1HotVictimToMainEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_HOT_TO_MAIN"] != "0"
+    private static let t1DemoteToT2Enabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE"] != "0"
+    private static let t1DemoteOnlyWarm = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE_WARM_ONLY"] == "1"
 
     /// Reservation for direct NVMe DMA into the Dynamic Tier-1 slot (zero extra
     /// host memcpy into T1); caller must either complete the DMA or cancel it.
@@ -79,6 +81,18 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public var supportsDirectColdDMA: Bool {
         dynamicTier1Base != nil && posixTier2Base != nil
             && Self.deferT2OnColdMiss && Self.directT1DMAEnabled
+    }
+
+    public var supportsDirectPrefetchT1: Bool {
+        dynamicTier1Base != nil
+    }
+
+    public struct PrefetchT1Reservation: @unchecked Sendable {
+        public let blockIdx: Int
+        public let expertID: Int
+        public let key: Int
+        public let slot: Int
+        public let destination: UnsafeMutableRawPointer
     }
     public static let smallCapacity: Int = 240                                        // 20% of 1,200 (baseline)
     public static let mainCapacity: Int = 960                                         // 80% of 1,200 (baseline)
@@ -101,6 +115,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private var t1Freq: [UInt8]
     private var t1PinnedEpoch: [UInt64]
     private var t1Warm: [Bool]
+    private var t1Inflight: [Bool]
+    private var t1Prefetched: [Bool]
     private var keyToT1Slot: [Int16] // count == 14,336 (-1 if not in dynamic T1)
     private var t1ClockHand: Int = 0
 
@@ -138,6 +154,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public private(set) var prefetchInserts: UInt64 = 0
     public private(set) var prefetchT2Hits: UInt64 = 0
     public private(set) var prefetchT2Evictions: UInt64 = 0
+    public private(set) var prefetchT1Inserts: UInt64 = 0
+    public private(set) var prefetchT1Hits: UInt64 = 0
+    public private(set) var prefetchT1Discards: UInt64 = 0
 
     public init(
         moeBlockIndices: [Int],
@@ -198,6 +217,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.t1Freq = [UInt8](repeating: 0, count: dynCap)
         self.t1PinnedEpoch = [UInt64](repeating: 0, count: dynCap)
         self.t1Warm = [Bool](repeating: false, count: dynCap)
+        self.t1Inflight = [Bool](repeating: false, count: dynCap)
+        self.t1Prefetched = [Bool](repeating: false, count: dynCap)
         self.keyToT1Slot = [Int16](repeating: -1, count: V2Constants.totalTargetExperts)
         // Seed the adaptive T1 pool with the 1,216 preloaded warm HOBBIT slices
         // (they were physically loaded into `adaptiveTier1Offset` by the arena).
@@ -348,6 +369,10 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 }
                 t2Freq[existingT2] = min(3, t2Freq[existingT2] &+ 1)
                 clearGhostBitLocked(key)
+            }
+            if t1Prefetched[existingT1] {
+                prefetchT1Hits &+= 1
+                t1Prefetched[existingT1] = false
             }
             tier1DynamicHits &+= 1
             return ResolvedSlot(
@@ -630,6 +655,75 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         )
     }
 
+    /// Reserves a Dynamic Tier-1 slot for direct NVMe prefetch DMA (no POSIX
+    /// staging copy and no later promotion copy). The slot/key metadata is kept
+    /// hidden from lookups until `commitPrefetchT1` publishes it.
+    public func reservePrefetchT1(
+        blockIdx: Int,
+        expertID: Int,
+        pinEpoch: UInt64,
+        activeGPUEpoch: UInt64
+    ) throws -> PrefetchT1Reservation? {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
+            throw CacheError.invalidBlockOrExpert(block: blockIdx, expert: expertID)
+        }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
+        if pinnedArenaOffset[key] >= 0 { return nil }
+        guard let base = dynamicTier1Base else { return nil }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        if Int(keyToT1Slot[key]) >= 0 { return nil }
+        if Int(keyToT2Slot[key]) >= 0 { return nil }
+        let slot = try allocateDynamicTier1SlotLocked(epoch: pinEpoch, activeGPUEpoch: activeGPUEpoch)
+        t1Key[slot] = Int32(key)
+        t1Freq[slot] = 0
+        t1PinnedEpoch[slot] = pinEpoch
+        t1Warm[slot] = false
+        t1Inflight[slot] = true
+        t1Prefetched[slot] = true
+        let destination = base.advanced(by: slot * V2Constants.hobbitSliceBytes)
+        return PrefetchT1Reservation(
+            blockIdx: blockIdx, expertID: expertID, key: key, slot: slot, destination: destination
+        )
+    }
+
+    public func commitPrefetchT1(_ reservation: PrefetchT1Reservation) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let slot = reservation.slot
+        guard slot >= 0, slot < dynamicTier1SlotCapacity,
+              t1Inflight[slot], t1Key[slot] == Int32(reservation.key) else { return }
+        if Int(keyToT1Slot[reservation.key]) < 0 {
+            keyToT1Slot[reservation.key] = Int16(slot)
+            t1Inflight[slot] = false
+            prefetchT1Inserts &+= 1
+        } else {
+            t1Key[slot] = -1
+            t1Freq[slot] = 0
+            t1PinnedEpoch[slot] = 0
+            t1Warm[slot] = false
+            t1Inflight[slot] = false
+            t1Prefetched[slot] = false
+            prefetchT1Discards &+= 1
+        }
+    }
+
+    public func cancelPrefetchT1(_ reservation: PrefetchT1Reservation) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let slot = reservation.slot
+        guard slot >= 0, slot < dynamicTier1SlotCapacity,
+              t1Inflight[slot], t1Key[slot] == Int32(reservation.key) else { return }
+        guard Int(keyToT1Slot[reservation.key]) < 0 else { return }
+        t1Key[slot] = -1
+        t1Freq[slot] = 0
+        t1PinnedEpoch[slot] = 0
+        t1Warm[slot] = false
+        t1Inflight[slot] = false
+        t1Prefetched[slot] = false
+    }
+
     /// Rolls back a reservation whose direct DMA failed. Only slots that were
     /// freshly reserved (`needsDMA`) are touched.
     public func cancelColdMissReservation(_ reservation: ColdMissReservation) {
@@ -831,6 +925,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             t1Freq[slot] = 0
             t1PinnedEpoch[slot] = 0
             t1Warm[slot] = false
+            t1Inflight[slot] = false
+            t1Prefetched[slot] = false
         }
         t1ClockHand = 0
     }
@@ -845,6 +941,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         prefetchInserts = 0
         prefetchT2Hits = 0
         prefetchT2Evictions = 0
+        prefetchT1Inserts = 0
+        prefetchT1Hits = 0
+        prefetchT1Discards = 0
         os_unfair_lock_unlock(&lock)
     }
 
@@ -949,8 +1048,13 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             let slot = t1ClockHand
             t1ClockHand = (t1ClockHand + 1) % dynamicTier1SlotCapacity
 
+            if t1Inflight[slot] { continue }
             let oldKey = Int(t1Key[slot])
-            if oldKey < 0 { return slot }
+            if oldKey < 0 {
+                t1Inflight[slot] = false
+                t1Prefetched[slot] = false
+                return slot
+            }
             guard keyToT1Slot[oldKey] == Int16(slot) else {
                 throw CacheError.cacheInvariant("T1 slot/key map mismatch at slot \(slot)")
             }
@@ -963,8 +1067,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             // Preserve the victim in T2 before removing any T1 metadata. If acquisition
             // fails, the victim remains untouched in T1 and the error is propagated.
             let existingT2 = Int(keyToT2Slot[oldKey])
-            if existingT2 < 0 {
-                let wasHot = t1Warm[slot]
+            let wasHot = t1Warm[slot]
+            if existingT2 < 0 && Self.t1DemoteToT2Enabled && (wasHot || !Self.t1DemoteOnlyWarm) {
                 let demoteToMain = Self.t1VictimIntoMainEnabled
                     || (Self.t1HotVictimToMainEnabled && wasHot)
                 let t2Victim = try acquireTier2SlotLocked(insertIntoMain: demoteToMain, currentEpoch: epoch)
@@ -996,7 +1100,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 } else {
                     smallQueue.append(t2Victim)
                 }
-            } else {
+            } else if existingT2 >= 0 {
                 guard t2Key[existingT2] == Int32(oldKey) else {
                     throw CacheError.cacheInvariant("T1 victim/T2 key mismatch for key \(oldKey)")
                 }
@@ -1007,6 +1111,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             t1Freq[slot] = 0
             t1PinnedEpoch[slot] = 0
             t1Warm[slot] = false
+            t1Inflight[slot] = false
+            t1Prefetched[slot] = false
             return slot
         }
         throw CacheError.allDynamicTier1SlotsPinned(epoch: epoch, activeGPUEpoch: activeGPUEpoch)

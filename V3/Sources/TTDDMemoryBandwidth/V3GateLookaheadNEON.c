@@ -3,6 +3,7 @@
 #include <arm_neon.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 
 void ttdd_v2_quantize_bf16_to_q8_rows(
     const uint16_t *src_bf16,
@@ -44,6 +45,10 @@ void ttdd_v2_quantize_bf16_to_q8_rows(
             vst1q_s8(d_row + c, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
         }
     }
+}
+
+static inline float ttdd_v2_gate_score(float raw, float bias) {
+    return 1.0f / (1.0f + expf(-raw)) + bias;
 }
 
 void ttdd_v2_project_q8_gate_sdot(
@@ -103,14 +108,14 @@ void ttdd_v2_project_q8_gate_sdot(
             const float gs1 = gate_scale[r + 1u];
             const float b0 = bias_f32[r + 0u];
             const float b1 = bias_f32[r + 1u];
-            out_f32[0u * 512u + r + 0u] = (float)vaddvq_s32(a00) * (gs0 * xs0) + b0;
-            out_f32[1u * 512u + r + 0u] = (float)vaddvq_s32(a01) * (gs0 * xs1) + b0;
-            out_f32[2u * 512u + r + 0u] = (float)vaddvq_s32(a02) * (gs0 * xs2) + b0;
-            out_f32[3u * 512u + r + 0u] = (float)vaddvq_s32(a03) * (gs0 * xs3) + b0;
-            out_f32[0u * 512u + r + 1u] = (float)vaddvq_s32(a10) * (gs1 * xs0) + b1;
-            out_f32[1u * 512u + r + 1u] = (float)vaddvq_s32(a11) * (gs1 * xs1) + b1;
-            out_f32[2u * 512u + r + 1u] = (float)vaddvq_s32(a12) * (gs1 * xs2) + b1;
-            out_f32[3u * 512u + r + 1u] = (float)vaddvq_s32(a13) * (gs1 * xs3) + b1;
+            out_f32[0u * 512u + r + 0u] = ttdd_v2_gate_score((float)vaddvq_s32(a00) * (gs0 * xs0), b0);
+            out_f32[1u * 512u + r + 0u] = ttdd_v2_gate_score((float)vaddvq_s32(a01) * (gs0 * xs1), b0);
+            out_f32[2u * 512u + r + 0u] = ttdd_v2_gate_score((float)vaddvq_s32(a02) * (gs0 * xs2), b0);
+            out_f32[3u * 512u + r + 0u] = ttdd_v2_gate_score((float)vaddvq_s32(a03) * (gs0 * xs3), b0);
+            out_f32[0u * 512u + r + 1u] = ttdd_v2_gate_score((float)vaddvq_s32(a10) * (gs1 * xs0), b1);
+            out_f32[1u * 512u + r + 1u] = ttdd_v2_gate_score((float)vaddvq_s32(a11) * (gs1 * xs1), b1);
+            out_f32[2u * 512u + r + 1u] = ttdd_v2_gate_score((float)vaddvq_s32(a12) * (gs1 * xs2), b1);
+            out_f32[3u * 512u + r + 1u] = ttdd_v2_gate_score((float)vaddvq_s32(a13) * (gs1 * xs3), b1);
         }
         return;
     }
@@ -135,10 +140,10 @@ void ttdd_v2_project_q8_gate_sdot(
                 a2 = vdotq_s32(a2, vld1q_s8(r2 + k), xv);
                 a3 = vdotq_s32(a3, vld1q_s8(r3 + k), xv);
             }
-            out_f32[s * 512u + r + 0u] = (float)vaddvq_s32(a0) * (gate_scale[r + 0u] * xs_f) + bias_f32[r + 0u];
-            out_f32[s * 512u + r + 1u] = (float)vaddvq_s32(a1) * (gate_scale[r + 1u] * xs_f) + bias_f32[r + 1u];
-            out_f32[s * 512u + r + 2u] = (float)vaddvq_s32(a2) * (gate_scale[r + 2u] * xs_f) + bias_f32[r + 2u];
-            out_f32[s * 512u + r + 3u] = (float)vaddvq_s32(a3) * (gate_scale[r + 3u] * xs_f) + bias_f32[r + 3u];
+            out_f32[s * 512u + r + 0u] = ttdd_v2_gate_score((float)vaddvq_s32(a0) * (gate_scale[r + 0u] * xs_f), bias_f32[r + 0u]);
+            out_f32[s * 512u + r + 1u] = ttdd_v2_gate_score((float)vaddvq_s32(a1) * (gate_scale[r + 1u] * xs_f), bias_f32[r + 1u]);
+            out_f32[s * 512u + r + 2u] = ttdd_v2_gate_score((float)vaddvq_s32(a2) * (gate_scale[r + 2u] * xs_f), bias_f32[r + 2u]);
+            out_f32[s * 512u + r + 3u] = ttdd_v2_gate_score((float)vaddvq_s32(a3) * (gate_scale[r + 3u] * xs_f), bias_f32[r + 3u]);
         }
     }
 }

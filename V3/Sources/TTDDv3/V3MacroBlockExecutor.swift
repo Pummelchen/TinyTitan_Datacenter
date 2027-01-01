@@ -304,6 +304,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         public let encodeMoERoutedUpAdd: ((_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void)?
         public let splitMoESync: Bool
         public let cpuShortcut: Bool
+        public let sharedBeforeSlot: Bool
 
         public init(
             encodeAttention: @escaping (_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void,
@@ -317,7 +318,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             encodeMoESharedW1W2: ((_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void)? = nil,
             encodeMoERoutedUpAdd: ((_ block: BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void)? = nil,
             splitMoESync: Bool = false,
-            cpuShortcut: Bool = false
+            cpuShortcut: Bool = false,
+            sharedBeforeSlot: Bool = false
         ) {
             self.encodeAttention = encodeAttention
             self.encodeDenseFFN = encodeDenseFFN
@@ -331,6 +333,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             self.encodeMoERoutedUpAdd = encodeMoERoutedUpAdd
             self.splitMoESync = splitMoESync
             self.cpuShortcut = cpuShortcut
+            self.sharedBeforeSlot = sharedBeforeSlot
         }
     }
 
@@ -524,28 +527,54 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                             cb, blockIndex: blk.blockIndex, kind: .moeAttnAllReduce3072,
                             elementCount: 3_072 * batchM, srcByteOffset: 0, waitNow: false
                         ) { encoder in callbacks.encodeAttention(blk, encoder, batchM) }
-                        // Sub-step C: wait slot -> routed experts -> publish `[768, M]` latent partial (no wait yet!)
-                        encodeWait(cb, slotEvent, sSeq &+ 1)
-                        slotHandshakes.append(
-                            SlotHandshakeRecord(
-                                blockIndex: blk.blockIndex,
-                                moeOrdinal: blk.moeOrdinal,
-                                signalValue: sSeq,
-                                waitValue: sSeq &+ 1
+                        if callbacks.sharedBeforeSlot {
+                            // Overlap shared W1+W2 with CPU shortcut/cache/DMA resolution:
+                            // attention allreduce + CPU wide transition -> shared W1+W2
+                            // (GPU busy while CPU resolves slots) -> wait slot -> routed.
+                            encodeWait(cb, ringEvent, attnWait)
+                            try withEncoder(cb) { encoder in sharedOnly(blk, encoder, batchM) }
+                            encodeWait(cb, slotEvent, sSeq &+ 1)
+                            slotHandshakes.append(
+                                SlotHandshakeRecord(
+                                    blockIndex: blk.blockIndex,
+                                    moeOrdinal: blk.moeOrdinal,
+                                    signalValue: sSeq,
+                                    waitValue: sSeq &+ 1
+                                )
                             )
-                        )
-                        sSeq &+= 2
-                        let latentWait = try encodeRingStage(
-                            cb, blockIndex: blk.blockIndex, kind: .latentAllReduce768,
-                            elementCount: 768 * batchM, srcByteOffset: 3_072 * batchM * 2, waitNow: false
-                        ) { encoder in callbacks.encodeMoERoutedExperts(blk, encoder, batchM) }
-                        // Sub-step D: wait attention allreduce / CPU wide transition -> shared W1+W2
-                        // (latent allreduce overlaps this work) -> wait latent -> up shard add -> barrier2.
-                        encodeWait(cb, ringEvent, attnWait)
-                        try withEncoder(cb) { encoder in sharedOnly(blk, encoder, batchM) }
-                        encodeWait(cb, ringEvent, latentWait)
-                        try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .ffnOrMoEAllReduce3072, elementCount: 3_072 * batchM) { encoder in
-                            routedUpAdd(blk, encoder, batchM)
+                            sSeq &+= 2
+                            let latentWait = try encodeRingStage(
+                                cb, blockIndex: blk.blockIndex, kind: .latentAllReduce768,
+                                elementCount: 768 * batchM, srcByteOffset: 3_072 * batchM * 2, waitNow: false
+                            ) { encoder in callbacks.encodeMoERoutedExperts(blk, encoder, batchM) }
+                            encodeWait(cb, ringEvent, latentWait)
+                            try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .ffnOrMoEAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                                routedUpAdd(blk, encoder, batchM)
+                            }
+                        } else {
+                            // Sub-step C: wait slot -> routed experts -> publish `[768, M]` latent partial (no wait yet!)
+                            encodeWait(cb, slotEvent, sSeq &+ 1)
+                            slotHandshakes.append(
+                                SlotHandshakeRecord(
+                                    blockIndex: blk.blockIndex,
+                                    moeOrdinal: blk.moeOrdinal,
+                                    signalValue: sSeq,
+                                    waitValue: sSeq &+ 1
+                                )
+                            )
+                            sSeq &+= 2
+                            let latentWait = try encodeRingStage(
+                                cb, blockIndex: blk.blockIndex, kind: .latentAllReduce768,
+                                elementCount: 768 * batchM, srcByteOffset: 3_072 * batchM * 2, waitNow: false
+                            ) { encoder in callbacks.encodeMoERoutedExperts(blk, encoder, batchM) }
+                            // Sub-step D: wait attention allreduce / CPU wide transition -> shared W1+W2
+                            // (latent allreduce overlaps this work) -> wait latent -> up shard add -> barrier2.
+                            encodeWait(cb, ringEvent, attnWait)
+                            try withEncoder(cb) { encoder in sharedOnly(blk, encoder, batchM) }
+                            encodeWait(cb, ringEvent, latentWait)
+                            try finishRingBarrier(cb, blockIndex: blk.blockIndex, kind: .ffnOrMoEAllReduce3072, elementCount: 3_072 * batchM) { encoder in
+                                routedUpAdd(blk, encoder, batchM)
+                            }
                         }
                     } else if slotSync && callbacks.cpuShortcut {
                         // CPU computes shortcut wideRead/down_proj/gate/routerTopK concurrently with GPU attention.

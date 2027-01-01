@@ -891,6 +891,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var stepEpoch: UInt64 = 1_024
     private let baselineSwapSnapshot: V2SwapSnapshot
     private var k0ComputeBreakdownDone: Bool = false
+    private var traceDumpHandle: FileHandle?
 
     // Env-gated Block-40 MTP hop profiling (`TTDD_V2_MTP_PROFILE=1`); inactive in production and gates.
     private static let mtpProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_PROFILE"] == "1"
@@ -945,11 +946,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
-    private static let v3CPUShortcutFast = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_FAST"] == "1"
-    private static let v3CPUShortcutTasks: Int = {
-        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"] ?? "") ?? 4
-        return max(1, min(16, raw))
-    }()
+    private static let v3CPUShortcutFast = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_FAST"] != "0"
+    private static func shortcutTaskCount(batchM: Int) -> Int {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"], let v = Int(raw) {
+            return max(1, min(16, v))
+        }
+        return batchM > 1 ? 8 : 4
+    }
     private static let v3CPULmhead: Bool = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] {
             return raw == "1"
@@ -964,6 +967,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return max(0, min(V2Constants.vocabShardRows, raw))
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
+    private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
     private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] == "1"
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
     private static let v3ForceSplitK: Int? = {
@@ -1113,13 +1117,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         qA.label = "ttdd.v2.queue.waveA"
         qB.label = "ttdd.v2.queue.waveB"
 
+        var effectiveLoaderOptions = loaderOptions
+        if let rawProfile = ProcessInfo.processInfo.environment["TTDD_V3_ARENA_PROFILE"],
+           let parsedProfile = V2MemoryArena.ArenaProfile(rawValue: rawProfile)
+        {
+            effectiveLoaderOptions.arenaProfile = parsedProfile
+        }
         let loaded = try V2ArtifactLoader.loadNode(
             device: dev,
             commandQueue: qA,
             v2RootDirectory: v2RootDirectory,
             rank: rank,
             geometry: geometry,
-            options: loaderOptions
+            options: effectiveLoaderOptions
         )
         qB.addResidencySet(loaded.arena.residencySet)
 
@@ -1227,9 +1237,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             qos: QOS_CLASS_USER_INTERACTIVE,
             affinityTag: slotAffinity
         )
-        let prefetchQoS: qos_class_t = env["TTDD_V3_PREFETCH_QOS"] == "utility"
-            ? QOS_CLASS_UTILITY : (env["TTDD_V3_PREFETCH_QOS"] == "background"
-                ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INITIATED)
+        let prefetchQoS: qos_class_t = {
+            let raw = env["TTDD_V3_PREFETCH_QOS"] ?? "utility"
+            if raw == "userInitiated" { return QOS_CLASS_USER_INITIATED }
+            if raw == "background" { return QOS_CLASS_BACKGROUND }
+            return QOS_CLASS_UTILITY
+        }()
         let pPrefetch = try V2ThreadTopology.PersistentPCoreWorker(
             name: "ttdd.v2.pcore3.prefetch",
             qos: prefetchQoS,
@@ -1304,6 +1317,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         self.staticWave1Staged = true
         if self.metricsWriter != nil {
             publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
+        }
+        if rank == 0, let dumpPath = ProcessInfo.processInfo.environment["TTDD_V3_TRACE_DUMP"], !dumpPath.isEmpty {
+            FileManager.default.createFile(atPath: dumpPath, contents: nil)
+            self.traceDumpHandle = FileHandle(forWritingAtPath: dumpPath)
+        } else {
+            self.traceDumpHandle = nil
         }
     }
 
@@ -6435,7 +6454,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             context: waveAPrep,
             computeAllLogits: true
         )
-        let masks: [(String, UInt32)] = Self.v3ComputeBreakdown && !k0ComputeBreakdownDone
+        let breakdownAll = ProcessInfo.processInfo.environment["TTDD_V3_COMPUTE_BREAKDOWN_ALL"] == "1"
+        let masks: [(String, UInt32)] = Self.v3ComputeBreakdown && (!k0ComputeBreakdownDone || breakdownAll)
             ? [("full", 0x3f), ("attention", 0x01), ("dense", 0x02), ("shortcut", 0x04),
                ("routed", 0x08), ("shared", 0x10), ("final", 0x20)]
             : [("full", 0x3f)]
@@ -6570,7 +6590,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     if (maskA & 0x10) != 0 { rawCallbacksA.encodeMoERoutedUpAdd?(blk, enc, m) }
                 } : nil,
                 splitMoESync: splitMoESyncActive,
-                cpuShortcut: cpuShortcutActivePass
+                cpuShortcut: cpuShortcutActivePass,
+                sharedBeforeSlot: splitMoESyncActive && cpuShortcutActivePass && Self.v3SharedBeforeSlot
             )
         let splitAllowed = Self.v3SplitCB && !Self.v3RingSyncOff && !Self.v3SlotSyncOff
             && !Self.v3SignalOnly && !Self.v3PreAck && !Self.v3SerialCommit
@@ -6651,6 +6672,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let ringCpuWideUs = Mutex<Double>(0)
         let prefetchAttempts = Mutex<Int>(0)
         let prefetchDispatched = Mutex<Int>(0)
+        let prefetchWaitUsA = Mutex<Double>(0)
         let ringFinishedA = Mutex<Int>(-1)
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
@@ -6763,19 +6785,49 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     // Dispatch 3-layer AMX lookahead asynchronously onto `P-Core 3` (`tryDispatchIfIdle`: `< 50 ns`
                     // non-blocking handoff!) so `P-Core 2` IMMEDIATELY returns to polling the next block's `slotEvent`
                     // with ZERO synchronous `pread` stalls on `P-Core 2`!
+                    if let fh = self.traceDumpHandle, waveABatchM <= 4 {
+                        let topIds = scratchBase.ptr.advanced(by: wave0Local.top10IDsOffset).assumingMemoryBound(to: UInt16.self)
+                        let scPtr = scratchBase.ptr.advanced(by: wave0Local.xShortcutOffset).assumingMemoryBound(to: UInt16.self)
+                        for m in 0..<waveABatchM {
+                            var rec = Data(capacity: 16 + 10 * 2 + 8 + 3072 * 2)
+                            var step32 = UInt32(truncatingIfNeeded: epoch >> 5)
+                            var blk32 = UInt32(truncatingIfNeeded: handshake.blockIndex)
+                            var ord32 = UInt32(truncatingIfNeeded: handshake.moeOrdinal)
+                            var row32 = UInt32(m)
+                            var pad32: UInt32 = 0
+                            withUnsafeBytes(of: &step32) { rec.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &blk32) { rec.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &ord32) { rec.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &row32) { rec.append(contentsOf: $0) }
+                            rec.append(UnsafeBufferPointer(start: topIds + m * 10, count: 10).withMemoryRebound(to: UInt8.self) { Data(buffer: $0) })
+                            withUnsafeBytes(of: &pad32) { rec.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &pad32) { rec.append(contentsOf: $0) }
+                            rec.append(UnsafeBufferPointer(start: scPtr + m * V2Constants.hiddenSize, count: V2Constants.hiddenSize).withMemoryRebound(to: UInt8.self) { Data(buffer: $0) })
+                            fh.write(rec)
+                        }
+                    }
                     guard !Self.disablePrefetch, !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
                     let blockIdx = handshake.blockIndex
                     let rowCnt = min(V2LookaheadStreamer.maxSpineRows, waveABatchM)
                     let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
-                    let layerActiveGPU = layerEpoch > 1 ? (layerEpoch &- 1) : layerEpoch
+                    // Protect the just-resolved current layer's T1 slots from
+                    // direct-prefetch eviction while GPU routed experts read them.
+                    let layerActiveGPU = layerEpoch
                     // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Local.xShortcutOffset`
                     // is reused by the next MoE block on the GPU!
-                    var hiddenCopy = [UInt16](repeating: 0, count: rowCnt * V2Constants.hiddenSize)
+                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "sc"
+                    let hiddenIsStreams = lookaheadSrc == "streams"
+                    let srcOffset = lookaheadSrc == "attn" ? wave0Local.xAttnOffset
+                        : (hiddenIsStreams ? wave0Local.wideStreamsOffset : wave0Local.xShortcutOffset)
+                    let copyElements = hiddenIsStreams
+                        ? rowCnt * 3 * V2Constants.hiddenSize
+                        : rowCnt * V2Constants.hiddenSize
+                    var hiddenCopy = [UInt16](repeating: 0, count: copyElements)
                     let spineHidden = scratchBase.ptr
-                        .advanced(by: wave0Local.xShortcutOffset)
+                        .advanced(by: srcOffset)
                         .assumingMemoryBound(to: UInt16.self)
                     _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
-                        memcpy(dst.baseAddress!, spineHidden, rowCnt * V2Constants.hiddenSize * 2)
+                        memcpy(dst.baseAddress!, spineHidden, copyElements * 2)
                     }
                     prefetchAttempts.withLock { $0 += 1 }
                     let dispatched = prefetchWorker.tryDispatchKeepingLatest { [lookaheadLocal, hiddenCopy] in
@@ -6786,7 +6838,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 hiddenSpineBF16: base,
                                 spineRowCount: rowCnt,
                                 epoch: layerEpoch &+ 3,
-                                activeGPUEpoch: layerActiveGPU
+                                activeGPUEpoch: layerActiveGPU,
+                                hiddenIsStreams: hiddenIsStreams
                             )
                         }
                     }
@@ -7215,7 +7268,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .advanced(by: biasOff)
                             .assumingMemoryBound(to: Float.self)
                         let batchM = waveABatchM
-                        let shortcutTasks = Self.v3CPUShortcutTasks
+                        let shortcutTasks = Self.shortcutTaskCount(batchM: waveABatchM)
                         if Self.v3CPUShortcutFast {
                             ttddCPUShortcutPrepX(xScPtr, self.cpuShortcutXfBuffer, Int32(batchM), 3_072)
                         }
@@ -7410,13 +7463,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 case .none:
                     if ringOn { seq.append(.ring(seqRi)); seqRi += 1 }
                 case .moe:
-                    if slotOn { seq.append(.slot(seqSi)); seqSi += 1 }
-                    if ringOn {
-                        seq.append(.ring(seqRi)); seqRi += 1
-                        if splitMoESyncActive {
+                    if splitMoESyncActive && cpuShortcutActivePass && Self.v3SharedBeforeSlot {
+                        // GPU order: attention(ring1) -> wait ring1 -> shared W1+W2 -> wait slot -> routed(ring2) -> wait ring2 -> upadd(ring3).
+                        if ringOn {
                             seq.append(.ring(seqRi)); seqRi += 1
                         }
-                        seq.append(.ring(seqRi)); seqRi += 1
+                        if slotOn { seq.append(.slot(seqSi)); seqSi += 1 }
+                        if ringOn {
+                            seq.append(.ring(seqRi)); seqRi += 1
+                            seq.append(.ring(seqRi)); seqRi += 1
+                        }
+                    } else {
+                        if slotOn { seq.append(.slot(seqSi)); seqSi += 1 }
+                        if ringOn {
+                            seq.append(.ring(seqRi)); seqRi += 1
+                            if splitMoESyncActive {
+                                seq.append(.ring(seqRi)); seqRi += 1
+                            }
+                            seq.append(.ring(seqRi)); seqRi += 1
+                        }
                     }
                 }
             }
@@ -7468,7 +7533,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 .advanced(by: biasOff)
                                 .assumingMemoryBound(to: Float.self)
                             let batchM = waveABatchM
-                            let shortcutTasks = Self.v3CPUShortcutTasks
+                            let shortcutTasks = Self.shortcutTaskCount(batchM: waveABatchM)
                             // Phase 1: gate rows -> router top-10 first, so cache/DMA slot
                             // resolution can overlap Phase 2 (down-proj zLatent) on another core.
                             if Self.v3CPUShortcutFast {
@@ -7533,7 +7598,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 // M>1 adaptive prefetch targets this exact MoE ordinal;
                                 // wait for it before slot resolution so all ranks see
                                 // identical cache state and avoid duplicate sync DMA.
+                                let pw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                                 prefetchWorker.waitUntilIdle()
+                                if Self.k0ProfileEnabled {
+                                    let pwdt = V2Trace.continuousTimeMicroseconds() - pw0
+                                    prefetchWaitUsA.withLock { $0 += pwdt }
+                                }
                             }
                             w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                             resolveSlotA(hs)
@@ -8041,6 +8111,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "slot_post_signal_us": slotPostSignalUsA.withLock { $0 },
                 "prefetch_attempts": prefetchAttempts.withLock { $0 },
                 "prefetch_dispatched": prefetchDispatched.withLock { $0 },
+                "prefetch_wait_us": prefetchWaitUsA.withLock { $0 },
                 "prefetch_requests": lookaheadLocal.prefetchRequestsValue,
                 "lookahead_last_us": lookaheadLocal.lastLookaheadMicrosecondsValue,
                 "ring_decode_us": ringDecodeUs.withLock { $0 },
@@ -8052,6 +8123,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "cache_prefetch_inserts": artifacts.expertCache.prefetchInserts,
                 "cache_prefetch_t2_hits": artifacts.expertCache.prefetchT2Hits,
                 "cache_prefetch_t2_evictions": artifacts.expertCache.prefetchT2Evictions,
+                "cache_prefetch_t1_inserts": artifacts.expertCache.prefetchT1Inserts,
+                "cache_prefetch_t1_hits": artifacts.expertCache.prefetchT1Hits,
+                "cache_prefetch_t1_discards": artifacts.expertCache.prefetchT1Discards,
                 "cache_t1_dynamic_hits": artifacts.expertCache.tier1DynamicHits,
                 "cache_t2_hits": artifacts.expertCache.tier2PosixHits,
                 "cache_nvme_misses": artifacts.expertCache.nvmeMisses
@@ -9048,7 +9122,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             encodeMoESharedW1W2: enableSplitMoESync ? encodeMoESharedW1W2Closure : nil,
             encodeMoERoutedUpAdd: enableSplitMoESync ? encodeMoERoutedUpAddClosure : nil,
             splitMoESync: enableSplitMoESync,
-            cpuShortcut: enableCPUShortcut
+            cpuShortcut: enableCPUShortcut,
+            sharedBeforeSlot: enableSplitMoESync && enableCPUShortcut && Self.v3SharedBeforeSlot
         )
     }
 

@@ -247,7 +247,21 @@ public final class V2LoadedNodeArtifacts: @unchecked Sendable {
                 .advanced(by: moeH.gate.offset)
                 .assumingMemoryBound(to: UInt16.self)
             let biasPtr = routerBiasPointer(moeOrdinal: moeH.moeOrdinal)
-            gates.append(V2LookaheadGateLayer(gateBF16: gatePtr, routerBias: biasPtr))
+            var readLogitPtr: UnsafePointer<UInt16>? = nil
+            var normWeightPtr: UnsafePointer<UInt16>? = nil
+            if let shortWide = blk.shortcutWide {
+                readLogitPtr = UnsafePointer(trunkRaw
+                    .advanced(by: shortWide.readLogit.offset)
+                    .assumingMemoryBound(to: UInt16.self))
+                normWeightPtr = UnsafePointer(trunkRaw
+                    .advanced(by: shortWide.normWeight.offset)
+                    .assumingMemoryBound(to: UInt16.self))
+            }
+            gates.append(V2LookaheadGateLayer(
+                gateBF16: gatePtr, routerBias: biasPtr,
+                shortcutReadLogitBF16: readLogitPtr,
+                shortcutNormWeightBF16: normWeightPtr
+            ))
         }
         precondition(gates.count == V2Constants.moeBlockCount)
         return gates

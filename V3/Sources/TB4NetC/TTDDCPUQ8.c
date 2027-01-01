@@ -799,34 +799,101 @@ void ttdd_cpu_wide_read_norm_bf16(
         ttdd_f32_to_bf16_rne(1.0f / (1.0f + expf(-logit))));
   }
   float weightF[3072];
-  for (int c = 0; c < 3072; ++c) weightF[c] = ttdd_bf16_to_f32(norm_weight[c]);
+  for (int c = 0; c < 3072; c += 8) {
+    uint16x8_t h = vld1q_u16(norm_weight + c);
+    uint32x4_t lo = vshll_n_u16(vget_low_u16(h), 16);
+    uint32x4_t hi = vshll_n_u16(vget_high_u16(h), 16);
+    vst1q_f32(weightF + c, vreinterpretq_f32_u32(lo));
+    vst1q_f32(weightF + c + 4, vreinterpretq_f32_u32(hi));
+  }
+  const float32x4_t vf0 = vdupq_n_f32(factors[0]);
+  const float32x4_t vf1 = vdupq_n_f32(factors[1]);
+  const float32x4_t vf2 = vdupq_n_f32(factors[2]);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint32x4_t vround = vdupq_n_u32(0x7FFFu);
+  const uint32x4_t vone = vdupq_n_u32(1u);
+  const uint32x4_t vhiMask = vdupq_n_u32(0xFFFF0000u);
   for (int m = 0; m < tokens; ++m) {
     const uint16_t *base = streams + (size_t)m * 3u * 3072u;
-    uint16_t *out = output + (size_t)m * 3072u;
-    float laneSum[32];
-    for (int l = 0; l < 32; ++l) {
-      float sum = 0.0f;
-      for (int col = l; col < 3072; col += 32) {
-        float mix = 0.0f;
-        for (int s = 0; s < 3; ++s) {
-          mix = fmaf(factors[s], ttdd_bf16_to_f32(base[(size_t)s * 3072u + (size_t)col]), mix);
-        }
-        const float r = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(mix));
-        sum = fmaf(r, r, sum);
+    float32x4_t sums[8];
+    for (int g = 0; g < 8; ++g) sums[g] = vzero;
+    for (int k = 0; k < 96; ++k) {
+      const int col = k * 32;
+      for (int g = 0; g < 4; ++g) {
+        const int off = col + g * 8;
+        const uint16x8_t a = vld1q_u16(base + 0 * 3072 + off);
+        const uint16x8_t b = vld1q_u16(base + 1 * 3072 + off);
+        const uint16x8_t c = vld1q_u16(base + 2 * 3072 + off);
+        const uint32x4_t aL = vshll_n_u16(vget_low_u16(a), 16);
+        const uint32x4_t aH = vshll_n_u16(vget_high_u16(a), 16);
+        const uint32x4_t bL = vshll_n_u16(vget_low_u16(b), 16);
+        const uint32x4_t bH = vshll_n_u16(vget_high_u16(b), 16);
+        const uint32x4_t cL = vshll_n_u16(vget_low_u16(c), 16);
+        const uint32x4_t cH = vshll_n_u16(vget_high_u16(c), 16);
+        float32x4_t xL = vmulq_f32(vf0, vreinterpretq_f32_u32(aL));
+        xL = vfmaq_f32(xL, vf1, vreinterpretq_f32_u32(bL));
+        xL = vfmaq_f32(xL, vf2, vreinterpretq_f32_u32(cL));
+        float32x4_t xH = vmulq_f32(vf0, vreinterpretq_f32_u32(aH));
+        xH = vfmaq_f32(xH, vf1, vreinterpretq_f32_u32(bH));
+        xH = vfmaq_f32(xH, vf2, vreinterpretq_f32_u32(cH));
+        const uint32x4_t bitsL = vreinterpretq_u32_f32(xL);
+        const uint32x4_t bitsH = vreinterpretq_u32_f32(xH);
+        const uint32x4_t lsbL = vandq_u32(vshrq_n_u32(bitsL, 16), vone);
+        const uint32x4_t lsbH = vandq_u32(vshrq_n_u32(bitsH, 16), vone);
+        const uint32x4_t rndL = vandq_u32(vaddq_u32(vaddq_u32(bitsL, vround), lsbL), vhiMask);
+        const uint32x4_t rndH = vandq_u32(vaddq_u32(vaddq_u32(bitsH, vround), lsbH), vhiMask);
+        const float32x4_t rL = vreinterpretq_f32_u32(rndL);
+        const float32x4_t rH = vreinterpretq_f32_u32(rndH);
+        sums[g * 2 + 0] = vfmaq_f32(sums[g * 2 + 0], rL, rL);
+        sums[g * 2 + 1] = vfmaq_f32(sums[g * 2 + 1], rH, rH);
       }
-      laneSum[l] = sum;
     }
+    float laneSum[32];
+    for (int g = 0; g < 8; ++g) vst1q_f32(laneSum + g * 4, sums[g]);
     for (int off = 16; off >= 1; off >>= 1) {
       for (int i = 0; i < off; ++i) laneSum[i] = laneSum[i] + laneSum[i + off];
     }
     const float inv = 1.0f / sqrtf(laneSum[0] * (1.0f / 3072.0f) + eps);
-    for (int col = 0; col < 3072; ++col) {
-      float mix = 0.0f;
-      for (int s = 0; s < 3; ++s) {
-        mix = fmaf(factors[s], ttdd_bf16_to_f32(base[(size_t)s * 3072u + (size_t)col]), mix);
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    uint16_t *out = output + (size_t)m * 3072u;
+    for (int k = 0; k < 96; ++k) {
+      const int col = k * 32;
+      for (int g = 0; g < 4; ++g) {
+        const int off = col + g * 8;
+        const uint16x8_t a = vld1q_u16(base + 0 * 3072 + off);
+        const uint16x8_t b = vld1q_u16(base + 1 * 3072 + off);
+        const uint16x8_t c = vld1q_u16(base + 2 * 3072 + off);
+        const uint32x4_t aL = vshll_n_u16(vget_low_u16(a), 16);
+        const uint32x4_t aH = vshll_n_u16(vget_high_u16(a), 16);
+        const uint32x4_t bL = vshll_n_u16(vget_low_u16(b), 16);
+        const uint32x4_t bH = vshll_n_u16(vget_high_u16(b), 16);
+        const uint32x4_t cL = vshll_n_u16(vget_low_u16(c), 16);
+        const uint32x4_t cH = vshll_n_u16(vget_high_u16(c), 16);
+        float32x4_t xL = vmulq_f32(vf0, vreinterpretq_f32_u32(aL));
+        xL = vfmaq_f32(xL, vf1, vreinterpretq_f32_u32(bL));
+        xL = vfmaq_f32(xL, vf2, vreinterpretq_f32_u32(cL));
+        float32x4_t xH = vmulq_f32(vf0, vreinterpretq_f32_u32(aH));
+        xH = vfmaq_f32(xH, vf1, vreinterpretq_f32_u32(bH));
+        xH = vfmaq_f32(xH, vf2, vreinterpretq_f32_u32(cH));
+        const uint32x4_t bitsL = vreinterpretq_u32_f32(xL);
+        const uint32x4_t bitsH = vreinterpretq_u32_f32(xH);
+        const uint32x4_t lsbL = vandq_u32(vshrq_n_u32(bitsL, 16), vone);
+        const uint32x4_t lsbH = vandq_u32(vshrq_n_u32(bitsH, 16), vone);
+        const uint32x4_t rndL = vandq_u32(vaddq_u32(vaddq_u32(bitsL, vround), lsbL), vhiMask);
+        const uint32x4_t rndH = vandq_u32(vaddq_u32(vaddq_u32(bitsH, vround), lsbH), vhiMask);
+        const float32x4_t rL = vreinterpretq_f32_u32(rndL);
+        const float32x4_t rH = vreinterpretq_f32_u32(rndH);
+        const float32x4_t yL = vmulq_f32(vmulq_f32(rL, vinv), vld1q_f32(weightF + off));
+        const float32x4_t yH = vmulq_f32(vmulq_f32(rH, vinv), vld1q_f32(weightF + off + 4));
+        const uint32x4_t ybL = vreinterpretq_u32_f32(yL);
+        const uint32x4_t ybH = vreinterpretq_u32_f32(yH);
+        const uint32x4_t ylL = vandq_u32(vshrq_n_u32(ybL, 16), vone);
+        const uint32x4_t ylH = vandq_u32(vshrq_n_u32(ybH, 16), vone);
+        const uint32x4_t yrL = vshrq_n_u32(vaddq_u32(vaddq_u32(ybL, vround), ylL), 16);
+        const uint32x4_t yrH = vshrq_n_u32(vaddq_u32(vaddq_u32(ybH, vround), ylH), 16);
+        vst1_u16(out + off, vmovn_u32(yrL));
+        vst1_u16(out + off + 4, vmovn_u32(yrH));
       }
-      const float r = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(mix));
-      out[col] = ttdd_f32_to_bf16_rne((r * inv) * weightF[col]);
     }
   }
 #else
