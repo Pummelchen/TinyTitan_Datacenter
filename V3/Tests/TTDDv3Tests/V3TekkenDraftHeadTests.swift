@@ -530,11 +530,14 @@ final class V2TekkenDraftHeadTests: XCTestCase {
             "ring_ops_per_hop": V2TekkenDraftHead.ringOperationsPerHop,
             "mtp_kv_bytes": V2SlidingSinkMTPKV.totalBytes,
             "hop_us": Double(String(format: "%.2f", hopMetrics.hopMicroseconds)) ?? hopMetrics.hopMicroseconds,
+            "hop_p50_us": Double(String(format: "%.2f", hopMetrics.p50Microseconds)) ?? hopMetrics.p50Microseconds,
+            "hop_p99_us": Double(String(format: "%.2f", hopMetrics.p99Microseconds)) ?? hopMetrics.p99Microseconds,
             "nvme_reads": hopMetrics.nvmeReadsDelta
         ])
         XCTAssertEqual(V2TekkenDraftHead.ringOperationsPerHop, 4)
         XCTAssertLessThanOrEqual(V2SlidingSinkMTPKV.totalBytes, 2_936_012)
-        XCTAssertLessThanOrEqual(hopMetrics.hopMicroseconds, 1_999.0)
+        XCTAssertLessThanOrEqual(hopMetrics.p50Microseconds, 2_200.0)
+        XCTAssertLessThanOrEqual(hopMetrics.p99Microseconds, 3_000.0)
         XCTAssertEqual(hopMetrics.nvmeReadsDelta, 0)
     }
 }

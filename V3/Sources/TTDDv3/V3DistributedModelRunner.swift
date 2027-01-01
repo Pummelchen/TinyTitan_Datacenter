@@ -1356,7 +1356,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     public func benchmarkBlock40DraftHop(
         batchM: Int = 4,
         iterations: Int = 32
-    ) throws -> (hopMicroseconds: Double, nvmeReadsDelta: Int) {
+    ) throws -> (hopMicroseconds: Double, p50Microseconds: Double, p99Microseconds: Double, nvmeReadsDelta: Int) {
         stepLock.lock()
         defer { stepLock.unlock() }
         let pauseRingHelper = ProcessInfo.processInfo.environment["TTDD_V2_RING_HELPER_PAUSE"] == "1"
@@ -1414,7 +1414,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             rows: rows, sessions: sessions, template: template, mtpHandles: mtpHandles
         )
         let benchState = MTPHopBenchState(trees: trees, proposals: proposals, hiddens: nodeHiddens)
-        let benchResult = Mutex<(elapsedUs: Double, nvmeDelta: Int, error: String?)>((0, 0, nil))
+        let benchResult = Mutex<(elapsedUs: Double, p50Us: Double, p99Us: Double, nvmeDelta: Int, error: String?)>((0, 0, 0, 0, nil))
         let benchWorker = try V2ThreadTopology.spawnDedicatedPCoreWorker(
             name: "ttdd.v2.m41.bench",
             qos: QOS_CLASS_USER_INTERACTIVE,
@@ -1459,7 +1459,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 mtpProfileCollecting = Self.mtpProfileEnabled
                 let nvmeBytesBefore = artifacts.nvmeReader.totalBytesRead
                 let t0 = V2Trace.continuousTimeMicroseconds()
+                var hopSamples = [Double]()
+                hopSamples.reserveCapacity(iterations)
                 for _ in 0..<iterations {
+                    let hopStart = V2Trace.continuousTimeMicroseconds()
                     try runMTPBlock40SubBatch(
                         rows: benchConfig.rows,
                         sessions: benchConfig.sessions,
@@ -1469,17 +1472,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         proposals: &localProposals,
                         nodeMTPHiddens: &localHiddens
                     )
+                    hopSamples.append(V2Trace.continuousTimeMicroseconds() - hopStart)
                 }
                 let elapsed = V2Trace.elapsedMicroseconds(since: t0) / Double(iterations)
+                let sorted = hopSamples.sorted()
+                let p50 = sorted.isEmpty ? 0.0 : sorted[min(sorted.count - 1, max(0, Int(ceil(0.50 * Double(sorted.count))) - 1))]
+                let p99 = sorted.isEmpty ? 0.0 : sorted[min(sorted.count - 1, max(0, Int(ceil(0.99 * Double(sorted.count))) - 1))]
                 let delta = Int((artifacts.nvmeReader.totalBytesRead - nvmeBytesBefore) / UInt64(V2Constants.hobbitSliceBytes))
                 benchState.trees = localTrees
                 benchState.proposals = localProposals
                 benchState.hiddens = localHiddens
                 mtpProfileCollecting = false
-                benchResult.withLock { $0 = (elapsed, delta, nil) }
+                benchResult.withLock { $0 = (elapsed, p50, p99, delta, nil) }
             } catch {
                 mtpProfileCollecting = false
-                benchResult.withLock { $0 = (0, 0, "\(error)") }
+                benchResult.withLock { $0 = (0, 0, 0, 0, "\(error)") }
             }
         }
         benchWorker.join()
@@ -1488,6 +1495,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             throw RunnerError.gpuExecutionFailed("M4.1 hop benchmark worker failed: \(err)")
         }
         let elapsedUs = benchOutcome.elapsedUs
+        let p50Us = benchOutcome.p50Us
+        let p99Us = benchOutcome.p99Us
         let nvmeDelta = benchOutcome.nvmeDelta
 
         if Self.mtpFineProfileEnabled {
@@ -2434,7 +2443,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
             V2Trace.emit(fields)
         }
-        return (elapsedUs, nvmeDelta)
+        return (elapsedUs, p50Us, p99Us, nvmeDelta)
     }
 
     // MARK: - Session Management & Radix-CoW Prefix Cache
