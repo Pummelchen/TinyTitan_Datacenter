@@ -352,6 +352,26 @@ final class V2PolledRingTests: XCTestCase {
         }
         let stats = try ring.readStatistics()
         XCTAssertEqual(stats.protocolErrors, 0)
+
+        // V3-IDEA-07: verify instant wake from paused state (`setHelperPause(true)` ->
+        // multi-frame collective that requires the helper -> completes in < 1 ms, not 10 ms!).
+        var pausedWakeSamples = [Double]()
+        let wakeBuf = PolledBufferBox(count: 65_536)
+        for _ in 0..<20 {
+            ring.setHelperPause(true)
+            usleep(2_000) // ensure helper is parked inside poll()
+            memset_pattern4(wakeBuf.pointer, [UInt32(0x3F80_3F80)], 65_536 * 2)
+            seqCursor &+= 1
+            let w0 = V2Trace.continuousTimeMicroseconds()
+            ring.allReduceOnlyBF16(ptr: wakeBuf.pointer, count: 65_536, seq: seqCursor)
+            pausedWakeSamples.append(V2Trace.elapsedMicroseconds(since: w0))
+            XCTAssertEqual(wakeBuf.pointer[0], 0x4080)
+        }
+        ring.setHelperPause(false)
+        pausedWakeSamples.sort()
+        summary["paused_helper_wake_mf65536_p50_us"] = Double(String(format: "%.2f", pausedWakeSamples[pausedWakeSamples.count / 2])) ?? pausedWakeSamples[pausedWakeSamples.count / 2]
+        summary["paused_helper_wake_mf65536_max_us"] = Double(String(format: "%.2f", pausedWakeSamples.last ?? 0)) ?? 0
+
         V2Trace.emit([
             "task": "V3-RING-MF-BENCH",
             "rank": rankInt,

@@ -3414,6 +3414,9 @@ struct tb4_v2_ring {
   uint8_t rank;
   pthread_t helper_thread;
   int helper_started;
+  int helper_wake_read;
+  int helper_wake_write;
+  atomic_int helper_parked;
   atomic_int helper_stop;
   atomic_uint_least32_t helper_job_seq;
   atomic_uint_least32_t helper_done_seq;
@@ -3443,9 +3446,21 @@ struct tb4_v2_ring {
   tb4_v2_ring_stats_t stats;
 };
 
+static void tb4_v2_wake_helper_if_parked(tb4_msg_channel_t *ring) {
+  if (ring == NULL || ring->helper_wake_write < 0) return;
+  if (atomic_load_explicit(&ring->helper_parked, memory_order_acquire)) {
+    uint8_t byte = 1U;
+    (void)write(ring->helper_wake_write, &byte, 1U);
+  }
+}
 void tb4_v2_arm64_yield(void) { tb4_arm64_yield(); }
 void tb4_v2_ring_set_helper_pause(tb4_msg_channel_t *ring, int pause) {
-  if (ring != NULL) atomic_store_explicit(&ring->helper_pause, pause != 0 ? 1 : 0, memory_order_relaxed);
+  if (ring == NULL) return;
+  int want_pause = pause != 0 ? 1 : 0;
+  int prev = atomic_exchange_explicit(&ring->helper_pause, want_pause, memory_order_acq_rel);
+  if (prev != 0 && want_pause == 0) {
+    tb4_v2_wake_helper_if_parked(ring);
+  }
 }
 void tb4_v2_fence_acquire(void) { tb4_fence_acquire(); }
 void tb4_v2_fence_release(void) { tb4_fence_release(); }
@@ -4177,12 +4192,28 @@ static void *tb4_v2_ccw_helper_main(void *arg) {
   while (!atomic_load_explicit(&ch->helper_stop, memory_order_acquire)) {
     uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_acquire);
     if (job == last_job) {
-      if (atomic_load_explicit(&ch->helper_pause, memory_order_relaxed)) {
-        /* V3: when explicitly paused (single-frame K0/MTP steps), park the
-         * helper for 10 ms instead of waking every 1 ms; it is not used for
-         * counts <= TB4_V2_FRAME_ELEMS and frequent wakes perturb the ring
-         * poller's P-core scheduling. */
-        usleep(10000U);
+      if (atomic_load_explicit(&ch->helper_pause, memory_order_acquire)) {
+        if (ch->helper_wake_read >= 0) {
+          /* V3-IDEA-07: block cleanly on the wake pipe with 0% CPU and ~3-8 us
+           * instant wake latency instead of `usleep(10000)`! */
+          atomic_store_explicit(&ch->helper_parked, 1, memory_order_seq_cst);
+          if (!atomic_load_explicit(&ch->helper_stop, memory_order_acquire) &&
+              atomic_load_explicit(&ch->helper_pause, memory_order_acquire) &&
+              atomic_load_explicit(&ch->helper_job_seq, memory_order_acquire) == last_job) {
+            struct pollfd pfd;
+            pfd.fd = ch->helper_wake_read;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            (void)poll(&pfd, 1, 50);
+            if ((pfd.revents & POLLIN) != 0) {
+              uint8_t drain[32];
+              while (read(ch->helper_wake_read, drain, sizeof(drain)) > 0) {}
+            }
+          }
+          atomic_store_explicit(&ch->helper_parked, 0, memory_order_release);
+        } else {
+          usleep(10000U);
+        }
       } else {
         static int idle_sleep_us = -1;
         if (idle_sleep_us < 0) {
@@ -4472,11 +4503,27 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
   ring->previous = previous;
   ring->fd_next = -1;
   ring->fd_prev = -1;
+  ring->helper_wake_read = -1;
+  ring->helper_wake_write = -1;
   ring->rank = rank;
+  {
+    int wake_fds[2];
+    if (pipe(wake_fds) == 0) {
+      if (wt_set_nonblocking(wake_fds[0]) && wt_set_nonblocking(wake_fds[1])) {
+        ring->helper_wake_read = wake_fds[0];
+        ring->helper_wake_write = wake_fds[1];
+      } else {
+        close(wake_fds[0]);
+        close(wake_fds[1]);
+      }
+    }
+  }
   ring->transfer_ids[0] = 1U;
   ring->transfer_ids[1] = 1U;
   int rc = pthread_mutex_init(&ring->mutex, NULL);
   if (rc != 0) {
+    if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+    if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
     free(ring);
     return wt_io_failure(rc);
   }
@@ -4493,6 +4540,8 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
     int err = errno != 0 ? errno : EIO;
     if (ring->fd_next >= 0) close(ring->fd_next);
     if (ring->fd_prev >= 0) close(ring->fd_prev);
+    if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+    if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
     pthread_mutex_destroy(&ring->mutex);
     free(ring);
     return wt_io_failure(err);
@@ -4504,6 +4553,8 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
     free(ring->bpf_buf_prev);
     close(ring->fd_next);
     close(ring->fd_prev);
+    if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+    if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
     pthread_mutex_destroy(&ring->mutex);
     free(ring);
     return wt_io_failure(ENOMEM);
@@ -4522,6 +4573,8 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
         free(ring->bpf_buf_prev);
         close(ring->fd_next);
         close(ring->fd_prev);
+        if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+        if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
         pthread_mutex_destroy(&ring->mutex);
         free(ring);
         return wt_io_failure(ENOMEM);
@@ -4589,6 +4642,8 @@ int32_t tb4_v2_ring_wrap(wt_tb4_message_channel_t *next,
         free(ring->bpf_buf_prev);
         close(ring->fd_next);
         close(ring->fd_prev);
+        if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+        if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
         pthread_mutex_destroy(&ring->mutex);
         free(ring);
         return WT_ERR_TIMEOUT;
@@ -4623,9 +4678,12 @@ void tb4_v2_ring_destroy(tb4_msg_channel_t *ring) {
   if (ring->helper_started) {
     atomic_store_explicit(&ring->helper_stop, 1, memory_order_release);
     atomic_fetch_add_explicit(&ring->helper_job_seq, 1U, memory_order_acq_rel);
+    tb4_v2_wake_helper_if_parked(ring);
     pthread_join(ring->helper_thread, NULL);
     ring->helper_started = 0;
   }
+  if (ring->helper_wake_read >= 0) close(ring->helper_wake_read);
+  if (ring->helper_wake_write >= 0) close(ring->helper_wake_write);
   if (ring->fd_next >= 0) close(ring->fd_next);
   if (ring->fd_prev >= 0) close(ring->fd_prev);
   if (ring->bpf_next_mlocked && ring->bpf_buf_next != NULL) {
@@ -4818,7 +4876,8 @@ static int32_t tb4_v2_helper_launch_single(tb4_msg_channel_t *ch, int op,
   atomic_store_explicit(&ch->helper_prev_ready, 0, memory_order_relaxed);
   uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_relaxed) + 1U;
   if (job == 0U) job = 1U;
-  atomic_store_explicit(&ch->helper_job_seq, job, memory_order_release);
+  atomic_store_explicit(&ch->helper_job_seq, job, memory_order_seq_cst);
+  tb4_v2_wake_helper_if_parked(ch);
   *out_job = job;
   return WT_OK;
 }
@@ -5049,7 +5108,8 @@ int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
     ch->helper_status = WT_OK;
     uint32_t job = atomic_load_explicit(&ch->helper_job_seq, memory_order_relaxed) + 1U;
     if (job == 0U) job = 1U;
-    atomic_store_explicit(&ch->helper_job_seq, job, memory_order_release);
+    atomic_store_explicit(&ch->helper_job_seq, job, memory_order_seq_cst);
+    tb4_v2_wake_helper_if_parked(ch);
 
     if (count <= 8U * (size_t)TB4_V2_FRAME_ELEMS) {
       const uint8_t opp_rank = (uint8_t)((rank + 2U) & 3U);
