@@ -99,6 +99,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public static let ghostCapacity: Int = V2Constants.totalTargetExperts             // 14,336
 
     public let dynamicTier1SlotCapacity: Int
+    public let baseDynamicTier1SlotCapacity: Int
+    private var activeDynamicTier1SlotCapacity: Int
+    private var borrowedRegionDirty: Bool = false
     public let tier2SlotCapacity: Int
     public let smallQueueCapacity: Int
     public let mainQueueCapacity: Int
@@ -166,10 +169,13 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     ) {
         let effectiveProfile = arena?.profile ?? profile ?? .baseline4032
         let dynCap = effectiveProfile.adaptiveTier1HobbitSlots
+        let baseCap = effectiveProfile.baseAdaptiveTier1HobbitSlots
         let t2Cap = effectiveProfile.tier2PosixExpertSlots
         let sCap = max(1, t2Cap / 5) // exact 20% Small FIFO (`240` at `1,200`, `191` at `959`)
         let mCap = t2Cap - sCap      // exact 80% Main FIFO  (`960` at `1,200`, `768` at `959`)
         self.dynamicTier1SlotCapacity = dynCap
+        self.baseDynamicTier1SlotCapacity = baseCap
+        self.activeDynamicTier1SlotCapacity = dynCap
         self.tier2SlotCapacity = t2Cap
         self.smallQueueCapacity = sCap
         self.mainQueueCapacity = mCap
@@ -911,6 +917,33 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         return total > 0 ? Double(hits) / Double(total) : 0.0
     }
 
+    /// Invalidates any borrowed MTP-overlap Dynamic Tier-1 slots and permanently
+    /// caps the allocator at the non-borrowing base capacity. Returns `true` when
+    /// the borrowed region may have overwritten MTP bytes and must be reloaded.
+    public func disableBorrowedTier1SlotsForMTP() -> Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        let wasDirty = borrowedRegionDirty
+        if activeDynamicTier1SlotCapacity > baseDynamicTier1SlotCapacity {
+            for slot in baseDynamicTier1SlotCapacity..<dynamicTier1SlotCapacity {
+                let oldKey = Int(t1Key[slot])
+                if oldKey >= 0 && oldKey < keyToT1Slot.count && keyToT1Slot[oldKey] == Int16(slot) {
+                    keyToT1Slot[oldKey] = -1
+                }
+                t1Key[slot] = -1
+                t1Freq[slot] = 0
+                t1PinnedEpoch[slot] = 0
+                t1Warm[slot] = false
+                t1Inflight[slot] = false
+                t1Prefetched[slot] = false
+            }
+            activeDynamicTier1SlotCapacity = baseDynamicTier1SlotCapacity
+            if t1ClockHand >= activeDynamicTier1SlotCapacity { t1ClockHand = 0 }
+        }
+        borrowedRegionDirty = false
+        return wasDirty
+    }
+
     /// Invalidates all Dynamic Tier-1 `IOGPU` resident keys (preserving Tier-2 POSIX `1,200` warm/cached slices intact!)
     /// after `Profile 0` temporarily reuses the Dynamic Tier-1 `IOGPU` byte range for `816 KiB` lossless `MXFP4` staging.
     public func invalidateDynamicTier1Slots() {
@@ -1043,16 +1076,19 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         let minProtected = epoch == 0
             ? activeGPUEpoch
             : (activeGPUEpoch == 0 ? epoch : min(epoch, activeGPUEpoch))
-        let maxScans = dynamicTier1SlotCapacity * 5
+        let limit = max(1, activeDynamicTier1SlotCapacity)
+        let maxScans = limit * 5
+        if t1ClockHand >= limit { t1ClockHand = 0 }
         for _ in 0..<maxScans {
             let slot = t1ClockHand
-            t1ClockHand = (t1ClockHand + 1) % dynamicTier1SlotCapacity
+            t1ClockHand = (t1ClockHand + 1) % limit
 
             if t1Inflight[slot] { continue }
             let oldKey = Int(t1Key[slot])
             if oldKey < 0 {
                 t1Inflight[slot] = false
                 t1Prefetched[slot] = false
+                if slot >= baseDynamicTier1SlotCapacity { borrowedRegionDirty = true }
                 return slot
             }
             guard keyToT1Slot[oldKey] == Int16(slot) else {
@@ -1113,6 +1149,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             t1Warm[slot] = false
             t1Inflight[slot] = false
             t1Prefetched[slot] = false
+            if slot >= baseDynamicTier1SlotCapacity { borrowedRegionDirty = true }
             return slot
         }
         throw CacheError.allDynamicTier1SlotsPinned(epoch: epoch, activeGPUEpoch: activeGPUEpoch)

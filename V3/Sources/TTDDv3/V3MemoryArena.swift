@@ -30,6 +30,17 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static var v3AllHobbitShiftExtraSlots: Int {
         (241 * V2Constants.hobbitDSliceBytes) / V2Constants.hobbitSliceBytes
     }
+    /// Opt-in exact-mode MTP-slot borrowing: in K0-only operation the 285 MiB
+    /// `mtp_experts_v2.bin` region is overlapped with extra Dynamic Tier-1 slots
+    /// (`341` 816 KiB MXFP4 slices). Before MTP Block-40 is used, borrowed slots
+    /// are invalidated and the MTP region is reloaded from `mtp_experts_v2.bin`.
+    public static let v3ExactBorrowMTPSlots: Bool = {
+        guard V3ExactMXFP4Runtime.enabled else { return false }
+        return ProcessInfo.processInfo.environment["TTDD_V3_BORROW_MTP_SLOTS"] != "0"
+    }()
+    public static let v3MTPBorrowSlotCount: Int = {
+        (V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes) / V2Constants.hobbitSliceBytes
+    }()
     /// Unused scratch headroom (single-wave block-wait path) for ring-ready
     /// tagged publish words: starts after wave0/wave1 scratch end (~65.34 MiB)
     /// and ends well before the MTP lm-head slot region (~80.1 MiB).
@@ -111,7 +122,7 @@ public final class V2MemoryArena: @unchecked Sendable {
             }
         }
 
-        public var adaptiveTier1HobbitSlots: Int {
+        public var baseAdaptiveTier1HobbitSlots: Int {
             if V2MemoryArena.v3AllHobbit {
                 return V2MemoryArena.v3AllHobbitAdaptiveTier1Slots
                     + (self == .shifted4160 ? V2MemoryArena.v3AllHobbitShiftExtraSlots : 0)
@@ -119,10 +130,18 @@ public final class V2MemoryArena: @unchecked Sendable {
             return V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots
         }
 
+        public var adaptiveTier1HobbitSlots: Int {
+            let base = baseAdaptiveTier1HobbitSlots
+            if V2MemoryArena.v3AllHobbit && V2MemoryArena.v3ExactBorrowMTPSlots && self == .baseline4032 {
+                return base + V2MemoryArena.v3MTPBorrowSlotCount
+            }
+            return base
+        }
+
         public var expertArenaBytes: Int {
             if V2MemoryArena.v3AllHobbit {
                 return V2Constants.arenaHeaderBytes
-                    + adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
+                    + baseAdaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
                     + V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
             }
             return V2Constants.arenaHeaderBytes
@@ -232,7 +251,7 @@ public final class V2MemoryArena: @unchecked Sendable {
     }
     public static let adaptiveTier1Offset: Int = v3AllHobbit ? V2Constants.arenaHeaderBytes : pinnedWarmHobbitOffset
     public var pinnedMTPHobbitBufferOffset: Int {
-        Self.adaptiveTier1Offset + profile.adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
+        Self.adaptiveTier1Offset + profile.baseAdaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
     }
 
     public private(set) var isSealed: Bool = false
@@ -317,7 +336,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         Self.touchPages(pT2K, byteCount: Self.posixTier2KVBytes)
         Self.touchPages(pTop16, byteCount: Self.posixTop16KEmbedBytes)
 
-        let mtpHobbitOffset = Self.adaptiveTier1Offset + profile.adaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
+        let mtpHobbitOffset = Self.adaptiveTier1Offset + profile.baseAdaptiveTier1HobbitSlots * V2Constants.hobbitSliceBytes
         let seededTier1Slots = Self.v3AllHobbit
             ? Self.allHobbitSeedEntries(from: manifest?.hotExpertSlots ?? []).count
             : V2Constants.pinnedWarmHobbitSlots
@@ -521,6 +540,26 @@ public final class V2MemoryArena: @unchecked Sendable {
         while offset < byteCount {
             ptr[offset] = 0
             offset += pageSize
+        }
+    }
+
+    /// Reloads the 512 pinned MTP expert slices after borrowed Dynamic Tier-1
+    /// slots overlapped the MTP region during K0 decode.
+    public func reloadPinnedMTPExperts(nodeDirectory: URL) throws {
+        let experts = expertArenaBuffer.contents()
+        let offset = pinnedMTPHobbitBufferOffset
+        let expected = V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
+        guard offset + expected <= expertArenaBuffer.length else {
+            throw ArenaError.artifactLoadFailed("MTP expert region out of expertArenaBuffer bounds")
+        }
+        let mtpURL = nodeDirectory.appendingPathComponent("mtp_experts_v2.bin")
+        let got = try Self.readEntireFileFNOCACHE(
+            url: mtpURL,
+            into: experts.advanced(by: offset),
+            maxCapacity: expected
+        )
+        guard got == expected else {
+            throw ArenaError.artifactLoadFailed("unexpected mtp_experts_v2.bin size \(got) (expected \(expected))")
         }
     }
 

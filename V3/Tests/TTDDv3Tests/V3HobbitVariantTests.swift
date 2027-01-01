@@ -463,7 +463,9 @@ final class V3HobbitVariantTests: XCTestCase {
         )
         let profile = V2MemoryArena.ArenaProfile.baseline4032
         print("V3-EXACT-MXFP4 t1=\(profile.adaptiveTier1HobbitSlots) t2=\(profile.tier2PosixExpertSlots) expBytes=\(profile.expertArenaBytes) mtpOff=\(loaded.arena.pinnedMTPHobbitBufferOffset) source=\(loaded.expertsTailURL.path) cacheFmt=\(loaded.expertCache.targetFormat)")
-        XCTAssertEqual(profile.adaptiveTier1HobbitSlots, 2_529)
+        let expectedAdaptiveT1 = V2MemoryArena.v3AllHobbitAdaptiveTier1Slots
+            + (V2MemoryArena.v3ExactBorrowMTPSlots ? V2MemoryArena.v3MTPBorrowSlotCount : 0)
+        XCTAssertEqual(profile.adaptiveTier1HobbitSlots, expectedAdaptiveT1)
         XCTAssertEqual(profile.tier2PosixExpertSlots, 800)
         XCTAssertEqual(loaded.expertCache.targetFormat, .mxfp4)
         XCTAssertTrue(loaded.expertsTailURL.path.contains("mistral5nano-fast/node1/experts.bin"))

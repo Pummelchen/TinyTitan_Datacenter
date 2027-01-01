@@ -1338,6 +1338,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         artifacts.trunkLayout.mtp != nil
     }
 
+    /// In exact-mode K0 borrowing, the last Dynamic Tier-1 slots overlap the
+    /// `mtp_experts_v2.bin` arena region. Before any MTP Block-40 compute, fence
+    /// prefetch, drop borrowed cache slots, and reload the MTP experts if dirty.
+    private func ensureMTPExpertsLoadedForUse() throws {
+        if V2MemoryArena.v3ExactBorrowMTPSlots {
+            persistentPrefetchWorker.waitUntilIdle()
+            let wasDirty = artifacts.expertCache.disableBorrowedTier1SlotsForMTP()
+            if wasDirty {
+                try artifacts.arena.reloadPinnedMTPExperts(nodeDirectory: artifacts.nodeDirectory)
+            }
+        }
+    }
+
     /// Benchmarks isolated Block-40 Eagle MTP draft hop execution (`4` ring ops/hop, `512/512` pinned HOBBIT MTP experts,
     /// `0` NVMe reads!) across `iterations` hops at `batchM` (`1...16`) for the `V2-M4.1` 4-rank hardware gate.
     public func benchmarkBlock40DraftHop(
@@ -1355,6 +1368,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         guard let mtpHandles = artifacts.trunkLayout.mtp else {
             throw RunnerError.mtpUnavailable("manifest_v2.json does not include Block-40 MTP weights")
         }
+        try ensureMTPExpertsLoadedForUse()
 
         let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
         let mtpSlotTable = scratchPtr
@@ -3852,6 +3866,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         template: V2TreeTemplate,
         mtpHandles: V2TrunkTensorLayout.MTPBlockHandles
     ) throws -> DraftedTreesBundle {
+        try ensureMTPExpertsLoadedForUse()
         let S = sessions.count
         let V = template.treeWidthV
         let K = template.draftHopsK
@@ -4106,6 +4121,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws {
         let M = rows.count
         precondition((1...32).contains(M))
+        try ensureMTPExpertsLoadedForUse()
         try loadMTPLmheadSlicesIfNeeded()
         var profMark = mtpProfileNow()
 
