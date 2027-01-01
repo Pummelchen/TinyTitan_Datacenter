@@ -153,10 +153,15 @@ public final class NanoSessionSlot: @unchecked Sendable {
         case .bf16:
             defaultSlotHot = 1_024
         }
+        let diskOnlyKV = ProcessInfo.processInfo.environment["TTDD_NANO_KV_DISK_ONLY"] == "1"
         let envSlotHot = Int(ProcessInfo.processInfo.environment["TTDD_NANO_SLOT_KV_HOT"] ?? "") ?? defaultSlotHot
         var slotHotCap = 512
-        while slotHotCap < min(16_384, max(512, envSlotHot)) {
-            slotHotCap <<= 1
+        if diskOnlyKV {
+            slotHotCap = 1
+        } else {
+            while slotHotCap < min(16_384, max(512, envSlotHot)) {
+                slotHotCap <<= 1
+            }
         }
 
         for s in 1..<Self.maxSlots {

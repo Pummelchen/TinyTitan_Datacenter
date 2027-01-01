@@ -119,7 +119,10 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         compressionMode: NanoKVCompressionMode? = nil,
         context: MetalContext? = nil
     ) throws {
-        guard maximumOwnedRows > 0, hotCapacity > 0, (hotCapacity & (hotCapacity - 1)) == 0 else {
+        let diskOnlyKV = ProcessInfo.processInfo.environment["TTDD_NANO_KV_DISK_ONLY"] == "1"
+        let effectiveHotCapacity = diskOnlyKV ? 1 : hotCapacity
+        guard maximumOwnedRows > 0, effectiveHotCapacity > 0,
+              (effectiveHotCapacity & (effectiveHotCapacity - 1)) == 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "NanoSparseKVStore requires positive maximumOwnedRows and power-of-two hotCapacity")
         }
@@ -183,30 +186,30 @@ public final class NanoSparseKVStore: @unchecked Sendable {
 
         self.blockIndex = blockIndex
         self.maximumOwnedRows = maximumOwnedRows
-        self.hotCapacity = hotCapacity
+        self.hotCapacity = effectiveHotCapacity
         self.compressionMode = resolvedComp
         self.fileURL = url
         self.registeredBackingPath = canonicalPath
         self.fd = opened
         self.replicatedKeysBuffer = repK
         self.replicatedValuesBuffer = repV
-        self.hotTags = [Int](repeating: -1, count: hotCapacity)
-        self.hotDirty = [Bool](repeating: false, count: hotCapacity)
+        self.hotTags = [Int](repeating: -1, count: effectiveHotCapacity)
+        self.hotDirty = [Bool](repeating: false, count: effectiveHotCapacity)
         if resolvedComp == .bf16 {
-            self.hotKeys = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
-            self.hotValues = [UInt16](repeating: 0, count: hotCapacity * Self.headDim)
+            self.hotKeys = [UInt16](repeating: 0, count: effectiveHotCapacity * Self.headDim)
+            self.hotValues = [UInt16](repeating: 0, count: effectiveHotCapacity * Self.headDim)
             self.hotCompKeys = []
             self.hotCompValues = []
         } else {
             self.hotKeys = []
             self.hotValues = []
-            self.hotCompKeys = [UInt8](repeating: 0, count: hotCapacity * resolvedComp.encodedHalfRowBytes)
-            self.hotCompValues = [UInt8](repeating: 0, count: hotCapacity * resolvedComp.encodedHalfRowBytes)
+            self.hotCompKeys = [UInt8](repeating: 0, count: effectiveHotCapacity * resolvedComp.encodedHalfRowBytes)
+            self.hotCompValues = [UInt8](repeating: 0, count: effectiveHotCapacity * resolvedComp.encodedHalfRowBytes)
         }
         self.writeStaging = [UInt8](repeating: 0, count: 64 * resolvedComp.encodedFullRowBytes)
         let rawCacheRows = Int(
             ProcessInfo.processInfo.environment["TTDD_NANO_KV_COLD_CACHE_ROWS"] ?? "") ?? 1_024
-        let requested = max(0, min(4_096, rawCacheRows))
+        let requested = diskOnlyKV ? 0 : max(0, min(4_096, rawCacheRows))
         if requested > 0 {
             var cap = 1
             while cap < requested { cap <<= 1 }

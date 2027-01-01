@@ -472,6 +472,7 @@ public struct NanoQualityLossProfile: Sendable, Equatable {
         kvMode: NanoKVCompressionMode,
         environment env: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
+        if env["TTDD_NANO_KV_DISK_ONLY"] == "1" { return false }
         if env["TTDD_NANO_SHARED_KV"] == "1" { return false }
         if let raw = env["TTDD_NANO_KV_EXPAND_HOT"], !raw.isEmpty {
             return raw != "0" && raw.lowercased() != "false"

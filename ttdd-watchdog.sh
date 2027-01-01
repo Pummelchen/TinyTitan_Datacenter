@@ -128,7 +128,7 @@ MODE="$(detect_mode)"
 case "$MODE" in
   mistral)
     BIN_REL="mistral-run/ttdd"
-    EXTRA_ARGS="--engine mistral"
+    EXTRA_ARGS="--engine mistral --max-context 1048576"
     PACKAGE_REL="models/mistral5nano-fast"
     PORT="${TTDD_WATCHDOG_PORT:-8089}"
     PROCESS_PATTERN='^\./mistral-run/ttdd serve'

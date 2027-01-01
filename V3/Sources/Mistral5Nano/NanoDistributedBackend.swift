@@ -228,10 +228,15 @@ public final class NanoSessionState: @unchecked Sendable {
         let defaultHotRows = expandHot
             ? (kvCompressionMode == .q4Group64 ? 16_384 : (kvCompressionMode == .q8Group64 ? 8_192 : 4_096))
             : 4_096
+        let diskOnlyKV = ProcessInfo.processInfo.environment["TTDD_NANO_KV_DISK_ONLY"] == "1"
         let envHotRows = Int(ProcessInfo.processInfo.environment["TTDD_NANO_KV_HOT_ROWS"] ?? "") ?? defaultHotRows
         var resolvedHotCap = 512
-        while resolvedHotCap < min(65_536, max(512, envHotRows)) {
-            resolvedHotCap <<= 1
+        if diskOnlyKV {
+            resolvedHotCap = 1
+        } else {
+            while resolvedHotCap < min(65_536, max(512, envHotRows)) {
+                resolvedHotCap <<= 1
+            }
         }
         self.kvHotRowsPerRank = resolvedHotCap
 

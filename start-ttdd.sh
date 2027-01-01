@@ -329,7 +329,7 @@ SERVE_ARGS=(
   --port "$PORT"
 )
 if [[ "$ENGINE" == "mistral" ]]; then
-  SERVE_ARGS+=( --engine mistral )
+  SERVE_ARGS+=( --engine mistral --max-context 1048576 )
 else
   SERVE_ARGS+=( --cache-capacity "$CACHE_CAPACITY" )
 fi
