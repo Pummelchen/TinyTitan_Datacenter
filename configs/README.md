@@ -12,7 +12,8 @@ clients on this MacBook. Secrets and live keys stay outside git.
 ## Quick compare
 
 - **Vibe**: native macOS Mistral coder app; configured in
-  `~/.vibe/config.toml` with `MISTRAL_API_KEY` (direct Mistral API) and
+  `~/.vibe/config.toml` with `MISTRAL_API_KEY` (aliased as
+  `MISTRAL_DIRECT_API_KEY` for Vibe Desktop's generic Mistral provider) and
   `TTDD_API_KEY=ttdd` (node1 TTDD OpenAI-compatible server at
   `http://100.121.201.101:8089/v1`).
 - **OpenCode CLI**: terminal client using `~/.config/opencode/opencode.jsonc`;

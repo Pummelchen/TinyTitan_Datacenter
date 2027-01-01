@@ -7,19 +7,28 @@ active_model = "vibe-mistral"
 #   cp configs/vibe/config.toml ~/.vibe/config.toml
 #   cp configs/vibe/.env.example ~/.vibe/.env
 #   chmod 600 ~/.vibe/.env
-#   # fill in MISTRAL_API_KEY (and keep TTDD_API_KEY=ttdd), then restart Vibe.
+#   # fill in MISTRAL_API_KEY (keep the MISTRAL_DIRECT_API_KEY alias and
+#   # TTDD_API_KEY=ttdd), then restart Vibe.
 #
 # API keys live only in ~/.vibe/.env and are never committed to this repository.
 # Select any model below in Vibe's model picker; the OpenAI-compatible
 # providers use the standard /v1/chat/completions API.
 
-# Direct Mistral API (https://console.mistral.ai/api-keys)
+# Direct Mistral API (https://console.mistral.ai/api-keys).
+#
+# Vibe Desktop blocks ambient MISTRAL_API_KEY for generic providers, so the
+# generic provider uses MISTRAL_DIRECT_API_KEY, defined in ~/.vibe/.env as an
+# alias of MISTRAL_API_KEY.
+#
+# api_style = "reasoning" matches Mistral's content-block thinking format.
+# The plain OpenAI adapter sends reasoning_content back in assistant history,
+# which Mistral rejects with HTTP 422 on follow-up turns.
 [[providers]]
 name = "mistral"
 api_base = "https://api.mistral.ai/v1"
-api_style = "openai"
+api_style = "reasoning"
 backend = "generic"
-api_key_env_var = "MISTRAL_API_KEY"
+api_key_env_var = "MISTRAL_DIRECT_API_KEY"
 
 [[models]]
 name = "mistral-large-4-0"

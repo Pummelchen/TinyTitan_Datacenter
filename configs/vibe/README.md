@@ -15,7 +15,8 @@ mkdir -p ~/.vibe
 cp configs/vibe/config.toml ~/.vibe/config.toml
 cp configs/vibe/.env.example ~/.vibe/.env
 chmod 600 ~/.vibe/.env
-# edit ~/.vibe/.env: set MISTRAL_API_KEY; TTDD_API_KEY=ttdd
+# edit ~/.vibe/.env: set MISTRAL_API_KEY; keep
+# MISTRAL_DIRECT_API_KEY=${MISTRAL_API_KEY} and TTDD_API_KEY=ttdd
 ```
 
 Restart Vibe after changing `~/.vibe/config.toml` or `~/.vibe/.env`.
@@ -30,7 +31,7 @@ Restart Vibe after changing `~/.vibe/config.toml` or `~/.vibe/.env`.
 | `vibe-nano` | `mistral-5-0-nano` | `mistral` | `https://api.mistral.ai/v1` | 1,048,576 | `low`, `high`, `max` |
 
 `active_model` in `config.toml` selects the default picker entry. Change it to
-`ttdd-nano` to make the local TTDD node1 server the default.
+`vibe-flash` or `ttdd-nano` to make a different entry the default.
 
 ## Requirements
 
@@ -43,8 +44,26 @@ Restart Vibe after changing `~/.vibe/config.toml` or `~/.vibe/.env`.
 - **Direct Mistral provider (`vibe-*`)**: requires a valid `MISTRAL_API_KEY`
   from https://console.mistral.ai/api-keys. The API key belongs only in
   `~/.vibe/.env` and must never be committed.
-- Vibe reads `~/.vibe/config.toml` and `~/.vibe/.env` on startup, so restart
-  the app after editing either file.
+
+### Vibe Desktop-specific settings
+
+Keep these settings when copying the template; they work around Vibe Desktop
+behavior with generic OpenAI-compatible providers:
+
+- `MISTRAL_DIRECT_API_KEY=${MISTRAL_API_KEY}` in `~/.vibe/.env`, with the
+  provider using `api_key_env_var = "MISTRAL_DIRECT_API_KEY"`. Vibe Desktop
+  blocks the ambient `MISTRAL_API_KEY` name for generic providers, so the
+  provider reads the same key through the alias.
+- `api_style = "reasoning"` on the `mistral` provider. Mistral's
+  OpenAI-compatible API streams thinking as content blocks and rejects
+  `reasoning_content` in assistant history with HTTP 422; the `reasoning`
+  adapter uses Mistral's content-block format.
+
+Vibe reads `~/.vibe/config.toml` and `~/.vibe/.env` on startup, so restart
+the app after editing either file. If Vibe reports that it cannot find the API
+key for `mistral`, verify the `MISTRAL_DIRECT_API_KEY` alias line and restart.
+If chat works once and a follow-up returns HTTP 422, verify the provider still
+has `api_style = "reasoning"`.
 
 ## Related AI coder configs
 
