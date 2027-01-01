@@ -446,7 +446,7 @@ final class V3HobbitVariantTests: XCTestCase {
     }
     func testExactMXFP4ModeCapacityAndSource() throws {
         guard V3ExactMXFP4Runtime.enabled else {
-            throw XCTSkip("set TTDD_V3_ALL_MXFP4=1 to exercise exact MXFP4 arena")
+            throw XCTSkip("exact MXFP4 mode is opt-out (TTDD_V3_ALL_MXFP4=0 or TTDD_V3_HOBBIT_VARIANT=D|G|E); set TTDD_V3_ALL_MXFP4=1 to exercise the exact MXFP4 arena")
         }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let home = FileManager.default.homeDirectoryForCurrentUser

@@ -25,8 +25,8 @@ public enum V2Constants {
     public static let mxfp4SliceBytes: Int = 835_584   // 816.000 KiB = 51 * 16,384 B
     /// Fixed Variant-D HOBBIT slice size (MTP pinned experts + legacy V2 artifacts).
     public static let hobbitDSliceBytes: Int = 557_056 // 544.000 KiB = 34 * 16,384 B
-    /// Active target expert slice size: exact all-MXFP4 fallback (`TTDD_V3_ALL_MXFP4=1`,
-    /// `835,584 B`) or active HOBBIT variant (`TTDD_V3_HOBBIT_VARIANT=D|G|E`, default D).
+    /// Active target expert slice size: exact all-MXFP4 default mode (`835,584 B`,
+    /// opt out via `TTDD_V3_ALL_MXFP4=0`) or active HOBBIT variant (`TTDD_V3_HOBBIT_VARIANT=D|G|E`).
     public static var hobbitSliceBytes: Int {
         V3ExactMXFP4Runtime.enabled ? mxfp4SliceBytes : V3VariantRuntime.sliceBytes
     }
@@ -214,16 +214,21 @@ public struct HobbitVariantLayout: Equatable, Sendable {
     }
 }
 
-/// Exact lossless all-MXFP4 fallback mode (`TTDD_V3_ALL_MXFP4=1`): every routed expert is
+/// Exact lossless all-MXFP4 mode (default since 2027-01-02; opt out with
+/// `TTDD_V3_ALL_MXFP4=0` or an explicit `TTDD_V3_HOBBIT_VARIANT=D|G|E`): every routed expert is
 /// streamed/cached as its `835,584 B` MXFP4 record from `mistral5nano-fast/nodeN/experts.bin`
 /// (already contiguous in `moeOrdinal * 512 + expertID` order), giving quality-gate parity
 /// with Profile 0 while using the normal K0 decode pipeline + lookahead prefetch.
+/// HOBBIT D/G/E codecs fail the hard quality gate (ppl Δ +5% to +15.9%), so exact mode is
+/// the default and the lossy variants remain explicit opt-ins for codec experiments only.
 public enum V3ExactMXFP4Runtime {
     public static let enabled: Bool = {
         let env = ProcessInfo.processInfo.environment
-        if env["TTDD_V3_ALL_MXFP4"] == "1" { return true }
-        let raw = env["TTDD_V3_HOBBIT_VARIANT"] ?? "D"
-        return raw.uppercased() == "MXFP4" || raw.uppercased() == "0"
+        if let raw = env["TTDD_V3_ALL_MXFP4"] { return raw != "0" }
+        if let raw = env["TTDD_V3_HOBBIT_VARIANT"] {
+            return raw.uppercased() == "MXFP4" || raw.uppercased() == "0"
+        }
+        return true
     }()
 }
 
