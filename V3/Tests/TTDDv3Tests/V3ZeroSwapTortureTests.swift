@@ -235,7 +235,7 @@ final class V2ZeroSwapTortureTests: XCTestCase {
                 var items: [(request: V2NVMeReader.ReadRequest, block: Int, expert: Int, source: UnsafeMutableRawPointer)] = []
                 for index in 0..<8 {
                     let slice = base + index
-                    let destination = nvmeReader.bounceBuffer0.advanced(by: index * Hobbit2D32Layout.sliceBytes)
+                    let destination = nvmeReader.bounceBuffer0!.advanced(by: index * Hobbit2D32Layout.sliceBytes)
                     let ordinal = slice / V2Constants.routedExpertsPerBlock
                     let expert = slice % V2Constants.routedExpertsPerBlock
                     items.append((

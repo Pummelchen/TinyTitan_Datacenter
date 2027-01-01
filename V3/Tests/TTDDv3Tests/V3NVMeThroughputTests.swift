@@ -61,7 +61,7 @@ final class V2NVMeThroughputTests: XCTestCase {
                 var requests: [V2NVMeReader.ReadRequest] = []
                 requests.reserveCapacity(count)
                 for (sortedPosition, item) in planned.enumerated() {
-                    let buffer = (sortedPosition & 1) == 0 ? reader.bounceBuffer0 : reader.bounceBuffer1
+                    let buffer = (sortedPosition & 1) == 0 ? reader.bounceBuffer0! : reader.bounceBuffer1!
                     let destination = buffer.advanced(by: (sortedPosition / 2) * sliceBytes)
                     requests.append(
                         V2NVMeReader.ReadRequest(

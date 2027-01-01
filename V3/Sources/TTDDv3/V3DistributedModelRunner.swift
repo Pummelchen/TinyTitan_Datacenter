@@ -1229,7 +1229,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         )
         let prefetchNVMeReader = try V2NVMeReader(
             fileURL: loaded.expertsTailURL,
-            bounceWindowSlices: loaded.nvmeReader.bounceWindowSlices
+            bounceWindowSlices: loaded.nvmeReader.bounceWindowSlices,
+            allocateBounceBuffers: false
         )
         let hotnessRecorder: (@Sendable (Int, [Int]) -> Void)?
         if hotnessEnabled {
@@ -1261,7 +1262,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             }
             requests.sort { $0.offset < $1.offset }
             let bounceWindow = max(1, loaded.nvmeReader.bounceWindowSlices)
-            let bounce = loaded.nvmeReader.bounceBuffer0
+            let bounce = loaded.nvmeReader.bounceBuffer0!
             for batchStart in stride(from: 0, to: requests.count, by: bounceWindow) {
                 let batchEnd = min(batchStart + bounceWindow, requests.count)
                 var batchReqs: [V2NVMeReader.ReadRequest] = []
@@ -1290,6 +1291,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 } catch { break }
             }
         }
+        loaded.nvmeReader.releaseBounceBuffers()
         let aux = try V2RunnerAuxPipelines(device: dev)
         let mtpPipe = try V2TreeMTPPipelines(device: dev)
         let env = ProcessInfo.processInfo.environment

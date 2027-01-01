@@ -96,8 +96,8 @@ public final class V2NVMeReader: @unchecked Sendable {
 
     public let fileURL: URL
     public let bounceWindowSlices: Int
-    public let bounceBuffer0: UnsafeMutableRawPointer
-    public let bounceBuffer1: UnsafeMutableRawPointer
+    public private(set) var bounceBuffer0: UnsafeMutableRawPointer?
+    public private(set) var bounceBuffer1: UnsafeMutableRawPointer?
 
     private let fd0: Int32
     private let fd1: Int32
@@ -117,7 +117,12 @@ public final class V2NVMeReader: @unchecked Sendable {
     public private(set) var lastMeasuredGiBPerSecond: Double? = nil
     public private(set) var totalBytesRead: UInt64 = 0
 
-    public init(fileURL: URL, bounceWindowSlices: Int = 16, dmaAffinityTag: Int32 = 3) throws {
+    public init(
+        fileURL: URL,
+        bounceWindowSlices: Int = 16,
+        dmaAffinityTag: Int32 = 3,
+        allocateBounceBuffers: Bool = true
+    ) throws {
         guard bounceWindowSlices >= 2,
               bounceWindowSlices <= Int.max / V2Constants.hobbitSliceBytes
         else {
@@ -183,24 +188,26 @@ public final class V2NVMeReader: @unchecked Sendable {
         let bounceBytes = bounceWindowSlices * V2Constants.hobbitSliceBytes
         var p0: UnsafeMutableRawPointer?
         var p1: UnsafeMutableRawPointer?
-        if posix_memalign(&p0, V2Constants.pageSize, bounceBytes) != 0 || p0 == nil {
-            close(d0); close(d1); close(d2); close(d3)
-            throw ReaderError.allocFailed(bounceBytes)
+        if allocateBounceBuffers {
+            if posix_memalign(&p0, V2Constants.pageSize, bounceBytes) != 0 || p0 == nil {
+                close(d0); close(d1); close(d2); close(d3)
+                throw ReaderError.allocFailed(bounceBytes)
+            }
+            if posix_memalign(&p1, V2Constants.pageSize, bounceBytes) != 0 || p1 == nil {
+                free(p0)
+                close(d0); close(d1); close(d2); close(d3)
+                throw ReaderError.allocFailed(bounceBytes)
+            }
+            memset(p0!, 0, bounceBytes)
+            memset(p1!, 0, bounceBytes)
         }
-        if posix_memalign(&p1, V2Constants.pageSize, bounceBytes) != 0 || p1 == nil {
-            free(p0)
-            close(d0); close(d1); close(d2); close(d3)
-            throw ReaderError.allocFailed(bounceBytes)
-        }
-        memset(p0!, 0, bounceBytes)
-        memset(p1!, 0, bounceBytes)
 
         self.fd0 = d0
         self.fd1 = d1
         self.fd2 = d2
         self.fd3 = d3
-        self.bounceBuffer0 = p0!
-        self.bounceBuffer1 = p1!
+        self.bounceBuffer0 = p0
+        self.bounceBuffer1 = p1
         self.worker0 = WorkerContext(workerIndex: 0, fd: d0, affinityTag: dmaAffinityTag)
         self.worker1 = WorkerContext(workerIndex: 1, fd: d1, affinityTag: dmaAffinityTag)
         self.worker2 = WorkerContext(workerIndex: 2, fd: d2, affinityTag: dmaAffinityTag)
@@ -221,13 +228,20 @@ public final class V2NVMeReader: @unchecked Sendable {
         }
     }
 
+    /// Releases the startup-only bounce buffers to reclaim POSIX footprint once
+    /// warm-expert preload finishes (runtime reads write directly to caller destinations).
+    public func releaseBounceBuffers() {
+        if let p = bounceBuffer0 { free(p); bounceBuffer0 = nil }
+        if let p = bounceBuffer1 { free(p); bounceBuffer1 = nil }
+    }
+
     deinit {
         Self.stopWorker(context: worker0, thread: thread0)
         Self.stopWorker(context: worker1, thread: thread1)
         Self.stopWorker(context: worker2, thread: thread2)
         Self.stopWorker(context: worker3, thread: thread3)
-        free(bounceBuffer0)
-        free(bounceBuffer1)
+        if let bounceBuffer0 { free(bounceBuffer0) }
+        if let bounceBuffer1 { free(bounceBuffer1) }
         close(fd0)
         close(fd1)
         close(fd2)

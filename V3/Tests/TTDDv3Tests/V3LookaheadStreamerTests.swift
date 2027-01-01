@@ -357,7 +357,7 @@ final class V2LookaheadStreamerTests: XCTestCase {
             var reqs: [V2NVMeReader.ReadRequest] = []
             reqs.reserveCapacity(32)
             for (pos, off) in offsets.enumerated() {
-                let bounce = (pos & 1) == 0 ? reader.bounceBuffer0 : reader.bounceBuffer1
+                let bounce = (pos & 1) == 0 ? reader.bounceBuffer0! : reader.bounceBuffer1!
                 reqs.append(
                     V2NVMeReader.ReadRequest(
                         fileOffset: off,

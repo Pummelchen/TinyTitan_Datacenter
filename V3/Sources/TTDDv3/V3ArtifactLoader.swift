@@ -974,6 +974,9 @@ public enum V2ArtifactLoader {
         selected.sort { $0.fileOffset < $1.fileOffset }
 
         let window = nvmeReader.bounceWindowSlices
+        guard let bounce0 = nvmeReader.bounceBuffer0, let bounce1 = nvmeReader.bounceBuffer1 else {
+            throw V2NVMeReader.ReaderError.allocFailed(window * V2Constants.hobbitSliceBytes)
+        }
         var loaded = 0
         for batchStart in stride(from: 0, to: selected.count, by: window) {
             let batchEnd = min(batchStart + window, selected.count)
@@ -982,8 +985,8 @@ public enum V2ArtifactLoader {
             for idx in batchStart..<batchEnd {
                 let localSlot = idx - batchStart
                 let dst = (localSlot < window / 2)
-                    ? nvmeReader.bounceBuffer0.advanced(by: localSlot * V2Constants.hobbitSliceBytes)
-                    : nvmeReader.bounceBuffer1.advanced(by: (localSlot - window / 2) * V2Constants.hobbitSliceBytes)
+                    ? bounce0.advanced(by: localSlot * V2Constants.hobbitSliceBytes)
+                    : bounce1.advanced(by: (localSlot - window / 2) * V2Constants.hobbitSliceBytes)
                 reqs.append(
                     V2NVMeReader.ReadRequest(
                         fileOffset: selected[idx].fileOffset,
