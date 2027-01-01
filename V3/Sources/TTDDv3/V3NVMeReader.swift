@@ -99,11 +99,17 @@ public final class V2NVMeReader: @unchecked Sendable {
 
     private let fd0: Int32
     private let fd1: Int32
+    private let fd2: Int32
+    private let fd3: Int32
     private let dmaAffinityTag: Int32
     private let worker0: WorkerContext
     private let worker1: WorkerContext
+    private let worker2: WorkerContext
+    private let worker3: WorkerContext
     private var thread0: pthread_t?
     private var thread1: pthread_t?
+    private var thread2: pthread_t?
+    private var thread3: pthread_t?
     private let submitLock = NSLock()
     private let statsLock = NSLock()
     public private(set) var lastMeasuredGiBPerSecond: Double? = nil
@@ -149,16 +155,39 @@ public final class V2NVMeReader: @unchecked Sendable {
             throw ReaderError.fcntlFailed("F_RDAHEAD fd1", e)
         }
 
+        let d2 = open(fileURL.path, O_RDONLY)
+        guard d2 >= 0 else {
+            let e = errno
+            close(d0); close(d1)
+            throw ReaderError.openFailed(fileURL.path, e)
+        }
+        if fcntl(d2, F_NOCACHE, 1) == -1 || fcntl(d2, F_RDAHEAD, 0) == -1 {
+            let e = errno
+            close(d0); close(d1); close(d2)
+            throw ReaderError.fcntlFailed("F_NOCACHE/F_RDAHEAD fd2", e)
+        }
+        let d3 = open(fileURL.path, O_RDONLY)
+        guard d3 >= 0 else {
+            let e = errno
+            close(d0); close(d1); close(d2)
+            throw ReaderError.openFailed(fileURL.path, e)
+        }
+        if fcntl(d3, F_NOCACHE, 1) == -1 || fcntl(d3, F_RDAHEAD, 0) == -1 {
+            let e = errno
+            close(d0); close(d1); close(d2); close(d3)
+            throw ReaderError.fcntlFailed("F_NOCACHE/F_RDAHEAD fd3", e)
+        }
+
         let bounceBytes = bounceWindowSlices * V2Constants.hobbitSliceBytes
         var p0: UnsafeMutableRawPointer?
         var p1: UnsafeMutableRawPointer?
         if posix_memalign(&p0, V2Constants.pageSize, bounceBytes) != 0 || p0 == nil {
-            close(d0); close(d1)
+            close(d0); close(d1); close(d2); close(d3)
             throw ReaderError.allocFailed(bounceBytes)
         }
         if posix_memalign(&p1, V2Constants.pageSize, bounceBytes) != 0 || p1 == nil {
             free(p0)
-            close(d0); close(d1)
+            close(d0); close(d1); close(d2); close(d3)
             throw ReaderError.allocFailed(bounceBytes)
         }
         memset(p0!, 0, bounceBytes)
@@ -166,18 +195,26 @@ public final class V2NVMeReader: @unchecked Sendable {
 
         self.fd0 = d0
         self.fd1 = d1
+        self.fd2 = d2
+        self.fd3 = d3
         self.bounceBuffer0 = p0!
         self.bounceBuffer1 = p1!
         self.worker0 = WorkerContext(workerIndex: 0, fd: d0, affinityTag: dmaAffinityTag)
         self.worker1 = WorkerContext(workerIndex: 1, fd: d1, affinityTag: dmaAffinityTag)
+        self.worker2 = WorkerContext(workerIndex: 2, fd: d2, affinityTag: dmaAffinityTag)
+        self.worker3 = WorkerContext(workerIndex: 3, fd: d3, affinityTag: dmaAffinityTag)
 
         self.thread0 = try Self.spawnWorker(context: worker0)
         do {
             self.thread1 = try Self.spawnWorker(context: worker1)
+            self.thread2 = try Self.spawnWorker(context: worker2)
+            self.thread3 = try Self.spawnWorker(context: worker3)
         } catch {
             Self.stopWorker(context: worker0, thread: thread0)
+            Self.stopWorker(context: worker1, thread: thread1)
+            Self.stopWorker(context: worker2, thread: thread2)
             free(p0!); free(p1!)
-            close(d0); close(d1)
+            close(d0); close(d1); close(d2); close(d3)
             throw error
         }
     }
@@ -185,10 +222,14 @@ public final class V2NVMeReader: @unchecked Sendable {
     deinit {
         Self.stopWorker(context: worker0, thread: thread0)
         Self.stopWorker(context: worker1, thread: thread1)
+        Self.stopWorker(context: worker2, thread: thread2)
+        Self.stopWorker(context: worker3, thread: thread3)
         free(bounceBuffer0)
         free(bounceBuffer1)
         close(fd0)
         close(fd1)
+        close(fd2)
+        close(fd3)
     }
 
     /// Sorts requests by ascending physical file offset, splits even/odd sorted positions across
@@ -266,23 +307,30 @@ public final class V2NVMeReader: @unchecked Sendable {
         let sorted = ordered.enumerated().map { position, item in
             IndexedReadRequest(requestIndex: position, request: item.element)
         }
-        var even: [IndexedReadRequest] = []
-        var odd: [IndexedReadRequest] = []
-        even.reserveCapacity((sorted.count + 1) / 2)
-        odd.reserveCapacity(sorted.count / 2)
+        var buckets = [[IndexedReadRequest]](repeating: [], count: 4)
         for (index, request) in sorted.enumerated() {
-            if (index & 1) == 0 { even.append(request) } else { odd.append(request) }
+            buckets[index & 3].append(request)
         }
 
         let batchStartUs = V2Trace.continuousTimeMicroseconds()
-        Self.dispatch(to: worker0, batch: even)
-        Self.dispatch(to: worker1, batch: odd)
+        Self.dispatch(to: worker0, batch: buckets[0])
+        Self.dispatch(to: worker1, batch: buckets[1])
+        Self.dispatch(to: worker2, batch: buckets[2])
+        Self.dispatch(to: worker3, batch: buckets[3])
         let result0 = Self.waitIdle(context: worker0)
         let result1 = Self.waitIdle(context: worker1)
+        let result2 = Self.waitIdle(context: worker2)
+        let result3 = Self.waitIdle(context: worker3)
         let batchElapsedUs = max(1.0, V2Trace.continuousTimeMicroseconds() - batchStartUs)
         if let error = result0.error { throw error }
         if let error = result1.error { throw error }
-        let merged = (result0.timings + result1.timings).sorted { $0.requestIndex < $1.requestIndex }
+        if let error = result2.error { throw error }
+        if let error = result3.error { throw error }
+        var merged = result0.timings
+        merged.append(contentsOf: result1.timings)
+        merged.append(contentsOf: result2.timings)
+        merged.append(contentsOf: result3.timings)
+        merged.sort { $0.requestIndex < $1.requestIndex }
         let bytes = merged.reduce(0) { $0 + $1.bytesRead }
         if bytes > 0 {
             let gibPerSec = (Double(bytes) / 1_073_741_824.0) / (batchElapsedUs / 1_000_000.0)
