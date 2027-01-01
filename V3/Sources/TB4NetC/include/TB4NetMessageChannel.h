@@ -202,6 +202,16 @@ void wt_tb4_pin_current_thread_to_pcore(int32_t affinity_tag);
 void wt_tb4_message_channel_close(wt_tb4_message_channel_t *channel);
 void wt_tb4_message_channel_destroy(wt_tb4_message_channel_t *channel);
 
+void ttdd_cpu_init_wide_streams_bf16(const uint16_t *emb_bf16,
+                                     uint16_t *streams_out, int tokens);
+void ttdd_cpu_bf16_linear(const uint16_t *weights_bf16, const uint16_t *x_bf16,
+                          uint16_t *y_bf16, int rows, int cols, int M);
+void ttdd_cpu_q8_gemv_exact_bf16(const int8_t *qs, const uint16_t *scales_half,
+                                 const uint16_t *x_bf16, uint16_t *y_bf16,
+                                 int rows, int cols, int M,
+                                 int activation_mode, int row_start,
+                                 int row_end);
+
 void ttdd_cpu_q8_gemv_m4_bf16(const char *qs, const uint16_t *scales,
                               const uint16_t *x_bf16, uint16_t *out_bf16,
                               int rows, int cols, int M, int out_stride);

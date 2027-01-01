@@ -1235,3 +1235,149 @@ void ttdd_cpu_router_topk10(
     }
   }
 }
+
+void ttdd_cpu_init_wide_streams_bf16(const uint16_t *emb_bf16,
+                                     uint16_t *streams_out, int tokens) {
+  if (emb_bf16 == NULL || streams_out == NULL || tokens <= 0) return;
+  for (int m = 0; m < tokens; ++m) {
+    const uint16_t *src = emb_bf16 + (size_t)m * 3072u;
+    uint16_t *dst = streams_out + (size_t)m * 3u * 3072u;
+    memcpy(dst + 0u * 3072u, src, 3072u * sizeof(uint16_t));
+    memcpy(dst + 1u * 3072u, src, 3072u * sizeof(uint16_t));
+    memcpy(dst + 2u * 3072u, src, 3072u * sizeof(uint16_t));
+  }
+}
+
+/* Bit-exact CPU NEON match to Metal `v2_aux_bf16_linear` (`w_decay [6, 3072]`,
+ * `w_beta [18, 3072]`, `weights_proj [4, 3072]`): 32 lanes stride by 128 (`lane*4`),
+ * 4 sequential FMAs per step, then a 32-lane pairwise SIMD reduction tree. */
+void ttdd_cpu_bf16_linear(const uint16_t *weights_bf16, const uint16_t *x_bf16,
+                          uint16_t *y_bf16, int rows, int cols, int M) {
+#if defined(__aarch64__)
+  if (weights_bf16 == NULL || x_bf16 == NULL || y_bf16 == NULL ||
+      rows <= 0 || cols <= 0 || (cols & 127) != 0 || M <= 0 || M > 4) {
+    return;
+  }
+  float xf[4][3072];
+  if (cols > 3072) return;
+  for (int m = 0; m < M; ++m) {
+    const uint16_t *xr = x_bf16 + (size_t)m * (size_t)cols;
+    for (int c = 0; c < cols; c += 8) {
+      uint16x8_t h = vld1q_u16(xr + c);
+      vst1q_f32(&xf[m][c], vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16)));
+      vst1q_f32(&xf[m][c + 4], vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h), 16)));
+    }
+  }
+  for (int r = 0; r < rows; ++r) {
+    const uint16_t *wr = weights_bf16 + (size_t)r * (size_t)cols;
+    float lane_acc[4][32];
+    memset(lane_acc, 0, sizeof(lane_acc));
+    for (int base = 0; base < cols; base += 128) {
+      for (int lane = 0; lane < 32; ++lane) {
+        const int c = base + lane * 4;
+        uint16x4_t wu = vld1_u16(wr + c);
+        float32x4_t wf = vreinterpretq_f32_u32(vshll_n_u16(wu, 16));
+        const float w0 = vgetq_lane_f32(wf, 0);
+        const float w1 = vgetq_lane_f32(wf, 1);
+        const float w2 = vgetq_lane_f32(wf, 2);
+        const float w3 = vgetq_lane_f32(wf, 3);
+        for (int m = 0; m < M; ++m) {
+          const float *xp = &xf[m][c];
+          float a = lane_acc[m][lane];
+          a = fmaf(w0, xp[0], a);
+          a = fmaf(w1, xp[1], a);
+          a = fmaf(w2, xp[2], a);
+          a = fmaf(w3, xp[3], a);
+          lane_acc[m][lane] = a;
+        }
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      for (int off = 16; off >= 1; off >>= 1) {
+        for (int i = 0; i < off; ++i) {
+          lane_acc[m][i] = lane_acc[m][i] + lane_acc[m][i + off];
+        }
+      }
+      y_bf16[(size_t)m * (size_t)rows + (size_t)r] =
+          ttdd_f32_to_bf16_rne(lane_acc[m][0]);
+    }
+  }
+#else
+  (void)weights_bf16; (void)x_bf16; (void)y_bf16;
+  (void)rows; (void)cols; (void)M;
+#endif
+}
+
+static inline float ttdd_nemo_sqrelu_f32(float x) {
+  float clamped = 16.0f * tanhf(x * 0.0625f);
+  float r = clamped > 0.0f ? clamped : 0.0f;
+  return r * r;
+}
+
+/* Bit-exact CPU NEON match to Metal `q8_g32_gemv_m1` / `q8_g32_gemv_m1_to_4`
+ * (`sharedW1`, `sharedW2`, etc.) for `M <= 4`. */
+void ttdd_cpu_q8_gemv_exact_bf16(const int8_t *qs, const uint16_t *scales_half,
+                                 const uint16_t *x_bf16, uint16_t *y_bf16,
+                                 int rows, int cols, int M,
+                                 int activation_mode, int row_start,
+                                 int row_end) {
+#if defined(__aarch64__)
+  if (qs == NULL || scales_half == NULL || x_bf16 == NULL || y_bf16 == NULL ||
+      rows <= 0 || cols <= 0 || cols > 3072 || (cols & 31) != 0 ||
+      M <= 0 || M > 4 || row_start < 0 || row_end > rows || row_start >= row_end) {
+    return;
+  }
+  const int groups = cols >> 5;
+  float xf[4][3072];
+  for (int m = 0; m < M; ++m) {
+    const uint16_t *xr = x_bf16 + (size_t)m * (size_t)cols;
+    int c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      uint16x8_t h = vld1q_u16(xr + c);
+      vst1q_f32(&xf[m][c], vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16)));
+      vst1q_f32(&xf[m][c + 4], vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h), 16)));
+    }
+    for (; c < cols; ++c) xf[m][c] = ttdd_bf16_to_f32(xr[c]);
+  }
+  for (int r = row_start; r < row_end; ++r) {
+    const int8_t *qr = qs + (size_t)r * (size_t)cols;
+    const uint16_t *sr = scales_half + (size_t)r * (size_t)groups;
+    float acc[4][16];
+    memset(acc, 0, sizeof(acc));
+    for (int tileBase = 0; tileBase < cols; tileBase += 512) {
+      for (int sub = 0; sub < 512; sub += 256) {
+        const int base = tileBase + sub;
+        for (int l = 0; l < 16; ++l) {
+          const int col = base + l * 16;
+          if (col + 16 <= cols) {
+            const float sc = ttdd_f16_to_f32(sr[col >> 5]);
+            float32x4_t w[4];
+            ttdd_shortcut_q8_to_f4(vld1q_s8(qr + col), w);
+            for (int m = 0; m < M; ++m) {
+              const float dot = ttdd_shortcut_dotf4_padd(w, &xf[m][col]);
+              acc[m][l] = fmaf(dot, sc, acc[m][l]);
+            }
+          }
+        }
+      }
+    }
+    for (int m = 0; m < M; ++m) {
+      for (int off = 8; off >= 1; off >>= 1) {
+        for (int i = 0; i < off; ++i) acc[m][i] = acc[m][i] + acc[m][i + off];
+      }
+      float v = acc[m][0];
+      const size_t dst_idx = (size_t)m * (size_t)rows + (size_t)r;
+      if (activation_mode == 1) {
+        v = ttdd_nemo_sqrelu_f32(v);
+      } else if (activation_mode == 2) {
+        v += ttdd_bf16_to_f32(y_bf16[dst_idx]);
+      }
+      y_bf16[dst_idx] = ttdd_f32_to_bf16_rne(v);
+    }
+  }
+#else
+  (void)qs; (void)scales_half; (void)x_bf16; (void)y_bf16;
+  (void)rows; (void)cols; (void)M; (void)activation_mode;
+  (void)row_start; (void)row_end;
+#endif
+}

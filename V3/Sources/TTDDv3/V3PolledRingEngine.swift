@@ -203,6 +203,37 @@ public func ttddCPURouterTopK10(
     _ M: Int32
 )
 
+@_silgen_name("ttdd_cpu_init_wide_streams_bf16")
+public func ttddCPUInitWideStreamsBF16(
+    _ embBF16: UnsafePointer<UInt16>,
+    _ streamsOut: UnsafeMutablePointer<UInt16>,
+    _ tokens: Int32
+)
+
+@_silgen_name("ttdd_cpu_bf16_linear")
+public func ttddCPUBF16Linear(
+    _ weightsBF16: UnsafePointer<UInt16>,
+    _ xBF16: UnsafePointer<UInt16>,
+    _ yBF16: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32,
+    _ cols: Int32,
+    _ M: Int32
+)
+
+@_silgen_name("ttdd_cpu_q8_gemv_exact_bf16")
+public func ttddCPUQ8GemvExactBF16(
+    _ qs: UnsafePointer<Int8>,
+    _ scalesHalf: UnsafePointer<UInt16>,
+    _ xBF16: UnsafePointer<UInt16>,
+    _ yBF16: UnsafeMutablePointer<UInt16>,
+    _ rows: Int32,
+    _ cols: Int32,
+    _ M: Int32,
+    _ activationMode: Int32,
+    _ rowStart: Int32,
+    _ rowEnd: Int32
+)
+
 @_silgen_name("ttdd_cpu_top8_pack_bf16")
 public func ttddV2CpuTop8Pack(
     _ seg0: UnsafePointer<UInt16>, _ rows0: Int32, _ base0: UInt32,
