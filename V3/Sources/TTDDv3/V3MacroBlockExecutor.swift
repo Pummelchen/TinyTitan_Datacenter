@@ -378,6 +378,12 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
     ) throws -> EncodedPassPlan {
         precondition(blocks.count == 40 && batchM >= 1 && batchM <= 32)
         let signalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
+        // Opt-in experiment (V3-RT-01 D3): skip the per-macro-CB boundary wait on
+        // `ringEvent` value `rSeq - 1`. Every ring-buffer consume is already ordered
+        // by its own per-barrier `encodeWaitForEvent`, so the blanket boundary wait
+        // should be redundant; the flag exists to A/B that claim with the four-node
+        // determinism gate (token sequences must stay identical). Default off.
+        let noMacroBoundaryWait = ProcessInfo.processInfo.environment["TTDD_V3_NO_MACRO_BOUNDARY_WAIT"] == "1"
         let ringEvery = max(1, Int(ProcessInfo.processInfo.environment["TTDD_V3_RING_EVERY"] ?? "1") ?? 1)
         var ringOrdinal = 0
         var ringSyncGate: Bool { ringSync && (ringOrdinal % ringEvery) == 0 }
@@ -476,7 +482,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 throw NSError(domain: "V2MacroBlockExecutor", code: 2, userInfo: [NSLocalizedDescriptionKey: "failed to create Macro-CB #\(macroIdx)"])
             }
             cb.label = "ttdd.v2.macroCB.\(macroIdx)"
-            if macroIdx > 0 && ringSync && !signalOnly {
+            if macroIdx > 0 && ringSync && !signalOnly && !noMacroBoundaryWait {
                 // rSeq is the first sequence of this macro.  The preceding
                 // macro's final ring acknowledgment is rSeq - 1.  This wait
                 // orders macro buffers without adding a ring AllReduce.
