@@ -65,7 +65,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check"
 DEFAULT_V2_OUT_DIR = REPO_ROOT / "logs" / "opencode-reality-check-v2"
 OPENCODE_BIN = "/opt/homebrew/bin/opencode"
-V2_FALLBACK_SHA256 = "a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8"
+V2_FALLBACK_SHA256 = "a06d19b1b9b4866266196ffdaace2703b553df21d63d9c4fe44874412b7a6ed8"
 V2_ALLOWED_BINARIES = {"./mistral-run/ttdd", "./bin/ttdd"}
 OPENCODE_MODEL = "ttdd/mistral-5-nano"
 

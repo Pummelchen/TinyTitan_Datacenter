@@ -15,7 +15,7 @@ and the full 4-node Thunderbolt-4 raw-L2 ring are online:
       4. Free RAM `>= 4.3 GiB` (`vm_stat`, `16,384 B` page size) and zero active competing
          workloads when V2 tests wire the `4,032.0 MiB` (`4,160.0 MiB` shifted) `IOGPU` arena.
       5. Emergency fallback protection: verifies SHA-256 of BOTH `bin/ttdd-test` and
-         `mistral-run/ttdd-test` equals `a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8`
+         `mistral-run/ttdd-test` equals `a06d19b1b9b4866266196ffdaace2703b553df21d63d9c4fe44874412b7a6ed8`
          on all 4 nodes before starting and after every major phase (NEVER touches `ttdd-test`!).
   - Sequential execution order (`node1` -> `node2` -> `node3` -> `node4` for per-node gates, and
     synchronized 4-rank lockstep with zero competing processes for distributed ring gates):
@@ -48,7 +48,7 @@ from typing import Any, Callable, Sequence
 
 
 NODES: tuple[str, ...] = ("node1", "node2", "node3", "node4")
-EXPECTED_TTDD_TEST_SHA256 = "a1a0dc36805f2d39198cad5a0f89e571abfc2ba86ab6497b66e6099c53b107d8"
+EXPECTED_TTDD_TEST_SHA256 = "a06d19b1b9b4866266196ffdaace2703b553df21d63d9c4fe44874412b7a6ed8"
 PROTECTED_FALLBACK_REL_PATHS: tuple[str, ...] = ("bin/ttdd-test", "mistral-run/ttdd-test")
 
 MIN_FREE_RAM_BYTES = int(4.3 * (1024**3))  # 4.3 GiB
