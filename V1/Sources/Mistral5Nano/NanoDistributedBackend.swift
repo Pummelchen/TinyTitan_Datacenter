@@ -1251,21 +1251,40 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             hotBytes += Int64(mtp.kvStore.residentMemoryBytes)
             indexerBytes += Int64(mtp.indexerKeys.allocatedBytes)
         }
+        // Count only backing files owned by the active session slots (and MTP, if
+        // enabled); stale files from a previous 4-slot deployment must not inflate
+        // the monitor's KV disk/backing telemetry.
+        var activeBackingFiles = Set<URL>()
+        func collectBackingFiles(_ stores: [Int: NanoSparseKVStore]) {
+            for store in stores.values { activeBackingFiles.insert(store.fileURL) }
+        }
+        collectBackingFiles(state.sparseKVStores)
+        if let slots = sessionSlotsStorage {
+            for slot in slots where slot.slotID > 0 {
+                collectBackingFiles(slot.sparseKVStores)
+            }
+        }
+        if let mtp = mtpDraftEngine { activeBackingFiles.insert(mtp.kvStore.fileURL) }
         var diskBytes: Int64 = 0
         var diskFiles = 0
-        if let names = try? FileManager.default.contentsOfDirectory(atPath: kvDirectoryURL.path) {
-            for name in names where name.hasPrefix("nano-kv-") && name.hasSuffix(".bin") {
-                let path = kvDirectoryURL.appendingPathComponent(name)
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: path.path),
-                    let size = (attrs[.size] as? NSNumber)?.int64Value
-                {
-                    diskBytes += size
-                    diskFiles += 1
-                }
+        for url in activeBackingFiles {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                let size = (attrs[.size] as? NSNumber)?.int64Value
+            {
+                diskBytes += size
+                diskFiles += 1
             }
         }
         let indexerBits = state.sparseIndexerKeys.values.first?.precision.rawValue
             ?? Mistral5NanoIndexerKeyStorage.Precision.resolved().rawValue
+        var maxHotRows = state.kvHotRowsPerRank
+        if let slots = sessionSlotsStorage {
+            for slot in slots {
+                if let cap = slot.sparseKVStores.values.first?.hotCapacity {
+                    maxHotRows = max(maxHotRows, cap)
+                }
+            }
+        }
         return TTDDKVStatsFile(
             kvBits: kvMode.rawValue,
             indexerBits: indexerBits,
@@ -1277,7 +1296,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             diskFiles: diskFiles,
             maxContextBytes: maxContextBytes,
             sharedMode: ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV"] == "1",
-            updatedAt: Date().timeIntervalSince1970)
+            updatedAt: Date().timeIntervalSince1970,
+            hotWindowTokens: maxHotRows * worldSize,
+            engine: "mistral-5-nano")
     }
 
     /// Publishes KV stats immediately and then every 2 seconds so the monitor cache page stays

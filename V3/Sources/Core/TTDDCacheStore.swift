@@ -74,6 +74,10 @@ public struct TTDDKVStatsFile: Codable, Sendable {
     public let maxContextBytes: Int64?
     public let sharedMode: Bool?
     public let updatedAt: Double?
+    /// Global-token capacity of one on-chip KV hot ring / RAM page window.
+    public let hotWindowTokens: Int?
+    /// Engine/profile tag (`mistral-5-nano` or `v3-exact-mxfp4`).
+    public let engine: String?
 
     public init(
         kvBits: Int? = nil,
@@ -86,7 +90,9 @@ public struct TTDDKVStatsFile: Codable, Sendable {
         diskFiles: Int? = nil,
         maxContextBytes: Int64? = nil,
         sharedMode: Bool? = nil,
-        updatedAt: Double? = nil
+        updatedAt: Double? = nil,
+        hotWindowTokens: Int? = nil,
+        engine: String? = nil
     ) {
         self.kvBits = kvBits
         self.indexerBits = indexerBits
@@ -99,6 +105,8 @@ public struct TTDDKVStatsFile: Codable, Sendable {
         self.maxContextBytes = maxContextBytes
         self.sharedMode = sharedMode
         self.updatedAt = updatedAt
+        self.hotWindowTokens = hotWindowTokens
+        self.engine = engine
     }
 }
 

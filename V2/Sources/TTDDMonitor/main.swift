@@ -517,7 +517,10 @@ func runMonitor(_ options: MonitorOptions) throws {
 
             let localHardware = localSampler?.sample()
             let localSnap = localWorker.current()
-            let servedModel = localSnap.modelDetection.isLive ? localSnap.modelDetection.model : nil
+            var servedModel = localSnap.modelDetection.isLive ? localSnap.modelDetection.model : nil
+            if let engine = localSnap.v2?.file.engine?.lowercased(), engine.contains("v3") {
+                servedModel = "mistral-5-nano-v3"
+            }
             var monthlyUsage = localSnap.monthlyUsage
             let billingModel = localSnap.modelDetection.model ?? monthlyUsage?.latestModel
             if localSnap.resetPending {

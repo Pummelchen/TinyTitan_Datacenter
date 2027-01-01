@@ -292,17 +292,19 @@ enum MonitorRenderer {
 
         let footerLeft = MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Now", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
-            + MonitorANSI.paint("5m History", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Hist", MonitorPalette.text)
+            + "  " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Reset", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("V2", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[x]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("V3", MonitorPalette.text)
+            + "  " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Theme", MonitorPalette.text)
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
         let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
@@ -463,9 +465,14 @@ enum MonitorRenderer {
             let valid = snapshot?.isValid(maxima: options.v2Maxima) == true
             let fresh = snapshot?.isFresh == true
             let status = valid ? "LIVE" : (fresh ? "INVALID" : "n/a")
+            let engineSuffix: String = {
+                guard let engine = node.v2?.engine, !engine.isEmpty else { return "" }
+                return "  engine=\(engine)"
+            }()
             lines.append(
                 MonitorANSI.paint(isV3 ? "[V3-EXACT] node\(rank + 1)" : "[HYPERPIPE-16] node\(rank + 1)", MonitorPalette.headerLabel, bold: true)
                     + " " + MonitorANSI.paint(status, valid ? MonitorPalette.green : MonitorPalette.amber)
+                    + MonitorANSI.paint(engineSuffix, MonitorPalette.secondary)
             )
             if valid, let file = node.v2 {
                 lines.append(fit(
@@ -489,7 +496,7 @@ enum MonitorRenderer {
             lines.append("")
         }
         lines.append(MonitorANSI.paint(String(repeating: "─", count: width), MonitorPalette.rule))
-        lines.append("[n] NOW  [h] HISTORY  [c] CACHE  [v] V2  [x] V3  [q] Quit")
+        lines.append("[n] NOW  [h] HISTORY  [c] CACHE  [v] V2  [x] V3  [t] THEME  [q] Quit")
         if !options.color {
             lines = lines.map { stripANSI($0) }
         }
@@ -529,9 +536,13 @@ enum MonitorRenderer {
             // NB-136: When a node's hardware/link is online and its cache store is operational,
             // an idle node with the optional KV heartbeat gated off does not rewrite `ttdd-cache.metrics.json`
             // on every tick; keep it LIVE while the node telemetry link itself is fresh rather than false-STALE.
+            let v3EngineFresh = node.v2.map { file in
+                (file.engine ?? "").lowercased().contains("v3")
+                    && max(0.0, (node.v2AgeSeconds ?? 0.0) + max(0.0, node.linkAge ?? 0.0)) <= 5.0
+            } ?? false
             if cache.enabled == true,
                 cache.operational != false,
-                cache.kv == nil,
+                cache.kv == nil || v3EngineFresh,
                 (node.hardware != nil || node.metrics != nil),
                 (node.linkAge ?? 0.0) <= 5.0
             {
@@ -547,6 +558,9 @@ enum MonitorRenderer {
         let pollText = String(format: "%.1fs", options.pollIntervalSeconds)
         let servedLabel: String? = servedModel.map { model in
             let normalized = model.lowercased()
+            if normalized.contains("mistral-v3") || normalized.contains("nano-v3") || normalized.contains("v3-exact") {
+                return "Mistral 5 Nano V3"
+            }
             if normalized.contains("mistral-v2") || normalized.contains("nano-v2") {
                 return "Mistral 5 Nano V2"
             }
@@ -782,17 +796,23 @@ enum MonitorRenderer {
         }
         if anySubCaches && rows >= lines.count + 11 {
             var subLine = fit(
-                MonitorANSI.paint("  ↳ RAM/SSD/TOK/TMPL", MonitorPalette.secondary), width: labelWidth)
+                MonitorANSI.paint("  ↳ SUBCACHE", MonitorPalette.secondary), width: labelWidth)
+            let subOrder: [(key: String, short: String)] = [
+                ("chatwire", "c"), ("tokseg", "g"), ("tok", "t"),
+                ("toolrender", "tr"), ("ram", "r"), ("ssd", "s"), ("tmpl", "m"),
+            ]
             for rank in 0..<4 {
                 if statuses[rank] == .live,
                     nodes.indices.contains(rank),
                     let subs = nodes[rank].cache?.subCaches, !subs.isEmpty
                 {
-                    func rateText(_ key: String) -> String {
-                        guard let st = subs[key], let r = st.hitRate else { return "--" }
-                        return String(format: "%.0f%%", r * 100)
+                    var parts: [String] = []
+                    for (key, short) in subOrder {
+                        guard let st = subs[key], let rate = st.hitRate else { continue }
+                        parts.append("\(short):\(String(format: "%.0f%%", rate * 100))")
+                        if parts.count >= 4 { break }
                     }
-                    let summary = "r:\(rateText("ram")) s:\(rateText("ssd")) t:\(rateText("tok"))"
+                    let summary = parts.isEmpty ? "--" : parts.joined(separator: " ")
                     subLine += fit(MonitorANSI.paint(summary, MonitorPalette.secondary), width: nodeWidth)
                 } else {
                     subLine += fit(MonitorANSI.paint("--", MonitorPalette.muted), width: nodeWidth)
@@ -956,17 +976,19 @@ enum MonitorRenderer {
 
         let footerLeft = MonitorANSI.paint("[n]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Now", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
-            + MonitorANSI.paint("5m History", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[h]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("Hist", MonitorPalette.text)
+            + "  " + MonitorANSI.paint("[c]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Cache", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[r]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Reset", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[q]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Quit", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[v]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("V2", MonitorPalette.text)
-            + "    " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
+            + "  " + MonitorANSI.paint("[x]", MonitorPalette.headerLabel) + " "
+            + MonitorANSI.paint("V3", MonitorPalette.text)
+            + "  " + MonitorANSI.paint("[t]", MonitorPalette.headerLabel) + " "
             + MonitorANSI.paint("Theme", MonitorPalette.text)
         let footerRight = MonitorANSI.paint("TB4 polling • Wi-Fi disabled", MonitorPalette.secondary)
         let footer = fit(leftRight(footerLeft, footerRight, width: width), width: width)
@@ -991,8 +1013,27 @@ enum MonitorRenderer {
         guard let bits = kv.kvBits, let idx = kv.indexerBits,
             let sessions = kv.sessions, let context = kv.contextLimit
         else { return "--" }
-        let modeTag = (kv.sharedMode == true) ? " [4x1M]" : " [DCP]"
-        return "\(bits)b/\(idx)b \(sessions)s \(formatContextTokens(context))\(modeTag)"
+        let engineTag = (kv.engine ?? "").lowercased().contains("v3")
+        let modeTag = engineTag ? " [V3]" : ((kv.sharedMode == true) ? " [4x1M]" : " [DCP]")
+        let hotPart: String
+        if let hot = kv.hotWindowTokens, hot > 0 {
+            hotPart = "/\(formatTokenWindow(hot))"
+        } else {
+            hotPart = ""
+        }
+        return "\(bits)b/\(idx)b \(sessions)s \(formatContextTokens(context))\(hotPart)\(modeTag)"
+    }
+
+    private static func formatTokenWindow(_ tokens: Int) -> String {
+        if tokens >= 1_048_576 {
+            let m = Double(tokens) / 1_048_576.0
+            return m.rounded() == m ? "\(Int(m))M" : String(format: "%.1fM", m)
+        }
+        if tokens >= 1_024 {
+            let k = Double(tokens) / 1_024.0
+            return String(format: "%.0fK", k)
+        }
+        return "\(tokens)"
     }
 
     private static func formatContextTokens(_ tokens: Int) -> String {

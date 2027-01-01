@@ -1626,10 +1626,10 @@ final class MonitorDynamicConfigTests: XCTestCase {
         XCTAssertEqual(cfg.reloadIntervalSeconds, 60.0, accuracy: 1e-9)
         XCTAssertEqual(cfg.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
         XCTAssertEqual(cfg.cache.resolvedSqliteClusterMaxBytes, 128.0 * 1_073_741_824.0, accuracy: 1.0)
-        XCTAssertEqual(cfg.cache.kvRamDcpNodeMaxMiB, 512.0, accuracy: 1e-9)
+        XCTAssertEqual(cfg.cache.kvRamDcpNodeMaxMiB, 1024.0, accuracy: 1e-9)
         XCTAssertEqual(
             cfg.cache.resolvedClusterKvRamMaxBytes(anySharedMode: false),
-            2.0 * 1_073_741_824.0, accuracy: 1.0)
+            4.0 * 1_073_741_824.0, accuracy: 1.0)
         XCTAssertEqual(cfg.cache.kvRamSharedNodeMaxMiB, 2048.0, accuracy: 1e-9)
         XCTAssertEqual(
             cfg.cache.resolvedClusterKvRamMaxBytes(anySharedMode: true),
@@ -1640,7 +1640,7 @@ final class MonitorDynamicConfigTests: XCTestCase {
         let decoded = try MonitorDynamicConfig.decodeMerged(from: MonitorDynamicConfig.defaultJSONData())
         XCTAssertEqual(decoded.cache.sqliteNodeMaxGiB, 32.0, accuracy: 1e-9)
         XCTAssertEqual(decoded.cache.sqliteClusterMaxGiB, 128.0)
-        XCTAssertEqual(decoded.cache.kvRamDcpNodeMaxMiB, 512.0, accuracy: 1e-9)
+        XCTAssertEqual(decoded.cache.kvRamDcpNodeMaxMiB, 1024.0, accuracy: 1e-9)
         XCTAssertEqual(decoded.cache.kvRamSharedNodeMaxMiB, 2048.0, accuracy: 1e-9)
     }
 
@@ -1771,5 +1771,139 @@ final class MonitorDynamicConfigTests: XCTestCase {
         XCTAssertTrue(updatedText.contains("64.0/256G"), "cluster SQLite updates to 256G: \(updatedText)")
         XCTAssertTrue(updatedText.contains("16.0/64G"), "node SQLite updates to 64G: \(updatedText)")
         XCTAssertTrue(updatedText.contains("1.00/16G"), "node KV disk updates to 16G: \(updatedText)")
+    }
+}
+
+// MARK: - V3 / 2-session monitor coverage
+
+final class V3MonitorCoverageTests: XCTestCase {
+    private func options(view: MonitorView) -> MonitorRenderOptions {
+        MonitorRenderOptions(
+            tb4MaxBytesPerSecond: 10e9, ssdMaxBytesPerSecond: 1.5e9,
+            pollIntervalSeconds: 1.0, historySeconds: 300, color: false,
+            view: view, historyMetric: .pcpu, aneMaxGBs: 64, socMaxGBs: 100,
+            theme: .neonGreen)
+    }
+
+    func testKVProfileShowsTwoSessionHotWindowAndV3EngineTag() throws {
+        let now = Date().timeIntervalSince1970
+        let v1KV = TTDDKVStatsFile(
+            kvBits: 8, indexerBits: 8, sessions: 2, contextLimit: 1_048_576,
+            hotBytes: 162_660_352, indexerBytes: 2_162_688, diskBytes: 0,
+            diskFiles: 16, maxContextBytes: 2_281_701_376, sharedMode: false,
+            updatedAt: now, hotWindowTokens: 65_536, engine: "mistral-5-nano")
+        let v3KV = TTDDKVStatsFile(
+            kvBits: 8, indexerBits: 8, sessions: 16, contextLimit: 65_536,
+            hotBytes: 188_748_608, indexerBytes: 69_206_016, diskBytes: 0,
+            diskFiles: 1, maxContextBytes: 285_212_672, sharedMode: false,
+            updatedAt: now, hotWindowTokens: 42_752, engine: "v3-exact-mxfp4")
+        func cache(_ kv: TTDDKVStatsFile) -> TTDDCacheMetricsFile {
+            TTDDCacheMetricsFile(
+                rank: 0, enabled: true, operational: true, quotaBytes: 32 << 30,
+                usedBytes: 1 << 20, actualBytes: 1 << 20, updatedAt: now,
+                caches: [:], subCaches: nil, kv: kv, observedAgeSeconds: 0.5)
+        }
+        let nodes: [NodeDisplay] = [
+            NodeDisplay(rank: 0, hardware: HardwareSample(memoryAvailable: true), metrics: nil,
+                linkAge: 0.1, latencyMilliseconds: 0.5, isLocal: true, cache: cache(v1KV), kvDisk: nil),
+            NodeDisplay(rank: 1, hardware: HardwareSample(memoryAvailable: true), metrics: nil,
+                linkAge: 0.1, latencyMilliseconds: 0.5, isLocal: false, cache: cache(v3KV), kvDisk: nil,
+                v2: TTDDV2MetricsFile(engine: "v3-exact-mxfp4", rank: 1, pid: 1,
+                    activeSessions: 1, waveMode: "1W", treeWidthV: 1,
+                    indexerTokens: 1024, kvRamTokens: 1024, iogpuMiB: 4032.03,
+                    updatedAt: now), v2AgeSeconds: 0.2),
+            NodeDisplay(rank: 2, hardware: nil, metrics: nil, linkAge: nil,
+                latencyMilliseconds: nil, isLocal: false, cache: nil, kvDisk: nil),
+            NodeDisplay(rank: 3, hardware: nil, metrics: nil, linkAge: nil,
+                latencyMilliseconds: nil, isLocal: false, cache: nil, kvDisk: nil),
+        ]
+        let cacheText = MonitorRenderer.render(
+            nodes: nodes, histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil, servedModel: "mistral-5-nano-v3", columns: 160, rows: 38,
+            options: options(view: .cache)).joined(separator: "\n")
+        XCTAssertTrue(cacheText.contains("Mistral 5 Nano V3"), cacheText)
+        XCTAssertTrue(cacheText.contains("8b/8b 2s 1M/64K [DCP]"), cacheText)
+        XCTAssertTrue(cacheText.contains("8b/8b 16s 64K/42K [V3]"), cacheText)
+        XCTAssertTrue(cacheText.contains("[x] V3"), "all-page footer advertises V3 view")
+
+        let v3Nodes = nodes.map { node -> NodeDisplay in
+            var copy = node
+            if copy.rank == 0 { copy.v2 = nodes[1].v2; copy.v2AgeSeconds = 0.2 }
+            return copy
+        }
+        let v3Text = MonitorRenderer.render(
+            nodes: v3Nodes, histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil, servedModel: "mistral-5-nano-v3", columns: 160, rows: 30,
+            options: options(view: .v3)).joined(separator: "\n")
+        XCTAssertTrue(v3Text.contains("[V3-EXACT] node1"), v3Text)
+        XCTAssertTrue(v3Text.contains("engine=v3-exact-mxfp4"), v3Text)
+    }
+
+    func testCacheMetricsReaderDoesNotLetV2SidecarShadowLiveMetrics() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "v3-monitor-metrics-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let liveURL = dir.appending(path: "ttdd-rank0.metrics.json")
+        let v2URL = dir.appending(path: "ttdd-rank0.v2.metrics.json")
+        let now = Date().timeIntervalSince1970
+        let liveJSON = """
+        {"rank":0,"pid":\(getpid()),"model":"mistral-5-nano","state":"decode",
+         "prompt_tokens":10,"max_tokens":20,"prefill_tokens":10,"prefill_elapsed_ms":1,
+         "prefill_tok_per_sec":100,"decode_tokens":4,"decode_elapsed_ms":1,
+         "decode_tok_per_sec":12,"attempt":1,"max_attempts":1,"updated_at":\(now)}
+        """
+        let v2JSON = """
+        {"engine":"v3-exact-mxfp4","rank":0,"pid":\(getpid()),"active_sessions":1,
+         "wave_mode":"1W","tree_width_v":1,"indexer_tokens":1024,"kv_ram_tokens":1024,
+         "iogpu_mib":4032.0,"swapouts_delta":0,"swapins_delta":0,"updated_at":\(now)}
+        """
+        try Data(liveJSON.utf8).write(to: liveURL)
+        try Data(v2JSON.utf8).write(to: v2URL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -10)], ofItemAtPath: liveURL.path)
+        let reader = TTDDMetricsReader(explicitPath: nil, searchDirectoriesOverride: [dir])
+        let snapshot = try XCTUnwrap(reader.latestSnapshot())
+        XCTAssertEqual(snapshot.file.model, "mistral-5-nano")
+        XCTAssertEqual(snapshot.file.decodeTokPerSec, 12.0, accuracy: 1e-9)
+    }
+
+    func testFreshV3SidecarKeepsIdleCacheLiveWhileV1StaleRemainsStale() throws {
+        let now = Date().timeIntervalSince1970
+        let kv = TTDDKVStatsFile(
+            kvBits: 8, indexerBits: 8, sessions: 1, contextLimit: 65_536,
+            hotBytes: 1 << 20, indexerBytes: 1 << 20, diskBytes: 0, diskFiles: 1,
+            maxContextBytes: 1 << 20, sharedMode: false, updatedAt: now - 120,
+            hotWindowTokens: 42_752, engine: "v3-exact-mxfp4")
+        let staleCache = TTDDCacheMetricsFile(
+            rank: 0, enabled: true, operational: true, quotaBytes: 1 << 30,
+            usedBytes: 0, actualBytes: 0, updatedAt: now - 120,
+            caches: ["prefix_snapshot": TTDDCacheStatFile(
+                id: "prefix_snapshot", kindId: 0, label: nil,
+                hits: 9, misses: 1, entries: 1, bytes: 1)],
+            subCaches: nil, kv: kv, observedAgeSeconds: 120)
+        let v3 = TTDDV2MetricsFile(
+            engine: "v3-exact-mxfp4", rank: 0, pid: 1, activeSessions: 0,
+            waveMode: "1W", treeWidthV: 1, indexerTokens: 0, kvRamTokens: 0,
+            iogpuMiB: 4032.03, updatedAt: now)
+        let live = NodeDisplay(
+            rank: 0, hardware: HardwareSample(memoryAvailable: true), metrics: nil,
+            linkAge: 0.1, latencyMilliseconds: 0.5, isLocal: true,
+            cache: staleCache, kvDisk: nil, v2: v3, v2AgeSeconds: 0.2)
+        let stale = NodeDisplay(
+            rank: 1, hardware: HardwareSample(memoryAvailable: true), metrics: nil,
+            linkAge: 0.1, latencyMilliseconds: 0.5, isLocal: false,
+            cache: staleCache, kvDisk: nil)
+        let nodes: [NodeDisplay] = [live, stale,
+            NodeDisplay(rank: 2, hardware: nil, metrics: nil, linkAge: nil,
+                latencyMilliseconds: nil, isLocal: false, cache: nil, kvDisk: nil),
+            NodeDisplay(rank: 3, hardware: nil, metrics: nil, linkAge: nil,
+                latencyMilliseconds: nil, isLocal: false, cache: nil, kvDisk: nil)]
+        let text = MonitorRenderer.render(
+            nodes: nodes, histories: (0..<4).map { _ in NodeHistory(capacity: 2) },
+            monthlyUsage: nil, servedModel: "mistral-5-nano-v3", columns: 160, rows: 38,
+            options: options(view: .cache)).joined(separator: "\n")
+        XCTAssertTrue(text.contains("90.0%"), text)
+        XCTAssertTrue(text.contains("STALE"), "v1 node without v3 sidecar remains stale")
     }
 }

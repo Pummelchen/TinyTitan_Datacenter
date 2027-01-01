@@ -194,11 +194,13 @@ final class TTDDMetricsReader: @unchecked Sendable {
             if token == "--engine", index + 1 < args.count {
                 let engine = args[index + 1].lowercased()
                 if engine == "mistral-v2" || engine == "v2" { return "mistral-5-nano-v2" }
+                if engine == "mistral-v3" || engine == "v3" || engine.contains("v3") { return "mistral-5-nano-v3" }
                 if engine.contains("mistral") { return "mistral-5-nano" }
                 if engine.contains("qwen") { return "qwen3.8-flash-next" }
             } else if token.hasPrefix("--engine=") {
                 let engine = String(token.dropFirst("--engine=".count))
                 if engine == "mistral-v2" || engine == "v2" { return "mistral-5-nano-v2" }
+                if engine == "mistral-v3" || engine == "v3" || engine.contains("v3") { return "mistral-5-nano-v3" }
                 if engine.contains("mistral") { return "mistral-5-nano" }
                 if engine.contains("qwen") { return "qwen3.8-flash-next" }
             } else if token == "--model" || token == "--package", index + 1 < args.count {
@@ -303,7 +305,10 @@ final class TTDDMetricsReader: @unchecked Sendable {
             }
             for entry in entries {
                 let name = entry.lastPathComponent
-                guard name.hasPrefix("ttdd-rank"), name.hasSuffix(".metrics.json") else {
+                guard name.hasPrefix("ttdd-rank"),
+                    name.hasSuffix(".metrics.json"),
+                    !name.hasSuffix(".v2.metrics.json")
+                else {
                     continue
                 }
                 let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey])

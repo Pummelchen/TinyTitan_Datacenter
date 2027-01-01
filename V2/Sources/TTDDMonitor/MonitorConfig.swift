@@ -12,9 +12,9 @@ struct MonitorCacheMaxima: Codable, Equatable, Sendable {
     /// Optional explicit 4-node cluster SQLite bar maximum in GiB (`nil` => `4 * sqliteNodeMaxGiB` = `128` GiB).
     var sqliteClusterMaxGiB: Double? = nil
 
-    /// Per-node KV + DSA Indexer RAM bar maximum in `[DCP]` mode in MiB (default `512` MiB/node -> `2` GiB cluster).
-    var kvRamDcpNodeMaxMiB: Double = 512.0
-    /// Optional explicit 4-node cluster KV + Indexer RAM bar maximum in `[DCP]` mode in GiB (`nil` => `2` GiB).
+    /// Per-node KV + DSA Indexer RAM bar maximum in `[DCP]`/V3 mode in MiB (default `1,024` MiB/node -> `4` GiB cluster).
+    var kvRamDcpNodeMaxMiB: Double = 1_024.0
+    /// Optional explicit 4-node cluster KV + Indexer RAM bar maximum in `[DCP]`/V3 mode in GiB (`nil` => `4` GiB).
     var kvRamDcpClusterMaxGiB: Double? = nil
 
     /// Per-node KV + DSA Indexer RAM bar maximum in `[4x1M]` shared mode in MiB (default `2048` MiB/node -> `8` GiB cluster).
@@ -126,7 +126,8 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
         var sessionsMax: Int?
         var indexerTokensMax: Int?
         var kvTokensMax: Int?
-        var iogpuMaxMiB: Double?
+        // JSONDecoder `.convertFromSnakeCase` maps `iogpu_max_mib` to `iogpuMaxMib`.
+        var iogpuMaxMib: Double?
     }
 
     private struct PartialRoot: Codable {
@@ -202,7 +203,7 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
             if let value = v.indexerTokensMax, value > 0 { out.v2.indexerTokensMax = value }
             if let value = v.kvTokensMax, value > 0 { out.v2.kvTokensMax = value }
             out.v2.iogpuMaxMiB = positiveFinite(
-                v.iogpuMaxMiB, fallback: out.v2.iogpuMaxMiB)
+                v.iogpuMaxMib, fallback: out.v2.iogpuMaxMiB)
         }
         return out
     }
@@ -222,8 +223,8 @@ struct MonitorDynamicConfig: Codable, Equatable, Sendable {
               "cache": {
                 "sqlite_node_max_gib": 32.0,
                 "sqlite_cluster_max_gib": 128.0,
-                "kv_ram_dcp_node_max_mib": 512.0,
-                "kv_ram_dcp_cluster_max_gib": 2.0,
+                "kv_ram_dcp_node_max_mib": 1024.0,
+                "kv_ram_dcp_cluster_max_gib": 4.0,
                 "kv_ram_shared_node_max_mib": 2048.0,
                 "kv_ram_shared_cluster_max_gib": 8.0,
                 "kv_disk_dcp_node_max_gib": 8.0,

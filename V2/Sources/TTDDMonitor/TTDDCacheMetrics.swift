@@ -30,6 +30,38 @@ struct TTDDKVStatsFile: Codable, Sendable {
     let maxContextBytes: Int64?
     let sharedMode: Bool?
     let updatedAt: Double?
+    let hotWindowTokens: Int?
+    let engine: String?
+
+    init(
+        kvBits: Int? = nil,
+        indexerBits: Int? = nil,
+        sessions: Int? = nil,
+        contextLimit: Int? = nil,
+        hotBytes: Int64? = nil,
+        indexerBytes: Int64? = nil,
+        diskBytes: Int64? = nil,
+        diskFiles: Int? = nil,
+        maxContextBytes: Int64? = nil,
+        sharedMode: Bool? = nil,
+        updatedAt: Double? = nil,
+        hotWindowTokens: Int? = nil,
+        engine: String? = nil
+    ) {
+        self.kvBits = kvBits
+        self.indexerBits = indexerBits
+        self.sessions = sessions
+        self.contextLimit = contextLimit
+        self.hotBytes = hotBytes
+        self.indexerBytes = indexerBytes
+        self.diskBytes = diskBytes
+        self.diskFiles = diskFiles
+        self.maxContextBytes = maxContextBytes
+        self.sharedMode = sharedMode
+        self.updatedAt = updatedAt
+        self.hotWindowTokens = hotWindowTokens
+        self.engine = engine
+    }
 }
 
 struct TTDDCacheMetricsFile: Codable, Sendable {
@@ -122,7 +154,16 @@ enum NanoKVDiskScanner {
             cacheLock.unlock()
         }
         let dir = directory(rank: rank)
-        let sample = scanDirectory(dir) ?? scanV3Directory(v3Directory(rank: rank))
+        let v1Sample = scanDirectory(dir)
+        let v3Sample = scanV3Directory(v3Directory(rank: rank))
+        let sample: NanoKVDiskSample?
+        if let v3Sample, v3Sample.diskBytes > 0 {
+            sample = v3Sample
+        } else if let v1Sample, v1Sample.diskBytes > 0 {
+            sample = v1Sample
+        } else {
+            sample = v1Sample ?? v3Sample
+        }
         cacheLock.lock()
         cachedSamples[rank] = (sample, nowNs)
         cacheLock.unlock()

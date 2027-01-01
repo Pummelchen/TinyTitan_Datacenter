@@ -9419,18 +9419,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let diskBytes: Int64 = statePool.diskEnabled
             ? Int64(statePool.tier3DiskPages) * Int64(V2RadixCoWStatePool.tier3PageStrideBytes)
             : 0
+        // Complete V3 KV RAM footprint: Tier-1 IOGPU KV + Tier-2 POSIX KV + MTP KV.
+        let kvRamPoolBytes = Int64(
+            V2RadixCoWStatePool.tier1KVPoolBytes
+                + V2MemoryArena.posixTier2KVBytes
+                + V2RadixCoWStatePool.mtpKVPoolBytes)
         TTDDCacheStore.shared.updateKVStats(TTDDKVStatsFile(
             kvBits: 8,
             indexerBits: 8,
-            sessions: activeSessions,
+            sessions: V2RadixCoWStatePool.maxSessions,
             contextLimit: V2RadixCoWStatePool.maxWiredIndexerTokens,
-            hotBytes: Int64(V2RadixCoWStatePool.tier1KVPoolBytes),
+            hotBytes: kvRamPoolBytes,
             indexerBytes: Int64(V2RadixCoWStatePool.indexerPoolBytes),
             diskBytes: diskBytes,
             diskFiles: statePool.diskEnabled ? 1 : 0,
             maxContextBytes: Int64(V2RadixCoWStatePool.tier3MaxPages * V2RadixCoWStatePool.tier3PageStrideBytes),
             sharedMode: false,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            hotWindowTokens: V2RadixCoWStatePool.maxRAMKVTokensDefault,
+            engine: "v3-exact-mxfp4"
         ))
     }
 }

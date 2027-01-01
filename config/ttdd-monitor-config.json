@@ -11,8 +11,8 @@
   "cache": {
     "sqlite_node_max_gib": 32.0,
     "sqlite_cluster_max_gib": 128.0,
-    "kv_ram_dcp_node_max_mib": 512.0,
-    "kv_ram_dcp_cluster_max_gib": 2.0,
+    "kv_ram_dcp_node_max_mib": 1024.0,
+    "kv_ram_dcp_cluster_max_gib": 4.0,
     "kv_ram_shared_node_max_mib": 2048.0,
     "kv_ram_shared_cluster_max_gib": 8.0,
     "kv_disk_dcp_node_max_gib": 8.0,
