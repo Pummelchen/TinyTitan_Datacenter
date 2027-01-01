@@ -50,7 +50,7 @@ done
 
 ENGINE="${TTDD_ENGINE:-qwen}"
 if [[ "$ENGINE" == "mistral" ]]; then
-  DEFAULT_BIN="$ROOT/mistral-run/ttdd"
+  DEFAULT_BIN="$ROOT/bin/ttdd"
   DEFAULT_PACKAGES="$ROOT/models/mistral5nano-fast"
   DEFAULT_PORT="8089"
 else

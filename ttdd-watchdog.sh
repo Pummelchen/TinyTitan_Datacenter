@@ -106,14 +106,14 @@ detect_mode() {
       qwen) echo qwen; return ;;
     esac
   fi
-  for pattern in '^\./mistral-run/ttdd serve' '^\./bin/ttdd serve'; do
+  for pattern in '^\./bin/ttdd serve' '^\./mistral-run/ttdd serve'; do
     pid="$(pgrep -f "$pattern" 2>/dev/null | head -1 || true)"
     if [[ -n "$pid" ]]; then
       command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
       break
     fi
   done
-  if [[ "$command" == *"mistral-run/ttdd serve"* ]]; then
+  if [[ "$command" == *"--engine mistral"* || "$command" == *"mistral-run/ttdd serve"* ]]; then
     echo mistral
   elif [[ "$command" == *"bin/ttdd serve"* ]]; then
     echo qwen
@@ -127,11 +127,11 @@ detect_mode() {
 MODE="$(detect_mode)"
 case "$MODE" in
   mistral)
-    BIN_REL="mistral-run/ttdd"
+    BIN_REL="bin/ttdd"
     EXTRA_ARGS="--engine mistral --max-context 1048576"
     PACKAGE_REL="models/mistral5nano-fast"
     PORT="${TTDD_WATCHDOG_PORT:-8089}"
-    PROCESS_PATTERN='^\./mistral-run/ttdd serve'
+    PROCESS_PATTERN='^\./bin/ttdd serve --engine mistral'
     ;;
   qwen)
     BIN_REL="bin/ttdd"

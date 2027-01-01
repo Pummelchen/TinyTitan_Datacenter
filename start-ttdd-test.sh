@@ -4,8 +4,8 @@
 # Run on node1:  ~/Downloads/TTDD/start-ttdd-test.sh [--dry-run]
 #
 # This script deliberately pauses the production watchdog, stops the current
-# ttdd ranks on all four nodes, and starts ./mistral-run/ttdd-test on ranks 0-3
-# on port 8089. It never modifies bin/ttdd-test or mistral-run/ttdd-test.
+# ttdd ranks on all four nodes, and starts ./bin/ttdd-test on ranks 0-3
+# on port 8089. It never modifies bin/ttdd-test.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -49,16 +49,14 @@ run_rank() {
 }
 
 stop_patterns=(
-  '^\./mistral-run/ttdd serve'
   '^\./bin/ttdd serve'
-  '^\./mistral-run/ttdd-test serve'
   '^\./bin/ttdd-test serve'
 )
 
 if [[ "$DRY_RUN" == "1" ]]; then
   log "dry-run: would pause com.pummelchen.tinytitan-watchdog on node1"
   log "dry-run: would stop existing ttdd/ttdd-test ranks on node1-node4"
-  log "dry-run: would start mistral-run/ttdd-test ranks 1-3 then 0 on port ${PORT}"
+  log "dry-run: would start bin/ttdd-test ranks 1-3 then 0 on port ${PORT}"
   log "dry-run: would probe ${HEALTH_URL}"
   exit 0
 fi
@@ -94,7 +92,7 @@ sleep 1
 for rank in 0 1 2 3; do
   node_root="/Users/${USERS[$rank]}/Downloads/TTDD"
   packages="/Users/${USERS[$rank]}/Downloads/TTDD/models/mistral5nano-fast"
-  binary="$node_root/mistral-run/ttdd-test"
+  binary="$node_root/bin/ttdd-test"
   log "checking rank $rank ttdd-test at $binary"
   run_rank "$rank" "test -x '$binary' && test -d '$packages/node$((rank + 1))'" || {
     echo "error: ttdd-test binary or model shard missing for rank $rank" >&2
@@ -108,8 +106,8 @@ start_rank() {
   local packages="/Users/${USERS[$rank]}/Downloads/TTDD/models/mistral5nano-fast"
   local logfile="/tmp/ttdd-emergency-rank${rank}.log"
   local command
-  command="cd '$node_root' && ( nohup ./mistral-run/ttdd-test serve --engine mistral --rank $rank --packages '$packages' --port $PORT --timeout $TIMEOUT >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/ttdd-emergency-rank${rank}.pid ) && echo started-rank$rank"
-  log "starting rank $rank with mistral-run/ttdd-test"
+  command="cd '$node_root' && ( nohup ./bin/ttdd-test serve --engine mistral --rank $rank --packages '$packages' --port $PORT --timeout $TIMEOUT >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/ttdd-emergency-rank${rank}.pid ) && echo started-rank$rank"
+  log "starting rank $rank with bin/ttdd-test"
   run_rank "$rank" "$command"
 }
 
@@ -140,6 +138,6 @@ fi
 
 log "ttdd-test is healthy at ${HEALTH_URL}"
 for rank in 0 1 2 3; do
-  run_rank "$rank" "printf 'rank $rank pid: '; cat /tmp/ttdd-emergency-rank${rank}.pid 2>/dev/null || true; printf 'rank $rank process: '; pgrep -fl '^\./mistral-run/ttdd-test serve' | head -1 || true"
+  run_rank "$rank" "printf 'rank $rank pid: '; cat /tmp/ttdd-emergency-rank${rank}.pid 2>/dev/null || true; printf 'rank $rank process: '; pgrep -fl '^\./bin/ttdd-test serve' | head -1 || true"
 done
 log "production watchdog remains paused while ttdd-test runs"

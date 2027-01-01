@@ -68,9 +68,14 @@ The fallback hash checks in `tools/run_opencode_reality_detached.py`,
 ## Live verification
 
 - Stopped the prior `tune-run/ttdd` processes, then started all four ranks from
-  `/Users/node{1..4}/Downloads/TTDD/mistral-run/ttdd` with `run/cluster.env`
+  `/Users/node{1..4}/Downloads/TTDD/bin/ttdd` with `run/cluster.env`
   (2-session hot-KV profile: `TTDD_NANO_MAX_SESSIONS=2`, `8`-bit KV, `1M`
-  context, `TTDD_NANO_QUALITY_LOSS_PCT=0`).
+  context, `TTDD_NANO_QUALITY_LOSS_PCT=0`). The redundant
+  `mistral-run/ttdd` and `mistral-run/ttdd-test` binaries (and their receipts)
+  were removed on 2027-01-01 per owner direction; only `bin/ttdd` and
+  `bin/ttdd-test` remain as the canonical binaries. `start-ttdd.sh`,
+  `ttdd-watchdog.sh`, `start-ttdd-test.sh`, and the node ring scripts were
+  updated to launch the `bin/` paths.
 - All four ranks logged `sessions=2`, `kv=8bit`, `qLoss=0%`, `l1=2048`,
   `l2=128`, `ctxLimit=1048576`, and `server listening` on port `8089`.
 - `GET http://100.121.201.101:8089/v1/models` returned HTTP 200 and

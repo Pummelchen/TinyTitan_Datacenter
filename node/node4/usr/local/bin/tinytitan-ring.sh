@@ -13,7 +13,7 @@ NEXT_IP=10.44.41.2
 PREV_IP=10.44.34.2
 NEXT_RANK=0
 PREV_RANK=2
-TTDD_BIN=/Users/node4/Downloads/TTDD/mistral-run/ttdd
+TTDD_BIN=/Users/node4/Downloads/TTDD/bin/ttdd
 echo "[$(date '+%F %T')] $NODE: applying TB ring (auto-detect)"
 for i in $(seq 1 180); do
   /sbin/ifconfig en2 >/dev/null 2>&1 && /sbin/ifconfig en3 >/dev/null 2>&1 && break
