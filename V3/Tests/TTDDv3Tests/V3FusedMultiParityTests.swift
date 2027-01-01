@@ -101,4 +101,84 @@ final class V3FusedMultiParityTests: XCTestCase {
         print("V3-FUSED-MULTI-PARITY M=\(M) diff=\(diffCount)/\(totalRows) maxAbs=\(maxAbs) meanAbs=\(sumAbs / Double(totalRows))")
         XCTAssertLessThan(maxAbs, 0.02)
     }
+
+    func testRoutedNormPreshardUpAddBitExactParity() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw XCTSkip("Metal unavailable")
+        }
+        let shaderLib = try V2ShaderLibrary(device: device, extraSources: [Q8G32LinearShaders.source])
+        let old = ProcessInfo.processInfo.environment["TTDD_V3_ROUTED_UPADD_PRENORM"]
+        setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "0", 1)
+        let basePipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+        setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "1", 1)
+        let prenormPipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+        if let old { setenv("TTDD_V3_ROUTED_UPADD_PRENORM", old, 1) } else { unsetenv("TTDD_V3_ROUTED_UPADD_PRENORM") }
+
+        let rows = 3_072
+        let cols = 192
+        let groups = cols / 32
+        var rng: UInt32 = 0x9E37_79B9
+        func nextU32() -> UInt32 { rng = rng &* 1_664_525 &+ 1_013_904_223; return rng }
+        func f32ToBF16(_ v: Float) -> UInt16 {
+            let bits = v.bitPattern
+            let lsb = (bits >> 16) & 1
+            return UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ lsb) >> 16)
+        }
+        var qs = [UInt8](repeating: 0, count: rows * cols)
+        for i in 0..<qs.count { qs[i] = UInt8(truncatingIfNeeded: Int(nextU32() >> 24) - 128) }
+        var scales = [UInt16](repeating: 0, count: rows * groups)
+        for i in 0..<scales.count { scales[i] = Float16(Float(Int(nextU32() >> 20) % 900 + 100) / 100_000.0).bitPattern }
+        let qsBytes = qs
+        let scOffset = (qsBytes.count + 15) & ~15
+        var packed = [UInt8](repeating: 0, count: scOffset + scales.count * 2)
+        packed.replaceSubrange(0..<qsBytes.count, with: qsBytes)
+        scales.withUnsafeBytes { raw in
+            packed.replaceSubrange(scOffset..<(scOffset + raw.count), with: raw)
+        }
+        let weightsBuf = device.makeBuffer(bytes: packed, length: packed.count, options: .storageModeShared)!
+
+        var normW = [UInt16](repeating: 0, count: 768)
+        for i in 0..<768 { normW[i] = f32ToBF16(0.5 + Float(Int(nextU32() >> 24)) / 256.0) }
+        let normBuf = device.makeBuffer(bytes: normW, length: 768 * 2, options: .storageModeShared)!
+
+        for batchM in 1...3 {
+            var latent = [UInt16](repeating: 0, count: batchM * 768)
+            for i in 0..<latent.count {
+                let v = Float(Int(nextU32() >> 16) % 2001 - 1000) / 500.0
+                latent[i] = f32ToBF16(v)
+            }
+            var initOut = [UInt16](repeating: 0, count: batchM * rows)
+            for i in 0..<initOut.count { initOut[i] = f32ToBF16(Float(Int(nextU32() >> 20) % 200 - 100) / 100.0) }
+            let latentBuf = device.makeBuffer(bytes: latent, length: latent.count * 2, options: .storageModeShared)!
+            let outBase = device.makeBuffer(bytes: initOut, length: batchM * rows * 2, options: .storageModeShared)!
+            let outPre = device.makeBuffer(bytes: initOut, length: batchM * rows * 2, options: .storageModeShared)!
+            let normShard = device.makeBuffer(length: batchM * 192 * 2, options: .storageModeShared)!
+
+            for rank in 0..<4 {
+                func run(_ pipelines: Q8G32LinearPipelines, _ out: MTLBuffer, _ usePrenorm: Bool) {
+                    let cb = queue.makeCommandBuffer()!
+                    let enc = cb.makeComputeCommandEncoder()!
+                    pipelines.encodeRoutedNormShardedUpAdd(
+                        encoder: enc,
+                        routedLatentBuf: latentBuf, routedLatentOffset: 0,
+                        latentNormBuf: normBuf, latentNormOffset: 0,
+                        upWeightsBuf: weightsBuf, upQsOffset: 0, upScalesOffset: scOffset,
+                        sharedOutBuf: out, sharedOutOffset: 0,
+                        batchM: batchM, rankIndex: rank,
+                        normShardBuf: usePrenorm ? normShard : nil, normShardOffset: 0
+                    )
+                    enc.endEncoding()
+                    cb.commit(); cb.waitUntilCompleted()
+                    XCTAssertNil(cb.error)
+                }
+                run(basePipelines, outBase, false)
+                run(prenormPipelines, outPre, true)
+                let a = outBase.contents().assumingMemoryBound(to: UInt16.self)
+                let b = outPre.contents().assumingMemoryBound(to: UInt16.self)
+                var diffs = 0
+                for i in 0..<(batchM * rows) where a[i] != b[i] { diffs += 1 }
+                XCTAssertEqual(diffs, 0, "prenorm mismatch M=\(batchM) rank=\(rank)")
+            }
+        }
+    }
 }

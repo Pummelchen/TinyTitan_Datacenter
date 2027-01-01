@@ -8916,7 +8916,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 upWeightsBuf: trunkBuf, upQsOffset: moeH.upProjShard.qsOffset, upScalesOffset: moeH.upProjShard.scalesOffset,
                 sharedOutBuf: scratchBuf, sharedOutOffset: waveScratch.ringBufferOffset,
                 batchM: batchM,
-                rankIndex: localRank
+                rankIndex: localRank,
+                normShardBuf: scratchBuf,
+                normShardOffset: ctx.gdpGateFloatOffset
             )
             k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).end")
         }

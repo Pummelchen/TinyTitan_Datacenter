@@ -859,3 +859,13 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 ## 2027-01-02 — Batch 11: CoW-safe prefix snapshot restore (`V3-IDEA-49`)
 
 - `restorePrefixSnapshot` now clones any logical page whose `refCount > 1` after `appendTokens` (which reuses full Radix-CoW pages from `radixIndex`) before writing snapshot q8/indexer payload bytes, preventing mutation/corruption of other sessions sharing those pages. `V3PrefixDiskCacheTests` updated with CoW-isolation assertions (session-0 page IDs unchanged and disjoint from restored session-1 pages); 3/3 PASS (1 opt-in skip) on bundle `cc6bfcd8a7fb7e7d4aa6571d03cfe975`. Remaining `V3-IDEA-49` items: async background snapshot export/store, non-2,048 aligned checkpoints, startup system-pin protection, tools-template prefix keying.
+
+## 2027-01-02 — Batch 12: pre-normalized routed up-projection shard (`V3-IDEA-38b`)
+
+- Added `v2_routed_norm_preshard_bf16` + `v2_routed_norm_sharded_upproj_add_prenorm` kernels and wired `encodeRoutedNormShardedUpAdd(normShardBuf:normShardOffset:)` to `ctx.gdpGateFloatOffset` (dead during FFN, 256-B aligned, 49,152 B ≥ `32×192×2` B). Default-on `TTDD_V3_ROUTED_UPADD_PRENORM != "0"` (GEMV path, `M = 1..3`); MMA path (`M = 4`) unchanged.
+- Arithmetic is bit-exact with the fused kernel: same strided RMS accumulation / `simd_sum` / `(t0+t1)+(t2+t3)` order, same `rsqrt` and BF16 RNE norm, BF16 shard stored/reloaded to float4, same `dot` and accumulation order. New `V3FusedMultiParityTests/testRoutedNormPreshardUpAddBitExactParity` verifies 0 BF16 diffs across `M=1..3` and ranks `0..3` (2/2 tests PASS, bundle `d3158d71610478bfa2f9cb4436d39cfe`).
+- Interleaved 4-node paired A/B (`A=off, B=on`):
+  - S1: A1 69.31 (outlier), B1 62.87; A2 64.21, B2 62.95 → consistent ~−1.3 ms on non-outlier pair.
+  - S2d: A1 80.64, B1 79.28; A2 91.91 (outlier), B2 81.49 → −1.36 ms on non-outlier pair; S4 neutral (MMA path unchanged).
+  - Exact `V3-PROBE-SEQ` md5 identical on all 4 ranks for both arms (`S1 1654fc495c`, `S4 e67c282821`); S2d `seqs_head` identical; zero swap lines.
+- Full 2,048-token holdout quality gate PASS 4/4 on final bundle `d3158d71610478bfa2f9cb4436d39cfe` (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`); 128-token diagnostic PASS 4/4 as well.

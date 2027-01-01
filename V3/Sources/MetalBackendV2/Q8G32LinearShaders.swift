@@ -3074,6 +3074,103 @@ public enum Q8G32LinearShaders {
     }
 
     // ------------------------------------------------------------------------
+    // 3b2. Pre-normalized routed shard variants (`V3-IDEA-38b`): compute the
+    // RMSNorm'd 192-column shard once per wave (instead of 384 times inside
+    // every up-projection TG), then run the dot/accumulate kernel without
+    // threadgroup barriers or repeated norm loads.
+    // ------------------------------------------------------------------------
+    kernel void v2_routed_norm_preshard_bf16(
+        device const ushort*           routedLatent768BF16 [[buffer(0)]],
+        device const ushort*           latentNormWeight768 [[buffer(1)]],
+        device ushort*                 normShardBF16       [[buffer(2)]],
+        constant V2RoutedExitParams&   p                   [[buffer(3)]],
+        uint3 tgid   [[threadgroup_position_in_grid]],
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]],
+        uint  laneId [[thread_index_in_simdgroup]]
+    ) {
+        const uint m = tgid.x;
+        if (m >= p.batchM) return;
+        threadgroup float tg_sq[4];
+        device const ushort* latRow = routedLatent768BF16 + ulong(m) * 768ul;
+        float localSq = 0.0f;
+        for (uint d = tid; d < 768u; d += 128u) {
+            const float v = v2_bf16_to_f32(latRow[d]);
+            localSq = fma(v, v, localSq);
+        }
+        const float sgSq = simd_sum(localSq);
+        if (laneId == 0u) tg_sq[simdId] = sgSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float totalSq = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+        const float invRms = (totalSq > 0.0f) ? rsqrt(totalSq * (1.0f / 768.0f) + p.eps) : 0.0f;
+        const uint sliceStart = p.rankIndex * 192u;
+        for (uint c = tid; c < 192u; c += 128u) {
+            const uint gCol = sliceStart + c;
+            const float raw = v2_bf16_to_f32(latRow[gCol]);
+            const float nw = v2_bf16_to_f32(latentNormWeight768[gCol]);
+            const ushort b16 = v2_f32_to_bf16_rne(raw * invRms * nw);
+            normShardBF16[ulong(m) * 192ul + ulong(c)] = b16;
+        }
+    }
+
+    kernel void v2_routed_norm_sharded_upproj_add_prenorm(
+        device const ushort*           normShardBF16        [[buffer(0)]],
+        device const char*             upShardQs            [[buffer(1)]],
+        device const half*             upShardScales        [[buffer(2)]],
+        device ushort*                 sharedOut3072BF16    [[buffer(3)]],
+        constant V2RoutedExitParams&   p                    [[buffer(4)]],
+        uint3 tgid   [[threadgroup_position_in_grid]],
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]],
+        uint  laneId [[thread_index_in_simdgroup]]
+    ) {
+        (void)tid;
+        const uint t0 = tgid.y * 4u;
+        if (t0 >= p.batchM) return;
+        const uint M = min(4u, p.batchM - t0);
+        const uint row = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
+        const uint lane16 = laneId & 15u;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (row < p.hiddenRows) {
+            device const char* qsRow = upShardQs + ulong(row) * 192ul;
+            device const half* dRow = upShardScales + ulong(row) * 6ul;
+            for (uint col = lane16 * 4u; col < 192u; col += 64u) {
+                const float4 wv = float4(*(device const char4*)(qsRow + col)) * float(dRow[col >> 5u]);
+                if (M > 0u) {
+                    const float4 x0 = v2_bf16x4_to_f32(*(device const ulong*)(normShardBF16 + ulong(t0 + 0u) * 192ul + col));
+                    acc0 += dot(wv, x0);
+                }
+                if (M > 1u) {
+                    const float4 x1 = v2_bf16x4_to_f32(*(device const ulong*)(normShardBF16 + ulong(t0 + 1u) * 192ul + col));
+                    acc1 += dot(wv, x1);
+                }
+                if (M > 2u) {
+                    const float4 x2 = v2_bf16x4_to_f32(*(device const ulong*)(normShardBF16 + ulong(t0 + 2u) * 192ul + col));
+                    acc2 += dot(wv, x2);
+                }
+                if (M > 3u) {
+                    const float4 x3 = v2_bf16x4_to_f32(*(device const ulong*)(normShardBF16 + ulong(t0 + 3u) * 192ul + col));
+                    acc3 += dot(wv, x3);
+                }
+            }
+        }
+        for (ushort off = 8u; off >= 1u; off >>= 1u) {
+            acc0 += simd_shuffle_xor(acc0, off);
+            acc1 += simd_shuffle_xor(acc1, off);
+            acc2 += simd_shuffle_xor(acc2, off);
+            acc3 += simd_shuffle_xor(acc3, off);
+        }
+        if (lane16 == 0u && row < p.hiddenRows) {
+            const float vals[4] = {acc0, acc1, acc2, acc3};
+            for (uint m = 0u; m < M; ++m) {
+                const ulong dstIdx = ulong(t0 + m) * ulong(p.hiddenRows) + ulong(row);
+                const float prev = v2_bf16_to_f32(sharedOut3072BF16[dstIdx]);
+                sharedOut3072BF16[dstIdx] = v2_f32_to_bf16_rne(prev + vals[m]);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // 3c. v2_routed_norm_sharded_upproj_add (M <= 4) & v2_routed_norm_sharded_upproj_add_mma (M > 4).
     // ------------------------------------------------------------------------
     kernel void v2_routed_norm_sharded_upproj_add(
@@ -3357,12 +3454,15 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let useNoFusedMulti: Bool
     public let useM2GemvSpec: Bool
     public let useM1GemvFast: Bool
+    public let useRoutedNormPrenorm: Bool
     public let shortcutDownAndGatePSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAPSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAM4PSO: MTLComputePipelineState
     public let routerTopK10PSO: MTLComputePipelineState
     public let routedNormShardedUpAddPSO: MTLComputePipelineState
     public let routedNormShardedUpAddMMAPSO: MTLComputePipelineState
+    public let routedNormPreshardPSO: MTLComputePipelineState
+    public let routedNormShardedUpAddPrenormPSO: MTLComputePipelineState
 
     public struct FusedProjectionSlice: Sendable {
         public let qsOffset: Int
@@ -3388,6 +3488,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         self.useNoFusedMulti = ProcessInfo.processInfo.environment["TTDD_V2_NO_FUSED_MULTI"] == "1"
         self.useM2GemvSpec = ProcessInfo.processInfo.environment["TTDD_V3_GEMV_M2"] != "0"
         self.useM1GemvFast = ProcessInfo.processInfo.environment["TTDD_V3_GEMV_M1_FAST"] != "0"
+        self.useRoutedNormPrenorm = ProcessInfo.processInfo.environment["TTDD_V3_ROUTED_UPADD_PRENORM"] != "0"
 
         func makePSO(_ name: String) throws -> MTLComputePipelineState {
             guard let fn = lib.makeFunction(name: name) else {
@@ -3450,6 +3551,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         self.routerTopK10PSO = try makePSO("v2_router_topk10_sigmoid_bias")
         self.routedNormShardedUpAddPSO = try makePSO("v2_routed_norm_sharded_upproj_add")
         self.routedNormShardedUpAddMMAPSO = try makePSO("v2_routed_norm_sharded_upproj_add_mma")
+        self.routedNormPreshardPSO = try makePSO("v2_routed_norm_preshard_bf16")
+        self.routedNormShardedUpAddPrenormPSO = try makePSO("v2_routed_norm_sharded_upproj_add_prenorm")
     }
 
     /// Encodes `v2_shortcut_downproj_and_gate` (`M <= 4` batched GEMV; `M > 4` single-pass `BN=16, BK=64` coalesced MMA).
@@ -3673,17 +3776,43 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         upWeightsBuf: MTLBuffer, upQsOffset: Int, upScalesOffset: Int,
         sharedOutBuf: MTLBuffer, sharedOutOffset: Int,
         batchM: Int,
-        rankIndex: Int
+        rankIndex: Int,
+        normShardBuf: MTLBuffer? = nil,
+        normShardOffset: Int = 0
     ) {
         precondition(batchM >= 1 && batchM <= 32)
         var params = Q8G32LinearShaders.RoutedExitParams(batchM: batchM, rankIndex: rankIndex)
+        let useGEMVPath = batchM <= 3 || (useRoutedUpAddGEMV && batchM <= 4) || (forceGEMVAllM && batchM > 4)
+        if useRoutedNormPrenorm, useGEMVPath, let normShardBuf {
+            encoder.setComputePipelineState(routedNormPreshardPSO)
+            encoder.setBuffer(routedLatentBuf, offset: routedLatentOffset, index: 0)
+            encoder.setBuffer(latentNormBuf, offset: latentNormOffset, index: 1)
+            encoder.setBuffer(normShardBuf, offset: normShardOffset, index: 2)
+            encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 3)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: batchM, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            encoder.memoryBarrier(scope: .buffers)
+            encoder.setComputePipelineState(routedNormShardedUpAddPrenormPSO)
+            encoder.setBuffer(normShardBuf, offset: normShardOffset, index: 0)
+            encoder.setBuffer(upWeightsBuf, offset: upQsOffset, index: 1)
+            encoder.setBuffer(upWeightsBuf, offset: upScalesOffset, index: 2)
+            encoder.setBuffer(sharedOutBuf, offset: sharedOutOffset, index: 3)
+            encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 4)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: 3_072 / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return
+        }
         encoder.setBuffer(routedLatentBuf, offset: routedLatentOffset, index: 0)
         encoder.setBuffer(latentNormBuf, offset: latentNormOffset, index: 1)
         encoder.setBuffer(upWeightsBuf, offset: upQsOffset, index: 2)
         encoder.setBuffer(upWeightsBuf, offset: upScalesOffset, index: 3)
         encoder.setBuffer(sharedOutBuf, offset: sharedOutOffset, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
-        if batchM <= 3 || (useRoutedUpAddGEMV && batchM <= 4) || (forceGEMVAllM && batchM > 4) {
+        if useGEMVPath {
             encoder.setComputePipelineState(routedNormShardedUpAddPSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: 3_072 / 8, height: (batchM + 3) / 4, depth: 1),
