@@ -1,0 +1,75 @@
+active_model = "vibe-mistral"
+
+# Vibe (Mistral coder GUI app on macOS) configuration for TTDD.
+#
+# Install:
+#   mkdir -p ~/.vibe
+#   cp configs/vibe/config.toml ~/.vibe/config.toml
+#   cp configs/vibe/.env.example ~/.vibe/.env
+#   chmod 600 ~/.vibe/.env
+#   # fill in MISTRAL_API_KEY (and keep TTDD_API_KEY=ttdd), then restart Vibe.
+#
+# API keys live only in ~/.vibe/.env and are never committed to this repository.
+# Select any model below in Vibe's model picker; the OpenAI-compatible
+# providers use the standard /v1/chat/completions API.
+
+# Direct Mistral API (https://console.mistral.ai/api-keys)
+[[providers]]
+name = "mistral"
+api_base = "https://api.mistral.ai/v1"
+api_style = "openai"
+backend = "generic"
+api_key_env_var = "MISTRAL_API_KEY"
+
+[[models]]
+name = "mistral-large-4-0"
+provider = "mistral"
+alias = "vibe-mistral"
+max_context_length = 1048576
+thinking_levels = ["low", "medium", "high"]
+thinking = "high"
+temperature = 1.0
+input_price = 0.0
+output_price = 0.0
+
+[[models]]
+name = "mistral-5-0-flash"
+provider = "mistral"
+alias = "vibe-flash"
+max_context_length = 1048576
+thinking_levels = ["low", "high", "max"]
+thinking = "high"
+temperature = 1.0
+input_price = 0.0
+output_price = 0.0
+
+[[models]]
+name = "mistral-5-0-nano"
+provider = "mistral"
+alias = "vibe-nano"
+max_context_length = 1048576
+thinking_levels = ["low", "high", "max"]
+thinking = "high"
+temperature = 1.0
+input_price = 0.0
+output_price = 0.0
+
+# TinyTitan Datacenter node1 OpenAI-compatible server (ttdd-nano).
+# Reachable from this MacBook over Tailscale; the server requires Bearer ttdd.
+[[providers]]
+name = "ttdd"
+api_base = "http://100.121.201.101:8089/v1"
+api_style = "openai"
+backend = "generic"
+api_key_env_var = "TTDD_API_KEY"
+
+[[models]]
+name = "mistral-5-nano"
+provider = "ttdd"
+alias = "ttdd-nano"
+max_context_length = 1048576
+thinking_levels = ["low", "high", "max"]
+thinking = "high"
+temperature = 1.0
+input_price = 0.0
+output_price = 0.0
