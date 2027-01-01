@@ -3396,7 +3396,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         rows: Int,
         cols: Int,
         batchM: Int,
-        activation: Q8G32LinearShaders.ActivationMode = .none
+        activation: Q8G32LinearShaders.ActivationMode = .none,
+        forceGEMV: Bool = false
     ) {
         precondition(batchM >= 1 && batchM <= 32)
         precondition(rows > 0 && cols > 0 && cols % 32 == 0)
@@ -3407,12 +3408,20 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(yBuf, offset: yOffset, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
 
-        if batchM == 1 {
-            encoder.setComputePipelineState(gemvM1PSO)
-            encoder.dispatchThreadgroups(
-                MTLSize(width: (rows + 7) / 8, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-            )
+        if batchM == 1 || (forceGEMV && batchM <= 4) {
+            if batchM == 1 {
+                encoder.setComputePipelineState(gemvM1PSO)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (rows + 7) / 8, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            } else {
+                encoder.setComputePipelineState(gemvM1To4PSO)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (rows + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                )
+            }
             return
         }
         if forceGEMVAllM && batchM > 4 {

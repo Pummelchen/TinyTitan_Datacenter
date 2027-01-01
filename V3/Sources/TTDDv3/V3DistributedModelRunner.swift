@@ -958,6 +958,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         return batchM > 1 ? 8 : 4
     }
+    private static let v3SharedForceGEMV: Bool = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_GEMV"] != "0"
     private static let v3CPULmhead: Bool = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] {
             return raw == "1"
@@ -8644,14 +8645,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 xBuf: scratchBuf, xOffset: waveScratch.xFFNOffset,
                 yBuf: scratchBuf, yOffset: waveScratch.denseOrSharedIntermOffset,
                 rows: moeH.sharedW1.rows, cols: 3_072, batchM: batchM,
-                activation: .tanhClampedSqReLU
+                activation: .tanhClampedSqReLU,
+                forceGEMV: Self.v3SharedForceGEMV
             )
             exec.linearPipelines.encodeLinear(
                 encoder: encoder, weightsBuf: trunkBuf,
                 qsOffset: moeH.sharedW2.qsOffset, scalesOffset: moeH.sharedW2.scalesOffset,
                 xBuf: scratchBuf, xOffset: waveScratch.denseOrSharedIntermOffset,
                 yBuf: scratchBuf, yOffset: waveScratch.ringBufferOffset,
-                rows: 3_072, cols: moeH.sharedW2.cols, batchM: batchM
+                rows: 3_072, cols: moeH.sharedW2.cols, batchM: batchM,
+                forceGEMV: Self.v3SharedForceGEMV
             )
         }
         let encodeMoERoutedUpAddClosure: (_ block: V2MacroBlockExecutor.BlockKindDescriptor, _ encoder: MTLComputeCommandEncoder, _ batchM: Int) -> Void = { blk, encoder, batchM in
