@@ -254,4 +254,110 @@ final class V2PolledRingTests: XCTestCase {
         XCTAssertEqual(stats.protocolErrors, 0)
         XCTAssertGreaterThanOrEqual(stats.allreduces, 10_000)
     }
+
+    func testHardwareMultiFrameAllReduceLatencyAndParityBench() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_RING_MF_BENCH"] == "1" else {
+            throw XCTSkip("set TTDD_V3_RING_MF_BENCH=1 across all four ranks")
+        }
+        guard let rankStr = ProcessInfo.processInfo.environment["TTDD_V2_RANK"],
+              let rankInt = Int(rankStr),
+              (0...3).contains(rankInt),
+              let rankEnum = Rank(rawValue: UInt8(rankInt))
+        else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let ring = try V2DistributedModelRunner.openProductionTB4Ring(rank: rankEnum)
+        var seqCursor: UInt32 = 800_000
+
+        // Sync all four ranks first.
+        do {
+            let syncBuf = PolledBufferBox(count: 16)
+            for i in 0..<16 { syncBuf.pointer[i] = 0x3F80 }
+            seqCursor &+= 1
+            ring.allReduceOnlyBF16(ptr: syncBuf.pointer, count: 16, seq: seqCursor)
+            XCTAssertEqual(syncBuf.pointer[0], 0x4080)
+        }
+
+        // Sizes covering single-frame (M=1/2/4/6 <= 32704), 2-hop pipelined AllGather
+        // (2..8 frames: 65536 = 3 frames, 131072 = 5 frames), and 3+3 RS+AG (>8 frames: 294912 = 10 frames).
+        let cases: [(label: String, count: Int, iters: Int)] = [
+            ("m1_3072", 3_072, 1_000),
+            ("m1_full_32704", 32_704, 1_000),
+            ("mf_ag_65536", 65_536, 400),
+            ("mf_ag_131072", 131_072, 300),
+            ("mf_rs_294912", 294_912, 150),
+        ]
+
+        func f32ToBF16RNE(_ value: Float) -> UInt16 {
+            let bits = value.bitPattern
+            if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+                return UInt16((bits >> 16) | 0x0040)
+            }
+            let lsb = (bits >> 16) & 1
+            return UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ lsb) >> 16)
+        }
+        func bf16ToF32(_ b: UInt16) -> Float {
+            Float(bitPattern: UInt32(b) << 16)
+        }
+
+        var summary: [String: Double] = [:]
+        var digests: [String: UInt64] = [:]
+        for c in cases {
+            let buf = PolledBufferBox(count: c.count)
+            // Non-uniform rank-and-index-dependent values to verify exact arithmetic + ordering parity.
+            for i in 0..<c.count {
+                let v = Float(((i &* 13 &+ rankInt &* 7) % 97) + 1) * 0.03125
+                buf.pointer[i] = f32ToBF16RNE(v)
+            }
+            seqCursor &+= 1
+            ring.allReduceOnlyBF16(ptr: buf.pointer, count: c.count, seq: seqCursor)
+
+            var fnv: UInt64 = 14_695_981_039_346_656_037
+            for i in 0..<c.count {
+                let w = buf.pointer[i]
+                fnv ^= UInt64(w)
+                fnv &*= 1_099_511_628_211
+                if c.count <= 131_072 && (i < 64 || i >= c.count - 64 || (i % 1021) == 0) {
+                    var p = [Float](repeating: 0, count: 4)
+                    for r in 0..<4 {
+                        let vr = Float(((i &* 13 &+ r &* 7) % 97) + 1) * 0.03125
+                        p[r] = bf16ToF32(f32ToBF16RNE(vr))
+                    }
+                    let expected = f32ToBF16RNE((p[0] + p[1]) + (p[2] + p[3]))
+                    XCTAssertEqual(w, expected, "\(c.label) mismatch at i=\(i)")
+                }
+            }
+            digests[c.label] = fnv
+
+            // Timed iterations.
+            var samples = [Double]()
+            samples.reserveCapacity(c.iters)
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            for _ in 0..<c.iters {
+                memset_pattern4(buf.pointer, [UInt32(0x3F80_3F80)], c.count * 2)
+                seqCursor &+= 1
+                let s0 = V2Trace.continuousTimeMicroseconds()
+                ring.allReduceOnlyBF16(ptr: buf.pointer, count: c.count, seq: seqCursor)
+                samples.append(V2Trace.elapsedMicroseconds(since: s0))
+            }
+            let meanUs = V2Trace.elapsedMicroseconds(since: t0) / Double(c.iters)
+            samples.sort()
+            let p99Us = samples[min(samples.count - 1, Int(Double(samples.count) * 0.99))]
+            let maxUs = samples.last ?? meanUs
+            XCTAssertEqual(buf.pointer[0], 0x4080, "\(c.label) post-loop sum check")
+            XCTAssertEqual(buf.pointer[c.count - 1], 0x4080, "\(c.label) post-loop tail check")
+            summary["\(c.label)_mean_us"] = Double(String(format: "%.2f", meanUs)) ?? meanUs
+            summary["\(c.label)_p99_us"] = Double(String(format: "%.2f", p99Us)) ?? p99Us
+            summary["\(c.label)_max_us"] = Double(String(format: "%.2f", maxUs)) ?? maxUs
+        }
+        let stats = try ring.readStatistics()
+        XCTAssertEqual(stats.protocolErrors, 0)
+        V2Trace.emit([
+            "task": "V3-RING-MF-BENCH",
+            "rank": rankInt,
+            "protocol_errors": Int(stats.protocolErrors),
+            "metrics": summary,
+            "digests": digests.mapValues { String(format: "%016llx", $0) }
+        ])
+    }
 }
