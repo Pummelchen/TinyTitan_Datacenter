@@ -890,6 +890,14 @@ public enum TreeGDPAndSparseMQAShaders {
             *(device ulong*)(dstHist + 0ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[1]);
             *(device ulong*)(dstHist + 1ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[2]);
             *(device ulong*)(dstHist + 2ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[3]);
+        } else if (v == 0u && p.treeWidthV == 1u && p.linearChainOnlyTerminalHistory == 2u) {
+            device ushort* dstHist = gdpPoolBF16
+                + ulong(spineSlot) * V2_GDP_SLOT_USHORTS
+                + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
+                + V2_GDP_HIST_OFFSET;
+            *(device ulong*)(dstHist + 0ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[1]);
+            *(device ulong*)(dstHist + 1ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[2]);
+            *(device ulong*)(dstHist + 2ul * V2_GDP_HIST_CHANNELS + ulong(gChan)) = v2_gdp_pack_bf16x4(taps[3]);
         }
     }
 

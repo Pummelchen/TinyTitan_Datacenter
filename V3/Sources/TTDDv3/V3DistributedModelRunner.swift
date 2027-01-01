@@ -978,6 +978,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] != "0"
     private static let v3RingPipeMoE = ProcessInfo.processInfo.environment["TTDD_V3_RING_PIPE_MOE"] != "0"
+    private static let v3FuseGDPPair = ProcessInfo.processInfo.environment["TTDD_V3_FUSE_GDP_PAIR"] == "1"
+    private static let v3FuseGDPHistV1 = ProcessInfo.processInfo.environment["TTDD_V3_FUSE_GDP_HIST_V1"] != "0"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
     private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] != "0"
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
@@ -8917,24 +8919,42 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     )
                     }
                     if (Self.v3AttnMask & 0x02) != 0 {
-                    encodeBF16Linear(
-                        encoder, weightOffset: gdpH.wDecay.offset, rows: 6, cols: 3_072,
-                        xOffset: waveScratch.xAttnOffset, yOffset: ctx.decayLogOffset, batchM: batchM
-                    )
-                    encodeBF16Linear(
-                        encoder, weightOffset: gdpH.wBeta.offset, rows: 18, cols: 3_072,
-                        xOffset: waveScratch.xAttnOffset, yOffset: ctx.betaLogOffset, batchM: batchM
-                    )
+                    if Self.v3FuseGDPPair {
+                        struct PairP { var rows0: UInt32; var rows1: UInt32; var cols: UInt32; var batchM: UInt32 }
+                        var pp = PairP(rows0: 6, rows1: 18, cols: 3_072, batchM: UInt32(batchM))
+                        encoder.setComputePipelineState(aux.bf16PairLinearPSO)
+                        encoder.setBuffer(trunkBuf, offset: gdpH.wDecay.offset, index: 0)
+                        encoder.setBuffer(trunkBuf, offset: gdpH.wBeta.offset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: waveScratch.xAttnOffset, index: 2)
+                        encoder.setBuffer(scratchBuf, offset: ctx.decayLogOffset, index: 3)
+                        encoder.setBuffer(scratchBuf, offset: ctx.betaLogOffset, index: 4)
+                        encoder.setBytes(&pp, length: MemoryLayout<PairP>.stride, index: 5)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: 24, height: batchM, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                        )
+                    } else {
+                        encodeBF16Linear(
+                            encoder, weightOffset: gdpH.wDecay.offset, rows: 6, cols: 3_072,
+                            xOffset: waveScratch.xAttnOffset, yOffset: ctx.decayLogOffset, batchM: batchM
+                        )
+                        encodeBF16Linear(
+                            encoder, weightOffset: gdpH.wBeta.offset, rows: 18, cols: 3_072,
+                            xOffset: waveScratch.xAttnOffset, yOffset: ctx.betaLogOffset, batchM: batchM
+                        )
+                    }
                     }
 
                     // Single-dispatch fused `Q [768] + K [2304] + V [1152] = 4,224`-channel 4-tap ancestor-indexed causal `conv1d`!
                     if (Self.v3AttnMask & 0x04) != 0 {
+                    let fuseV1Hist = Self.v3FuseGDPHistV1 && treeV == 1
                     var fcp = TreeGDPAndSparseMQAShaders.GDPFusedQKVConvParams(
                         sessionsS: sessS,
                         treeWidthV: treeV,
                         gdpBlockOrdinal: gOrd,
                         linearChainOnlyTerminalHistory: ctx.immediateCommitKVAndIndexer && treeV > 1
                     )
+                    if fuseV1Hist { fcp.linearChainOnlyTerminalHistory = 2 }
                     encoder.setComputePipelineState(exec.attnPipelines.gdpTreeConv1DFusedQKVPSO)
                     encoder.setBuffer(scratchBuf, offset: ctx.qRawOffset, index: 0)
                     encoder.setBuffer(scratchBuf, offset: ctx.kRawOffset, index: 1)
@@ -8953,7 +8973,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
 
-                    if !(ctx.immediateCommitKVAndIndexer && treeV > 1) {
+                    if !(ctx.immediateCommitKVAndIndexer && treeV > 1) && !fuseV1Hist {
                         // Enforce buffer memory barrier so all `v in 0..<treeV` threadgroups of `gdp_tree_conv1d_qkv_fused_v2`
                         // finish reading `spineSlot`'s old 3-tap `conv1d` history BEFORE `commitSpineGDPHistoryPSO` updates it in place!
                         encoder.memoryBarrier(scope: .buffers)
