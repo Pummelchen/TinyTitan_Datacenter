@@ -373,12 +373,18 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     throw V2LookaheadError.allocationFailed(bytes)
                 }
                 dmaPointer = raw
-                var praw: UnsafeMutableRawPointer?
-                guard posix_memalign(&praw, V2Constants.pageSize, bytes) == 0, let praw else {
-                    free(raw)
-                    throw V2LookaheadError.allocationFailed(bytes)
+                // Direct-T1 prefetch never uses the bounce window; skip its
+                // 25.5 MiB POSIX allocation when the direct path is active.
+                let directPrefetchActive = cache?.supportsDirectPrefetchT1 == true
+                    && (Self.prefetchT1DirectSetting == "1" || Self.prefetchT1DirectSetting == "all")
+                if !directPrefetchActive {
+                    var praw: UnsafeMutableRawPointer?
+                    guard posix_memalign(&praw, V2Constants.pageSize, bytes) == 0, let praw else {
+                        free(raw)
+                        throw V2LookaheadError.allocationFailed(bytes)
+                    }
+                    prefetchPointer = praw
                 }
-                prefetchPointer = praw
             }
         } catch {
             projection.deallocate()

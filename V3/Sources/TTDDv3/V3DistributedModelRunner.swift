@@ -2845,19 +2845,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 } catch {
                     restoredPrefixCount = 0
                 }
-            } else if persistentPrefixEnabled {
+            }
+            // A longer persistent snapshot may shadow a shorter pinned checkpoint.
+            if persistentPrefixEnabled {
                 let persistentLen = matchingPersistentPrefixLengthHeldLock(for: promptTokens)
-                if persistentLen >= V2RadixCoWStatePool.kvPageTokens {
+                if persistentLen >= V2RadixCoWStatePool.kvPageTokens,
+                   persistentLen > restoredPrefixCount {
                     let persistentTokens = Array(promptTokens.prefix(persistentLen))
-                    do {
-                        if try restorePersistentPrefixHeldLock(
-                            sessionID: sessionID,
-                            prefixTokens: persistentTokens
-                        ) {
-                            restoredPrefixCount = persistentLen
-                        }
-                    } catch {
-                        restoredPrefixCount = 0
+                    if let restored = try? restorePersistentPrefixHeldLock(
+                        sessionID: sessionID,
+                        prefixTokens: persistentTokens
+                    ), restored {
+                        restoredPrefixCount = persistentLen
                     }
                 }
             }

@@ -3508,6 +3508,50 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         }
     }
 
+    private static func makeMulti4Params(
+        cols: Int,
+        batchM: Int,
+        slices: [FusedProjectionSlice]
+    ) -> Q8G32LinearShaders.Multi4LinearParams {
+        var e0: UInt32 = 0, e1: UInt32 = 0, e2: UInt32 = 0, e3: UInt32 = 0
+        var q0: UInt64 = 0, q1: UInt64 = 0, q2: UInt64 = 0, q3: UInt64 = 0
+        var s0: UInt64 = 0, s1: UInt64 = 0, s2: UInt64 = 0, s3: UInt64 = 0
+        var o0: UInt64 = 0, o1: UInt64 = 0, o2: UInt64 = 0, o3: UInt64 = 0
+        var running: UInt32 = 0
+        if !slices.isEmpty {
+            let v = slices[0]
+            running &+= UInt32(v.rows)
+            e0 = running; q0 = UInt64(v.qsOffset); s0 = UInt64(v.scalesOffset); o0 = UInt64(v.yOffset)
+        }
+        if slices.count > 1 {
+            let v = slices[1]
+            running &+= UInt32(v.rows)
+            e1 = running; q1 = UInt64(v.qsOffset); s1 = UInt64(v.scalesOffset); o1 = UInt64(v.yOffset)
+        }
+        if slices.count > 2 {
+            let v = slices[2]
+            running &+= UInt32(v.rows)
+            e2 = running; q2 = UInt64(v.qsOffset); s2 = UInt64(v.scalesOffset); o2 = UInt64(v.yOffset)
+        }
+        if slices.count > 3 {
+            let v = slices[3]
+            running &+= UInt32(v.rows)
+            e3 = running; q3 = UInt64(v.qsOffset); s3 = UInt64(v.scalesOffset); o3 = UInt64(v.yOffset)
+        }
+        let n = slices.count
+        if n < 2 { e1 = running }
+        if n < 3 { e2 = running }
+        if n < 4 { e3 = running }
+        return Q8G32LinearShaders.Multi4LinearParams(
+            cols: UInt32(cols), batchM: UInt32(batchM), totalRows: running,
+            count: UInt32(n),
+            rowEnd0: e0, rowEnd1: e1, rowEnd2: e2, rowEnd3: e3,
+            qsOff0: q0, qsOff1: q1, qsOff2: q2, qsOff3: q3,
+            scOff0: s0, scOff1: s1, scOff2: s2, scOff3: s3,
+            outOff0: o0, outOff1: o1, outOff2: o2, outOff3: o3
+        )
+    }
+
     /// Encodes up to 4 `Q8_G32` projections sharing the exact same `xBuf` in ONE kernel dispatch!
     public func encodeFusedMultiLinear(
         encoder: MTLComputeCommandEncoder,
@@ -3541,30 +3585,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             return
         }
         if batchM == 1 || (batchM == 2 && useM2GemvSpec && !(useFusedM4MMA && useFusedM4MMALe4)) {
-            var ends = [UInt32](repeating: 0, count: 4)
-            var qOff = [UInt64](repeating: 0, count: 4)
-            var sOff = [UInt64](repeating: 0, count: 4)
-            var oOff = [UInt64](repeating: 0, count: 4)
-            var running: UInt32 = 0
-            for i in 0..<4 {
-                if i < slices.count {
-                    running += UInt32(slices[i].rows)
-                    ends[i] = running
-                    qOff[i] = UInt64(slices[i].qsOffset)
-                    sOff[i] = UInt64(slices[i].scalesOffset)
-                    oOff[i] = UInt64(slices[i].yOffset)
-                } else {
-                    ends[i] = running
-                }
-            }
-            var mp = Q8G32LinearShaders.Multi4LinearParams(
-                cols: UInt32(cols), batchM: UInt32(batchM), totalRows: running,
-                count: UInt32(slices.count),
-                rowEnd0: ends[0], rowEnd1: ends[1], rowEnd2: ends[2], rowEnd3: ends[3],
-                qsOff0: qOff[0], qsOff1: qOff[1], qsOff2: qOff[2], qsOff3: qOff[3],
-                scOff0: sOff[0], scOff1: sOff[1], scOff2: sOff[2], scOff3: sOff[3],
-                outOff0: oOff[0], outOff1: oOff[1], outOff2: oOff[2], outOff3: oOff[3]
-            )
+            var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
+            let running = mp.totalRows
             encoder.setBuffer(weightsBuf, offset: 0, index: 0)
             encoder.setBuffer(xBuf, offset: xOffset, index: 1)
             encoder.setBuffer(yBuf, offset: 0, index: 2)
@@ -3577,30 +3599,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             return
         }
         if forceGEMVAllM && batchM > 4 {
-            var ends = [UInt32](repeating: 0, count: 4)
-            var qOff = [UInt64](repeating: 0, count: 4)
-            var sOff = [UInt64](repeating: 0, count: 4)
-            var oOff = [UInt64](repeating: 0, count: 4)
-            var running: UInt32 = 0
-            for i in 0..<4 {
-                if i < slices.count {
-                    running += UInt32(slices[i].rows)
-                    ends[i] = running
-                    qOff[i] = UInt64(slices[i].qsOffset)
-                    sOff[i] = UInt64(slices[i].scalesOffset)
-                    oOff[i] = UInt64(slices[i].yOffset)
-                } else {
-                    ends[i] = running
-                }
-            }
-            var mp = Q8G32LinearShaders.Multi4LinearParams(
-                cols: UInt32(cols), batchM: UInt32(batchM), totalRows: running,
-                count: UInt32(slices.count),
-                rowEnd0: ends[0], rowEnd1: ends[1], rowEnd2: ends[2], rowEnd3: ends[3],
-                qsOff0: qOff[0], qsOff1: qOff[1], qsOff2: qOff[2], qsOff3: qOff[3],
-                scOff0: sOff[0], scOff1: sOff[1], scOff2: sOff[2], scOff3: sOff[3],
-                outOff0: oOff[0], outOff1: oOff[1], outOff2: oOff[2], outOff3: oOff[3]
-            )
+            var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
+            let running = mp.totalRows
             encoder.setBuffer(weightsBuf, offset: 0, index: 0)
             encoder.setBuffer(xBuf, offset: xOffset, index: 1)
             encoder.setBuffer(yBuf, offset: 0, index: 2)
@@ -3625,32 +3625,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             return
         }
 
-        var ends = [UInt32](repeating: 0, count: 4)
-        var qOff = [UInt64](repeating: 0, count: 4)
-        var sOff = [UInt64](repeating: 0, count: 4)
-        var oOff = [UInt64](repeating: 0, count: 4)
-        var running: UInt32 = 0
-        for i in 0..<4 {
-            if i < slices.count {
-                running += UInt32(slices[i].rows)
-                ends[i] = running
-                qOff[i] = UInt64(slices[i].qsOffset)
-                sOff[i] = UInt64(slices[i].scalesOffset)
-                oOff[i] = UInt64(slices[i].yOffset)
-            } else {
-                ends[i] = running
-            }
-        }
-        var mp = Q8G32LinearShaders.Multi4LinearParams(
-            cols: UInt32(cols),
-            batchM: UInt32(batchM),
-            totalRows: running,
-            count: UInt32(slices.count),
-            rowEnd0: ends[0], rowEnd1: ends[1], rowEnd2: ends[2], rowEnd3: ends[3],
-            qsOff0: qOff[0], qsOff1: qOff[1], qsOff2: qOff[2], qsOff3: qOff[3],
-            scOff0: sOff[0], scOff1: sOff[1], scOff2: sOff[2], scOff3: sOff[3],
-            outOff0: oOff[0], outOff1: oOff[1], outOff2: oOff[2], outOff3: oOff[3]
-        )
+        var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
+        let running = mp.totalRows
         encoder.setBuffer(weightsBuf, offset: 0, index: 0)
         encoder.setBuffer(xBuf, offset: xOffset, index: 1)
         encoder.setBuffer(yBuf, offset: 0, index: 2)

@@ -500,7 +500,19 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     // across all 4 ranks in `< 0.5 ms` (`0` KV bytes copied!) so a `2,048 + 128` prompt prefills only `128` tokens!
                     if pfSlot.prefillCursor == 0 && job.visionEmbeddingsBF16.isEmpty {
                         let matchLen = runner.matchingPinnedPrefixLength(for: job.promptTokens)
-                        if matchLen > 0 {
+                        let persistentLen = runner.matchingPersistentPrefixLength(for: job.promptTokens)
+                        if persistentLen > matchLen {
+                            let prefixSlice = Array(job.promptTokens.prefix(persistentLen))
+                            let restored = try restorePersistentPrefixLockstep(
+                                sessionID: pfSid,
+                                prefixTokens: prefixSlice,
+                                frame: &frame
+                            )
+                            if restored {
+                                pfSlot.prefillCursor = persistentLen
+                            }
+                        }
+                        if pfSlot.prefillCursor == 0 && matchLen > 0 {
                             let prefixSlice = Array(job.promptTokens.prefix(matchLen))
                             let restored = try restorePinnedPrefixLockstep(
                                 sessionID: pfSid,
@@ -509,19 +521,6 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                             )
                             if restored {
                                 pfSlot.prefillCursor = matchLen
-                            }
-                        } else {
-                            let persistentLen = runner.matchingPersistentPrefixLength(for: job.promptTokens)
-                            if persistentLen > 0 {
-                                let prefixSlice = Array(job.promptTokens.prefix(persistentLen))
-                                let restored = try restorePersistentPrefixLockstep(
-                                    sessionID: pfSid,
-                                    prefixTokens: prefixSlice,
-                                    frame: &frame
-                                )
-                                if restored {
-                                    pfSlot.prefillCursor = persistentLen
-                                }
                             }
                         }
                     }
@@ -899,36 +898,54 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         return out
     }
 
-    private static func unpackGrammarWordsToBool(_ words: [UInt32]) -> [Bool] {
-        var out = [Bool](repeating: false, count: V2TekkenDraftHead.vocabularySize)
-        for tok in 0..<V2TekkenDraftHead.vocabularySize {
-            let wIdx = tok >> 5
-            if wIdx < words.count && ((words[wIdx] >> UInt32(tok & 31)) & 1) != 0 {
-                out[tok] = true
+    internal static func unpackGrammarWordsToBool(_ words: [UInt32]) -> [Bool] {
+        let vocab = V2TekkenDraftHead.vocabularySize
+        var out = [Bool](repeating: false, count: vocab)
+        out.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            let limit = min(words.count, (vocab + 31) / 32)
+            for wi in 0..<limit {
+                var w = words[wi]
+                let baseIdx = wi << 5
+                while w != 0 {
+                    let bit = w.trailingZeroBitCount
+                    let idx = baseIdx + bit
+                    if idx < vocab { base[idx] = true }
+                    w &= w &- 1
+                }
             }
         }
         return out
     }
 
-    private static func packGrammarWordsToU16(_ words: [UInt32]) -> [UInt16] {
+    internal static func packGrammarWordsToU16(_ words: [UInt32]) -> [UInt16] {
         var u16 = [UInt16](repeating: 0, count: grammarMaskWords * 2)
-        for i in 0..<min(grammarMaskWords, words.count) {
-            let w = words[i]
-            u16[i * 2] = UInt16(truncatingIfNeeded: w)
-            u16[i * 2 + 1] = UInt16(truncatingIfNeeded: w >> 16)
+        let n = min(grammarMaskWords, words.count)
+        u16.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            for i in 0..<n {
+                let w = words[i]
+                base[i * 2] = UInt16(truncatingIfNeeded: w)
+                base[i * 2 + 1] = UInt16(truncatingIfNeeded: w >> 16)
+            }
         }
         return u16
     }
 
-    private static func unpackGrammarBitmaskU16(_ u16: [UInt16]) -> [Bool] {
-        var out = [Bool](repeating: false, count: V2TekkenDraftHead.vocabularySize)
-        for tok in 0..<V2TekkenDraftHead.vocabularySize {
-            let wIdx = tok >> 5
-            let base = wIdx * 2
-            if base + 1 < u16.count {
-                let w = UInt32(u16[base]) | (UInt32(u16[base + 1]) << 16)
-                if ((w >> UInt32(tok & 31)) & 1) != 0 {
-                    out[tok] = true
+    internal static func unpackGrammarBitmaskU16(_ u16: [UInt16]) -> [Bool] {
+        let vocab = V2TekkenDraftHead.vocabularySize
+        var out = [Bool](repeating: false, count: vocab)
+        out.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            let wordLimit = min(grammarMaskWords, u16.count / 2)
+            for wi in 0..<wordLimit {
+                var w = UInt32(u16[wi * 2]) | (UInt32(u16[wi * 2 + 1]) << 16)
+                let baseIdx = wi << 5
+                while w != 0 {
+                    let bit = w.trailingZeroBitCount
+                    let idx = baseIdx + bit
+                    if idx < vocab { base[idx] = true }
+                    w &= w &- 1
                 }
             }
         }
