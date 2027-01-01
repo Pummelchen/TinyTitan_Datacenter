@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 import MetalBackendV2
@@ -449,6 +450,10 @@ final class V3HobbitVariantTests: XCTestCase {
             throw XCTSkip("exact MXFP4 mode is opt-out (TTDD_V3_ALL_MXFP4=0 or TTDD_V3_HOBBIT_VARIANT=D|G|E); set TTDD_V3_ALL_MXFP4=1 to exercise the exact MXFP4 arena")
         }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        // Exact-mode default leaves the adaptive Tier-1 pool unseeded (0/layer);
+        // exercise the seeding I/O path with 1 seed/layer via the runtime override.
+        setenv("TTDD_V3_EXACT_SEEDS_PER_LAYER", "1", 1)
+        defer { unsetenv("TTDD_V3_EXACT_SEEDS_PER_LAYER") }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
         let loaded = try V2ArtifactLoader.loadNode(
@@ -468,9 +473,13 @@ final class V3HobbitVariantTests: XCTestCase {
         XCTAssertEqual(profile.adaptiveTier1HobbitSlots, expectedAdaptiveT1)
         XCTAssertEqual(profile.tier2PosixExpertSlots, 800)
         XCTAssertEqual(loaded.expertCache.targetFormat, .mxfp4)
+        XCTAssertFalse(
+            loaded.arena.mtpExpertsLoaded,
+            "MTP experts (285 MiB) must load lazily on first Tree-MTP use, not during arena init"
+        )
         XCTAssertTrue(loaded.expertsTailURL.path.contains("mistral5nano-fast/node1/experts.bin"))
         let seeds = V2MemoryArena.allHobbitSeedEntries(from: loaded.manifest.hotExpertSlots)
-        XCTAssertEqual(seeds.count, 2_520)
+        XCTAssertEqual(seeds.count, V2Constants.moeBlockCount)
         let first = seeds[0]
         let key = first.moeOrdinal * 512 + Int(first.expertID)
         let srcFD = open(loaded.expertsTailURL.path, O_RDONLY)
@@ -484,5 +493,37 @@ final class V3HobbitVariantTests: XCTestCase {
             .advanced(by: V2MemoryArena.adaptiveTier1Offset)
         let dstData = Data(bytes: dstPtr, count: V2Constants.mxfp4SliceBytes)
         XCTAssertEqual(dstData, Data(srcBuf), "first seeded adaptive T1 exact MXFP4 slice must match source record")
+    }
+
+    func testExactMXFP4LazyMTPReloadMatchesFile() throws {
+        guard V3ExactMXFP4Runtime.enabled else {
+            throw XCTSkip("exact MXFP4 mode is opt-out; set TTDD_V3_ALL_MXFP4=1 to exercise exact MXFP4")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let loaded = try V2ArtifactLoader.loadNode(
+            device: device,
+            v2RootDirectory: v2Root,
+            rank: 0,
+            options: V2ArtifactLoader.Options(
+                verifyDigests: false,
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: false
+            )
+        )
+        XCTAssertFalse(loaded.arena.mtpExpertsLoaded)
+        try loaded.arena.reloadPinnedMTPExperts(nodeDirectory: loaded.nodeDirectory)
+        XCTAssertTrue(loaded.arena.mtpExpertsLoaded)
+        let mtpURL = loaded.nodeDirectory.appendingPathComponent("mtp_experts_v2.bin")
+        let expected = V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
+        let mapped = try Data(contentsOf: mtpURL, options: .alwaysMapped)
+        XCTAssertEqual(mapped.count, expected)
+        let dst = loaded.arena.expertArenaBuffer.contents()
+            .advanced(by: loaded.arena.pinnedMTPHobbitBufferOffset)
+        let diff: Int32 = mapped.withUnsafeBytes { raw in
+            memcmp(dst, raw.baseAddress!, expected)
+        }
+        XCTAssertEqual(diff, 0, "lazy MTP reload must restore every byte from mtp_experts_v2.bin")
     }
 }

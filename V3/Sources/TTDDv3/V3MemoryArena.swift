@@ -14,16 +14,16 @@ import Metal
 /// 3. Once `isSealed == true`, any call to `allocateGPU(...)` fails immediately via `preconditionFailure`.
 public final class V2MemoryArena: @unchecked Sendable {
     public static let pageSize: Int = 16_384
-    /// Opt-in V3 all-HOBBIT runtime mode (`TTDD_V3_ALL_HOBBIT=1`):
-    /// no pinned MXFP4 region; the whole expert arena is one adaptive
-    /// HOBBIT Tier-1 pool (`3,794` baseline / `4,035` shifted slots) plus
-    /// the unchanged `512` MTP HOBBIT slots.
+    /// V3 all-adaptive Tier-1 runtime mode: exact all-MXFP4 default, explicit
+    /// HOBBIT variant (`D`/`G`/`E`), or `TTDD_V3_ALL_HOBBIT=1`. No pinned
+    /// MXFP4 region: the expert arena is one adaptive Tier-1 pool plus the
+    /// unchanged `512` Variant-D MTP (`544 KiB`) slots.
     public static let v3AllHobbit = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT"] == "1"
         || V3VariantRuntime.isVariant || V3ExactMXFP4Runtime.enabled
     /// Fixed target Tier-1 byte budget inside `expertArenaBytes` after reserving `512` Variant-D MTP slots.
-    /// Reallocated to keep total wired bytes invariant: reclaimed 86,065,152 B
-    /// from unused scratch/trunk tail and granted exactly 103 extra exact-MXFP4
-    /// Dynamic Tier-1 slots (2,529 -> 2,632 base, 2,870 -> 2,973 with MTP borrow).
+    /// Total wired bytes stay invariant; at the exact all-MXFP4 `816 KiB` slice size this
+    /// yields `2,726` base slots (`3,067` with `341` borrowed MTP slots) and the
+    /// `ArenaProfile.shifted4160` shift adds its equivalent-slice count.
     public static let v3AllHobbitTier1BudgetBytes: Int = 2_278_080_512
     /// Adaptive Tier-1 target slots at the active variant slice size (`3,794` D / `3,486` G / `3,224` E).
     public static var v3AllHobbitAdaptiveTier1Slots: Int {
@@ -44,9 +44,9 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static let v3MTPBorrowSlotCount: Int = {
         (V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes) / V2Constants.hobbitSliceBytes
     }()
-    /// Unused scratch headroom (single-wave block-wait path) for ring-ready
-    /// tagged publish words: starts after wave0/wave1 scratch end (~65.34 MiB)
-    /// and ends well before the MTP lm-head slot region (~80.1 MiB).
+    /// Fixed `24 MiB` offset inside the `56.688 MiB` `scratchRingBuffer` holding
+    /// ring-ready tagged publish words, split-MoE reduce scratch, and the
+    /// single-wave CPU allreduce regions (`+1 MiB` latent / `+2 MiB` attn).
     public static let v3RingPublishOffset: Int = 24 * 1_024 * 1_024
     public static let v3AllHobbitSeedMode = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT_SEEDS"] ?? "warm"
     /// Optional extra exact-mode POSIX Tier-2 expert slots (default 0) for
@@ -59,9 +59,10 @@ public final class V2MemoryArena: @unchecked Sendable {
         from hot: [V2NodeManifest.HotExpertSlotEntry]
     ) -> [V2NodeManifest.HotExpertSlotEntry] {
         if V3ExactMXFP4Runtime.enabled {
-            // Exact MXFP4 T1 holds 2,529 slices (< 2,688 hot keys); default 0 seeds/layer
-            // leaves the entire T1 pool adaptive (probe-optimal). Diagnostic override
-            // `TTDD_V3_EXACT_SEEDS_PER_LAYER=0..96` can seed up to 90/layer.
+            // Exact MXFP4 T1 holds 2,726 base (`3,067` with MTP borrow) `816 KiB`
+            // slots; default 0 seeds/layer leaves the entire T1 pool adaptive
+            // (probe-optimal). Diagnostic override `TTDD_V3_EXACT_SEEDS_PER_LAYER`
+            // can seed up to `min(96, adaptiveTier1Slots / 28)` per layer.
             let defaultCap = max(1, min(96, v3AllHobbitAdaptiveTier1Slots / V2Constants.moeBlockCount))
             let envCap = Int(ProcessInfo.processInfo.environment["TTDD_V3_EXACT_SEEDS_PER_LAYER"] ?? "")
             // Measured on exact-mode probes: a fully adaptive T1 pool (0 fixed seeds;
@@ -260,6 +261,9 @@ public final class V2MemoryArena: @unchecked Sendable {
     public private(set) var isSealed: Bool = false
     public private(set) var trunkLoadedBytes: Int = 0
     public private(set) var codebooksOffsetInTrunk: Int = 0
+    /// True once `mtp_experts_v2.bin` has been loaded into the pinned MTP arena region
+    /// (lazily on first Tree-MTP/Block-40 use; exact K0 borrow mode may overwrite it).
+    public private(set) var mtpExpertsLoaded: Bool = false
 
     /// Allocates, populates (when `v2NodeDirectory` is supplied), wires the 4 `MTLBuffer`s via `MTLResidencySet`,
     /// touches all POSIX pages, and permanently seals the arena.
@@ -564,6 +568,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         guard got == expected else {
             throw ArenaError.artifactLoadFailed("unexpected mtp_experts_v2.bin size \(got) (expected \(expected))")
         }
+        mtpExpertsLoaded = true
     }
 
     private static func writeArenaHeader(
@@ -785,16 +790,12 @@ public final class V2MemoryArena: @unchecked Sendable {
             }
         }
 
-        // 3. Load all `512` `mtp_experts_v2.bin` into `mtpHobbitOffset`
-        let mtpURL = nodeDir.appendingPathComponent("mtp_experts_v2.bin")
-        let mtpBytes = try readEntireFileFNOCACHE(
-            url: mtpURL,
-            into: expertsPtr.advanced(by: mtpHobbitOffset),
-            maxCapacity: V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
-        )
-        guard mtpBytes == V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes else {
-            throw ArenaError.artifactLoadFailed("unexpected mtp_experts_v2.bin size \(mtpBytes)")
-        }
+        // 3. MTP experts (`mtp_experts_v2.bin`, 285 MiB) are loaded lazily on first
+        // Tree-MTP/MTP use via `reloadPinnedMTPExperts(nodeDirectory:)`. In exact
+        // all-MXFP4 borrow mode their arena region overlaps the 341 borrowed Dynamic
+        // Tier-1 slots, so loading them here would both waste startup I/O and be
+        // overwritten by the Tier-1 zero-fill below. File size/SHA validation still
+        // runs in `V2ArtifactLoader.validateNodeArtifacts` (`verifyDigests`).
 
         // 4. Load `embed_top16k_q8.bin` into unwired `posixTop16KEmbed`
         let localTop16 = nodeDir.appendingPathComponent("embed_top16k_q8.bin")

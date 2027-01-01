@@ -379,6 +379,16 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         return UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ lsb) >> 16)
     }
 
+    private static let embedLRUEnabled =
+        ProcessInfo.processInfo.environment["TTDD_V3_EMBED_LRU"] != "0"
+    private static let embedLRUCapacity: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_EMBED_LRU_ROWS"] ?? "") ?? 1024
+        return max(16, min(4096, raw))
+    }()
+    private let embedCacheLock = NSLock()
+    private var embedCache: [Int: [UInt16]] = [:]
+    private var embedCacheOrder: [Int] = []
+
     /// Local Top-16K lookup is ring-free.  A rare token is read only by its
     /// owning rank and then broadcast through the raw-L2 ring by all ranks.
     /// Returns the number of ring operations performed by this rank (0 or 1).
@@ -391,6 +401,18 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
         guard (0..<262_144).contains(tokenID) else {
             throw V2AdaptiveWaveError.invalidToken(tokenID)
         }
+        if Self.embedLRUEnabled {
+            embedCacheLock.lock()
+            if let cached = embedCache[tokenID] {
+                cached.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    memcpy(output, base, V2Constants.hiddenSize * MemoryLayout<UInt16>.size)
+                }
+                embedCacheLock.unlock()
+                return 0
+            }
+            embedCacheLock.unlock()
+        }
         if tokenID < V2Constants.top16KEmbedRows {
             guard let arena else { throw V2AdaptiveWaveError.missingArena }
             os_unfair_lock_lock(&embedScratchLock)
@@ -399,6 +421,7 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
                 output[column] = Self.f32ToBF16(embedFloatScratch[column])
             }
             os_unfair_lock_unlock(&embedScratchLock)
+            cacheEmbeddingRow(tokenID: tokenID, output: output)
             return 0
         }
         guard let ring, let embeddingFileURL else {
@@ -446,7 +469,23 @@ public final class V2AdaptiveWaveEngine: @unchecked Sendable {
             ptr: output, count: V2Constants.hiddenSize,
             seq: ringSequence, ownerRank: UInt8(owner)
         )
+        cacheEmbeddingRow(tokenID: tokenID, output: output)
         return 1
+    }
+
+    private func cacheEmbeddingRow(tokenID: Int, output: UnsafePointer<UInt16>) {
+        guard Self.embedLRUEnabled else { return }
+        let row = Array(UnsafeBufferPointer(start: output, count: V2Constants.hiddenSize))
+        embedCacheLock.lock()
+        if embedCache[tokenID] == nil {
+            embedCache[tokenID] = row
+            embedCacheOrder.append(tokenID)
+            if embedCacheOrder.count > Self.embedLRUCapacity {
+                let evicted = embedCacheOrder.removeFirst()
+                embedCache.removeValue(forKey: evicted)
+            }
+        }
+        embedCacheLock.unlock()
     }
 
     public static func localGreedyLogits(

@@ -882,6 +882,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var slotSeqB: UInt64 = 1
     private var collectiveSeq: UInt32 = 1_000_000
     private var mtpLmheadShareLoaded: Bool = false
+    private var mtpExpertsEnsureDone: Bool = false
+    private var lastMetricsPublishAt: TimeInterval = 0
+    private static let metricsMinIntervalSeconds: TimeInterval = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_METRICS_MIN_INTERVAL_S"],
+           let v = Double(raw) {
+            return max(0.0, v)
+        }
+        return 0.25
+    }()
     private static let mtpLmheadShareEnabled = ProcessInfo.processInfo.environment["TTDD_V2_MTP_LMHEAD_SHARE"] != "0"
     private static let mtpLmheadRank0Rows: Int = 6_592
     private static let mtpLmheadShareStarts: [Int] = [6_592, 8_512, 10_400]
@@ -953,12 +962,23 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] != "0"
     private static let v3CPUShortcutFast = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_FAST"] != "0"
-    private static func shortcutTaskCount(batchM: Int) -> Int {
+    private static let v3CPUShortcutTasksOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT_TASKS"], let v = Int(raw) {
             return max(1, min(16, v))
         }
+        return nil
+    }()
+    @inline(__always)
+    private static func shortcutTaskCount(batchM: Int) -> Int {
+        if let v = v3CPUShortcutTasksOverride { return v }
         return batchM > 1 ? 8 : 4
     }
+    private static let v3LookaheadSrc: String =
+        ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "streams"
+    private static let v3RingParallel: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V2_RING_PARALLEL"] == "1"
+    private static let v3HotnessSeedPriority: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_HOTNESS_T1_PRIORITY"] != "0"
     private static let v3SharedForceGEMV: Bool = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_GEMV"] != "0"
     private static let v3PrefetchPrevRoutes: Bool = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_PREV_ROUTES"] == "1"
     private static let v3PrefetchAtSlotStart: Bool = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_AT_SLOT_START"] == "1"
@@ -995,6 +1015,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         return V3ExactMXFP4Runtime.enabled
     }()
+    private static let v3PrefetchRendezvous: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_RENDEZVOUS"] != "0"
+    private static let v3GreedyGatherBatched: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_GREEDY_GATHER_BATCHED"] == "1"
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -1013,10 +1037,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         return 0
     }()
-    // V3 defaults to exact on-demand cold reads: the legacy predictive
-    // prefetch over-reads 12 experts/row/layer and saturates NVMe/CPU on S=4
-    // (measured 330 ms step vs 225 ms with exact reads). `TTDD_V2_DISABLE_PREFETCH=0`
-    // re-enables the experimental lookahead streamer for A/B runs.
+    // Prefetch default follows the active runtime mode: exact all-MXFP4 mode
+    // enables lookahead prefetch (measured −3.0/−2.3 ms S1/S4); legacy HOBBIT
+    // mode keeps it disabled (predictive prefetch over-read 12 experts/row/layer
+    // and saturated NVMe/CPU on S=4 at 330 ms vs 225 ms demand-only).
+    // `TTDD_V2_DISABLE_PREFETCH=1/0` forces off/on for A/B runs.
     private static let disablePrefetch: Bool = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_DISABLE_PREFETCH"] {
             return raw != "0"
@@ -1255,7 +1280,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             blockIdx: item.block, expertID: item.expert,
                             sliceData: UnsafeRawPointer(bounce.advanced(by: (idx - batchStart) * sliceBytes)),
                             epoch: 0, activeGPUEpoch: 0,
-                            intoMain: true
+                            intoMain: true,
+                            initialFreq: Self.v3HotnessSeedPriority ? 2 : nil,
+                            markWarm: Self.v3HotnessSeedPriority
                         )
                     }
                 } catch { break }
@@ -1290,13 +1317,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             affinityTag: slotAffinity
         )
         let prefetchQoS: qos_class_t = {
-            let raw = env["TTDD_V3_PREFETCH_QOS"] ?? "utility"
-            if raw == "userInitiated" { return QOS_CLASS_USER_INITIATED }
+            // A/B (2027-01-02): userInitiated (P-core) wins S2-distinct ~0.6-0.8 ms
+            // while S1/S4 are neutral; `TTDD_V3_PREFETCH_QOS=utility` restores E-core.
+            let raw = env["TTDD_V3_PREFETCH_QOS"] ?? "userInitiated"
+            if raw == "utility" { return QOS_CLASS_UTILITY }
             if raw == "background" { return QOS_CLASS_BACKGROUND }
-            return QOS_CLASS_UTILITY
+            return QOS_CLASS_USER_INITIATED
         }()
         let pPrefetch = try V2ThreadTopology.PersistentPCoreWorker(
-            name: "ttdd.v2.pcore3.prefetch",
+            name: "ttdd.v3.prefetch",
             qos: prefetchQoS,
             affinityTag: 3
         )
@@ -1370,11 +1399,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if self.metricsWriter != nil {
             publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
         }
-        if rank == 0, let dumpPath = ProcessInfo.processInfo.environment["TTDD_V3_TRACE_DUMP"], !dumpPath.isEmpty {
+        let traceEnv = ProcessInfo.processInfo.environment
+        try Self.validateTraceDumpEnvironment(traceEnv)
+        if rank == 0, let dumpPath = traceEnv["TTDD_V3_TRACE_DUMP"], !dumpPath.isEmpty {
             FileManager.default.createFile(atPath: dumpPath, contents: nil)
             self.traceDumpHandle = FileHandle(forWritingAtPath: dumpPath)
         } else {
             self.traceDumpHandle = nil
+        }
+    }
+
+    /// Fail-closed production safeguard: the per-block per-row trace dump
+    /// performs synchronous `Data` allocations + file writes and is only
+    /// allowed for probe runs.
+    public static func validateTraceDumpEnvironment(_ env: [String: String]) throws {
+        if let path = env["TTDD_V3_TRACE_DUMP"], !path.isEmpty, env["TTDD_V3_PROBE"] != "1" {
+            throw RunnerError.invalidTokenBatch(
+                "TTDD_V3_TRACE_DUMP is probe-only (set TTDD_V3_PROBE=1 to enable)"
+            )
         }
     }
 
@@ -1392,15 +1434,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
     /// In exact-mode K0 borrowing, the last Dynamic Tier-1 slots overlap the
     /// `mtp_experts_v2.bin` arena region. Before any MTP Block-40 compute, fence
-    /// prefetch, drop borrowed cache slots, and reload the MTP experts if dirty.
+    /// prefetch, drop borrowed cache slots, and load the MTP experts once. MTP
+    /// experts are loaded lazily in the arena (never at startup), so first use
+    /// always loads fresh bytes regardless of `borrowedRegionDirty`.
     private func ensureMTPExpertsLoadedForUse() throws {
+        if mtpExpertsEnsureDone { return }
         if V2MemoryArena.v3ExactBorrowMTPSlots {
             persistentPrefetchWorker.waitUntilIdle()
-            let wasDirty = artifacts.expertCache.disableBorrowedTier1SlotsForMTP()
-            if wasDirty {
-                try artifacts.arena.reloadPinnedMTPExperts(nodeDirectory: artifacts.nodeDirectory)
-            }
+            _ = artifacts.expertCache.disableBorrowedTier1SlotsForMTP()
         }
+        if !artifacts.arena.mtpExpertsLoaded {
+            try artifacts.arena.reloadPinnedMTPExperts(nodeDirectory: artifacts.nodeDirectory)
+        }
+        mtpExpertsEnsureDone = true
     }
 
     /// Benchmarks isolated Block-40 Eagle MTP draft hop execution (`4` ring ops/hop, `512/512` pinned HOBBIT MTP experts,
@@ -3268,7 +3314,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         // K0 batchM <= 8 keeps every ring collective within one 65,408 B
         // super-jumbo frame. Pausing the helper's idle spin prevents P-core
         // contention unless the parallel single-frame allreduce path is enabled.
-        let helperParallel = ProcessInfo.processInfo.environment["TTDD_V2_RING_PARALLEL"] == "1"
+        let helperParallel = Self.v3RingParallel
         if !helperParallel { ringEngine.setHelperPause(true) }
         defer { if !helperParallel { ringEngine.setHelperPause(false) } }
         return try stepDecodeK0Locked(
@@ -4111,13 +4157,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     /// shard + `1,472/1,472/1,536` balanced rank-0 rows).
     private func loadMTPLmheadSlicesIfNeeded() throws {
         guard Self.mtpLmheadShareEnabled, !mtpLmheadShareLoaded else { return }
-        mtpLmheadShareLoaded = true
         let lm = artifacts.trunkLayout.topLevel.lmHead
         let cols = lm.cols
         let trunkPtr = artifacts.arena.trunkBuffer.contents()
         let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
         let colsU16 = cols / 2
-        let chunkElems = 16_384
+        // Maximum raw-L2 BF16 broadcast frame = 32,704 UInt16 (65,408 B);
+        // halving the chunk count roughly halves the one-time gossip collectives.
+        let chunkElems = 32_704
+        var sync = [UInt16](repeating: 0x3F80, count: 8)
         for ti in 0..<3 {
             let targetRank = ti + 1
             let startRow = Self.mtpLmheadShareStarts[ti]
@@ -4149,7 +4197,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     // so an unpaced stream overruns peers' 512 KiB BPF receive buffers and drops
                     // frames. One tiny AllReduce per chunk keeps at most one 32 KiB frame in flight.
                     collectiveSeq &+= 1
-                    var sync: [UInt16] = [0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80, 0x3F80]
                     sync.withUnsafeMutableBufferPointer { sb in
                         ringEngine.allReduceOnlyBF16(ptr: sb.baseAddress!, count: sb.count, seq: collectiveSeq)
                     }
@@ -4159,6 +4206,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             _ = targetRank
             _ = colsU16
         }
+        mtpLmheadShareLoaded = true
     }
 
     /// Executes ONE Block-40 Eagle MTP hop sub-batch (`1 <= M <= 32`) in **exactly `4` ring operations**:
@@ -5927,7 +5975,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
             if preView.tokenLength <= 2_048 {
                 let allPages = preView.logicalPageIDs
-                let bindings = try statePool.describeLogicalPages(allPages)
                 _ = try statePool.ensurePagesInTier1IOGPU(
                     logicalPageIDs: allPages,
                     epoch: epoch,
@@ -5948,7 +5995,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             written += 1
                         }
                     }
-                    _ = bindings
                     while written < maxU {
                         layerRowsDst[written] = 0
                         written += 1
@@ -6201,7 +6247,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         var cursor = 0
         for (sIdx, item) in waveSessions.enumerated() {
             let postView = statePool.sessionView(item.sessionID)
-            let postBindings = try statePool.describeLogicalPages(postView.logicalPageIDs)
             // Ensure all pages touched by `[preTokenLength ..< preTokenLength + committedTreeNodes.count]` are in Tier-1!
             let startPage = item.preTokenLength / 64
             let endPage = max(startPage, (item.preTokenLength + max(1, item.committedTreeNodes.count) - 1) / 64)
@@ -6237,7 +6282,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         physRowsBase[spOrd * 32 + cursor] = 0xFFFF_FFFF
                     }
                 }
-                _ = postBindings
                 cursor += 1
             }
         }
@@ -6776,8 +6820,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         let wave0Local = wave0Scratch
         let lookaheadLocal = lookaheadStreamer
-        let prevStepTopIDs = self.lastStepTopIDs
-        let currentStepTopIDsBox = Mutex<[UInt16]>([UInt16](repeating: 0, count: 40 * 4 * 10))
+        let prevStepTopIDs: [UInt16] = Self.v3PrefetchPrevRoutes ? self.lastStepTopIDs : []
+        let currentStepTopIDsBox: Mutex<[UInt16]>? = Self.v3PrefetchPrevRoutes
+            ? Mutex<[UInt16]>([UInt16](repeating: 0, count: 40 * 4 * 10))
+            : nil
         let moeBlockIndicesLocal = artifacts.trunkLayout.moeBlockIndices
         let resolveSlotA: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void = { handshake in
                     let resolveT0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
@@ -6791,7 +6837,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .assumingMemoryBound(to: UInt16.self)
                         if Self.v3PrefetchPrevRoutes {
                             let base = handshake.blockIndex * 40
-                            currentStepTopIDsBox.withLock { arr in
+                            currentStepTopIDsBox?.withLock { arr in
                                 for r in 0..<waveABatchM {
                                     for k in 0..<10 {
                                         arr[base + r * 10 + k] = topIDs[r * 10 + k]
@@ -6882,19 +6928,19 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let layerActiveGPU = layerEpoch
                     // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Local.xShortcutOffset`
                     // is reused by the next MoE block on the GPU!
-                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "streams"
+                    let lookaheadSrc = Self.v3LookaheadSrc
                     let hiddenIsStreams = lookaheadSrc == "streams"
                     let srcOffset = lookaheadSrc == "attn" ? wave0Local.xAttnOffset
                         : (hiddenIsStreams ? wave0Local.wideStreamsOffset : wave0Local.xShortcutOffset)
                     let copyElements = hiddenIsStreams
                         ? rowCnt * 3 * V2Constants.hiddenSize
                         : rowCnt * V2Constants.hiddenSize
-                    var hiddenCopy = [UInt16](repeating: 0, count: copyElements)
                     let spineHidden = scratchBase.ptr
                         .advanced(by: srcOffset)
                         .assumingMemoryBound(to: UInt16.self)
-                    _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
+                    let hiddenCopy = [UInt16](unsafeUninitializedCapacity: copyElements) { dst, initializedCount in
                         memcpy(dst.baseAddress!, spineHidden, copyElements * 2)
+                        initializedCount = copyElements
                     }
                     var additionalExperts: [Int] = []
                     var additionalOrdinal: Int? = nil
@@ -7450,7 +7496,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             }
                             downDone.leave()
                         }
-                        if waveABatchM > 1, Self.v3AwaitPrefetch {
+                        if waveABatchM > 1, Self.v3AwaitPrefetch, !Self.v3PrefetchRendezvous {
                             let pw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                             prefetchWorker.waitUntilIdle()
                             if Self.k0ProfileEnabled {
@@ -7836,7 +7882,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 }
                                 downDone.leave()
                             }
-                            if waveABatchM > 1, Self.v3AwaitPrefetch {
+                            if waveABatchM > 1, Self.v3AwaitPrefetch, !Self.v3PrefetchRendezvous {
                                 // M>1 adaptive prefetch targets this exact MoE ordinal;
                                 // wait for it before slot resolution so all ranks see
                                 // identical cache state and avoid duplicate sync DMA.
@@ -8268,7 +8314,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             persistentSlotWorkerB.waitUntilIdle()
         }
         if Self.v3PrefetchPrevRoutes {
-            self.lastStepTopIDs = currentStepTopIDsBox.withLock { $0 }
+            self.lastStepTopIDs = currentStepTopIDsBox?.withLock { $0 } ?? self.lastStepTopIDs
         }
         let epSlotsDone = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
@@ -8527,24 +8573,30 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 // identically on all 4 ranks with zero RNG ring traffic!
                 var targetLogitsRows: [[Float]] = []
                 targetLogitsRows.reserveCapacity(V)
+                var shardU16 = [UInt16](repeating: 0, count: V2Constants.vocabShardRows)
                 for v in 0..<V {
                     let localBF16Ptr = logitsBF16.advanced(by: (sIdx * V + v) * V2Constants.vocabShardRows)
                     if liveRing {
                         var fullF32 = [Float](repeating: -.infinity, count: V2TekkenDraftHead.vocabularySize)
-                        var shardU16 = [UInt16](repeating: 0, count: V2Constants.vocabShardRows)
                         for owner in 0..<4 {
                             if owner == rank {
                                 memcpy(&shardU16, localBF16Ptr, V2Constants.vocabShardRows * 2)
                             }
-                            collectiveSeq &+= 1
-                            let seq = collectiveSeq
-                            try shardU16.withUnsafeMutableBufferPointer { buf in
-                                try ringEngine.broadcastBF16(
-                                    ptr: buf.baseAddress!,
-                                    count: V2Constants.vocabShardRows,
-                                    seq: seq,
-                                    ownerRank: UInt8(owner)
-                                )
+                            // Raw-L2 single-frame max is 32,704 UInt16; 65,536 rows need 3 chunks.
+                            var chunkOffset = 0
+                            while chunkOffset < V2Constants.vocabShardRows {
+                                let chunk = min(32_704, V2Constants.vocabShardRows - chunkOffset)
+                                collectiveSeq &+= 1
+                                let seq = collectiveSeq
+                                try shardU16.withUnsafeMutableBufferPointer { buf in
+                                    try ringEngine.broadcastBF16(
+                                        ptr: buf.baseAddress!.advanced(by: chunkOffset),
+                                        count: chunk,
+                                        seq: seq,
+                                        ownerRank: UInt8(owner)
+                                    )
+                                }
+                                chunkOffset += chunk
                             }
                             let baseG = owner * V2Constants.vocabShardRows
                             for i in 0..<V2Constants.vocabShardRows {
@@ -9416,6 +9468,50 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             .advanced(by: ctx.gpuArgmaxPairsOffset)
             .assumingMemoryBound(to: UInt32.self)
 
+        if Self.v3GreedyGatherBatched, (try? ringEngine.readStatistics()) != nil {
+            // One 2-hop all-gather for all `rowCount` rows (`4` UInt16/row/rank =
+            // `(Float maxLogit bits, UInt32 globalArgmax)`) instead of one
+            // `greedyArgmax` ring collective per row (`S` collectives -> `1`).
+            let countPerRank = 4 * rowCount
+            var packets = [UInt16](repeating: 0, count: 4 * countPerRank)
+            let localBase = rank * countPerRank
+            for row in 0..<rowCount {
+                let rawMax = Float(bitPattern: gpuPairs[row * 2 + 0])
+                let finiteMax = rawMax.isFinite ? rawMax : -Float.greatestFiniteMagnitude
+                let maxBits = finiteMax.bitPattern
+                let gid = gpuPairs[row * 2 + 1]
+                let off = localBase + row * 4
+                packets[off + 0] = UInt16(truncatingIfNeeded: maxBits)
+                packets[off + 1] = UInt16(truncatingIfNeeded: maxBits >> 16)
+                packets[off + 2] = UInt16(truncatingIfNeeded: gid)
+                packets[off + 3] = UInt16(truncatingIfNeeded: gid >> 16)
+            }
+            collectiveSeq &+= 1
+            let seq = collectiveSeq
+            try packets.withUnsafeMutableBufferPointer { buf in
+                guard let ptr = buf.baseAddress else { return }
+                try ringEngine.allGatherBF16(packets: ptr, countPerRank: countPerRank, seq: seq)
+            }
+            for row in 0..<rowCount {
+                var bestLogit: Float = 0
+                var bestId: UInt32 = .max
+                for rk in 0..<4 {
+                    let off = rk * countPerRank + row * 4
+                    let bits = UInt32(packets[off])
+                        | (UInt32(packets[off + 1]) << 16)
+                    let logit = Float(bitPattern: bits)
+                    let gid = UInt32(packets[off + 2])
+                        | (UInt32(packets[off + 3]) << 16)
+                    if rk == 0 || logit > bestLogit || (logit == bestLogit && gid < bestId) {
+                        bestLogit = logit
+                        bestId = gid
+                    }
+                }
+                outTokens.append(Int(bestId))
+            }
+            return
+        }
+
         for row in 0..<rowCount {
             let tok = try resolveDistributedGreedyPair(
                 localMaxLogit: Float(bitPattern: gpuPairs[row * 2 + 0]),
@@ -9522,6 +9618,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         meanAcceptedOverride: Double? = nil
     ) {
         guard let metricsWriter else { return }
+        let now = Date().timeIntervalSince1970
+        let minInterval = Self.metricsMinIntervalSeconds
+        if minInterval > 0 && lastMetricsPublishAt > 0 && now - lastMetricsPublishAt < minInterval {
+            return
+        }
+        lastMetricsPublishAt = now
         let cache = artifacts.expertCache
         let lookups = cache.lookupCount
         let t1Pct: Double? = lookups > 0
@@ -9581,6 +9683,6 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             updatedAt: Date().timeIntervalSince1970,
             hotWindowTokens: V2RadixCoWStatePool.maxRAMKVTokensDefault,
             engine: "v3-exact-mxfp4"
-        ))
+        ), force: false)
     }
 }

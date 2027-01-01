@@ -134,7 +134,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         }
     }
 
-    private struct ActiveRank0Slot {
+    private final class ActiveRank0Slot {
         let sessionID: Int
         let submission: PendingSubmission
         var prefillCursor: Int
@@ -142,6 +142,24 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         var generated: [Int]
         var streamFailed: Bool
         var lastKeepaliveNs: UInt64
+
+        init(
+            sessionID: Int,
+            submission: PendingSubmission,
+            prefillCursor: Int,
+            nextDecodeToken: Int,
+            generated: [Int],
+            streamFailed: Bool,
+            lastKeepaliveNs: UInt64
+        ) {
+            self.sessionID = sessionID
+            self.submission = submission
+            self.prefillCursor = prefillCursor
+            self.nextDecodeToken = nextDecodeToken
+            self.generated = generated
+            self.streamFailed = streamFailed
+            self.lastKeepaliveNs = lastKeepaliveNs
+        }
     }
 
     public static let maxConcurrentSessions = V2RadixCoWStatePool.maxSessions // 16
@@ -463,7 +481,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                 return s.prefillCursor < s.submission.job.promptTokens.count
             }
 
-            if let pfSid = prefillingIDs.first, var pfSlot = activeSlots[pfSid] {
+            if let pfSid = prefillingIDs.first, let pfSlot = activeSlots[pfSid] {
                 let job = pfSlot.submission.job
                 // Emit 5-second SSE keepalive if prefill has been running >= 5 s
                 let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -555,15 +573,11 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                         if let maskSrc = job.tokenMaskSource {
                             maskSrc.acceptToken(lastTok)
                         }
-                        if try finishOrEmitToken(lastTok, slot: &pfSlot) {
+                        if try finishOrEmitToken(lastTok, slot: pfSlot) {
                             activeSlots.removeValue(forKey: pfSid)
                             try closeSlotLockstep(pfSid, frame: &frame)
                             freeSlots.append(pfSid)
-                        } else {
-                            activeSlots[pfSid] = pfSlot
                         }
-                    } else {
-                        activeSlots[pfSid] = pfSlot
                     }
                 } catch {
                     activeSlots.removeValue(forKey: pfSid)
@@ -638,7 +652,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
                     let stepOut = try runner.stepDecodeTreeMTP(activeSessions: treeInputs)
                     for (idx, sid) in currentDecodeIDs.enumerated() {
-                        guard var st = activeSlots[sid] else { continue }
+                        guard let st = activeSlots[sid] else { continue }
                         let verifyRes = stepOut.sessionResults[idx]
                         var finished = false
                         // Emit all `1...4` verified tokens (`acceptedDraftTokens + [bonusToken]`) in causal order!
@@ -646,7 +660,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                             if let maskSrc = st.submission.job.tokenMaskSource {
                                 maskSrc.acceptToken(emittedTok)
                             }
-                            if try finishOrEmitToken(emittedTok, slot: &st) {
+                            if try finishOrEmitToken(emittedTok, slot: st) {
                                 finished = true
                                 break
                             }
@@ -657,7 +671,6 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                             freeSlots.append(sid)
                         } else {
                             st.nextDecodeToken = verifyRes.bonusToken
-                            activeSlots[sid] = st
                         }
                     }
                 } else {
@@ -684,18 +697,17 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
                     let nextTokens = try runner.stepDecodeK0(activeSessions: decodeBatch)
                     for (idx, sid) in currentDecodeIDs.enumerated() {
-                        guard var st = activeSlots[sid] else { continue }
+                        guard let st = activeSlots[sid] else { continue }
                         let tok = nextTokens[idx]
                         if let maskSrc = st.submission.job.tokenMaskSource {
                             maskSrc.acceptToken(tok)
                         }
-                        if try finishOrEmitToken(tok, slot: &st) {
+                        if try finishOrEmitToken(tok, slot: st) {
                             activeSlots.removeValue(forKey: sid)
                             try closeSlotLockstep(sid, frame: &frame)
                             freeSlots.append(sid)
                         } else {
                             st.nextDecodeToken = tok
-                            activeSlots[sid] = st
                         }
                     }
                 }
@@ -824,7 +836,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         )
     }
 
-    private func finishOrEmitToken(_ tok: Int, slot: inout ActiveRank0Slot) throws -> Bool {
+    private func finishOrEmitToken(_ tok: Int, slot: ActiveRank0Slot) throws -> Bool {
         if tok == slot.submission.job.eosTokenID {
             slot.submission.complete(
                 .success(GenerationOutput(tokens: slot.generated, stoppedByEOS: true))

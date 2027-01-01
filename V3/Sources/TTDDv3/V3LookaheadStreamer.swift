@@ -53,11 +53,31 @@ public struct V2LookaheadGateLayer: @unchecked Sendable {
 /// `V2NVMeReader` conforms and supplies the production two-fd LBA-sorted path.
 public protocol V2LookaheadDMA: AnyObject {
     func performBatchLBASortedRead(_ requests: [V2NVMeReader.ReadRequest]) throws
+    func performBatchLBASortedRead(
+        _ requests: [V2NVMeReader.ReadRequest],
+        onRequestCompleted: @escaping @Sendable (Int) -> Void
+    ) throws
+}
+
+extension V2LookaheadDMA {
+    public func performBatchLBASortedRead(
+        _ requests: [V2NVMeReader.ReadRequest],
+        onRequestCompleted: @escaping @Sendable (Int) -> Void
+    ) throws {
+        try performBatchLBASortedRead(requests)
+        for index in requests.indices { onRequestCompleted(index) }
+    }
 }
 
 extension V2NVMeReader: V2LookaheadDMA {
     public func performBatchLBASortedRead(_ requests: [V2NVMeReader.ReadRequest]) throws {
         _ = try self.readBatchLBASorted(requests)
+    }
+    public func performBatchLBASortedRead(
+        _ requests: [V2NVMeReader.ReadRequest],
+        onRequestCompleted: @escaping @Sendable (Int) -> Void
+    ) throws {
+        _ = try self.readBatchLBASorted(requests, onRequestCompleted: onRequestCompleted)
     }
 }
 
@@ -151,6 +171,15 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     public static let maxSpineRows = 16
     private static let t2MainNew: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_T2_MAIN_NEW"] == "1"
+    private static let lookaheadDualEnabled: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_DUAL"] == "1"
+    private static let lookaheadDualK: Int = max(
+        1, min(12, Int(ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK_DUAL"] ?? "") ?? 5)
+    )
+    private static let prefetchT1DirectSetting: String =
+        ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_T1_DIRECT"] ?? "all"
+    private static let prefillDirectT1Enabled: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_PREFILL_DIRECT_T1"] != "0"
     private static let predictedExpertsPerRowOverride: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK"], let v = Int(raw), v >= 1, v <= 64 {
             return v
@@ -179,12 +208,14 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     }()
     public static let lookaheadDepth: Int = {
         if let v = lookaheadDepthOverride { return v }
-        return V3ExactMXFP4Runtime.enabled ? 2 : 3
+        return V3ExactMXFP4Runtime.enabled ? 1 : 3
     }()
     private static func adaptiveLookaheadDepth(spineRowCount: Int) -> Int {
         if let v = lookaheadDepthOverride { return v }
         if V3ExactMXFP4Runtime.enabled {
-            return spineRowCount <= 1 ? 2 : 1
+            // Depth 1 now wins S1 as well after per-slice in-flight prefetch
+            // commit + demand join (V3-IDEA-41/58) eliminated duplicate preads.
+            return 1
         }
         return 3
     }
@@ -749,7 +780,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         additionalExperts: [Int] = [],
         additionalOrdinal: Int? = nil
     ) throws -> V2LookaheadDecision {
-        let dual = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_DUAL"] == "1"
+        let dual = Self.lookaheadDualEnabled
         let baseDepth = Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
         let currentOrdinal = moeBlockIndices.firstIndex(of: currentBlock)
         let currentLayerEpoch = epoch >= 3 ? (epoch &- 3) : epoch
@@ -780,7 +811,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         if let currentOrd {
             let nearOrd = currentOrd + 1
             if nearOrd < moeBlockIndices.count && nearOrd != decision.targetMoEOrdinal {
-                let dualK = max(1, min(12, Int(ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK_DUAL"] ?? "") ?? 5))
+                let dualK = Self.lookaheadDualK
                 if let nearRaw = try? planLookahead(
                     currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
                     spineRowCount: spineRowCount, depth: baseDepth,
@@ -844,7 +875,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         items.sort { $0.offset < $1.offset }
         ioLock.lock()
         defer { ioLock.unlock() }
-        let directSetting = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_T1_DIRECT"] ?? "all"
+        let directSetting = Self.prefetchT1DirectSetting
         let directT1 = cache.supportsDirectPrefetchT1
             && (directSetting == "1" || directSetting == "all"
                 || (directSetting == "multi" && spineRowCount > 1))
@@ -871,7 +902,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                         )
                     }
                     if !requests.isEmpty {
-                        try prefetchDMA.performBatchLBASortedRead(requests)
+                        let reservations = reserved.map { $0.res }
+                        let cacheRef = cache
+                        try prefetchDMA.performBatchLBASortedRead(requests) { index in
+                            guard index >= 0, index < reservations.count else { return }
+                            cacheRef.commitPrefetchT1(reservations[index])
+                        }
                     }
                     for (_, res) in reserved {
                         cache.commitPrefetchT1(res)
@@ -1040,6 +1076,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         var localColdReads: UInt64 = 0
         var localOffSpineSkips: UInt64 = 0
         var pendingColdSpineExperts: [V2LookaheadColdExpert] = []
+        var pendingInflight: [(expert: Int, spine: Bool)] = []
         let resolveProfileStart = V2Trace.continuousTimeMicroseconds()
         let lookupStart = resolveProfileStart
 
@@ -1048,6 +1085,10 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         for uIdx in 0..<uniqueExperts.count {
             let expert = uniqueExperts[uIdx]
             let spineRequired = expertSpineReq[uIdx]
+            if let cache, cache.isPrefetchInflight(blockIdx: blockIndex, expertID: expert) {
+                pendingInflight.append((expert: expert, spine: spineRequired))
+                continue
+            }
             if let cache,
                let resolved = try cache.lookupOrPromote(
                     blockIdx: blockIndex, expertID: expert,
@@ -1071,6 +1112,30 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 )
             } else {
                 localOffSpineSkips += 1
+            }
+        }
+
+        // Demand-join any direct-T1 prefetch slices already in flight: wait only for the
+        // requested experts instead of blocking on the whole speculative prefetch batch.
+        if let cache, !pendingInflight.isEmpty {
+            for item in pendingInflight {
+                if let resolved = cache.waitForInflightPrefetch(
+                    blockIdx: blockIndex, expertID: item.expert,
+                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                ) {
+                    descriptors[item.expert] = Self.makeDescriptor(resolved)
+                } else if item.spine {
+                    guard dma != nil, dmaWindow != nil else {
+                        throw V2LookaheadError.dmaUnavailable
+                    }
+                    pendingColdSpineExperts.append(
+                        V2LookaheadColdExpert(
+                            moeOrdinal: moeOrdinal, blockIndex: blockIndex, expertID: item.expert
+                        )
+                    )
+                } else {
+                    localOffSpineSkips += 1
+                }
             }
         }
 
@@ -1102,7 +1167,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
             stillCold.sort { $0.fileOffset < $1.fileOffset }
-            let useDirectT1DMA = !transientPrefillScan && cache.supportsDirectColdDMA
+            let useDirectT1DMA = cache.supportsDirectColdDMA
+                && (!transientPrefillScan || Self.prefillDirectT1Enabled)
             for batchStart in stride(from: 0, to: stillCold.count, by: dmaWindowSlices) {
                 let batchEnd = min(batchStart + dmaWindowSlices, stillCold.count)
                 if useDirectT1DMA {
@@ -1117,7 +1183,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                             let cold = stillCold[idx]
                             let res = try cache.reserveColdMiss(
                                 blockIdx: blockIndex, expertID: cold.expertID,
-                                epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                                epoch: epoch, activeGPUEpoch: activeGPUEpoch,
+                                transientScan: transientPrefillScan
                             )
                             reservations.append((cold, res))
                             if res.needsDMA, let destination = res.destination {

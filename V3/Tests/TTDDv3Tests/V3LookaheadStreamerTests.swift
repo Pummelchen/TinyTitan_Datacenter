@@ -64,8 +64,9 @@ final class V2LookaheadStreamerTests: XCTestCase {
                 )
             }
             XCTAssertEqual(decision.targetMoEOrdinal, 0)
-            XCTAssertEqual(decision.predictedExpertIDs, Array(0...11))
-            XCTAssertEqual(decision.coldExpertIDs, Array(1...11))
+            let expectedK = V2LookaheadStreamer.predictedExpertsPerRow
+            XCTAssertEqual(decision.predictedExpertIDs, Array(0..<expectedK))
+            XCTAssertEqual(decision.coldExpertIDs, Array(1..<expectedK))
 
             _ = try hidden.withUnsafeBufferPointer { hiddenBuffer in
                 try streamer.prefetch(
@@ -73,8 +74,11 @@ final class V2LookaheadStreamerTests: XCTestCase {
                     epoch: 2, activeGPUEpoch: 2
                 )
             }
-            XCTAssertEqual(dma.requests.count, 11)
-            XCTAssertEqual(dma.requests.first?.fileOffset, UInt64(1) * UInt64(Hobbit2D32Layout.sliceBytes))
+            XCTAssertEqual(dma.requests.count, expectedK - 1)
+            XCTAssertEqual(
+                dma.requests.first?.fileOffset,
+                UInt64(1) * UInt64(V2Constants.hobbitSliceBytes)
+            )
             let after = try hidden.withUnsafeBufferPointer { hiddenBuffer in
                 try streamer.planLookahead(
                     currentBlock: 0, hiddenSpineBF16: hiddenBuffer.baseAddress!, spineRowCount: 1
@@ -113,24 +117,37 @@ final class V2LookaheadStreamerTests: XCTestCase {
             XCTAssertNotEqual(result.descriptors[0].format, 0)
             XCTAssertNotEqual(result.descriptors[20].format, 0)
             XCTAssertNotEqual(result.descriptors[21].format, 0)
-            XCTAssertEqual(result.descriptors[22].format, 0)
-            XCTAssertEqual(result.spineColdSkips, 0)
-            XCTAssertEqual(result.offSpineColdSkips, 1)
-            XCTAssertEqual(result.coldDMAReads, 2)
-            XCTAssertEqual(dma.batchSizes, [2])
-            XCTAssertEqual(
-                dma.requests.map(\.fileOffset),
-                [UInt64(20) * UInt64(Hobbit2D32Layout.sliceBytes),
-                 UInt64(21) * UInt64(Hobbit2D32Layout.sliceBytes)]
-            )
+            if V3ExactMXFP4Runtime.enabled {
+                // Exact all-MXFP4 mode resolves every tree row (`requireAllRows = true`).
+                XCTAssertNotEqual(result.descriptors[22].format, 0)
+                XCTAssertEqual(result.spineColdSkips, 0)
+                XCTAssertEqual(result.offSpineColdSkips, 0)
+                XCTAssertEqual(result.coldDMAReads, 3)
+                XCTAssertEqual(dma.batchSizes, [2, 1])
+                XCTAssertEqual(
+                    dma.requests.map(\.fileOffset),
+                    [20, 21, 22].map { UInt64($0) * UInt64(V2Constants.hobbitSliceBytes) }
+                )
+            } else {
+                XCTAssertEqual(result.descriptors[22].format, 0)
+                XCTAssertEqual(result.spineColdSkips, 0)
+                XCTAssertEqual(result.offSpineColdSkips, 1)
+                XCTAssertEqual(result.coldDMAReads, 2)
+                XCTAssertEqual(dma.batchSizes, [2])
+                XCTAssertEqual(
+                    dma.requests.map(\.fileOffset),
+                    [20, 21].map { UInt64($0) * UInt64(V2Constants.hobbitSliceBytes) }
+                )
+            }
         }
     }
 
     func testTransientPrefillScanBatchesColdSpineReadsWithoutEvictingMain() throws {
         try withGateLayer { gate in
             let cache = V2S3FIFOExpertCache(moeBlockIndices: [3], hotExpertSlots: [], profile: .shifted4160)
-            XCTAssertEqual(cache.dynamicTier1SlotCapacity, 611)
-            XCTAssertEqual(cache.tier2SlotCapacity, 959)
+            let profile = V2MemoryArena.ArenaProfile.shifted4160
+            XCTAssertEqual(cache.dynamicTier1SlotCapacity, profile.adaptiveTier1HobbitSlots)
+            XCTAssertEqual(cache.tier2SlotCapacity, profile.tier2PosixExpertSlots)
             _ = try cache.insertColdMiss(
                 blockIdx: 3, expertID: 0, sliceData: nil,
                 epoch: 1, activeGPUEpoch: 0
@@ -157,7 +174,7 @@ final class V2LookaheadStreamerTests: XCTestCase {
             XCTAssertEqual(dma.batchSizes, [4, 1])
             XCTAssertEqual(
                 dma.requests.map(\.fileOffset),
-                [9, 12, 28, 40, 55].map { UInt64($0) * UInt64(Hobbit2D32Layout.sliceBytes) }
+                [9, 12, 28, 40, 55].map { UInt64($0) * UInt64(V2Constants.hobbitSliceBytes) }
             )
             for exp in [9, 12, 28, 40, 55] {
                 XCTAssertNotEqual(result.descriptors[exp].format, 0)

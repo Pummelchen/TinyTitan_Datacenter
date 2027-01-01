@@ -113,11 +113,6 @@ public enum BimodalLatentMoEShaders {
         uint rowsPerTG;          // 32 (`batchM == 1`) or 64 (`batchM >= 2`)
     };
 
-    constant half V2_E2M1_HALF[16] = {
-         0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
-        -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
-    };
-
     // Keep this helper local to the MoE library.  Q8G32LinearShaders also
     // defines v2_nemo_sqrelu, but BimodalLatentMoEShaders must compile alone.
     inline float v2_moe_nemo_sqrelu(float x) {
@@ -2205,39 +2200,59 @@ public enum BimodalLatentMoEShaders {
                     }
                 }
             } else if (cnt == 2u) {
-                threadgroup float* tg_h0 = (threadgroup float*)tg_raw;  // 0..<4,096 B
-                threadgroup float* tg_h1 = tg_h0 + 1024u;               // 4,096..<8,192 B
-                for (uint i = tid * 4u; i < 1024u; i += 512u) {
-                    *(threadgroup float4*)(tg_h0 + i) = *(device const float4*)(intermIn + ulong(p0) * 1024ul + ulong(i));
-                    *(threadgroup float4*)(tg_h1 + i) = *(device const float4*)(intermIn + ulong(p1) * 1024ul + ulong(i));
+                // `cnt == 2` MXFP4: two 512-column passes (`2 x 512 x 4 B = 4 KiB`
+                // activations + `1 KiB` LUT = `5 KiB <= 8 KiB` SRAM, still 4 TGs/core)
+                // restore the LUT decode path instead of branchy nibble arithmetic.
+                threadgroup half2* tg_mxLut = (threadgroup half2*)tg_raw;            // 0..<1,024 B
+                threadgroup float* tg_h0 = ((threadgroup float*)tg_raw) + 256u;      // 1,024..<3,072 B
+                threadgroup float* tg_h1 = tg_h0 + 512u;                             // 3,072..<5,120 B
+                for (uint i = tid; i < 256u; i += 128u) {
+                    tg_mxLut[i] = half2(half(v2_e2m1_nibble(i & 15u)), half(v2_e2m1_nibble(i >> 4u)));
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (rowBase >= 768u) return;
+                if (tgid.x * 64u >= 768u) return;
 
-                for (uint rBase = 0u; rBase < 16u; rBase += 2u) {
-                    const uint r = rowBase + rBase + rowSub;
-                    float2 acc = float2(0.0f);
-                    if (r < 768u) {
-                        device const uchar* rPtr = slice + 417792ul + ulong(r) * 544ul;
-                        for (uint bBase = 0u; bBase < 32u; bBase += 8u) {
-                            const uint blk = bBase + blkSub;
-                            device const uchar* bp = rPtr + blk * 17u;
-                            const float sc = v2_e8m0_scale(bp[16u]);
-                            const uint pk0 = v2_load_u32_unaligned(bp + half16 * 8u);
-                            const uint pk1 = v2_load_u32_unaligned(bp + half16 * 8u + 4u);
-                            const float4 u0 = v2_decode_mx4_fast(ushort(pk0 & 0xFFFFu), 1.0f);
-                            const float4 u1 = v2_decode_mx4_fast(ushort(pk0 >> 16u), 1.0f);
-                            const float4 u2 = v2_decode_mx4_fast(ushort(pk1 & 0xFFFFu), 1.0f);
-                            const float4 u3 = v2_decode_mx4_fast(ushort(pk1 >> 16u), 1.0f);
-                            const uint cSub = blk * 32u + half16 * 16u;
-                            float2 raw;
-                            raw.x = dot(u0, *(threadgroup const float4*)(tg_h0 + cSub + 0u)) + dot(u1, *(threadgroup const float4*)(tg_h0 + cSub + 4u))
-                                  + dot(u2, *(threadgroup const float4*)(tg_h0 + cSub + 8u)) + dot(u3, *(threadgroup const float4*)(tg_h0 + cSub + 12u));
-                            raw.y = dot(u0, *(threadgroup const float4*)(tg_h1 + cSub + 0u)) + dot(u1, *(threadgroup const float4*)(tg_h1 + cSub + 4u))
-                                  + dot(u2, *(threadgroup const float4*)(tg_h1 + cSub + 8u)) + dot(u3, *(threadgroup const float4*)(tg_h1 + cSub + 12u));
-                            acc = fma(raw, float2(sc), acc);
+                float2 accRows[8];
+                for (uint q = 0u; q < 8u; ++q) accRows[q] = float2(0.0f);
+
+                for (uint halfPass = 0u; halfPass < 2u; ++halfPass) {
+                    const uint colBase512 = halfPass * 512u;
+                    const uint blkBase16  = halfPass * 16u;
+                    for (uint i = tid * 4u; i < 512u; i += 512u) {
+                        *(threadgroup float4*)(tg_h0 + i) = *(device const float4*)(intermIn + ulong(p0) * 1024ul + ulong(colBase512 + i));
+                        *(threadgroup float4*)(tg_h1 + i) = *(device const float4*)(intermIn + ulong(p1) * 1024ul + ulong(colBase512 + i));
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint q = 0u; q < 8u; ++q) {
+                        const uint r = rowBase + q * 2u + rowSub;
+                        if (r < 768u) {
+                            device const uchar* rPtr = slice + 417792ul + ulong(r) * 544ul;
+                            for (uint bSub = 0u; bSub < 16u; bSub += 8u) {
+                                const uint blk = blkBase16 + bSub + blkSub;
+                                device const uchar* bp = rPtr + blk * 17u;
+                                const float sc = v2_e8m0_scale(bp[16u]);
+                                const uint pk0 = v2_load_u32_unaligned(bp + half16 * 8u);
+                                const uint pk1 = v2_load_u32_unaligned(bp + half16 * 8u + 4u);
+                                const float4 u0 = float4(float2(tg_mxLut[pk0 & 255u]), float2(tg_mxLut[(pk0 >> 8u) & 255u]));
+                                const float4 u1 = float4(float2(tg_mxLut[(pk0 >> 16u) & 255u]), float2(tg_mxLut[pk0 >> 24u]));
+                                const float4 u2 = float4(float2(tg_mxLut[pk1 & 255u]), float2(tg_mxLut[(pk1 >> 8u) & 255u]));
+                                const float4 u3 = float4(float2(tg_mxLut[(pk1 >> 16u) & 255u]), float2(tg_mxLut[pk1 >> 24u]));
+                                const uint cSub = (bSub + blkSub) * 32u + half16 * 16u;
+                                float2 raw;
+                                raw.x = dot(u0, *(threadgroup const float4*)(tg_h0 + cSub + 0u)) + dot(u1, *(threadgroup const float4*)(tg_h0 + cSub + 4u))
+                                      + dot(u2, *(threadgroup const float4*)(tg_h0 + cSub + 8u)) + dot(u3, *(threadgroup const float4*)(tg_h0 + cSub + 12u));
+                                raw.y = dot(u0, *(threadgroup const float4*)(tg_h1 + cSub + 0u)) + dot(u1, *(threadgroup const float4*)(tg_h1 + cSub + 4u))
+                                      + dot(u2, *(threadgroup const float4*)(tg_h1 + cSub + 8u)) + dot(u3, *(threadgroup const float4*)(tg_h1 + cSub + 12u));
+                                accRows[q] = fma(raw, float2(sc), accRows[q]);
+                            }
                         }
                     }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                for (uint q = 0u; q < 8u; ++q) {
+                    const uint r = rowBase + q * 2u + rowSub;
+                    float2 acc = accRows[q];
                     acc += simd_shuffle_xor(acc, 8u);
                     acc += simd_shuffle_xor(acc, 4u);
                     acc += simd_shuffle_xor(acc, 2u);

@@ -60,8 +60,9 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
         XCTAssertEqual(cache.combinedHitRate, 0.0)
         XCTAssertEqual(cache.lookupCount, 0)
-        XCTAssertEqual(cache.dynamicTier1SlotCapacity, 370)
-        XCTAssertEqual(cache.tier2SlotCapacity, 1_200)
+        let baseline = V2MemoryArena.ArenaProfile.baseline4032
+        XCTAssertEqual(cache.dynamicTier1SlotCapacity, baseline.adaptiveTier1HobbitSlots)
+        XCTAssertEqual(cache.tier2SlotCapacity, baseline.tier2PosixExpertSlots)
         try cache.validateInvariants()
     }
 
@@ -71,13 +72,16 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
             hotExpertSlots: [],
             profile: .shifted4160
         )
-        XCTAssertEqual(cache.dynamicTier1SlotCapacity, 611)
-        XCTAssertEqual(cache.tier2SlotCapacity, 959)
-        XCTAssertEqual(cache.smallQueueCapacity, 191)
-        XCTAssertEqual(cache.mainQueueCapacity, 768)
+        let profile = V2MemoryArena.ArenaProfile.shifted4160
+        let t1Capacity = profile.adaptiveTier1HobbitSlots
+        let t2Capacity = profile.tier2PosixExpertSlots
+        XCTAssertEqual(cache.dynamicTier1SlotCapacity, t1Capacity)
+        XCTAssertEqual(cache.tier2SlotCapacity, t2Capacity)
+        XCTAssertEqual(cache.smallQueueCapacity, max(1, t2Capacity / 5))
+        XCTAssertEqual(cache.mainQueueCapacity, t2Capacity - max(1, t2Capacity / 5))
 
-        // Pin all 611 Dynamic Tier-1 slots simultaneously at `epoch = 10` (`activeGPUEpoch = 10`)!
-        for i in 0..<611 {
+        // Pin every Dynamic Tier-1 slot simultaneously at `epoch = 10` (`activeGPUEpoch = 10`)!
+        for i in 0..<t1Capacity {
             let ord = i % Self.moeBlocks.count
             let exp = i / Self.moeBlocks.count
             let resolved = try cache.insertPrefillScanColdMiss(
@@ -106,9 +110,16 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         let hit = try cache.lookupOrPromote(
             blockIdx: Self.moeBlocks[0], expertID: 0, epoch: 1, activeGPUEpoch: 0
         )
-        XCTAssertEqual(hit?.source, .tier1Pinned)
-        XCTAssertEqual(hit?.tier1DynamicIndex, -1)
-        XCTAssertEqual(cache.lookupCount, 1)
+        if V3ExactMXFP4Runtime.enabled {
+            // Exact all-MXFP4 default mode: the adaptive T1 arena has no permanently
+            // pinned slots, so a non-resident lookup reports a cold miss (no T1 allocation).
+            XCTAssertNil(hit)
+            XCTAssertEqual(cache.lookupCount, 1)
+        } else {
+            XCTAssertEqual(hit?.source, .tier1Pinned)
+            XCTAssertEqual(hit?.tier1DynamicIndex, -1)
+            XCTAssertEqual(cache.lookupCount, 1)
+        }
         try cache.validateInvariants()
     }
 
@@ -192,9 +203,10 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
 
     func testLateColdInsertPromotesExistingTier2WithoutDuplicateQueueEntry() throws {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
-        // Fill beyond Dynamic T1. Key 0 loses its T1 copy at step 371 and is
-        // demoted back to T2; its earlier T2 queue entry was already removed.
-        for step in 1...371 {
+        // Fill beyond Dynamic T1 so key 0 is evicted on the first over-capacity insert
+        // and demoted back to T2; its earlier T2 queue entry was already removed.
+        let capacity = cache.dynamicTier1SlotCapacity
+        for step in 1...(capacity + 1) {
             let index = step - 1
             let ord = index % Self.moeBlocks.count
             let expertID = index / Self.moeBlocks.count
@@ -211,8 +223,8 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
             blockIdx: Self.moeBlocks[0],
             expertID: 0,
             sliceData: nil,
-            epoch: 372,
-            activeGPUEpoch: 371
+            epoch: UInt64(capacity + 2),
+            activeGPUEpoch: UInt64(capacity + 1)
         )
         XCTAssertEqual(promoted.source, .tier2PosixPromoted)
         try cache.validateInvariants()
@@ -258,7 +270,7 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
 
     func testIdleZeroGPUEpochDoesNotBlockTier1Eviction() throws {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
-        for step in 1...371 {
+        for step in 1...(cache.dynamicTier1SlotCapacity + 1) {
             let index = step - 1
             let ord = index % Self.moeBlocks.count
             _ = try cache.insertColdMiss(
@@ -274,7 +286,8 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
 
     func testZeroEpochSentinelsAlsoAllowTier2Eviction() throws {
         let cache = V2S3FIFOExpertCache(moeBlockIndices: Self.moeBlocks, hotExpertSlots: [])
-        for step in 1...371 {
+        let totalSteps = cache.dynamicTier1SlotCapacity + cache.tier2SlotCapacity + 1
+        for step in 1...totalSteps {
             let index = step - 1
             let ord = index % Self.moeBlocks.count
             _ = try cache.insertColdMiss(

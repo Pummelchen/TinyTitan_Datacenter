@@ -1,7 +1,8 @@
 import Foundation
 
-/// Plan-only `+128 MiB` Tier-2 POSIX to Dynamic-Tier-1 working-set mapping
-/// for the final V2-M5.5 qualification. No copy or allocation is performed.
+/// Legacy plan-only `+128 MiB` Tier-2 POSIX to Dynamic-Tier-1 working-set
+/// mapping kept for the V2-M5.5 qualification test. It is not referenced by
+/// the V3 runtime path and performs no copy or allocation.
 public enum V2Tier2Promotion {
     public static let workingSetBytes = 128 * 1024 * 1024
     public static let sliceBytes = V2Constants.hobbitSliceBytes

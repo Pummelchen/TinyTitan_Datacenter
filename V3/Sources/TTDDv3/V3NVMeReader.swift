@@ -62,6 +62,7 @@ public final class V2NVMeReader: @unchecked Sendable {
     }
 
     private struct IndexedReadRequest: @unchecked Sendable {
+        let originalIndex: Int
         let requestIndex: Int
         let request: ReadRequest
     }
@@ -77,6 +78,7 @@ public final class V2NVMeReader: @unchecked Sendable {
         var batch: [IndexedReadRequest] = []
         var timings: [ReadTiming] = []
         var workerError: ReaderError? = nil
+        var onRequestCompleted: (@Sendable (Int) -> Void)? = nil
 
         init(workerIndex: Int, fd: Int32, affinityTag: Int32) {
             self.workerIndex = workerIndex
@@ -236,6 +238,25 @@ public final class V2NVMeReader: @unchecked Sendable {
     /// the two persistent workers, and waits for both.  Returned timings are in sorted-batch order.
     @discardableResult
     public func readBatchLBASorted(_ requests: [ReadRequest]) throws -> [ReadTiming] {
+        try readBatchLBASortedImpl(requests, onRequestCompleted: nil)
+    }
+
+    /// Same as `readBatchLBASorted(_:)`, invoking `onRequestCompleted(originalRequestIndex)`
+    /// from the worker thread immediately after each individual `pread` succeeds so callers
+    /// can publish slices progressively instead of waiting for the whole batch.
+    @discardableResult
+    public func readBatchLBASorted(
+        _ requests: [ReadRequest],
+        onRequestCompleted: @escaping @Sendable (Int) -> Void
+    ) throws -> [ReadTiming] {
+        try readBatchLBASortedImpl(requests, onRequestCompleted: onRequestCompleted)
+    }
+
+    @discardableResult
+    private func readBatchLBASortedImpl(
+        _ requests: [ReadRequest],
+        onRequestCompleted: (@Sendable (Int) -> Void)?
+    ) throws -> [ReadTiming] {
         guard !requests.isEmpty else { return [] }
         guard requests.count <= bounceWindowSlices else {
             throw ReaderError.invalidBatch(
@@ -288,6 +309,7 @@ public final class V2NVMeReader: @unchecked Sendable {
             totalBytesRead &+= UInt64(done)
             lastMeasuredGiBPerSecond = gibPerSec
             statsLock.unlock()
+            onRequestCompleted?(0)
             return [
                 ReadTiming(
                     requestIndex: 0,
@@ -305,7 +327,7 @@ public final class V2NVMeReader: @unchecked Sendable {
             return lhs.offset < rhs.offset
         }
         let sorted = ordered.enumerated().map { position, item in
-            IndexedReadRequest(requestIndex: position, request: item.element)
+            IndexedReadRequest(originalIndex: item.offset, requestIndex: position, request: item.element)
         }
         var buckets = [[IndexedReadRequest]](repeating: [], count: 4)
         for (index, request) in sorted.enumerated() {
@@ -315,10 +337,10 @@ public final class V2NVMeReader: @unchecked Sendable {
         let batchStartUs = V2Trace.continuousTimeMicroseconds()
         let skipEmptyWorkers = ProcessInfo.processInfo.environment["TTDD_V3_NVME_SKIP_EMPTY"] != "0"
         if skipEmptyWorkers {
-            if !buckets[0].isEmpty { Self.dispatch(to: worker0, batch: buckets[0]) }
-            if !buckets[1].isEmpty { Self.dispatch(to: worker1, batch: buckets[1]) }
-            if !buckets[2].isEmpty { Self.dispatch(to: worker2, batch: buckets[2]) }
-            if !buckets[3].isEmpty { Self.dispatch(to: worker3, batch: buckets[3]) }
+            if !buckets[0].isEmpty { Self.dispatch(to: worker0, batch: buckets[0], onRequestCompleted: onRequestCompleted) }
+            if !buckets[1].isEmpty { Self.dispatch(to: worker1, batch: buckets[1], onRequestCompleted: onRequestCompleted) }
+            if !buckets[2].isEmpty { Self.dispatch(to: worker2, batch: buckets[2], onRequestCompleted: onRequestCompleted) }
+            if !buckets[3].isEmpty { Self.dispatch(to: worker3, batch: buckets[3], onRequestCompleted: onRequestCompleted) }
             let result0 = buckets[0].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker0)
             let result1 = buckets[1].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker1)
             let result2 = buckets[2].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker2)
@@ -343,10 +365,10 @@ public final class V2NVMeReader: @unchecked Sendable {
             }
             return merged
         }
-        Self.dispatch(to: worker0, batch: buckets[0])
-        Self.dispatch(to: worker1, batch: buckets[1])
-        Self.dispatch(to: worker2, batch: buckets[2])
-        Self.dispatch(to: worker3, batch: buckets[3])
+        Self.dispatch(to: worker0, batch: buckets[0], onRequestCompleted: onRequestCompleted)
+        Self.dispatch(to: worker1, batch: buckets[1], onRequestCompleted: onRequestCompleted)
+        Self.dispatch(to: worker2, batch: buckets[2], onRequestCompleted: onRequestCompleted)
+        Self.dispatch(to: worker3, batch: buckets[3], onRequestCompleted: onRequestCompleted)
         let result0 = Self.waitIdle(context: worker0)
         let result1 = Self.waitIdle(context: worker1)
         let result2 = Self.waitIdle(context: worker2)
@@ -444,6 +466,9 @@ public final class V2NVMeReader: @unchecked Sendable {
                                 bytesRead: done
                             )
                         )
+                            if firstErr == nil {
+                                ctx.onRequestCompleted?(job.originalIndex)
+                            }
                             if firstErr != nil { break }
                         }
                     }
@@ -466,11 +491,16 @@ public final class V2NVMeReader: @unchecked Sendable {
         return tid
     }
 
-    private static func dispatch(to ctx: WorkerContext, batch: [IndexedReadRequest]) {
+    private static func dispatch(
+        to ctx: WorkerContext,
+        batch: [IndexedReadRequest],
+        onRequestCompleted: (@Sendable (Int) -> Void)?
+    ) {
         pthread_mutex_lock(&ctx.mutex)
         ctx.batch = batch
         ctx.timings = []
         ctx.workerError = nil
+        ctx.onRequestCompleted = onRequestCompleted
         ctx.hasWork = !batch.isEmpty
         if ctx.hasWork { pthread_cond_signal(&ctx.cond) }
         pthread_mutex_unlock(&ctx.mutex)
@@ -483,6 +513,7 @@ public final class V2NVMeReader: @unchecked Sendable {
         }
         let error = ctx.workerError
         let timings = ctx.timings
+        ctx.onRequestCompleted = nil
         pthread_mutex_unlock(&ctx.mutex)
         return (error, timings)
     }

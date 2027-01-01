@@ -128,7 +128,8 @@ public enum V2PrefixDiskCache {
 
         var out = Data()
         out.reserveCapacity(
-            headerBytes + tokenCount * 4 + pageCount * gdpBytes
+            headerBytes + tokenCount * 4
+                + pageCount * (V2RadixCoWStatePool.q8KVPageBytes + indexerPageBytes)
                 + snapshot.gdpData.count + digestBytes
         )
         out.append(contentsOf: magic)

@@ -145,7 +145,9 @@ public final class V2MetricsWriter: @unchecked Sendable {
         lock.lock()
         current = snapshot
         lock.unlock()
-        queue.async { [weak self] in self?.writeNow() }
+        // `init` starts a 0.25 s repeating timer that performs the atomic sidecar write.
+        // Keeping `update` allocation/write-free avoids a JSON encode + temp-file rename
+        // on every decode step while metrics stay at most 0.25 s stale for monitors.
     }
 
     public func snapshot() -> V2MetricsSnapshot? {

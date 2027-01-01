@@ -321,6 +321,110 @@ final class V3PerformanceProbeTests: XCTestCase {
             "accept_per_step": Double(measuredEmitted) / Double(steps),
         ])
     }
+
+    /// Stochastic Tree-MTP live-ring probe: exercises the default served sampling
+    /// (`temperature=1.0, min_p=0.005`) that gathers full-vocab logits across all
+    /// four ranks via chunked `broadcastBF16` (`<= 32,704` U16 per frame).
+    func testV3TreeMTPStochasticProbe() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_TREE_STOCHASTIC_PROBE"] == "1" else {
+            throw XCTSkip("set TTDD_V3_TREE_STOCHASTIC_PROBE=1 across all four ranks")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), (0...3).contains(rank) else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let srcRoot = home.appending(path: "Downloads/TTDD/models/mistral5nano-fast")
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let prompt = try promptTokens(rank: rank)
+        let env = ProcessInfo.processInfo.environment
+        let warmup = Int(env["TTDD_V3_TREE_STOCHASTIC_WARMUP"] ?? "") ?? 2
+        let steps = Int(env["TTDD_V3_TREE_STOCHASTIC_STEPS"] ?? "") ?? 6
+        let sampling = V2SamplingParameters(temperature: 1.0, minP: 0.005)
+        try runner.openSession(0, seed: 0x2026_0102_5300)
+        defer { try? runner.closeSession(0) }
+        var next = try runner.prefillSession(
+            sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false
+        )
+        var measured: [Int] = []
+        for step in 0..<(warmup + steps) {
+            let out = try runner.stepDecodeTreeMTP(activeSessions: [
+                .init(sessionID: 0, rootTokenID: next, sampling: sampling)
+            ])
+            let res = out.sessionResults[0]
+            if step >= warmup {
+                measured.append(contentsOf: res.acceptedTokens)
+                measured.append(res.bonusToken)
+            }
+            next = res.bonusToken
+        }
+        V2Trace.emit([
+            "task": "V3-TREE-STOCHASTIC-PROBE",
+            "rank": rank,
+            "steps": steps,
+            "emitted": measured.count,
+            "seq_head": Array(measured.prefix(8)),
+            "seq_tail": Array(measured.suffix(4)),
+        ])
+    }
+
+    /// Prefill + first decode-step probe for the prefill→decode cache handoff
+    /// (direct-T1 prefill DMA, transient-scan demotion policy, first-decode prefetch).
+    func testV3PrefillFirstDecodeProbe() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_PREFILL_PROBE"] == "1" else {
+            throw XCTSkip("set TTDD_V3_PREFILL_PROBE=1 across all four ranks")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), (0...3).contains(rank) else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let srcRoot = home.appending(path: "Downloads/TTDD/models/mistral5nano-fast")
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let prompt = try promptTokens(rank: rank)
+        try runner.openSession(0, seed: 0x2026_0102_4800)
+        defer { try? runner.closeSession(0) }
+        let tP0 = V2Trace.continuousTimeMicroseconds()
+        var next = try runner.prefillSession(
+            sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false
+        )
+        let prefillUs = V2Trace.continuousTimeMicroseconds() - tP0
+        var stepMs: [Double] = []
+        for _ in 0..<4 {
+            let t0 = V2Trace.continuousTimeMicroseconds()
+            let out = try runner.stepDecodeK0(activeSessions: [(0, next)])
+            next = out[0]
+            stepMs.append(Double(V2Trace.continuousTimeMicroseconds() - t0) / 1_000.0)
+        }
+        V2Trace.emit([
+            "task": "V3-PREFILL-PROBE",
+            "rank": rank,
+            "prompt_tokens": prompt.count,
+            "prefill_ms": Double(prefillUs) / 1_000.0,
+            "first_step_ms": stepMs[0],
+            "step2_ms": stepMs[1],
+            "steps_ms": stepMs,
+            "first_token": next,
+        ])
+    }
 }
 
 extension V3PerformanceProbeTests {

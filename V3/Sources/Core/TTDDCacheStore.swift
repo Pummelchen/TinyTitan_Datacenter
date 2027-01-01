@@ -993,10 +993,10 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     /// Publishes the owning TTDD process's KV cache stats into the cache metrics JSON so the
     /// monitor cache page can show per-node KV mode/RAM/disk state. Safe to call periodically.
-    public func updateKVStats(_ stats: TTDDKVStatsFile?) {
+    public func updateKVStats(_ stats: TTDDKVStatsFile?, force: Bool = true) {
         lock.lock()
         latestKVStats = stats
-        maybeWriteMetricsLocked(force: true)
+        maybeWriteMetricsLocked(force: force)
         lock.unlock()
     }
 

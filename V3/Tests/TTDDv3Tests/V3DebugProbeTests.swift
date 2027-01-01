@@ -6,6 +6,19 @@ import XCTest
 final class V2DebugProbeTests: XCTestCase {
     private let prompt = [1, 1_045, 2_319, 4_112, 819, 3_709, 5_513, 4_961]
 
+    func testTraceDumpRequiresProbeFlag() throws {
+        XCTAssertNoThrow(try V2DistributedModelRunner.validateTraceDumpEnvironment([:]))
+        XCTAssertNoThrow(try V2DistributedModelRunner.validateTraceDumpEnvironment(
+            ["TTDD_V3_TRACE_DUMP": "/tmp/x", "TTDD_V3_PROBE": "1"]
+        ))
+        XCTAssertThrowsError(try V2DistributedModelRunner.validateTraceDumpEnvironment(
+            ["TTDD_V3_TRACE_DUMP": "/tmp/x"]
+        ))
+        XCTAssertThrowsError(try V2DistributedModelRunner.validateTraceDumpEnvironment(
+            ["TTDD_V3_TRACE_DUMP": "/tmp/x", "TTDD_V3_PROBE": "0"]
+        ))
+    }
+
     func testDebugK0ProfileAndTreeMTPFirstSteps() throws {
         guard ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_PROBE"] == "1" else {
             throw XCTSkip("set TTDD_V2_DEBUG_PROBE=1 across all 4 ranks")

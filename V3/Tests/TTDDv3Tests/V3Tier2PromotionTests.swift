@@ -4,24 +4,34 @@ import XCTest
 
 final class V2Tier2PromotionTests: XCTestCase {
     func testExact128MiBWorkingSetMappingAndValidation() throws {
-        XCTAssertEqual(V2Tier2Promotion.workingSetSliceCount, 241)
-        XCTAssertEqual(V2Tier2Promotion.actualWorkingSetBytes, 134_250_496)
+        let sliceBytes = V2Constants.hobbitSliceBytes
+        let expectedSlots = (V2Tier2Promotion.workingSetBytes + sliceBytes - 1) / sliceBytes
+        let expectedBytes = expectedSlots * sliceBytes
+        XCTAssertEqual(V2Tier2Promotion.workingSetSliceCount, expectedSlots)
+        XCTAssertEqual(V2Tier2Promotion.actualWorkingSetBytes, expectedBytes)
+        if V3ExactMXFP4Runtime.enabled {
+            XCTAssertEqual(expectedSlots, 161)
+            XCTAssertEqual(expectedBytes, 134_529_024)
+        } else {
+            XCTAssertEqual(expectedSlots, 241)
+            XCTAssertEqual(expectedBytes, 134_250_496)
+        }
         XCTAssertEqual(
-            Double(V2Tier2Promotion.actualWorkingSetBytes) / (1024.0 * 1024.0),
-            128.03125,
-            accuracy: 0.000001
+            Double(expectedBytes) / (1024.0 * 1024.0),
+            Double(V2Tier2Promotion.workingSetBytes) / (1024.0 * 1024.0),
+            accuracy: Double(sliceBytes) / (1024.0 * 1024.0)
         )
         XCTAssertLessThanOrEqual(V2Tier2Promotion.workingSetSliceCount, V2Constants.dynamicTier1HobbitSlots)
 
         let copies = try V2Tier2Promotion.makeWorkingSet(
-            sourceTier2Slots: Array(0..<241),
-            destinationTier1Slots: Array(0..<241)
+            sourceTier2Slots: Array(0..<expectedSlots),
+            destinationTier1Slots: Array(0..<expectedSlots)
         )
-        XCTAssertEqual(copies.count, 241)
+        XCTAssertEqual(copies.count, expectedSlots)
         XCTAssertEqual(copies.first?.sourceOffset, 0)
-        XCTAssertEqual(copies.last?.sourceTier2Slot, 240)
-        XCTAssertEqual(copies.last?.destinationTier1Slot, 240)
-        XCTAssertEqual(copies.last?.byteCount, Hobbit2D32Layout.sliceBytes)
+        XCTAssertEqual(copies.last?.sourceTier2Slot, expectedSlots - 1)
+        XCTAssertEqual(copies.last?.destinationTier1Slot, expectedSlots - 1)
+        XCTAssertEqual(copies.last?.byteCount, V2Tier2Promotion.sliceBytes)
         XCTAssertTrue(copies.allSatisfy(\.requiresPayloadVerification))
         XCTAssertEqual(
             copies.reduce(0) { $0 + $1.byteCount },
@@ -29,13 +39,26 @@ final class V2Tier2PromotionTests: XCTestCase {
         )
 
         XCTAssertThrowsError(try V2Tier2Promotion.makeWorkingSet(
-            sourceTier2Slots: Array(0..<240), destinationTier1Slots: Array(0..<241)
-        )) { XCTAssertEqual($0 as? V2Tier2Promotion.Error, .invalidWorkingSetSize(actual: 240, expected: 241)) }
+            sourceTier2Slots: Array(0..<(expectedSlots - 1)),
+            destinationTier1Slots: Array(0..<expectedSlots)
+        )) {
+            XCTAssertEqual(
+                $0 as? V2Tier2Promotion.Error,
+                .invalidWorkingSetSize(actual: expectedSlots - 1, expected: expectedSlots)
+            )
+        }
         XCTAssertThrowsError(try V2Tier2Promotion.makeWorkingSet(
-            sourceTier2Slots: Array(0..<241), destinationTier1Slots: Array(0..<240)
-        )) { XCTAssertEqual($0 as? V2Tier2Promotion.Error, .insufficientTier1Slots(required: 241, available: 240)) }
+            sourceTier2Slots: Array(0..<expectedSlots),
+            destinationTier1Slots: Array(0..<(expectedSlots - 1))
+        )) {
+            XCTAssertEqual(
+                $0 as? V2Tier2Promotion.Error,
+                .insufficientTier1Slots(required: expectedSlots, available: expectedSlots - 1)
+            )
+        }
         XCTAssertThrowsError(try V2Tier2Promotion.makeWorkingSet(
-            sourceTier2Slots: Array(repeating: 0, count: 241), destinationTier1Slots: Array(0..<241)
+            sourceTier2Slots: Array(repeating: 0, count: expectedSlots),
+            destinationTier1Slots: Array(0..<expectedSlots)
         )) { XCTAssertEqual($0 as? V2Tier2Promotion.Error, .duplicateSlot("Tier-2 source")) }
 
         V2Trace.emit([

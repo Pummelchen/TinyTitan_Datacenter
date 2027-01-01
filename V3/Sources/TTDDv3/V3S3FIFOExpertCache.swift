@@ -1,12 +1,20 @@
 import Darwin
 import Foundation
 
-/// Two-tier scan-resistant `S3-FIFO` expert cache (`V2-M1.2`):
-/// - **Tier-1 `IOGPU` (`3,058` target slots):**
-///   - `2,688` permanently pinned hot slots (`1,472` `MXFP4` `816 KiB` + `1,216` `HOBBIT-2D32` `544 KiB`), `O(1)` lookup, never evicted.
-///   - `370` Dynamic Tier-1 `HOBBIT-2D32` (`544 KiB`) slots protected against in-flight GPU overwrite via `pinnedStepEpoch >= activeGPUEpoch`.
-/// - **Tier-2 Unwired POSIX (`1,200` `544 KiB` slots = `4,258` total RAM target slots/node):**
-///   - `Small` FIFO (`240` slots = `20%`), `Main` FIFO (`960` slots = `80%`), `Ghost` ring (`14,336` metadata-only entries = `512/layer`, `0` payload bytes), 2-bit `freq` (`0..3`).
+/// Two-tier scan-resistant `S3-FIFO` expert cache (`V2-M1.2`, exact all-MXFP4 default):
+/// - **Tier-1 `IOGPU` (profile-dependent, `ArenaProfile.adaptiveTier1HobbitSlots`):**
+///   - Exact all-MXFP4 default: `3,067` adaptive `816 KiB` slots (`2,726` base + `341`
+///     MTP-borrowed) with `0` fixed seeds/layer; the `512` Variant-D MTP `544 KiB`
+///     slots sit outside the cache.
+///   - Legacy HOBBIT profiles: `2,688` pinned hot slots (`1,472` `MXFP4` `816 KiB`
+///     + `1,216` `HOBBIT-2D32` `544 KiB`) plus `370` (`611` shifted) dynamic slots.
+///   - All dynamic slots are protected against in-flight GPU overwrite via
+///     `pinnedStepEpoch >= activeGPUEpoch`.
+/// - **Tier-2 Unwired POSIX (profile-dependent, `tier2PosixExpertSlots`):**
+///   - Exact default: `800` `816 KiB` slots (`160` `Small` / `640` `Main`).
+///   - Legacy HOBBIT baseline: `1,200` `544 KiB` slots (`240` `Small` / `960` `Main`).
+///   - `Ghost` ring (`14,336` metadata-only entries = `512/layer`, `0` payload bytes),
+///     2-bit `freq` (`0..3`).
 public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public enum ExpertFormat: UInt8, Equatable, Sendable {
         case mxfp4 = 0
@@ -46,7 +54,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             case .invalidBlockOrExpert(let b, let e):
                 return "invalid MoE block \(b) or expert \(e)"
             case .allDynamicTier1SlotsPinned(let ep, let gpu):
-                return "all 370 Dynamic Tier-1 slots are pinned at epoch \(ep) (activeGPUEpoch=\(gpu))"
+                return "all Dynamic Tier-1 slots are pinned at epoch \(ep) (activeGPUEpoch=\(gpu))"
             case .allTier2SlotsPinned(let ep):
                 return "all Tier-2 S3-FIFO slots are pinned at epoch \(ep)"
             case .cacheInvariant(let message):
@@ -55,8 +63,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         }
     }
 
-    public static let dynamicTier1Capacity: Int = V2Constants.dynamicTier1HobbitSlots // 370 (baseline)
-    public static let tier2Capacity: Int = V2Constants.tier2PosixExpertSlots          // 1,200 (baseline)
+    public static let dynamicTier1Capacity: Int = V2Constants.dynamicTier1HobbitSlots // legacy HOBBIT baseline 370
+    public static let tier2Capacity: Int = V2Constants.tier2PosixExpertSlots          // legacy HOBBIT baseline 1,200
     private static let newColdT1Freq: UInt8 = UInt8(min(3, max(0, Int(
         ProcessInfo.processInfo.environment["TTDD_V3_T1_NEW_FREQ"] ?? ""
     ) ?? 0)))
@@ -67,6 +75,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private static let t1HotVictimToMainEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_HOT_TO_MAIN"] != "0"
     private static let t1DemoteToT2Enabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE"] != "0"
     private static let t1DemoteOnlyWarm = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE_WARM_ONLY"] == "1"
+    private static let prefillSkipDemoteEnabled =
+        ProcessInfo.processInfo.environment["TTDD_V3_PREFILL_SKIP_DEMOTE"] != "0"
     private static let prefetchProtectWarm = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_PROTECT_WARM"] == "1"
 
     /// Reservation for direct NVMe DMA into the Dynamic Tier-1 slot (zero extra
@@ -122,7 +132,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private var t1Inflight: [Bool]
     private var t1Prefetched: [Bool]
     private var keyToT1Slot: [Int16] // count == 14,336 (-1 if not in dynamic T1)
+    private var keyToInflightT1Slot: [Int16] // in-flight direct-prefetch reservations
     private var t1ClockHand: Int = 0
+    private let inflightCondition = NSCondition()
 
     // Tier-2 POSIX S3-FIFO (`1,200` baseline / `959` `.shifted4160` physical 544 KiB slots)
     private var t2Key: [Int32]
@@ -227,6 +239,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         self.t1Inflight = [Bool](repeating: false, count: dynCap)
         self.t1Prefetched = [Bool](repeating: false, count: dynCap)
         self.keyToT1Slot = [Int16](repeating: -1, count: V2Constants.totalTargetExperts)
+        self.keyToInflightT1Slot = [Int16](repeating: -1, count: V2Constants.totalTargetExperts)
         // Seed the adaptive T1 pool with the 1,216 preloaded warm HOBBIT slices
         // (they were physically loaded into `adaptiveTier1Offset` by the arena).
         var seeded = 0
@@ -461,7 +474,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         sliceData: UnsafeRawPointer?,
         epoch: UInt64,
         activeGPUEpoch: UInt64,
-        intoMain: Bool = false
+        intoMain: Bool = false,
+        initialFreq: UInt8? = nil,
+        markWarm: Bool = false
     ) throws -> ResolvedSlot {
         let ord = moeOrdinal(forBlock: blockIdx)
         guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
@@ -573,8 +588,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             }
         }
         t1Key[dynSlot] = Int32(key)
-        t1Freq[dynSlot] = Self.newColdT1Freq
-        t1Warm[dynSlot] = false
+        t1Freq[dynSlot] = initialFreq ?? Self.newColdT1Freq
+        t1Warm[dynSlot] = markWarm
         t1PinnedEpoch[dynSlot] = epoch
         keyToT1Slot[key] = Int16(dynSlot)
 
@@ -593,7 +608,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         blockIdx: Int,
         expertID: Int,
         epoch: UInt64,
-        activeGPUEpoch: UInt64
+        activeGPUEpoch: UInt64,
+        transientScan: Bool = false
     ) throws -> ColdMissReservation {
         let ord = moeOrdinal(forBlock: blockIdx)
         guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else {
@@ -640,7 +656,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             }
             if epoch > t2PinnedEpoch[curT2] { t2PinnedEpoch[curT2] = epoch }
             clearGhostBitLocked(key)
-            let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+            let dynSlot = try allocateDynamicTier1SlotLocked(
+                epoch: epoch, activeGPUEpoch: activeGPUEpoch, transientScan: transientScan
+            )
             if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
                 memcpy(
                     t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes),
@@ -666,7 +684,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 destination: nil, needsDMA: false
             )
         }
-        let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+        let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch, transientScan: transientScan)
         clearGhostBitLocked(key)
         t1Key[dynSlot] = Int32(key)
         t1Freq[dynSlot] = Self.newColdT1Freq
@@ -722,46 +740,110 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         t1Warm[slot] = false
         t1Inflight[slot] = true
         t1Prefetched[slot] = true
+        keyToInflightT1Slot[key] = Int16(slot)
         let destination = base.advanced(by: slot * V2Constants.hobbitSliceBytes)
         return PrefetchT1Reservation(
             blockIdx: blockIdx, expertID: expertID, key: key, slot: slot, destination: destination
         )
     }
 
-    public func commitPrefetchT1(_ reservation: PrefetchT1Reservation) {
+    /// True while a direct-T1 prefetch reservation for `(blockIdx, expertID)` has been
+    /// reserved but not yet committed/cancelled.
+    public func isPrefetchInflight(blockIdx: Int, expertID: Int) -> Bool {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else { return false }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
+        return Int(keyToInflightT1Slot[key]) >= 0
+    }
+
+    /// Waits for an in-flight direct-T1 prefetch of `(blockIdx, expertID)` to finish and
+    /// then resolves it through the normal cache hit path. Used by demand slot resolution
+    /// so it never issues a duplicate `pread` for a slice already being DMA'd.
+    public func waitForInflightPrefetch(
+        blockIdx: Int,
+        expertID: Int,
+        epoch: UInt64,
+        activeGPUEpoch: UInt64,
+        timeoutMs: UInt32 = 5_000
+    ) -> ResolvedSlot? {
+        let ord = moeOrdinal(forBlock: blockIdx)
+        guard ord >= 0, expertID >= 0, expertID < V2Constants.routedExpertsPerBlock else { return nil }
+        let key = ord * V2Constants.routedExpertsPerBlock + expertID
+        let deadline = Date().timeIntervalSince1970 + Double(timeoutMs) / 1000.0
+        while true {
+            os_unfair_lock_lock(&lock)
+            let inflight = Int(keyToInflightT1Slot[key])
+            let resident = Int(keyToT1Slot[key]) >= 0 || Int(keyToT2Slot[key]) >= 0
+            os_unfair_lock_unlock(&lock)
+            if inflight < 0 || resident {
+                return try? lookupOrPromote(
+                    blockIdx: blockIdx, expertID: expertID,
+                    epoch: epoch, activeGPUEpoch: activeGPUEpoch
+                )
+            }
+            if Date().timeIntervalSince1970 >= deadline { return nil }
+            inflightCondition.lock()
+            _ = inflightCondition.wait(until: Date().addingTimeInterval(0.001))
+            inflightCondition.unlock()
+        }
+    }
+
+    private func signalInflightChanged() {
+        inflightCondition.lock()
+        inflightCondition.broadcast()
+        inflightCondition.unlock()
+    }
+
+    public func commitPrefetchT1(_ reservation: PrefetchT1Reservation) {
+        var inflightCleared = false
+        os_unfair_lock_lock(&lock)
         let slot = reservation.slot
-        guard slot >= 0, slot < dynamicTier1SlotCapacity,
-              t1Inflight[slot], t1Key[slot] == Int32(reservation.key) else { return }
-        if Int(keyToT1Slot[reservation.key]) < 0 {
-            keyToT1Slot[reservation.key] = Int16(slot)
-            t1Inflight[slot] = false
-            prefetchT1Inserts &+= 1
-        } else {
+        if slot >= 0, slot < dynamicTier1SlotCapacity,
+           t1Inflight[slot], t1Key[slot] == Int32(reservation.key) {
+            if Int(keyToInflightT1Slot[reservation.key]) == slot {
+                keyToInflightT1Slot[reservation.key] = -1
+                inflightCleared = true
+            }
+            if Int(keyToT1Slot[reservation.key]) < 0 {
+                keyToT1Slot[reservation.key] = Int16(slot)
+                t1Inflight[slot] = false
+                prefetchT1Inserts &+= 1
+            } else {
+                t1Key[slot] = -1
+                t1Freq[slot] = 0
+                t1PinnedEpoch[slot] = 0
+                t1Warm[slot] = false
+                t1Inflight[slot] = false
+                t1Prefetched[slot] = false
+                prefetchT1Discards &+= 1
+            }
+        }
+        os_unfair_lock_unlock(&lock)
+        if inflightCleared { signalInflightChanged() }
+    }
+
+    public func cancelPrefetchT1(_ reservation: PrefetchT1Reservation) {
+        var inflightCleared = false
+        os_unfair_lock_lock(&lock)
+        let slot = reservation.slot
+        if slot >= 0, slot < dynamicTier1SlotCapacity,
+           t1Inflight[slot], t1Key[slot] == Int32(reservation.key),
+           Int(keyToT1Slot[reservation.key]) < 0 {
+            if Int(keyToInflightT1Slot[reservation.key]) == slot {
+                keyToInflightT1Slot[reservation.key] = -1
+                inflightCleared = true
+            }
             t1Key[slot] = -1
             t1Freq[slot] = 0
             t1PinnedEpoch[slot] = 0
             t1Warm[slot] = false
             t1Inflight[slot] = false
             t1Prefetched[slot] = false
-            prefetchT1Discards &+= 1
         }
-    }
-
-    public func cancelPrefetchT1(_ reservation: PrefetchT1Reservation) {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        let slot = reservation.slot
-        guard slot >= 0, slot < dynamicTier1SlotCapacity,
-              t1Inflight[slot], t1Key[slot] == Int32(reservation.key) else { return }
-        guard Int(keyToT1Slot[reservation.key]) < 0 else { return }
-        t1Key[slot] = -1
-        t1Freq[slot] = 0
-        t1PinnedEpoch[slot] = 0
-        t1Warm[slot] = false
-        t1Inflight[slot] = false
-        t1Prefetched[slot] = false
+        os_unfair_lock_unlock(&lock)
+        if inflightCleared { signalInflightChanged() }
     }
 
     /// Rolls back a reservation whose direct DMA failed. Only slots that were
@@ -902,7 +984,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             }
             if epoch > t2PinnedEpoch[curT2] { t2PinnedEpoch[curT2] = epoch }
             clearGhostBitLocked(key)
-            let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+            let dynSlot = try allocateDynamicTier1SlotLocked(
+                epoch: epoch, activeGPUEpoch: activeGPUEpoch, transientScan: true
+            )
             if let t1Base = dynamicTier1Base, let t2Base = posixTier2Base {
                 memcpy(
                     t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes),
@@ -926,7 +1010,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         }
 
         clearGhostBitLocked(key)
-        let dynSlot = try allocateDynamicTier1SlotLocked(epoch: epoch, activeGPUEpoch: activeGPUEpoch)
+        let dynSlot = try allocateDynamicTier1SlotLocked(
+            epoch: epoch, activeGPUEpoch: activeGPUEpoch, transientScan: true
+        )
         if let t1Base = dynamicTier1Base, let src = sliceData {
             memcpy(t1Base.advanced(by: dynSlot * V2Constants.hobbitSliceBytes), src, V2Constants.hobbitSliceBytes)
         }
@@ -956,14 +1042,18 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     /// caps the allocator at the non-borrowing base capacity. Returns `true` when
     /// the borrowed region may have overwritten MTP bytes and must be reloaded.
     public func disableBorrowedTier1SlotsForMTP() -> Bool {
+        var clearedInflight = false
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
         let wasDirty = borrowedRegionDirty
         if activeDynamicTier1SlotCapacity > baseDynamicTier1SlotCapacity {
             for slot in baseDynamicTier1SlotCapacity..<dynamicTier1SlotCapacity {
                 let oldKey = Int(t1Key[slot])
-                if oldKey >= 0 && oldKey < keyToT1Slot.count && keyToT1Slot[oldKey] == Int16(slot) {
-                    keyToT1Slot[oldKey] = -1
+                if oldKey >= 0 && oldKey < keyToT1Slot.count {
+                    if keyToT1Slot[oldKey] == Int16(slot) { keyToT1Slot[oldKey] = -1 }
+                    if keyToInflightT1Slot[oldKey] == Int16(slot) {
+                        keyToInflightT1Slot[oldKey] = -1
+                        clearedInflight = true
+                    }
                 }
                 t1Key[slot] = -1
                 t1Freq[slot] = 0
@@ -976,18 +1066,24 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             if t1ClockHand >= activeDynamicTier1SlotCapacity { t1ClockHand = 0 }
         }
         borrowedRegionDirty = false
+        os_unfair_lock_unlock(&lock)
+        if clearedInflight { signalInflightChanged() }
         return wasDirty
     }
 
     /// Invalidates all Dynamic Tier-1 `IOGPU` resident keys (preserving Tier-2 POSIX `1,200` warm/cached slices intact!)
     /// after `Profile 0` temporarily reuses the Dynamic Tier-1 `IOGPU` byte range for `816 KiB` lossless `MXFP4` staging.
     public func invalidateDynamicTier1Slots() {
+        var clearedInflight = false
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
         for slot in 0..<dynamicTier1SlotCapacity {
             let oldKey = Int(t1Key[slot])
-            if oldKey >= 0 && oldKey < keyToT1Slot.count && keyToT1Slot[oldKey] == Int16(slot) {
-                keyToT1Slot[oldKey] = -1
+            if oldKey >= 0 && oldKey < keyToT1Slot.count {
+                if keyToT1Slot[oldKey] == Int16(slot) { keyToT1Slot[oldKey] = -1 }
+                if keyToInflightT1Slot[oldKey] == Int16(slot) {
+                    keyToInflightT1Slot[oldKey] = -1
+                    clearedInflight = true
+                }
             }
             t1Key[slot] = -1
             t1Freq[slot] = 0
@@ -997,6 +1093,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             t1Prefetched[slot] = false
         }
         t1ClockHand = 0
+        os_unfair_lock_unlock(&lock)
+        if clearedInflight { signalInflightChanged() }
     }
 
     public func resetTelemetry() {
@@ -1108,7 +1206,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private func allocateDynamicTier1SlotLocked(
         epoch: UInt64,
         activeGPUEpoch: UInt64,
-        allowWarmEviction: Bool = true
+        allowWarmEviction: Bool = true,
+        transientScan: Bool = false
     ) throws -> Int {
         // Protect both the active GPU epoch and the current/prefetch epoch. Zero is
         // an idle/unknown sentinel, not an epoch that protects every occupied slot.
@@ -1144,7 +1243,9 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             // fails, the victim remains untouched in T1 and the error is propagated.
             let existingT2 = Int(keyToT2Slot[oldKey])
             let wasHot = t1Warm[slot]
-            if existingT2 < 0 && Self.t1DemoteToT2Enabled && (wasHot || !Self.t1DemoteOnlyWarm) {
+            let skipDemotion = transientScan && Self.prefillSkipDemoteEnabled
+            if existingT2 < 0 && Self.t1DemoteToT2Enabled && !skipDemotion
+                && (wasHot || !Self.t1DemoteOnlyWarm) {
                 let demoteToMain = Self.t1VictimIntoMainEnabled
                     || (Self.t1HotVictimToMainEnabled && wasHot)
                 let t2Victim = try acquireTier2SlotLocked(insertIntoMain: demoteToMain, currentEpoch: epoch)
@@ -1277,7 +1378,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 mainQueue.append(cand)
                 continue
             }
-            try removeTier2KeyLocked(cand, recordGhost: false)
+            try removeTier2KeyLocked(cand, recordGhost: true)
             return cand
         }
         return nil

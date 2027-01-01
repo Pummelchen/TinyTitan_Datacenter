@@ -156,6 +156,16 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
     public let linearPipelines: Q8G32LinearPipelines
     public let moePipelines: BimodalLatentMoEPipelines
     public let attnPipelines: TreeGDPAndSparseMQAPipelines
+    private static let signalOnlyFlag: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
+    private static let noMacroBoundaryWaitFlag: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_NO_MACRO_BOUNDARY_WAIT"] == "1"
+    private static let ringEveryValue: Int = {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_RING_EVERY"], let v = Int(raw) {
+            return max(1, v)
+        }
+        return 1
+    }()
 
     /// Builds the canonical `40`-block topology from `Mistral5NanoModelGeometry` (or verified default Nano block table when unit-testing without model files).
     public static func canonical40BlockTopology(geometry: Mistral5NanoModelGeometry? = nil) -> [BlockKindDescriptor] {
@@ -377,14 +387,14 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         callbacks: BlockComputeCallbacks
     ) throws -> EncodedPassPlan {
         precondition(blocks.count == 40 && batchM >= 1 && batchM <= 32)
-        let signalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
+        let signalOnly = Self.signalOnlyFlag
         // Opt-in experiment (V3-RT-01 D3): skip the per-macro-CB boundary wait on
         // `ringEvent` value `rSeq - 1`. Every ring-buffer consume is already ordered
         // by its own per-barrier `encodeWaitForEvent`, so the blanket boundary wait
         // should be redundant; the flag exists to A/B that claim with the four-node
         // determinism gate (token sequences must stay identical). Default off.
-        let noMacroBoundaryWait = ProcessInfo.processInfo.environment["TTDD_V3_NO_MACRO_BOUNDARY_WAIT"] == "1"
-        let ringEvery = max(1, Int(ProcessInfo.processInfo.environment["TTDD_V3_RING_EVERY"] ?? "1") ?? 1)
+        let noMacroBoundaryWait = Self.noMacroBoundaryWaitFlag
+        let ringEvery = Self.ringEveryValue
         var ringOrdinal = 0
         var ringSyncGate: Bool { ringSync && (ringOrdinal % ringEvery) == 0 }
         func encodeWait(_ cb: MTLCommandBuffer, _ event: MTLSharedEvent, _ value: UInt64) {
@@ -676,7 +686,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         callbacks: BlockComputeCallbacks
     ) throws -> MTLCommandBuffer {
         precondition(blocks.count == 40 && batchM >= 1 && batchM <= 32)
-        let signalOnly = ProcessInfo.processInfo.environment["TTDD_V3_SIGNAL_ONLY"] == "1"
+        let signalOnly = Self.signalOnlyFlag
         func encodeWait(_ cb: MTLCommandBuffer, _ event: MTLSharedEvent, _ value: UInt64) {
             if !signalOnly { cb.encodeWaitForEvent(event, value: value) }
         }

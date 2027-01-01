@@ -25,7 +25,7 @@ final class V2MemoryArenaTests: XCTestCase {
             V2Constants.arenaHeaderBytes
                 + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
                 + (V2Constants.pinnedWarmHobbitSlots + V2Constants.dynamicTier1HobbitSlots
-                    + V2Constants.pinnedMTPHobbitSlots) * V2Constants.hobbitSliceBytes
+                    + V2Constants.pinnedMTPHobbitSlots) * V2Constants.hobbitDSliceBytes
                 + reclaimedWiredBytes
         )
         for offset in [
@@ -45,15 +45,32 @@ final class V2MemoryArenaTests: XCTestCase {
         let baseProfile = V2MemoryArena.ArenaProfile.baseline4032
         let shiftProfile = V2MemoryArena.ArenaProfile.shifted4160
         XCTAssertEqual(baseProfile.dynamicTier1HobbitSlots, 370)
-        XCTAssertEqual(baseProfile.tier2PosixExpertSlots, 1_200)
         XCTAssertEqual(shiftProfile.dynamicTier1HobbitSlots, 611)
-        XCTAssertEqual(shiftProfile.tier2PosixExpertSlots, 959)
+        if V3ExactMXFP4Runtime.enabled {
+            XCTAssertEqual(
+                baseProfile.tier2PosixExpertSlots,
+                V2MemoryArena.posixTier2ExpertBytes / V2Constants.mxfp4SliceBytes
+            )
+            XCTAssertEqual(
+                shiftProfile.tier2PosixExpertSlots,
+                baseProfile.tier2PosixExpertSlots - V2MemoryArena.v3AllHobbitShiftExtraSlots
+            )
+        } else {
+            XCTAssertEqual(baseProfile.tier2PosixExpertSlots, 1_200)
+            XCTAssertEqual(shiftProfile.tier2PosixExpertSlots, 959)
+        }
         XCTAssertEqual(
             baseProfile.totalWiredBytes + baseProfile.totalPOSIXBytes,
             shiftProfile.totalWiredBytes + shiftProfile.totalPOSIXBytes
         )
+        let baseIOGPUMiB = Double(baseProfile.totalWiredBytes) / (1024.0 * 1024.0)
         let shiftedIOGPUMiB = Double(shiftProfile.totalWiredBytes) / (1024.0 * 1024.0)
-        XCTAssertEqual(shiftedIOGPUMiB, 4_002.515625, accuracy: 0.0001)
+        if V3ExactMXFP4Runtime.enabled {
+            XCTAssertEqual(baseIOGPUMiB, 4_031.203125, accuracy: 0.0001)
+            XCTAssertEqual(shiftedIOGPUMiB, 4_158.703125, accuracy: 0.0001)
+        } else {
+            XCTAssertEqual(shiftedIOGPUMiB, 4_002.515625, accuracy: 0.0001)
+        }
         XCTAssertLessThanOrEqual(shiftedIOGPUMiB, shiftProfile.maxAllowedIOGPUMiB)
         if let dev = MTLCreateSystemDefaultDevice() {
             let wm = V2MemoryArena.inspectIOGPUWatermarks(device: dev)
