@@ -968,7 +968,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] == "1"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
-    private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] == "1"
+    private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] != "0"
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
     private static let v3ForceSplitK: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_FORCE_SPLITK"], let v = Int(raw), v >= 1, v <= 16 {
@@ -6840,7 +6840,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let layerActiveGPU = layerEpoch
                     // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Local.xShortcutOffset`
                     // is reused by the next MoE block on the GPU!
-                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "sc"
+                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "streams"
                     let hiddenIsStreams = lookaheadSrc == "streams"
                     let srcOffset = lookaheadSrc == "attn" ? wave0Local.xAttnOffset
                         : (hiddenIsStreams ? wave0Local.wideStreamsOffset : wave0Local.xShortcutOffset)

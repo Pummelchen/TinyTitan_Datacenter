@@ -802,7 +802,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         items.sort { $0.offset < $1.offset }
         ioLock.lock()
         defer { ioLock.unlock() }
-        let directSetting = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_T1_DIRECT"] ?? "multi"
+        let directSetting = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_T1_DIRECT"] ?? "all"
         let directT1 = cache.supportsDirectPrefetchT1
             && (directSetting == "1" || directSetting == "all"
                 || (directSetting == "multi" && spineRowCount > 1))
