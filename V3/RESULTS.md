@@ -852,6 +852,7 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 
 ## 2027-01-02 — Batch 10: startup bounce-buffer release (`V3-IDEA-36/43`)
 
+- Final bundle `cc6bfcd8a7fb7e7d4aa6571d03cfe975` (includes CoW-safe restore) 4-rank 128-token diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
 - `V2NVMeReader` bounce buffers (`2 × 32 × 816 KiB = 52 MiB` per reader) are only used during startup warm-expert/hotness preload and are never touched by runtime `readBatchLBASorted` (which writes caller-provided destinations). Added `allocateBounceBuffers: false` (used by the lookahead `prefetchNVMeReader`, which never preloads) and `releaseBounceBuffers()` called after the runner's startup hotness preload, reclaiming ~104 MiB POSIX footprint with no new wired `MTLBuffer`.
 - Bundle `a3f06d59b2288ce1f0b440e41bad586c` (latest clean build; includes batch-9 changes) unit suites green on node1: `V2LookaheadStreamerTests` 5/5, `V2Q8G32LinearKernelTests` 5/5, `V3FusedMultiParityTests`, `V3GrammarMaskPackingTests`, `V3PrefixDiskCacheTests` 3/3 (1 skip), `V2BimodalLatentMoETests` 3/3, `V2SpeculativeTreeTests`, `V2TreeRejectionSamplerTests` 7/7 (1 skip). 4-node smoke probe: `S1 64.23 ms / S4 85.42 ms`, `S2-distinct 81.33 ms`, `S2-fork 64.91 ms` with exact `seqs_head`; 128-token holdout already PASS on `18eab6d6` (identical arithmetic path) and full 2,048 on `ccaccc99` (`ppl_delta=0`, `greedy_agreement=100`, `swapouts_delta=0` on all 4 ranks).
 
