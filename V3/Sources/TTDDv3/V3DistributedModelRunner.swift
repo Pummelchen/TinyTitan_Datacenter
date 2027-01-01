@@ -943,6 +943,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3BlockWait = ProcessInfo.processInfo.environment["TTDD_V3_BLOCK_WAIT"] == "1"
     private static let v3SlotFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_SLOT_FLAG_SYNC"] == "1"
     private static let v3RingFlagSync = ProcessInfo.processInfo.environment["TTDD_V3_RING_FLAG_SYNC"] == "1"
+    private static func envHotnessT1Preload() -> Int? {
+        let raw = ProcessInfo.processInfo.environment["TTDD_V3_HOTNESS_T1_PRELOAD"] ?? "64"
+        guard let value = Int(raw), value > 0 else { return nil }
+        return min(128, value)
+    }
     private static let v3CPUWide = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE"] == "1"
     private static let v3CPUWideGPUAlso = ProcessInfo.processInfo.environment["TTDD_V3_CPU_WIDE_GPU_ALSO"] == "1"
     private static let v3CPUShortcut = ProcessInfo.processInfo.environment["TTDD_V3_CPU_SHORTCUT"] == "1"
@@ -1209,6 +1214,31 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             hotnessSeeds: hotnessSeeds,
             recordHotness: hotnessRecorder
         )
+        if let rawPreload = Self.envHotnessT1Preload(), rawPreload > 0, hotnessEnabled, !hotnessSeeds.isEmpty {
+            let sliceBytes = V2Constants.hobbitSliceBytes
+            let moeBlocks = loaded.trunkLayout.moeBlockIndices
+            var requests: [(block: Int, expert: Int, offset: UInt64)] = []
+            for (block, ids) in hotnessSeeds.sorted(by: { $0.key < $1.key }) {
+                guard let ord = moeBlocks.firstIndex(of: block) else { continue }
+                for expert in ids.prefix(rawPreload) where (0..<512).contains(expert) {
+                    requests.append((block, expert, UInt64(ord * 512 + expert) * UInt64(sliceBytes)))
+                }
+            }
+            requests.sort { $0.offset < $1.offset }
+            let bounce = loaded.nvmeReader.bounceBuffer0
+            for item in requests {
+                do {
+                    try loaded.nvmeReader.readBatchLBASorted([
+                        V2NVMeReader.ReadRequest(fileOffset: item.offset, destination: bounce)
+                    ])
+                    _ = try loaded.expertCache.insertColdMiss(
+                        blockIdx: item.block, expertID: item.expert,
+                        sliceData: UnsafeRawPointer(bounce), epoch: 0, activeGPUEpoch: 0,
+                        intoMain: true
+                    )
+                } catch { break }
+            }
+        }
         let aux = try V2RunnerAuxPipelines(device: dev)
         let mtpPipe = try V2TreeMTPPipelines(device: dev)
         let env = ProcessInfo.processInfo.environment
