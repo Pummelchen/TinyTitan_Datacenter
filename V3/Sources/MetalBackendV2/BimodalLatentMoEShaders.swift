@@ -4663,6 +4663,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     private let activeVariant: HobbitShaderVariant?
     private let mtpCodebookOffsetDelta: Int
     private let forceGeneralTargetPath: Bool
+    private let useMxFP4FastM4: Bool
 
     public init(
         shaderLibrary: V2ShaderLibrary,
@@ -4715,6 +4716,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         self.combineTop10PSO = try makePSO("v2_moe_combine_top10")
         self.activeVariant = variant
         self.forceGeneralTargetPath = forceGeneralTargetPath
+        self.useMxFP4FastM4 = ProcessInfo.processInfo.environment["TTDD_V3_MOE_MXFP4_FAST_M4"] == "1"
         if let variant, variant.centroidCount != 1024 {
             self.mtpCodebookOffsetDelta = 28 * (variant.centroidCount * 8 - 1024 * 8)
         } else {
@@ -4808,7 +4810,8 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
             encoder.setComputePipelineState(mtp ? dW1HobbitC12PSO : (useHalfC12 ? w1HobbitC12HalfPSO : w1HobbitC12PSO))
             encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
         }
-        let exactMXFP4Fast = forceGeneralTargetPath && !mtp && params.batchM == 1
+        let exactMXFP4Fast = forceGeneralTargetPath && !mtp &&
+            (params.batchM == 1 || (params.batchM <= 4 && useMxFP4FastM4))
         encoder.setComputePipelineState(exactMXFP4Fast ? w1MXFP4OnlyPSO : w1SqReLUPSO)
         encoder.dispatchThreadgroups(indirectBuffer: indirectArgsBuf, indirectBufferOffset: w1IndirectOffset, threadsPerThreadgroup: tg)
 

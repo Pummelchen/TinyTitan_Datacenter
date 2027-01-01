@@ -3040,6 +3040,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let useM4BK64Acc2: Bool
     public let useM4BK64I2: Bool
     public let forceGEMVAllM: Bool
+    public let useFusedM4GEMV: Bool
+    public let useRoutedUpAddGEMV: Bool
+    public let useM1SharedTo4: Bool
+    public let useNoFusedMulti: Bool
     public let shortcutDownAndGatePSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAPSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAM4PSO: MTLComputePipelineState
@@ -3065,6 +3069,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         let dev = shaderLibrary.device
         let lib = shaderLibrary.library
         self.forceGEMVAllM = forceGEMVAllM
+        self.useFusedM4GEMV = ProcessInfo.processInfo.environment["TTDD_V2_FUSED_M4_GEMV"] == "1"
+        self.useRoutedUpAddGEMV = ProcessInfo.processInfo.environment["TTDD_V3_UPADD_GEMV"] == "1"
+        self.useM1SharedTo4 = ProcessInfo.processInfo.environment["TTDD_V2_SHARED_M1_TO4"] == "1"
+        self.useNoFusedMulti = ProcessInfo.processInfo.environment["TTDD_V2_NO_FUSED_MULTI"] == "1"
 
         func makePSO(_ name: String) throws -> MTLComputePipelineState {
             guard let fn = lib.makeFunction(name: name) else {
@@ -3203,6 +3211,16 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             )
             return
         }
+        if useNoFusedMulti {
+            for s in slices {
+                encodeLinear(
+                    encoder: encoder, weightsBuf: weightsBuf, qsOffset: s.qsOffset, scalesOffset: s.scalesOffset,
+                    xBuf: xBuf, xOffset: xOffset, yBuf: yBuf, yOffset: s.yOffset,
+                    rows: s.rows, cols: cols, batchM: batchM
+                )
+            }
+            return
+        }
         if batchM == 1 {
             var ends = [UInt32](repeating: 0, count: 4)
             var qOff = [UInt64](repeating: 0, count: 4)
@@ -3318,7 +3336,13 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(xBuf, offset: xOffset, index: 1)
         encoder.setBuffer(yBuf, offset: 0, index: 2)
         encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
-        if useM4FusedBK128 && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
+        if useFusedM4GEMV && batchM <= 4 {
+            encoder.setComputePipelineState(multi4GemvPSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (Int(running) + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        } else if useM4FusedBK128 && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4BK128PSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),
@@ -3364,7 +3388,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBuffer(upWeightsBuf, offset: upScalesOffset, index: 3)
         encoder.setBuffer(sharedOutBuf, offset: sharedOutOffset, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.RoutedExitParams>.stride, index: 5)
-        if batchM <= 3 || (forceGEMVAllM && batchM > 4) {
+        if batchM <= 3 || (useRoutedUpAddGEMV && batchM <= 4) || (forceGEMVAllM && batchM > 4) {
             encoder.setComputePipelineState(routedNormShardedUpAddPSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: 3_072 / 8, height: (batchM + 3) / 4, depth: 1),
@@ -3409,7 +3433,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         encoder.setBytes(&params, length: MemoryLayout<Q8G32LinearShaders.LinearParams>.stride, index: 4)
 
         if batchM == 1 || (forceGEMV && batchM <= 4) {
-            if batchM == 1 {
+            if batchM == 1 && !(forceGEMV && useM1SharedTo4) {
                 encoder.setComputePipelineState(gemvM1PSO)
                 encoder.dispatchThreadgroups(
                     MTLSize(width: (rows + 7) / 8, height: 1, depth: 1),

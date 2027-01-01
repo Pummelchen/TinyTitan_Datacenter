@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Mistral5Nano
 import Runtime
 import Transport
 
@@ -36,8 +37,8 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             promptTokens: [Int],
             maxTokens: Int,
             eosTokenID: Int,
-            temperature: Float = 0,
-            minP: Float = 0,
+            temperature: Float = Mistral5NanoSamplingPolicy.temperature,
+            minP: Float = Mistral5NanoSamplingPolicy.minP,
             seed: UInt64 = 0x5454_4444_5632_0001,
             visionEmbeddingsBF16: [Int: [UInt16]] = [:],
             tokenMaskSource: (any DistributedTokenMaskSource)? = nil,

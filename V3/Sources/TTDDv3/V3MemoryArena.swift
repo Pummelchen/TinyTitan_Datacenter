@@ -21,7 +21,10 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static let v3AllHobbit = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT"] == "1"
         || V3VariantRuntime.isVariant || V3ExactMXFP4Runtime.enabled
     /// Fixed target Tier-1 byte budget inside `expertArenaBytes` after reserving `512` Variant-D MTP slots.
-    public static let v3AllHobbitTier1BudgetBytes: Int = 2_113_470_464
+    /// Reallocated to keep total wired bytes invariant: reclaimed 86,065,152 B
+    /// from unused scratch/trunk tail and granted exactly 103 extra exact-MXFP4
+    /// Dynamic Tier-1 slots (2,529 -> 2,632 base, 2,870 -> 2,973 with MTP borrow).
+    public static let v3AllHobbitTier1BudgetBytes: Int = 2_278_080_512
     /// Adaptive Tier-1 target slots at the active variant slice size (`3,794` D / `3,486` G / `3,224` E).
     public static var v3AllHobbitAdaptiveTier1Slots: Int {
         v3AllHobbitTier1BudgetBytes / V2Constants.hobbitSliceBytes
@@ -44,7 +47,7 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// Unused scratch headroom (single-wave block-wait path) for ring-ready
     /// tagged publish words: starts after wave0/wave1 scratch end (~65.34 MiB)
     /// and ends well before the MTP lm-head slot region (~80.1 MiB).
-    public static let v3RingPublishOffset: Int = scratchRingBytes - 40 * 1_024 * 1_024
+    public static let v3RingPublishOffset: Int = 24 * 1_024 * 1_024
     public static let v3AllHobbitSeedMode = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT_SEEDS"] ?? "warm"
     /// Optional extra exact-mode POSIX Tier-2 expert slots (default 0) for
     /// headroom experiments under the 5,040 MiB footprint gate.
@@ -83,10 +86,10 @@ public final class V2MemoryArena: @unchecked Sendable {
     }
 
     // Exact 4 IOGPU MTLBuffers (sum = 4,227,891,200 B = 4,032.03125 MiB)
-    public static let trunkBytes: Int       = 1_335_885_824 // 1,274.000 MiB (.storageModeShared)
-    public static let expertArenaBytes: Int = 2_398_748_672 // 2,287.625 MiB (64KiB hdr + 1,472*816KiB + 2,098*544KiB)
-    public static let stateAndKVBytes: Int  =   385_875_968 //   368.000 MiB (216 GDP + 82 T1 KV + 66 FP8 Indexer + 2.8 MTP KV + 1.2 meta)
-    public static let scratchRingBytes: Int =   107_380_736 //   102.406 MiB (6,554 * 16,384 B; holds activations + V2ExpertSlotDescriptor tables)
+    public static let trunkBytes: Int       = 1_297_760_256 // 1,237.734 MiB (aligned trunk+codebooks; reclaimed 36.36 MiB tail)
+    public static let expertArenaBytes: Int = 2_563_948_544 // 2,445.188 MiB (reclaimed wired bytes -> +197 exact T1 slots)
+    public static let stateAndKVBytes: Int  =   306_741_248 //   292.531 MiB (37 GDP slots + 82 T1 KV + 66 FP8 Indexer + 2.8 MTP KV + meta)
+    public static let scratchRingBytes: Int =    59_441_152 //    56.688 MiB (3,628 * 16,384 B; compact 2-wave + publish + MTP lm-head)
 
     // Exact 3 Unwired Symmetric POSIX Buffers (sum = 822,083,584 B = 784.000 MiB)
     public static let posixTier2ExpertBytes: Int = 668_467_200 // 637.500 MiB (1,200 * 557,056 B)

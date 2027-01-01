@@ -14,8 +14,9 @@ public struct Mistral5NanoServeSampling: Equatable, Sendable {
     public let topLogprobs: Int
 
     public init(
-        temperature: Float, topK: Int?, topP: Float = 1,
-        minP: Float = 0, seed: UInt64,
+        temperature: Float, topK: Int? = Mistral5NanoSamplingPolicy.topK,
+        topP: Float = Mistral5NanoSamplingPolicy.topP,
+        minP: Float = Mistral5NanoSamplingPolicy.minP, seed: UInt64,
         captureLogprobs: Bool = false, topLogprobs: Int = 0
     ) {
         self.temperature = temperature
@@ -81,8 +82,9 @@ public struct Mistral5NanoServeRequest: Sendable {
         self.maxTokens = [Int](repeating: maxTokens, count: prompts.count)
         self.samplings = [Mistral5NanoServeSampling](
             repeating: Mistral5NanoServeSampling(
-                temperature: temperature, topK: topK, topP: 1,
-                minP: 0, seed: seed),
+                temperature: temperature, topK: topK,
+                topP: Mistral5NanoSamplingPolicy.topP,
+                minP: Mistral5NanoSamplingPolicy.minP, seed: seed),
             count: prompts.count)
         self.eosID = eosID
         self.allowPrefixCache = allowPrefixCache

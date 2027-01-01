@@ -67,6 +67,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     private static let t1HotVictimToMainEnabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_HOT_TO_MAIN"] != "0"
     private static let t1DemoteToT2Enabled = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE"] != "0"
     private static let t1DemoteOnlyWarm = ProcessInfo.processInfo.environment["TTDD_V3_T1_DEMOTE_WARM_ONLY"] == "1"
+    private static let prefetchProtectWarm = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_PROTECT_WARM"] == "1"
 
     /// Reservation for direct NVMe DMA into the Dynamic Tier-1 slot (zero extra
     /// host memcpy into T1); caller must either complete the DMA or cancel it.
@@ -681,7 +682,16 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
         if Int(keyToT1Slot[key]) >= 0 { return nil }
         if Int(keyToT2Slot[key]) >= 0 { return nil }
-        let slot = try allocateDynamicTier1SlotLocked(epoch: pinEpoch, activeGPUEpoch: activeGPUEpoch)
+        let slot: Int
+        do {
+            slot = try allocateDynamicTier1SlotLocked(
+                epoch: pinEpoch,
+                activeGPUEpoch: activeGPUEpoch,
+                allowWarmEviction: !Self.prefetchProtectWarm
+            )
+        } catch CacheError.allDynamicTier1SlotsPinned {
+            return nil
+        }
         t1Key[slot] = Int32(key)
         t1Freq[slot] = 0
         t1PinnedEpoch[slot] = pinEpoch
@@ -1070,7 +1080,11 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         freeT2Slots.append(slot)
     }
 
-    private func allocateDynamicTier1SlotLocked(epoch: UInt64, activeGPUEpoch: UInt64) throws -> Int {
+    private func allocateDynamicTier1SlotLocked(
+        epoch: UInt64,
+        activeGPUEpoch: UInt64,
+        allowWarmEviction: Bool = true
+    ) throws -> Int {
         // Protect both the active GPU epoch and the current/prefetch epoch. Zero is
         // an idle/unknown sentinel, not an epoch that protects every occupied slot.
         let minProtected = epoch == 0
@@ -1095,6 +1109,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
                 throw CacheError.cacheInvariant("T1 slot/key map mismatch at slot \(slot)")
             }
             if minProtected > 0 && t1PinnedEpoch[slot] >= minProtected { continue }
+            if !allowWarmEviction && t1Warm[slot] { continue }
             if t1Freq[slot] > 0 {
                 t1Freq[slot] &-= 1
                 continue

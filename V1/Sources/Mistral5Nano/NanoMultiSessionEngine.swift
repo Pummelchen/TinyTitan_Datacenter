@@ -26,6 +26,19 @@ import Transport
 /// be accessed exclusively from that single owner thread (`assertOwnerThread()`).
 public final class NanoSessionSlot: @unchecked Sendable {
     public static let maxSlots = 4
+    /// Default serving concurrency: main coding session + one agent session.
+    /// Override with `TTDD_NANO_MAX_SESSIONS=1...4`.
+    public static let defaultMaxSessions = 2
+
+    public static func resolvedMaxSessions(
+        override: Int? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        let requested = override
+            ?? Int(environment["TTDD_NANO_MAX_SESSIONS"] ?? "")
+            ?? defaultMaxSessions
+        return max(1, min(maxSlots, requested))
+    }
 
     private let ownerLock = NSLock()
     private var ownerThread: ObjectIdentifier?
@@ -107,8 +120,10 @@ public final class NanoSessionSlot: @unchecked Sendable {
         kvDirectory: URL,
         contextLimit: Int,
         kvCompressionMode: NanoKVCompressionMode = .q8Group64,
-        context: MetalContext?
+        context: MetalContext?,
+        maxSessions: Int? = nil
     ) throws -> [NanoSessionSlot] {
+        let slotCount = NanoSessionSlot.resolvedMaxSessions(override: maxSessions)
         func alloc(_ bytes: Int, label: String) throws -> MTLBuffer {
             let aligned = max(16, (bytes + 15) & ~15)
             let buf: MTLBuffer
@@ -141,15 +156,16 @@ public final class NanoSessionSlot: @unchecked Sendable {
 
         let maxOwnedRows = NanoSharedKV.localRows(contextLimit: contextLimit, worldSize: worldSize)
         let expandHot = NanoQualityLossProfile.shouldExpandKVHotWindow(kvMode: kvCompressionMode)
-        // Default `q8Group64` slots `1..3` to the same expanded `8,192` owned-row (`32,768` global-token,
-        // power-of-2) hot ring as slot 0 so `16K–25K`-token OpenCode coding sessions run with `0` cold KV
-        // SSD reads across all 4 slots (`TTDD_NANO_KV_EXPAND_HOT=0` restores `4,096` rows/rank).
+        // Two-session default (main + one agent): give each slot the full 16,384 owned-row/rank
+        // (= 64K global-token) q8 hot ring without allocating unused slots 2..3. Four-session
+        // overrides retain the prior 8,192-row (32K global-token) hot ring.
+        let twoSessionHot = expandHot && slotCount <= 2
         let defaultSlotHot: Int
         switch kvCompressionMode {
         case .q8Group64:
-            defaultSlotHot = expandHot ? 8_192 : 4_096
+            defaultSlotHot = expandHot ? (twoSessionHot ? 16_384 : 8_192) : 4_096
         case .q4Group64:
-            defaultSlotHot = expandHot ? 4_096 : 1_024
+            defaultSlotHot = expandHot ? (twoSessionHot ? 8_192 : 4_096) : 1_024
         case .bf16:
             defaultSlotHot = 1_024
         }
@@ -159,7 +175,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
             slotHotCap <<= 1
         }
 
-        for s in 1..<Self.maxSlots {
+        for s in 1..<slotCount {
             var qConvs: [Int: MTLBuffer] = [:]
             var kConvs: [Int: MTLBuffer] = [:]
             var vConvs: [Int: MTLBuffer] = [:]
@@ -237,7 +253,12 @@ extension NanoDistributedBackend {
         sessionSlotsStorage != nil
     }
 
-    /// Lazily enables the 4 session slots if `init` was invoked without `enableMultiSessionSlots: true` (e.g. unit tests).
+    /// Number of allocated serving session slots (default 2; legacy override up to 4).
+    public var sessionSlotCount: Int {
+        sessionSlotsStorage?.count ?? 1
+    }
+
+    /// Lazily enables the configured session slots if `init` was invoked without `enableMultiSessionSlots: true` (e.g. unit tests).
     public func ensureMultiSessionSlotsEnabled() throws {
         if sessionSlotsStorage != nil { return }
         sessionSlotsStorage = try NanoSessionSlot.makeFourSlots(
@@ -265,7 +286,7 @@ extension NanoDistributedBackend {
 
     /// Prefix-affinity sticky slot picker (`Milestone M1.2`):
     /// Selects the free slot `s` in `freeSlotIDs` that maximizes warm in-place KV rewind for `prompt`:
-    /// 1) Longest matching `slot.processedTokenHistory` prefix strictly exceeding `pinnedSystemPrefixMilestone` (`> 2,048` tokens,
+    /// 1) Longest matching `slot.processedTokenHistory` prefix strictly exceeding `pinnedSystemPrefixMilestone` (`> 896` tokens,
     ///    preserving multi-turn agent histories up to `16K+` tokens in place with `0` extra RAM!).
     /// 2) An empty slot (`processedTokens == 0`, preferring `slot 0` for the zero-overhead `D = 1` fast path) so we don't evict
     ///    another active conversation's warm `> 2,048`-token KV history unnecessarily.

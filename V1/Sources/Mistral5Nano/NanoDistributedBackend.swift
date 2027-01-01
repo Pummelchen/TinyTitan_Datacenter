@@ -182,7 +182,8 @@ public final class NanoSessionState: @unchecked Sendable {
         contextLimit: Int = Mistral5NanoModelGeometry.contextLength,
         maxChunkTokens: Int = 256,
         kvCompressionMode: NanoKVCompressionMode = .q8Group64,
-        context: MetalContext? = nil
+        context: MetalContext? = nil,
+        twoSessionHotDefault: Bool = false
     ) throws {
         let B = max(8, maxChunkTokens)
         self.maxChunkTokens = B
@@ -225,9 +226,11 @@ public final class NanoSessionState: @unchecked Sendable {
         // (`8,192` / `16,384` owned rows/rank = `32,768` / `65,536` global tokens across 4 ranks) so
         // `16K–25K`-token OpenCode coding sessions run with `0` cold KV SSD spill; `TTDD_NANO_KV_EXPAND_HOT=0`
         // restores the compact `4,096`-row (`16,384`-token) hot ring.
-        let defaultHotRows = expandHot
+        let baseDefaultHotRows = expandHot
             ? (kvCompressionMode == .q4Group64 ? 16_384 : (kvCompressionMode == .q8Group64 ? 8_192 : 4_096))
             : 4_096
+        let defaultHotRows = (twoSessionHotDefault && expandHot && kvCompressionMode == .q8Group64)
+            ? 16_384 : baseDefaultHotRows
         let envHotRows = Int(ProcessInfo.processInfo.environment["TTDD_NANO_KV_HOT_ROWS"] ?? "") ?? defaultHotRows
         var resolvedHotCap = 512
         while resolvedHotCap < min(65_536, max(512, envHotRows)) {
@@ -434,11 +437,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     public static let defaultL2Slots = 416
     public static let defaultL2SlotsShardedDown = 416
     public static let defaultPrefillChunk = 64
-    /// Pinned system-prefix milestone (`32 * 64 = 2,048` tokens inside the `2,087`-token universal
-    /// Three-Role Agent Architecture `TTDDSystemPrompt.defaultPrompt`), fitting at the exact top of
-    /// `NanoSparseKVStore.allVisibleLimit` (`2,048`) so EVERY distinct user request restores `2,048`
-    /// system tokens from unified RAM in `< 2 ms` and prefills only `~65` new user tokens (`~2.0 s` TTFT)!
-    public static let pinnedSystemPrefixMilestone = 2_048 // 32 * 64 tokens inside TTDDSystemPrompt.defaultPrompt
+    /// Pinned system-prefix milestone (`14 * 64 = 896` tokens inside Mistral 5 Nano's
+    /// `~953`-token quant-finance/system prompt), fitting at the exact top of
+    /// `NanoSparseKVStore.allVisibleLimit` (`2,048`) so EVERY distinct user request restores the
+    /// shared system prefix from unified RAM in `< 2 ms` and prefills only the short user tail.
+    /// The exact template-derived system boundary is additionally passed per request as an
+    /// authenticated milestone by `Mistral5NanoServeCommand`.
+    public static let pinnedSystemPrefixMilestone = 896 // 14 * 64 tokens inside the quant-finance prompt
     /// Extended shared agent-prefix milestone (`8,576` tokens = `134 * 64`, the OpenCode CLI system+tools
     /// prompt shared by every staggered session). Captured once as a self-contained pinned snapshot (hot + cold
     /// owned KV rows), every new session restores it across slots in RAM/SSD and prefills only the ~96-token
@@ -727,9 +732,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         l2Slots: Int? = nil,
         prefillChunkTokens: Int? = nil,
         enableMultiSessionSlots: Bool = false,
-        qualityProfile: NanoQualityLossProfile? = nil
+        qualityProfile: NanoQualityLossProfile? = nil,
+        maxSessionSlots: Int? = nil
     ) throws {
         let resolvedQualityProfile = qualityProfile ?? NanoQualityLossProfile.fromEnvironment()
+        let resolvedMaxSessions = enableMultiSessionSlots
+            ? NanoSessionSlot.resolvedMaxSessions(override: maxSessionSlots)
+            : 1
+        let twoSessionDefault = enableMultiSessionSlots && resolvedMaxSessions <= 2
         let resolvedContext: MetalContext
         if let context {
             resolvedContext = context
@@ -801,10 +811,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             : defaultL1AfterMTP) + resolvedQualityProfile.bonusL1SlotsFromQ8Trunk + kvBonusL1
         let defaultL1ForMode = sharedKVMode
             ? min(computedDefaultL1, sharedKVL1Cap)
-            : computedDefaultL1
+            : (twoSessionDefault ? 2_048 : computedDefaultL1)
         let defaultL2ForMode = sharedKVMode
             ? 0
-            : (enableMultiSessionSlots ? (enableMTP ? 512 : 256) : Self.defaultL2Slots)
+            : (twoSessionDefault
+                ? 128
+                : (enableMultiSessionSlots ? (enableMTP ? 512 : 256) : Self.defaultL2Slots))
         let localRoutedExperts = reader.node.expertBlocks.reduce(0) { $0 + $1.recordCount }
         let localMTPExperts = reader.node.mtpExpertBlocks.reduce(0) { $0 + $1.recordCount }
         let residentMTPTotal = enableMTP ? localMTPExperts : 0
@@ -900,7 +912,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             contextLimit: clampedCtxLimit,
             maxChunkTokens: resolvedChunk,
             kvCompressionMode: resolvedQualityProfile.kvMode,
-            context: resolvedContext
+            context: resolvedContext,
+            twoSessionHotDefault: twoSessionDefault
         )
         if enableMTP, let mtpHandles = self.trunk.mtp {
             self.mtpDraftEngine = try NanoMTPDraftEngine(
@@ -931,7 +944,8 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 kvDirectory: resolvedKVDir,
                 contextLimit: clampedCtxLimit,
                 kvCompressionMode: resolvedQualityProfile.kvMode,
-                context: resolvedContext
+                context: resolvedContext,
+                maxSessions: resolvedMaxSessions
             )
         } else {
             self.sessionSlotsStorage = nil
@@ -1177,8 +1191,9 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             Data(
                 String(
                     format:
-                        "[nano-shared-kv rank=%d shared_kv=%d mode=dcp-local context=%d sessions=4 kv=%dbit kv_node_4s=%.2fMiB kv_cluster_4s=%.2fMiB indexer_bits=%d indexer_node_4s=%.2fMiB indexer_alloc=%.2fMiB l1=%d l2=%d mtp=%d\n",
+                        "[nano-shared-kv rank=%d shared_kv=%d mode=dcp-local context=%d sessions=%d kv=%dbit kv_node_4s=%.2fMiB kv_cluster_4s=%.2fMiB indexer_bits=%d indexer_node_4s=%.2fMiB indexer_alloc=%.2fMiB l1=%d l2=%d mtp=%d\n",
                     rank, sharedKVMode ? 1 : 0, self.state.contextLimit,
+                    sessionSlotsStorage?.count ?? 1,
                     self.state.kvCompressionMode.rawValue,
                     Double(kvBytesPerNode4) / 1_048_576.0,
                     Double(kvBytesCluster4) / 1_048_576.0,
@@ -1207,7 +1222,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
     /// published into `ttdd-cache.metrics.json` for `ttdd-monitor`.
     public func kvStatsSnapshot() -> TTDDKVStatsFile {
         let kvMode = state.kvCompressionMode
-        let sessions = sessionSlotsStorage != nil ? NanoSessionSlot.maxSlots : 1
+        let sessions = sessionSlotsStorage?.count ?? 1
         let contextLimit = state.contextLimit
         let maxContextBytes = Int64(
             NanoSharedKV.kvBytesPerNode(

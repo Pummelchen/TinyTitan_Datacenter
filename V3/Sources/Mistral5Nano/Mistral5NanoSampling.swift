@@ -1,5 +1,27 @@
 import Foundation
 
+/// Canonical Mistral 5 Nano (NemoChonk) serving policy.
+///
+/// Mistral jointly pretrained and RL-tuned Nano around temperature 1.0,
+/// top_p 1.0 and min_p 0.005 at every reasoning effort level.  Keep
+/// top_p = 1.0 and top_k disabled so min_p alone trims the noisy tail, and
+/// keep presence/repetition/frequency penalties off so valid SIMD/ASM
+/// register names, loop unrolling and repetitive SQL identifiers are not
+/// penalised into bugs.  Default reasoning effort is `low`; reserve `high`
+/// for adversarial audits and map legacy `max`/`xhigh` requests to `high`.
+public enum Mistral5NanoSamplingPolicy {
+    public static let temperature: Float = 1.0
+    public static let topP: Float = 1.0
+    public static let topK: Int? = nil
+    public static let minP: Float = 0.005
+    public static let repetitionPenalty: Float = 1.0
+    public static let presencePenalty: Float = 0.0
+    public static let frequencyPenalty: Float = 0.0
+    public static let defaultReasoningEffort = "low"
+    public static let auditReasoningEffort = "high"
+    public static let supportedReasoningEfforts = ["low", "medium", "high", "max", "xhigh"]
+}
+
 public enum Mistral5NanoSampler {
     /// Apply a vocabulary-wide grammar bitmask to logits. `tokenOffset` is the
     /// global token ID of `logits[0]` (nonzero for a rank-local logit shard).
@@ -77,8 +99,9 @@ public enum Mistral5NanoSampler {
     }
 
     public static func sample(
-        logits: [Float], temperature: Float, topK: Int? = nil,
-        topP: Float = 1, minP: Float = 0, seed: UInt64
+        logits: [Float], temperature: Float, topK: Int? = Mistral5NanoSamplingPolicy.topK,
+        topP: Float = Mistral5NanoSamplingPolicy.topP,
+        minP: Float = Mistral5NanoSamplingPolicy.minP, seed: UInt64
     ) throws -> Int {
         guard !logits.isEmpty, temperature.isFinite, temperature >= 0 else {
             throw Mistral5NanoMetalError.invalidBuffer(

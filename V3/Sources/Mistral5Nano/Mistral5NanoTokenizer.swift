@@ -25,10 +25,16 @@ public enum Mistral5NanoChatRole: String, Sendable {
 public struct Mistral5NanoChatMessage: Sendable {
     public let role: Mistral5NanoChatRole
     public let content: String
+    /// Prior assistant `[THINK]...[/THINK]` reasoning to preserve in the prompt.
+    public let reasoningContent: String?
 
-    public init(role: Mistral5NanoChatRole, content: String) {
+    public init(
+        role: Mistral5NanoChatRole, content: String,
+        reasoningContent: String? = nil
+    ) {
         self.role = role
         self.content = content
+        self.reasoningContent = reasoningContent
     }
 }
 
@@ -391,7 +397,7 @@ public final class Mistral5NanoTokenizer: @unchecked Sendable {
     public func encodeChat(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
-        reasoningEffort: String = "max",
+        reasoningEffort: String = Mistral5NanoSamplingPolicy.defaultReasoningEffort,
         placeholderExpansions: [[Int]]? = nil,
         segmentEncoder: ((String) -> [Int])? = nil
     ) throws -> [Int] {
@@ -408,7 +414,7 @@ public final class Mistral5NanoTokenizer: @unchecked Sendable {
     public func encodeChatWithBoundaries(
         systemPrompt: String? = nil,
         messages: [Mistral5NanoChatMessage],
-        reasoningEffort: String = "max",
+        reasoningEffort: String = Mistral5NanoSamplingPolicy.defaultReasoningEffort,
         placeholderExpansions: [[Int]]? = nil,
         segmentEncoder: ((String) -> [Int])? = nil
     ) throws -> (ids: [Int], leadingSystemEnd: Int?) {
@@ -475,6 +481,13 @@ public final class Mistral5NanoTokenizer: @unchecked Sendable {
                 result += [specials.endInst]
             case .assistant:
                 seenNonSystem = true
+                if let reasoning = message.reasoningContent,
+                    !reasoning.isEmpty
+                {
+                    result.append(try requiredSpecial("[THINK]"))
+                    result += encodeContent(reasoning)
+                    result.append(try requiredSpecial("[/THINK]"))
+                }
                 var content = message.content
                 while content.last == " " { content.removeLast() }
                 result += encodeContent(content)

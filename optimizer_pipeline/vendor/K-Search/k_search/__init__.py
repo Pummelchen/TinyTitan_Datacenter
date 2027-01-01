@@ -1,3 +1,0 @@
-"""k-search Python package."""
-
-

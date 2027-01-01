@@ -76,21 +76,24 @@
             { "id": "xhigh", "body": { "reasoning_effort": "xhigh" } }
           ]
         },
-        // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]` and accepts
-        // reasoning_effort low, high, or max (default max). There is no off
-        // mode; asking for `none` falls back to low. This entry requires a
-        // Mistral-capable TTDD OpenAI-compatible endpoint at the same base URL.
+        // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]`. Tuned default:
+        // reasoning_effort=low with preserve_thinking=true and Mistral reference
+        // sampling (temperature 1.0, top_p 1.0, top_k 0, min_p 0.005, penalties off).
+        // `high` is the adversarial-audit variant; legacy `max` maps to high server-side.
+        // There is no off mode; asking for `none` falls back to low.
         "mistral-5-nano": {
           "modelID": "mistral-5-nano",
           "name": "Mistral 5 Nano 95B-A7B (4-Node TTDD)",
           "body": {
-            "reasoning_effort": "max",
+            "reasoning_effort": "low",
+            "preserve_thinking": true,
             "temperature": 1.0,
-            "top_p": 0.95,
-            "top_k": 20,
-            "min_p": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.005,
             "presence_penalty": 0.0,
-            "repetition_penalty": 1.0
+            "repetition_penalty": 1.0,
+            "frequency_penalty": 0.0
           },
           "capabilities": {
             "tools": true,
@@ -109,8 +112,7 @@
           },
           "variants": [
             { "id": "low", "body": { "reasoning_effort": "low" } },
-            { "id": "high", "body": { "reasoning_effort": "high" } },
-            { "id": "max", "body": { "reasoning_effort": "max" } }
+            { "id": "high", "body": { "reasoning_effort": "high" } }
           ]
         },
         // Qwen Cloud is an optional upstream, not part of the local 4-node

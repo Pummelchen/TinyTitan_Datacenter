@@ -165,7 +165,7 @@ public enum Mistral5NanoRunCommand {
         var timeoutSeconds = 120
         var temperature: Float = 0
         var topK: Int?
-        var reasoningEffort = "max"
+        var reasoningEffort = Mistral5NanoSamplingPolicy.defaultReasoningEffort
         var seed: UInt64 = 0
         var auditSeedPosition: Int?
         var requestCount = 1
@@ -455,7 +455,7 @@ public enum Mistral5NanoRunCommand {
                     pToks = fixturePromptTokens
                 } else {
                     pToks = try initialTokenizer.encodeChat(
-                        systemPrompt: TTDDSystemPrompt.activeSystemPrompt,
+                        systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
                         messages: [Mistral5NanoChatMessage(role: .user, content: prompt)],
                         reasoningEffort: reasoningEffort
                     )
@@ -608,7 +608,7 @@ public enum Mistral5NanoRunCommand {
             promptTokens = fixturePromptTokens
         } else {
             promptTokens = try tokenizer.encodeChat(
-                systemPrompt: TTDDSystemPrompt.defaultPrompt,
+                systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
                 messages: [
                     Mistral5NanoChatMessage(role: .user, content: prompt),
                 ], reasoningEffort: reasoningEffort)

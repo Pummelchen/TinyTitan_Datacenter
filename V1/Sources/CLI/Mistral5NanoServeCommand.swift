@@ -13,6 +13,14 @@ import Transport
 internal struct MistralServeChatMessage: Codable, Equatable {
     let role: String
     let content: String
+    /// Prior assistant `[THINK]...[/THINK]` reasoning retained across turns.
+    let reasoningContent: String?
+
+    init(role: String, content: String, reasoningContent: String? = nil) {
+        self.role = role
+        self.content = content
+        self.reasoningContent = reasoningContent
+    }
 }
 
 internal struct MistralServeChatPayload: Codable, Equatable {
@@ -1155,7 +1163,8 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                 condition.wait()
             }
             var newlyAdmitted: [(slotID: Int, job: MistralContinuousJob)] = []
-            while activeSlots.count + newlyAdmitted.count < NanoSessionSlot.maxSlots && !pendingQueue.isEmpty {
+            let slotLimit = max(1, min(NanoSessionSlot.maxSlots, backend.sessionSlotCount))
+            while activeSlots.count + newlyAdmitted.count < slotLimit && !pendingQueue.isEmpty {
                 let job = pendingQueue.removeFirst()
                 if job.shouldCancel() {
                     _ = job.asyncEmitter.flushAndFinish()
@@ -1164,7 +1173,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     continue
                 }
                 var freeSlotIDs: [Int] = []
-                for cand in 0..<NanoSessionSlot.maxSlots {
+                for cand in 0..<slotLimit {
                     let taken = (activeSlots[cand] != nil) || newlyAdmitted.contains(where: { $0.slotID == cand })
                     if !taken {
                         freeSlotIDs.append(cand)
@@ -2055,17 +2064,22 @@ public enum Mistral5NanoServeCommand {
                 // and logprob capture flags are carried through.
                 let diagnosticGreedy = ProcessInfo.processInfo.environment[
                     "MISTRAL_SERVE_DIAGNOSTIC_GREEDY"] == "1"
+                let policyTemperature = Mistral5NanoSamplingPolicy.temperature
+                let policyTopP = Mistral5NanoSamplingPolicy.topP
+                let policyMinP = Mistral5NanoSamplingPolicy.minP
                 let serviceSampling = Mistral5NanoServeSampling(
-                    temperature: diagnosticGreedy ? 0 : 1.0, topK: nil,
-                    topP: diagnosticGreedy ? 1.0 : 1.0,
-                    minP: diagnosticGreedy ? 0 : 0.005,
+                    temperature: diagnosticGreedy ? 0 : policyTemperature,
+                    topK: Mistral5NanoSamplingPolicy.topK,
+                    topP: diagnosticGreedy ? 1.0 : policyTopP,
+                    minP: diagnosticGreedy ? 0 : policyMinP,
                     seed: sampling.seed,
                     captureLogprobs: sampling.captureLogprobs,
                     topLogprobs: sampling.topLogprobs)
-                if !diagnosticGreedy && (sampling.temperature != 1.0 || sampling.topP != 1.0
-                    || sampling.minP != 0.005 || sampling.topK != 0
-                    || sampling.presencePenalty != 0 || sampling.repetitionPenalty != 1
-                    || sampling.frequencyPenalty != 0 || !sampling.logitBias.isEmpty)
+                if !diagnosticGreedy && (sampling.temperature != policyTemperature
+                    || sampling.topP != policyTopP || sampling.minP != policyMinP
+                    || sampling.topK != 0 || sampling.presencePenalty != 0
+                    || sampling.repetitionPenalty != 1 || sampling.frequencyPenalty != 0
+                    || !sampling.logitBias.isEmpty)
                 {
                     FileHandle.standardError.write(Data(
                         "MISTRAL_SERVE_SAMPLING_FIXED requested temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP); enforced temp=1.0 topP=1.0 topK=nil minP=0.005\n".utf8))
@@ -2365,6 +2379,7 @@ public enum Mistral5NanoServeCommand {
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
             embedsToolCallPrefillInPrompt: true,
+            systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
             supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
             promptFormatterHandlesAttachments: true,
             applyConstraint: { MistralServeConstraintTLS.set($0) },
@@ -2559,19 +2574,15 @@ public enum Mistral5NanoServeCommand {
 
     private static func mapReasoningEffort(_ options: ChatTemplateOptions) -> String {
         if options.enableThinking == false {
-            return "low"
+            return Mistral5NanoSamplingPolicy.defaultReasoningEffort
         }
         switch options.reasoningEffort?.lowercased() {
-        case "low", "minimal", "off", "none", "disabled":
-            return "low"
-        case "medium", "high":
-            return "high"
-        case "max", "xhigh":
-            return "max"
-        case nil:
-            return "max"
+        case "low", "minimal", "off", "none", "disabled", nil:
+            return Mistral5NanoSamplingPolicy.defaultReasoningEffort
+        case "medium", "high", "max", "xhigh":
+            return Mistral5NanoSamplingPolicy.auditReasoningEffort
         default:
-            return "high"
+            return Mistral5NanoSamplingPolicy.defaultReasoningEffort
         }
     }
 
@@ -2656,9 +2667,10 @@ public enum Mistral5NanoServeCommand {
     ) -> String? {
         guard messages.allSatisfy({ $0.attachments.isEmpty }) else { return nil }
         var payload = Data()
-        payload.append(contentsOf: "chatwire-v2|".utf8)
+        payload.append(contentsOf: "chatwire-v3|".utf8)
         appendWireString(TTDDCacheKey.frontendFingerprint(), to: &payload)
         appendWireString(mapReasoningEffort(options), to: &payload)
+        payload.append(options.preserveThinking == false ? 0 : 1)
         appendWireString(options.toolCallPrefill, to: &payload)
         if let tools = options.tools {
             guard let data = try? JSONSerialization.data(
@@ -2673,6 +2685,7 @@ public enum Mistral5NanoServeCommand {
         for message in messages {
             appendWireString(message.role, to: &payload)
             appendWireString(message.content, to: &payload)
+            appendWireString(message.reasoningContent, to: &payload)
             if let toolCalls = message.toolCalls {
                 guard let data = try? JSONSerialization.data(
                     withJSONObject: toolCalls.map { $0.anyValue }, options: [.sortedKeys])
@@ -2815,7 +2828,13 @@ public enum Mistral5NanoServeCommand {
                         parts.append("<tool_call>\n\(jsonStr)\n</tool_call>")
                     }
                 }
-                appendCoalesced(role: "assistant", content: parts.joined(separator: "\n"))
+                let reasoning = message.reasoningContent.flatMap {
+                    $0.isEmpty ? nil : $0
+                }
+                wire.append(
+                    MistralServeChatMessage(
+                        role: "assistant", content: parts.joined(separator: "\n"),
+                        reasoningContent: reasoning))
             default:
                 throw MistralServeError.unsupported(
                     "unsupported Mistral chat role \(message.role)")
@@ -3126,7 +3145,7 @@ public enum Mistral5NanoServeCommand {
                 assistantPrefill = payload.assistantPrefill
             } else {
                 wire = try JSONDecoder().decode([MistralServeChatMessage].self, from: data)
-                effort = "max"
+                effort = Mistral5NanoSamplingPolicy.defaultReasoningEffort
             }
             let messages = wire.map { message -> Mistral5NanoChatMessage in
                 let role: Mistral5NanoChatRole
@@ -3136,7 +3155,8 @@ public enum Mistral5NanoServeCommand {
                 default: role = .user
                 }
                 return Mistral5NanoChatMessage(
-                    role: role, content: message.content)
+                    role: role, content: message.content,
+                    reasoningContent: message.reasoningContent)
             }
             let segmentEncoder: (String) -> [Int] = { text in
                 encodePromptSegment(text, tokenizer: tokenizer, cache: cache)

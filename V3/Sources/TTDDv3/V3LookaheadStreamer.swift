@@ -708,6 +708,36 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
     /// inserts completed slices into Tier 2 + Dynamic Tier 1.  Call this on the
     /// P-Core 3 side of the pipeline; `ioLock` prevents window reuse while a
     /// batch is in flight.
+    private func mergingAdditionalExperts(
+        _ decision: V2LookaheadDecision,
+        additionalExperts: [Int],
+        additionalOrdinal: Int?
+    ) throws -> V2LookaheadDecision {
+        guard !additionalExperts.isEmpty,
+              let target = decision.targetMoEOrdinal,
+              additionalOrdinal == nil || additionalOrdinal == target else { return decision }
+        let block = moeBlockIndices[target]
+        var seen = Set(decision.coldExpertIDs)
+        var mergedCold = decision.coldExpertIDs
+        var mergedPredicted = decision.predictedExpertIDs
+        for raw in additionalExperts where (0..<512).contains(raw) {
+            let e = raw
+            if seen.insert(e).inserted {
+                mergedPredicted.append(e)
+            }
+            if (try cache?.residence(forBlock: block, expertID: e) ?? .cold) == .cold,
+               !mergedCold.contains(e) {
+                mergedCold.append(e)
+            }
+        }
+        return V2LookaheadDecision(
+            targetMoEOrdinal: target,
+            predictedExpertIDs: mergedPredicted,
+            coldExpertIDs: mergedCold,
+            lookaheadMicroseconds: decision.lookaheadMicroseconds
+        )
+    }
+
     @discardableResult
     public func prefetch(
         currentBlock: Int,
@@ -715,17 +745,24 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         spineRowCount: Int,
         epoch: UInt64,
         activeGPUEpoch: UInt64,
-        hiddenIsStreams: Bool = false
+        hiddenIsStreams: Bool = false,
+        additionalExperts: [Int] = [],
+        additionalOrdinal: Int? = nil
     ) throws -> V2LookaheadDecision {
         let dual = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_DUAL"] == "1"
         let baseDepth = Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
         let currentOrdinal = moeBlockIndices.firstIndex(of: currentBlock)
         let currentLayerEpoch = epoch >= 3 ? (epoch &- 3) : epoch
-        let decision = try planLookahead(
+        let baseDecision = try planLookahead(
             currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
             spineRowCount: spineRowCount,
             depth: baseDepth,
             hiddenIsStreams: hiddenIsStreams
+        )
+        let decision = try mergingAdditionalExperts(
+            baseDecision,
+            additionalExperts: additionalExperts,
+            additionalOrdinal: additionalOrdinal
         )
         if !dual || spineRowCount > 1 {
             return try prefetchDecisions(
@@ -744,12 +781,17 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             let nearOrd = currentOrd + 1
             if nearOrd < moeBlockIndices.count && nearOrd != decision.targetMoEOrdinal {
                 let dualK = max(1, min(12, Int(ProcessInfo.processInfo.environment["TTDD_V2_LOOKAHEAD_TOPK_DUAL"] ?? "") ?? 5))
-                if let near = try? planLookahead(
+                if let nearRaw = try? planLookahead(
                     currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
                     spineRowCount: spineRowCount, depth: baseDepth,
                     hiddenIsStreams: hiddenIsStreams,
                     targetOrdinalOverride: nearOrd, kTopOverride: dualK
                 ) {
+                    let near = (try? mergingAdditionalExperts(
+                        nearRaw,
+                        additionalExperts: additionalExperts,
+                        additionalOrdinal: additionalOrdinal
+                    )) ?? nearRaw
                     decisions.insert(near, at: 0)
                 }
             }

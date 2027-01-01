@@ -7,22 +7,26 @@ import XCTest
 final class V2MemoryArenaTests: XCTestCase {
     func testExactBudgetConstantsAndLayout() {
         XCTAssertEqual(V2MemoryArena.pageSize, 16_384)
-        XCTAssertEqual(V2MemoryArena.trunkBytes, 1_335_885_824)
-        XCTAssertEqual(V2MemoryArena.expertArenaBytes, 2_398_748_672)
-        XCTAssertEqual(V2MemoryArena.stateAndKVBytes, 385_875_968)
-        XCTAssertEqual(V2MemoryArena.scratchRingBytes, 107_380_736)
+        XCTAssertEqual(V2MemoryArena.trunkBytes, 1_297_760_256)
+        XCTAssertEqual(V2MemoryArena.expertArenaBytes, 2_563_948_544)
+        XCTAssertEqual(V2MemoryArena.stateAndKVBytes, 306_741_248)
+        XCTAssertEqual(V2MemoryArena.scratchRingBytes, 59_441_152)
         XCTAssertEqual(V2MemoryArena.posixTier2ExpertBytes, 668_467_200)
         XCTAssertEqual(V2MemoryArena.posixTier2KVBytes, 100_139_008)
         XCTAssertEqual(V2MemoryArena.posixTop16KEmbedBytes, 53_477_376)
         XCTAssertEqual(V2MemoryArena.totalWiredBytes, 4_227_891_200)
         XCTAssertEqual(V2MemoryArena.totalPOSIXBytes, 822_083_584)
-        XCTAssertEqual(V2MemoryArena.scratchRingBytes / V2MemoryArena.pageSize, 6_554)
+        XCTAssertEqual(V2MemoryArena.scratchRingBytes / V2MemoryArena.pageSize, 3_628)
+        // Static wired expert budget includes the reclaimed 86,065,152 B (+103 exact T1 slots);
+        // the non-all-HOBBIT layout formula below remains the legacy baseline plus this reclaim.
+        let reclaimedWiredBytes = 86_065_152 + 79_134_720
         XCTAssertEqual(
             V2MemoryArena.expertArenaBytes,
             V2Constants.arenaHeaderBytes
                 + V2Constants.pinnedMXFP4Slots * V2Constants.mxfp4SliceBytes
                 + (V2Constants.pinnedWarmHobbitSlots + V2Constants.dynamicTier1HobbitSlots
                     + V2Constants.pinnedMTPHobbitSlots) * V2Constants.hobbitSliceBytes
+                + reclaimedWiredBytes
         )
         for offset in [
             V2MemoryArena.pinnedMXFP4Offset,
@@ -49,7 +53,7 @@ final class V2MemoryArenaTests: XCTestCase {
             shiftProfile.totalWiredBytes + shiftProfile.totalPOSIXBytes
         )
         let shiftedIOGPUMiB = Double(shiftProfile.totalWiredBytes) / (1024.0 * 1024.0)
-        XCTAssertEqual(shiftedIOGPUMiB, 4_160.0625, accuracy: 0.0001)
+        XCTAssertEqual(shiftedIOGPUMiB, 4_002.515625, accuracy: 0.0001)
         XCTAssertLessThanOrEqual(shiftedIOGPUMiB, shiftProfile.maxAllowedIOGPUMiB)
         if let dev = MTLCreateSystemDefaultDevice() {
             let wm = V2MemoryArena.inspectIOGPUWatermarks(device: dev)

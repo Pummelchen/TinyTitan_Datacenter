@@ -43,7 +43,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     public static let gdpBlockStateBytes: Int = (6 * 128 * 64 * 2) + ((768 + 2304 + 1152) * 3 * 2) // 98,304 + 25,344 = 123,648 B
     public static let gdpFullModelSlotBytes: Int = gdpLayerCount * gdpBlockStateBytes // 3,956,736 B (3.7734 MiB)
     public static let gdpSessionSpineSlots: Int = 16  // slots 0..<16
-    public static let gdpSpecScratchSlots: Int = 36   // slots 16..<52
+    public static let gdpSpecScratchSlots: Int = 16   // slots 16..<32 (S*(V-1)<=16 concurrent scratch slots)
     public static let gdpPrefixCheckpointSlots: Int = 5 // slots 52..<57
     public static let gdpTotalSlots: Int = gdpSessionSpineSlots + gdpSpecScratchSlots + gdpPrefixCheckpointSlots // 57
     public static let gdpPoolOffset: Int = V2Constants.alignUp(mtpKVPoolOffset + mtpKVPoolBytes, to: V2Constants.pageSize)

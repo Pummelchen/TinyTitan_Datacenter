@@ -245,7 +245,7 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         XCTAssertThrowsError(try pool.saveGDSPrefixCheckpoint(prefixHash: 6, sourceSession: 0))
         try pool.releaseGDSPrefixCheckpoint(forPrefixHash: 1)
         let sixthCheckpoint = try pool.saveGDSPrefixCheckpoint(prefixHash: 6, sourceSession: 0)
-        XCTAssertTrue((52..<57).contains(sixthCheckpoint))
+        XCTAssertTrue((32..<37).contains(sixthCheckpoint))
         try pool.closeSession(0)
         XCTAssertThrowsError(try pool.appendTokens(sessionID: 0, tokens: [4]))
         XCTAssertThrowsError(try pool.forkSession(from: 0, to: 1))
@@ -298,7 +298,7 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         XCTAssertEqual(initial.logicalPageIDs, pool.sessionView(0).logicalPageIDs)
         XCTAssertEqual(initial.partialTokenCount, 0)
         let slot = initial.gdpCheckpointSlot
-        XCTAssertTrue((52..<57).contains(slot))
+        XCTAssertTrue((32..<37).contains(slot))
         XCTAssertEqual(pool.gdsprefixCheckpointSlot(forPrefixHash: initial.prefixHash), slot)
         XCTAssertThrowsError(try pool.releaseGDSPrefixCheckpoint(forPrefixHash: initial.prefixHash))
 

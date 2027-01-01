@@ -235,7 +235,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
     }
 
     func testMistralReasoningEffortLowHighMax() throws {
-        for (requested, expected) in [("low", "low"), ("high", "high"), ("max", "max")] {
+        for (requested, expected) in [("low", "low"), ("high", "high"), ("max", "high")] {
             let box = PromptBox()
             let router = textRouter("ok", box: box)
             let body = Data(

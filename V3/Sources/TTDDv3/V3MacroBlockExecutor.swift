@@ -42,10 +42,10 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         }
     }
 
-    /// Fixed sub-allocation offsets inside `scratchRingBuffer` (`107,380,736 B` = `102.406 MiB`) for Wave `0` and Wave `1` (`51.1875 MiB/wave`).
-    /// Also holds the `2` waves * `29` tables * `512` * `16 B` = `475,136 B` `V2ExpertSlotDescriptor` tables (`V2-M2.2`).
+    /// Compact sub-allocation offsets inside `scratchRingBuffer` (`59,441,152 B` = `56.688 MiB`) for Wave `0` and Wave `1`
+    /// (`11,649,024 B = 11.109375 MiB` used per wave; packed contiguously to reclaim ~40 MiB/wave for expert cache).
     public struct WaveScratchOffsets: Sendable {
-        public static let waveStrideBytes: Int = 53_687_091 & ~16_383 // 53,673,984 B = 51.1875 MiB (3,276 * 16,384 B; two waves fit)
+        public static let waveStrideBytes: Int = 11_649_024 // 11.109375 MiB exact used scratch per wave (711 * 16,384 B)
 
         public let waveIndex: Int
         public let base: Int

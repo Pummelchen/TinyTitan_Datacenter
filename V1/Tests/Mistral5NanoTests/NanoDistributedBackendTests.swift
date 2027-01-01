@@ -2376,7 +2376,8 @@ final class NanoDistributedBackendTests: XCTestCase {
             l1Slots: 256,
             l2Slots: 32,
             prefillChunkTokens: 16,
-            enableMultiSessionSlots: true
+            enableMultiSessionSlots: true,
+            maxSessionSlots: 4
         )
         XCTAssertTrue(backend.hasMultiSessionSlots)
 

@@ -156,7 +156,10 @@ public enum V2ServeCommand {
         // across all 16 sessions!) before starting the Rank-0 Continuous-16 coordinator loop!
         if ProcessInfo.processInfo.environment["TTDD_V2_PIN_SYSTEM_PROMPT"] != "0" {
             let sysChatWire = try? Mistral5NanoServeCommand.encodeChatPrompt(
-                messages: [OpenAIChatMessage(role: "system", content: TTDDSystemPrompt.defaultPrompt)],
+                messages: [
+                    OpenAIChatMessage(
+                        role: "system", content: TTDDSystemPrompt.quantFinancePrompt)
+                ],
                 options: ChatTemplateOptions()
             )
             if let sysChatWire,
@@ -261,8 +264,22 @@ public enum V2ServeCommand {
                 }
                 let sampling = V2ServeSamplingTLS.current()
                 let diagnosticGreedy = ProcessInfo.processInfo.environment["MISTRAL_SERVE_DIAGNOSTIC_GREEDY"] == "1"
-                let effectiveTemp: Float = diagnosticGreedy ? 0.0 : Float(sampling.temperature)
-                let effectiveMinP: Float = (effectiveTemp > 0) ? max(0.005, Float(sampling.minP)) : 0.0
+                // Mistral 5 Nano serving keeps the officially calibrated sampling fixed:
+                // temperature 1.0, top_p 1.0, top_k disabled, min_p 0.005, penalties off.
+                let policyTemperature = Mistral5NanoSamplingPolicy.temperature
+                let policyTopP = Mistral5NanoSamplingPolicy.topP
+                let policyMinP = Mistral5NanoSamplingPolicy.minP
+                let effectiveTemp: Float = diagnosticGreedy ? 0.0 : policyTemperature
+                let effectiveMinP: Float = diagnosticGreedy ? 0.0 : policyMinP
+                if !diagnosticGreedy && (sampling.temperature != policyTemperature
+                    || sampling.topP != policyTopP || sampling.minP != policyMinP
+                    || sampling.topK != 0 || sampling.presencePenalty != 0
+                    || sampling.repetitionPenalty != 1 || sampling.frequencyPenalty != 0
+                    || !sampling.logitBias.isEmpty)
+                {
+                    FileHandle.standardError.write(Data(
+                        "MISTRAL_SERVE_SAMPLING_FIXED requested temp=\(sampling.temperature) topP=\(sampling.topP) topK=\(sampling.topK) minP=\(sampling.minP); enforced temp=1.0 topP=1.0 topK=nil minP=0.005\n".utf8))
+                }
 
                 let promptIDs: [Int]
                 do {
@@ -464,6 +481,7 @@ public enum V2ServeCommand {
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
             embedsToolCallPrefillInPrompt: true,
+            systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
             supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
             promptFormatterHandlesAttachments: true,
             applyConstraint: { V2ServeConstraintTLS.set($0) },

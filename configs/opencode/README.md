@@ -58,21 +58,24 @@ opencode run -m ttdd/mistral-5-nano#low "difference swift vs c++ in detail in 10
 | `#off` | `enable_thinking: false` — the template prefills a closed scratchpad, the answer starts immediately |
 | `#low` / `#medium` / `#xhigh` | `reasoning_effort`; `xhigh` is the default |
 
-Mistral 5 Nano uses `#low`, `#high`, or `#max`; its default is `#max` and it
-has no `#off` mode. The model always emits reasoning between `[THINK]` and
-`[/THINK]`; its runner default of 64 tokens is too short to reach the final
-answer, so use a large output budget. The default selector is
-`ttdd/mistral-5-nano`, and the `ttdd` provider is consolidated under one TTDD
-endpoint. The repository template uses `http://127.0.0.1:8089/v1`; the live
-config uses the active Mistral endpoint. Other models may require a different
-TTDD endpoint.
+Mistral 5 Nano uses `#low` or `#high`; its tuned default is `#low` and it
+has no `#off` mode. The default body uses Mistral's reference sampling
+(`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.005`, penalties off) and
+`preserve_thinking=true`. `#high` is reserved for adversarial audits; legacy
+`max` requests map to `high` server-side. The model always emits reasoning
+between `[THINK]` and `[/THINK]`; its runner default of 64 tokens is too short
+to reach the final answer, so use a large output budget. The default selector
+is `ttdd/mistral-5-nano`, and the `ttdd` provider is consolidated under one
+TTDD endpoint. The repository template uses `http://127.0.0.1:8089/v1`; the
+live config uses the active Mistral endpoint. Other models may require a
+different TTDD endpoint.
 
 ## What the server does with these fields
 
 - `max_tokens` is the output cap (`maxTokensField`), not `max_completion_tokens`.
 - Reasoning arrives in `reasoning_content` and is rendered by the clients
   separately; `preserve_thinking: true` sends prior turns' reasoning back inside
-  `<think>…</think>`.
+  `<think>…</think>` (and Mistral `[THINK]…[/THINK]` tokens for Nano history).
 - `/v1/models` advertises `capabilities.{vision,video,pdf,reasoning,temperature,streaming}`,
   `architecture.modality`, `input_modalities`, `context_length` and
   `max_model_len`, so discovery does not depend on failing a request.

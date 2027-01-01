@@ -368,6 +368,7 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(payload.messages[1].content, "Check main.swift")
 
         XCTAssertEqual(payload.messages[2].role, "assistant")
+        XCTAssertEqual(payload.messages[2].reasoningContent, "Need to read main.swift")
         XCTAssertTrue(payload.messages[2].content.contains("Let me inspect the file."))
         XCTAssertTrue(
             payload.messages[2].content.contains(

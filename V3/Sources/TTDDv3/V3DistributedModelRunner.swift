@@ -875,6 +875,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     public private(set) var lastMTPActiveLocalCount: Int = 0
 
     private let stepLock = NSLock()
+    private var lastStepTopIDs: [UInt16] = [UInt16](repeating: 0, count: 40 * 4 * 10)
     private var ringSeqA: UInt64 = 1
     private var slotSeqA: UInt64 = 1
     private var ringSeqB: UInt64 = 1
@@ -959,6 +960,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return batchM > 1 ? 8 : 4
     }
     private static let v3SharedForceGEMV: Bool = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_GEMV"] != "0"
+    private static let v3PrefetchPrevRoutes: Bool = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_PREV_ROUTES"] == "1"
+    private static let v3PrefetchAtSlotStart: Bool = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_AT_SLOT_START"] == "1"
+    private static let v3PrefetchAfterAwait: Bool = ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_AFTER_AWAIT"] == "1"
     private static let v3CPULmhead: Bool = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_CPU_LMHEAD"] {
             return raw == "1"
@@ -6729,6 +6733,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let prefetchAttempts = Mutex<Int>(0)
         let prefetchDispatched = Mutex<Int>(0)
         let prefetchWaitUsA = Mutex<Double>(0)
+        let downWaitUsA = Mutex<Double>(0)
         let ringFinishedA = Mutex<Int>(-1)
         let ringFinishedB = Mutex<Int>(-1)
         let hasDualWave = (planB != nil)
@@ -6754,6 +6759,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         let wave0Local = wave0Scratch
         let lookaheadLocal = lookaheadStreamer
+        let prevStepTopIDs = self.lastStepTopIDs
+        let currentStepTopIDsBox = Mutex<[UInt16]>([UInt16](repeating: 0, count: 40 * 4 * 10))
+        let moeBlockIndicesLocal = artifacts.trunkLayout.moeBlockIndices
         let resolveSlotA: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void = { handshake in
                     let resolveT0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                     if Self.v3BypassResolve {
@@ -6764,6 +6772,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         let topIDs = scratchBase.ptr
                             .advanced(by: wave0Local.top10IDsOffset)
                             .assumingMemoryBound(to: UInt16.self)
+                        if Self.v3PrefetchPrevRoutes {
+                            let base = handshake.blockIndex * 40
+                            currentStepTopIDsBox.withLock { arr in
+                                for r in 0..<waveABatchM {
+                                    for k in 0..<10 {
+                                        arr[base + r * 10 + k] = topIDs[r * 10 + k]
+                                    }
+                                }
+                            }
+                        }
                         if Self.v3FlagDebug {
                             let ids = (0..<10).map { topIDs[$0] }
                             fputs("DBGTOP rank=\(self.rank) epoch=\(epoch) ord=\(handshake.moeOrdinal) ids=\(ids)\n", stderr); fflush(stderr)
@@ -6837,6 +6855,70 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         slotResolveUsA.withLock { $0 += dt }
                     }
         }
+        let dispatchPrefetchForBlock: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void = { handshake in
+                    guard !Self.disablePrefetch, !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
+                    let blockIdx = handshake.blockIndex
+                    let rowCnt = min(V2LookaheadStreamer.maxSpineRows, waveABatchM)
+                    let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
+                    // Protect the just-resolved current layer's T1 slots from
+                    // direct-prefetch eviction while GPU routed experts read them.
+                    let layerActiveGPU = layerEpoch
+                    // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Local.xShortcutOffset`
+                    // is reused by the next MoE block on the GPU!
+                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "streams"
+                    let hiddenIsStreams = lookaheadSrc == "streams"
+                    let srcOffset = lookaheadSrc == "attn" ? wave0Local.xAttnOffset
+                        : (hiddenIsStreams ? wave0Local.wideStreamsOffset : wave0Local.xShortcutOffset)
+                    let copyElements = hiddenIsStreams
+                        ? rowCnt * 3 * V2Constants.hiddenSize
+                        : rowCnt * V2Constants.hiddenSize
+                    var hiddenCopy = [UInt16](repeating: 0, count: copyElements)
+                    let spineHidden = scratchBase.ptr
+                        .advanced(by: srcOffset)
+                        .assumingMemoryBound(to: UInt16.self)
+                    _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
+                        memcpy(dst.baseAddress!, spineHidden, copyElements * 2)
+                    }
+                    var additionalExperts: [Int] = []
+                    var additionalOrdinal: Int? = nil
+                    if Self.v3PrefetchPrevRoutes {
+                        let depth = waveABatchM <= 1 ? 2 : 1
+                        if let targetOrd = V2LookaheadStreamer.targetMoEOrdinal(
+                            currentBlock: blockIdx,
+                            moeBlockIndices: moeBlockIndicesLocal,
+                            depth: depth
+                        ), targetOrd >= 0, targetOrd < moeBlockIndicesLocal.count {
+                            let targetBlock = moeBlockIndicesLocal[targetOrd]
+                            let base = targetBlock * 40
+                            if base >= 0 && base + waveABatchM * 10 <= prevStepTopIDs.count {
+                                for r in 0..<waveABatchM {
+                                    for k in 0..<10 {
+                                        let e = Int(prevStepTopIDs[base + r * 10 + k])
+                                        if (0..<512).contains(e) { additionalExperts.append(e) }
+                                    }
+                                }
+                            }
+                            additionalOrdinal = targetOrd
+                        }
+                    }
+                    prefetchAttempts.withLock { $0 += 1 }
+                    let dispatched = prefetchWorker.tryDispatchKeepingLatest { [lookaheadLocal, hiddenCopy, additionalExperts, additionalOrdinal] in
+                        hiddenCopy.withUnsafeBufferPointer { buf in
+                            guard let base = buf.baseAddress else { return }
+                            _ = try? lookaheadLocal.prefetch(
+                                currentBlock: blockIdx,
+                                hiddenSpineBF16: base,
+                                spineRowCount: rowCnt,
+                                epoch: layerEpoch &+ 3,
+                                activeGPUEpoch: layerActiveGPU,
+                                hiddenIsStreams: hiddenIsStreams,
+                                additionalExperts: additionalExperts,
+                                additionalOrdinal: additionalOrdinal
+                            )
+                        }
+                    }
+                    if dispatched { prefetchDispatched.withLock { $0 += 1 } }
+        }
         let postSignalSlotA: (V2MacroBlockExecutor.SlotHandshakeRecord) -> Void = { handshake in
                     // Dispatch 3-layer AMX lookahead asynchronously onto `P-Core 3` (`tryDispatchIfIdle`: `< 50 ns`
                     // non-blocking handoff!) so `P-Core 2` IMMEDIATELY returns to polling the next block's `slotEvent`
@@ -6862,44 +6944,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             fh.write(rec)
                         }
                     }
-                    guard !Self.disablePrefetch, !hasDualWave, p0Streamer == nil, waveABatchM <= 6 else { return }
-                    let blockIdx = handshake.blockIndex
-                    let rowCnt = min(V2LookaheadStreamer.maxSpineRows, waveABatchM)
-                    let layerEpoch = epoch &+ UInt64(handshake.moeOrdinal)
-                    // Protect the just-resolved current layer's T1 slots from
-                    // direct-prefetch eviction while GPU routed experts read them.
-                    let layerActiveGPU = layerEpoch
-                    // Snapshot `rowCnt * 3072` BF16 spine activations (`<= 36 KiB` = `< 0.5 us` memcpy) before `wave0Local.xShortcutOffset`
-                    // is reused by the next MoE block on the GPU!
-                    let lookaheadSrc = ProcessInfo.processInfo.environment["TTDD_V3_LOOKAHEAD_SRC"] ?? "streams"
-                    let hiddenIsStreams = lookaheadSrc == "streams"
-                    let srcOffset = lookaheadSrc == "attn" ? wave0Local.xAttnOffset
-                        : (hiddenIsStreams ? wave0Local.wideStreamsOffset : wave0Local.xShortcutOffset)
-                    let copyElements = hiddenIsStreams
-                        ? rowCnt * 3 * V2Constants.hiddenSize
-                        : rowCnt * V2Constants.hiddenSize
-                    var hiddenCopy = [UInt16](repeating: 0, count: copyElements)
-                    let spineHidden = scratchBase.ptr
-                        .advanced(by: srcOffset)
-                        .assumingMemoryBound(to: UInt16.self)
-                    _ = hiddenCopy.withUnsafeMutableBufferPointer { dst in
-                        memcpy(dst.baseAddress!, spineHidden, copyElements * 2)
+                    if !Self.v3PrefetchAtSlotStart && !Self.v3PrefetchAfterAwait {
+                        dispatchPrefetchForBlock(handshake)
                     }
-                    prefetchAttempts.withLock { $0 += 1 }
-                    let dispatched = prefetchWorker.tryDispatchKeepingLatest { [lookaheadLocal, hiddenCopy] in
-                        hiddenCopy.withUnsafeBufferPointer { buf in
-                            guard let base = buf.baseAddress else { return }
-                            _ = try? lookaheadLocal.prefetch(
-                                currentBlock: blockIdx,
-                                hiddenSpineBF16: base,
-                                spineRowCount: rowCnt,
-                                epoch: layerEpoch &+ 3,
-                                activeGPUEpoch: layerActiveGPU,
-                                hiddenIsStreams: hiddenIsStreams
-                            )
-                        }
-                    }
-                    if dispatched { prefetchDispatched.withLock { $0 += 1 } }
         }
         let onTimingSlotA: (Double, Double) -> Void = { waitUs, resolveUs in
                     guard Self.k0ProfileEnabled || Self.v3SlotProfileEnabled else { return }
@@ -7290,6 +7337,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 for si in 0..<slotHandshakesA.count {
                     let hs = slotHandshakesA[si]
                     slotReadySem.wait()
+                    if Self.v3PrefetchAtSlotStart {
+                        dispatchPrefetchForBlock(hs)
+                    }
                     let rT0 = Self.k0ProfileEnabled || Self.v3SlotProfileEnabled
                         ? V2Trace.continuousTimeMicroseconds() : 0
                     let bh = self.artifacts.trunkLayout.blocks[hs.blockIndex]
@@ -7384,10 +7434,21 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             downDone.leave()
                         }
                         if waveABatchM > 1, Self.v3AwaitPrefetch {
+                            let pw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                             prefetchWorker.waitUntilIdle()
+                            if Self.k0ProfileEnabled {
+                                prefetchWaitUsA.withLock { $0 += V2Trace.continuousTimeMicroseconds() - pw0 }
+                            }
+                        }
+                        if Self.v3PrefetchAfterAwait {
+                            dispatchPrefetchForBlock(hs)
                         }
                         resolveSlotA(hs)
+                        let dw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         downDone.wait()
+                        if Self.k0ProfileEnabled {
+                            downWaitUsA.withLock { $0 += V2Trace.continuousTimeMicroseconds() - dw0 }
+                        }
                         let tPost0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                         postSignalSlotA(hs)
                         if Self.k0ProfileEnabled {
@@ -8081,6 +8142,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if planB != nil {
             persistentSlotWorkerB.waitUntilIdle()
         }
+        if Self.v3PrefetchPrevRoutes {
+            self.lastStepTopIDs = currentStepTopIDsBox.withLock { $0 }
+        }
         let epSlotsDone = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
 
         if let slotErr = slotErrorBox.withLock({ $0 }) {
@@ -8168,6 +8232,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "prefetch_attempts": prefetchAttempts.withLock { $0 },
                 "prefetch_dispatched": prefetchDispatched.withLock { $0 },
                 "prefetch_wait_us": prefetchWaitUsA.withLock { $0 },
+                "down_wait_us": downWaitUsA.withLock { $0 },
                 "prefetch_requests": lookaheadLocal.prefetchRequestsValue,
                 "lookahead_last_us": lookaheadLocal.lastLookaheadMicrosecondsValue,
                 "ring_decode_us": ringDecodeUs.withLock { $0 },

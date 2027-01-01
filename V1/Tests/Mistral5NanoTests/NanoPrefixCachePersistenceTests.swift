@@ -183,8 +183,9 @@ final class NanoPrefixCachePersistenceTests: XCTestCase {
             rank0Stops.append(next)
             cursor = next
         }
-        // 512, 1024, 1536, (2048 skipped because pinnedSystemPrefixMilestone), 2560, 3072, 3584, 4096
-        XCTAssertEqual(rank0Stops, [512, 1_024, 1_536, 2_560, 3_072, 3_584, 4_096])
+        // Pinned system milestone is 896 (inside the quant-finance prompt); regular blocks 512,
+        // 1024, 1536, 2048, 2560, 3072, 3584 and 4096 are captured normally.
+        XCTAssertEqual(rank0Stops, [512, 1_024, 1_536, 2_048, 2_560, 3_072, 3_584, 4_096])
     }
 
     func testQualityProfileFingerprintTagDistinguishesOverrides() {

@@ -21,6 +21,8 @@ struct OpenAIURLModelAdapter {
     ) throws -> OpenAIGenerationResult
     var tokenizePrompt: ((String) -> [Int])?
     var countPromptTokens: ((String) -> Int)?
+    /// Model-specific system prompt override (defaults to the universal TTDD prompt).
+    var systemPrompt: String?
     var toolCallPrefill: (ToolChoicePlan) -> String? = { $0.toolCallPrefill }
     var embedsToolCallPrefillInPrompt = false
     var supportedReasoningEfforts: [String]?
@@ -48,6 +50,7 @@ struct OpenAIURLModelAdapter {
         countPromptTokens: ((String) -> Int)? = nil,
         toolCallPrefill: @escaping (ToolChoicePlan) -> String? = { $0.toolCallPrefill },
         embedsToolCallPrefillInPrompt: Bool = false,
+        systemPrompt: String? = nil,
         supportedReasoningEfforts: [String]? = nil,
         promptFormatterHandlesAttachments: Bool = false,
         applyConstraint: ((GenerationConstraint?) -> Void)? = nil,
@@ -67,6 +70,7 @@ struct OpenAIURLModelAdapter {
         self.generateTextWithEvents = generateTextWithEvents
         self.tokenizePrompt = tokenizePrompt
         self.countPromptTokens = countPromptTokens
+        self.systemPrompt = systemPrompt
         self.toolCallPrefill = toolCallPrefill
         self.embedsToolCallPrefillInPrompt = embedsToolCallPrefillInPrompt
         self.supportedReasoningEfforts = supportedReasoningEfforts
@@ -100,7 +104,9 @@ enum OpenAIURLService {
             modelCapabilities: adapter.modelCapabilities,
             readinessCheck: adapter.readinessCheck,
             chatPromptFormatter: { messages, options in
-                try baseFormatter(TTDDSystemPrompt.inject(into: messages), options)
+                try baseFormatter(
+                    TTDDSystemPrompt.inject(into: messages, prompt: adapter.systemPrompt),
+                    options)
             },
             applySampling: adapter.applySampling,
             generateTextWithEvents: adapter.generateTextWithEvents)

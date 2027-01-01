@@ -87,10 +87,26 @@ final class Mistral5NanoTokenizerTests: XCTestCase {
 
         let defaultChat = try tokenizer.encodeChat(
             messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")])
-        let maxChat = try tokenizer.encodeChat(
+        let lowChat = try tokenizer.encodeChat(
             messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
-            reasoningEffort: "max")
-        XCTAssertEqual(defaultChat, maxChat)
+            reasoningEffort: "low")
+        XCTAssertEqual(defaultChat, lowChat)
+        let reasoningChat = try tokenizer.encodeChat(
+            messages: [
+                Mistral5NanoChatMessage(role: .user, content: "Q"),
+                Mistral5NanoChatMessage(
+                    role: .assistant, content: "A", reasoningContent: "plan"),
+                Mistral5NanoChatMessage(role: .user, content: "Q2"),
+            ],
+            reasoningEffort: "low")
+        let thinkID = try XCTUnwrap(tokenizer.specialTokenID("[THINK]"))
+        let endThinkID = try XCTUnwrap(tokenizer.specialTokenID("[/THINK]"))
+        let thinkIndex = try XCTUnwrap(reasoningChat.firstIndex(of: thinkID))
+        let endThinkIndex = try XCTUnwrap(reasoningChat.firstIndex(of: endThinkID))
+        XCTAssertLessThan(thinkIndex, endThinkIndex)
+        let reasoningText = try tokenizer.decode(
+            ids: Array(reasoningChat[(thinkIndex + 1)..<endThinkIndex]))
+        XCTAssertEqual(reasoningText, "plan")
     }
 
     func testRejectsIncompleteByteVocabularyAndMismatchedModelVocabSize() throws {
