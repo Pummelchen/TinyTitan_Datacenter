@@ -1,4 +1,7 @@
-active_model = "vibe-mistral"
+# Keep top-level keys above the first [[...]] block
+active_model = "ttdd-nano"
+auto_compact_threshold = 128_000
+enable_telemetry = false
 
 # Vibe (Mistral coder GUI app on macOS) configuration for TTDD.
 #
@@ -68,9 +71,9 @@ output_price = 0.0
 [[providers]]
 name = "ttdd"
 api_base = "http://100.121.201.101:8089/v1"
+api_key_env_var = "TTDD_API_KEY"
 api_style = "openai"
 backend = "generic"
-api_key_env_var = "TTDD_API_KEY"
 
 [[models]]
 name = "mistral-5-nano"
@@ -78,7 +81,7 @@ provider = "ttdd"
 alias = "ttdd-nano"
 max_context_length = 1048576
 thinking_levels = ["low", "high", "max"]
-thinking = "high"
+thinking = "low"
 temperature = 1.0
 input_price = 0.0
 output_price = 0.0

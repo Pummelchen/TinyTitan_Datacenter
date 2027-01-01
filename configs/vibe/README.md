@@ -30,8 +30,15 @@ Restart Vibe after changing `~/.vibe/config.toml` or `~/.vibe/.env`.
 | `vibe-flash` | `mistral-5-0-flash` | `mistral` | `https://api.mistral.ai/v1` | 1,048,576 | `low`, `high`, `max` |
 | `vibe-nano` | `mistral-5-0-nano` | `mistral` | `https://api.mistral.ai/v1` | 1,048,576 | `low`, `high`, `max` |
 
-`active_model` in `config.toml` selects the default picker entry. Change it to
-`vibe-flash` or `ttdd-nano` to make a different entry the default.
+`active_model` in `config.toml` defaults to `ttdd-nano`. Change it to
+`vibe-mistral`, `vibe-flash`, or `vibe-nano` to make a different entry the
+default. The template also sets `auto_compact_threshold = 128_000` and
+`enable_telemetry = false` above the first TOML table.
+
+The `ttdd-nano` entry follows the TTDD defaults: model id `mistral-5-nano`,
+1,048,576-token context, `low` default thinking in the native `low`/`high`/`max`
+ladder, temperature `1.0`, and zero prices. It uses the `ttdd` generic
+OpenAI-compatible provider (`api_style = "openai"`) with `TTDD_API_KEY`.
 
 ## Requirements
 
