@@ -206,6 +206,7 @@ public enum V2ServeCommand {
                 pdf: visionAvailable,
                 tools: true,
                 reasoning: true,
+                reasoningEfforts: Mistral5NanoSamplingPolicy.canonicalReasoningEfforts,
                 temperature: true,
                 contextWindow: options.maxContextLength
             ),
@@ -412,7 +413,7 @@ public enum V2ServeCommand {
             },
             embedsToolCallPrefillInPrompt: true,
             systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
-            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            supportedReasoningEfforts: Mistral5NanoSamplingPolicy.supportedReasoningEfforts,
             promptFormatterHandlesAttachments: true,
             applyConstraint: { V2ServeConstraintTLS.set($0) },
             supportsTokenConstraints: true,

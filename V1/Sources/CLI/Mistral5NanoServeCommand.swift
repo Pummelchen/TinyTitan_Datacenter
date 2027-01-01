@@ -1943,7 +1943,9 @@ public enum Mistral5NanoServeCommand {
             modelID: "mistral-5-nano",
             modelCapabilities: OpenAIModelCapabilities(
                 vision: visionAvailable, video: visionAvailable, pdf: visionAvailable,
-                tools: true, reasoning: true, temperature: true,
+                tools: true, reasoning: true,
+                reasoningEfforts: Mistral5NanoSamplingPolicy.canonicalReasoningEfforts,
+                temperature: true,
                 contextWindow: min(
                     Mistral5NanoModelGeometry.contextLength,
                     options.maxContextLength)),
@@ -2380,7 +2382,7 @@ public enum Mistral5NanoServeCommand {
             },
             embedsToolCallPrefillInPrompt: true,
             systemPrompt: TTDDSystemPrompt.quantFinancePrompt,
-            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            supportedReasoningEfforts: Mistral5NanoSamplingPolicy.supportedReasoningEfforts,
             promptFormatterHandlesAttachments: true,
             applyConstraint: { MistralServeConstraintTLS.set($0) },
             supportsTokenConstraints: unifiedBackend != nil && scheduler == nil,
@@ -2577,10 +2579,12 @@ public enum Mistral5NanoServeCommand {
             return Mistral5NanoSamplingPolicy.defaultReasoningEffort
         }
         switch options.reasoningEffort?.lowercased() {
-        case "low", "minimal", "off", "none", "disabled", nil:
+        case "low", nil:
             return Mistral5NanoSamplingPolicy.defaultReasoningEffort
-        case "medium", "high", "max", "xhigh":
+        case "high":
             return Mistral5NanoSamplingPolicy.auditReasoningEffort
+        case "max":
+            return Mistral5NanoSamplingPolicy.maxReasoningEffort
         default:
             return Mistral5NanoSamplingPolicy.defaultReasoningEffort
         }

@@ -70,7 +70,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
             embedsToolCallPrefillInPrompt: true,
-            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            supportedReasoningEfforts: Mistral5NanoSamplingPolicy.supportedReasoningEfforts,
             promptFormatterHandlesAttachments: true
         )
     }
@@ -235,7 +235,9 @@ final class OpenAIURLServiceParityTests: XCTestCase {
     }
 
     func testMistralReasoningEffortLowHighMax() throws {
-        for (requested, expected) in [("low", "low"), ("high", "high"), ("max", "high")] {
+        for (requested, expected) in [
+            ("low", "low"), ("high", "high"), ("max", "max"),
+        ] {
             let box = PromptBox()
             let router = textRouter("ok", box: box)
             let body = Data(
@@ -286,6 +288,8 @@ final class OpenAIURLServiceParityTests: XCTestCase {
         XCTAssertEqual(model.statusCode, 200)
         let modelRoot = try object(model)
         XCTAssertEqual(modelRoot["id"] as? String, "mistral-5-nano")
+        let capabilities = try XCTUnwrap(modelRoot["capabilities"] as? [String: Any])
+        XCTAssertEqual(capabilities["reasoning_efforts"] as? [String], ["low", "high", "max"])
         let wrongModel = router.handle(
             method: "GET", path: "/v1/models/qwen3.8-flash-next", body: Data())
         XCTAssertEqual(wrongModel.statusCode, 404)
@@ -538,7 +542,7 @@ final class OpenAIURLServiceParityTests: XCTestCase {
                 plan.requiresToolCall ? "<tool_call>\n" : nil
             },
             embedsToolCallPrefillInPrompt: true,
-            supportedReasoningEfforts: ["low", "medium", "high", "max", "xhigh"],
+            supportedReasoningEfforts: Mistral5NanoSamplingPolicy.supportedReasoningEfforts,
             promptFormatterHandlesAttachments: true,
             applyConstraint: { constraint in
                 if let constraint {

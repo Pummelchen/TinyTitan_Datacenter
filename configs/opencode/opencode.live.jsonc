@@ -129,6 +129,12 @@
               "body": {
                 "reasoning_effort": "high"
               }
+            },
+            {
+              "id": "max",
+              "body": {
+                "reasoning_effort": "max"
+              }
             }
           ]
         }

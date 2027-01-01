@@ -52,6 +52,11 @@ final class V3NanoTuningTests: XCTestCase {
         XCTAssertEqual(Mistral5NanoSamplingPolicy.frequencyPenalty, 0.0)
         XCTAssertEqual(Mistral5NanoSamplingPolicy.defaultReasoningEffort, "low")
         XCTAssertEqual(Mistral5NanoSamplingPolicy.auditReasoningEffort, "high")
+        XCTAssertEqual(Mistral5NanoSamplingPolicy.maxReasoningEffort, "max")
+        XCTAssertEqual(Mistral5NanoSamplingPolicy.canonicalReasoningEfforts, ["low", "high", "max"])
+        XCTAssertEqual(
+            Mistral5NanoSamplingPolicy.supportedReasoningEfforts,
+            ["low", "high", "max"])
 
         let sampling = Mistral5NanoServeSampling(temperature: 1.0, seed: 7)
         XCTAssertEqual(sampling.topP, 1.0)
@@ -74,8 +79,15 @@ final class V3NanoTuningTests: XCTestCase {
         let highChat = try tokenizer.encodeChat(
             messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
             reasoningEffort: "high")
+        let maxChat = try tokenizer.encodeChat(
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
+            reasoningEffort: "max")
         XCTAssertEqual(defaultChat, lowChat)
         XCTAssertNotEqual(defaultChat, highChat)
+        XCTAssertNotEqual(defaultChat, maxChat)
+        XCTAssertNotEqual(highChat, maxChat)
+        let maxText = try tokenizer.decode(ids: maxChat)
+        XCTAssertTrue(maxText.contains("\"reasoning_effort\": \"max\""), maxText)
 
         let preserved = try tokenizer.encodeChat(
             messages: [
@@ -119,8 +131,15 @@ final class V3NanoTuningTests: XCTestCase {
         let highChat = try tokenizer.encodeChat(
             messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
             reasoningEffort: "high")
+        let maxChat = try tokenizer.encodeChat(
+            messages: [Mistral5NanoChatMessage(role: .user, content: "Hello")],
+            reasoningEffort: "max")
         XCTAssertEqual(defaultChat, lowChat)
         XCTAssertNotEqual(defaultChat, highChat)
+        XCTAssertNotEqual(defaultChat, maxChat)
+        XCTAssertNotEqual(highChat, maxChat)
+        let maxText = try tokenizer.decode(ids: maxChat)
+        XCTAssertTrue(maxText.contains("\"reasoning_effort\": \"max\""), maxText)
 
         let preserved = try tokenizer.encodeChat(
             messages: [

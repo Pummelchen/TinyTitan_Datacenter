@@ -173,7 +173,7 @@ final class Mistral5NanoAPIEngineTests: XCTestCase {
             ]))
     }
 
-    func testMistralDefaultReasoningEffortIsLowAndLegacyMaxMapsToHigh() throws {
+    func testMistralDefaultReasoningEffortIsLowAndLowHighMaxLadderIsPreserved() throws {
         func effort(for options: ChatTemplateOptions) throws -> String {
             let prompt = try Mistral5NanoServeCommand.encodeChatPrompt(
                 messages: [OpenAIChatMessage(role: "user", content: "hi")],
@@ -185,9 +185,7 @@ final class Mistral5NanoAPIEngineTests: XCTestCase {
 
         XCTAssertEqual(try effort(for: ChatTemplateOptions()), "low")
         XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "high")), "high")
-        XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "medium")), "high")
-        XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "max")), "high")
-        XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "xhigh")), "high")
+        XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "max")), "max")
         XCTAssertEqual(try effort(for: ChatTemplateOptions(reasoningEffort: "low")), "low")
         XCTAssertEqual(
             try effort(for: ChatTemplateOptions(enableThinking: false, reasoningEffort: "max")),

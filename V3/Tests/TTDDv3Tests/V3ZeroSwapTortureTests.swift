@@ -165,7 +165,10 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             hotExpertSlots: manifest.hotExpertSlots,
             arena: arena
         )
-        let kvDiskDirectory = FileManager.default.temporaryDirectory
+        let runRoot = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Downloads/TTDD/run", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: runRoot, withIntermediateDirectories: true)
+        let kvDiskDirectory = runRoot
             .appending(path: "ttdd-v3-soak-kv-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: kvDiskDirectory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: kvDiskDirectory) }

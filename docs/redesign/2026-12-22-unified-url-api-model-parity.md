@@ -84,17 +84,16 @@ accounting remain in the shared `OpenAIClusterRouter`/`OpenAIHTTPServer`.
   sparse rows spill to per-block SSD files and the indexer-key buffers grow only
   as tokens are processed. The router capability and `OpenAIURLModelAdapter`
   context window report the resolved limit.
-- **Tunable reasoning effort.** Mistral's chat template accepts its native
-  `low`, `high` and `max` ladder (plus `medium`/`xhigh` compatibility aliases);
-  the shared router validation rejected `max` for every model. The router now
-  carries a per-adapter `supportedReasoningEfforts` list, and the Mistral adapter
-  sets `["low", "medium", "high", "max", "xhigh"]`. When reasoning effort is
-  omitted, TTDD defaults to `max`, the highest native Nano mode. Explicit
-  `high` and compatibility `medium` requests continue to map to `high`;
-  `max` and `xhigh` map to `max`, and thinking-off continues to map to `low`.
-  The resolved value is encoded into `MistralServeChatPayload.reasoningEffort`
-  and the `[MODEL_SETTINGS]` block for Chat Completions, Responses and
-  Anthropic Messages.
+- **Tunable reasoning effort.** TTDD V3 serves Mistral 5 Nano only and accepts
+  only the native `low`, `high`, and `max` thinking modes; `medium`, `off`, and
+  `xhigh` are rejected on Chat Completions, Responses, and Anthropic Messages.
+  The router carries `supportedReasoningEfforts` per adapter; the Mistral adapter
+  sets and advertises `reasoning_efforts: ["low", "high", "max"]` on
+  `/v1/models`. The tuned standard default remains `low` (omitted effort maps to
+  `low`; explicit `low` / `high` / `max` are preserved). The resolved value is
+  encoded into `MistralServeChatPayload.reasoningEffort` and the
+  `[MODEL_SETTINGS]` block for Chat Completions, Responses and Anthropic
+  Messages.
 - **Multimodal URL API (image, PDF, video -> text).**
   `Mistral5NanoVisionEncoder` implements the Pixtral vision tower (patch
   convolution, RMSNorm, 30 pre-norm transformer layers, SwiGLU MLP, axial 2D

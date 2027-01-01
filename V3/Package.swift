@@ -38,7 +38,9 @@ let package = Package(
         .library(name: "Packer", targets: ["Packer"]),
         .library(name: "Runtime", targets: ["Runtime"]),
         .library(name: "TTDDv3", targets: ["TTDDv3"]),
-        .executable(name: "ttdd-pack-v3", targets: ["TTDDv3Packer"])
+        .library(name: "CLI", targets: ["CLI"]),
+        .executable(name: "ttdd-pack-v3", targets: ["TTDDv3Packer"]),
+        .executable(name: "ttdd-v3", targets: ["TTDDv3CLI"])
     ],
     dependencies: [
         .package(
@@ -121,10 +123,34 @@ let package = Package(
             swiftSettings: swiftSettings,
             linkerSettings: [.linkedFramework("Accelerate")]
         ),
+        .target(
+            name: "CLI",
+            dependencies: [
+                "Core", "Package", "Transport", "TB4Net", "MetalBackend", "MetalBackendV2",
+                "Packer", "Runtime", "Mistral5Nano", "TTDDv3",
+                .product(name: "XGrammar", package: "swift-xgrammar")
+            ],
+            path: "Sources/CLI",
+            swiftSettings: swiftSettings,
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("IOSurface"),
+                .linkedFramework("CoreVideo"),
+                .linkedLibrary("sqlite3")
+            ]
+        ),
+        .executableTarget(
+            name: "TTDDv3CLI",
+            dependencies: ["CLI"],
+            path: "Sources/CLIExecutable",
+            swiftSettings: swiftSettings
+        ),
         .testTarget(
             name: "TTDDv3Tests",
             dependencies: [
-                "TTDDv3", "TTDDv3Packer", "MetalBackend", "MetalBackendV2", "Mistral5Nano", "Package", "Core",
+                "TTDDv3", "TTDDv3Packer", "CLI", "MetalBackend", "MetalBackendV2", "Mistral5Nano", "Package", "Core",
                 "Runtime", .product(name: "XGrammar", package: "swift-xgrammar")
             ],
             path: "Tests/TTDDv3Tests",

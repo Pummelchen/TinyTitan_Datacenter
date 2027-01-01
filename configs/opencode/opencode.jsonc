@@ -79,7 +79,8 @@
         // Mistral 5 Nano always reasons inside `[THINK] … [/THINK]`. Tuned default:
         // reasoning_effort=low with preserve_thinking=true and Mistral reference
         // sampling (temperature 1.0, top_p 1.0, top_k 0, min_p 0.005, penalties off).
-        // `high` is the adversarial-audit variant; legacy `max` maps to high server-side.
+        // Native `low` / `high` / `max` ladder: standard default remains `low`,
+        // `high` is the adversarial-audit variant, `max` is the deepest mode.
         // There is no off mode; asking for `none` falls back to low.
         "mistral-5-nano": {
           "modelID": "mistral-5-nano",
@@ -112,7 +113,8 @@
           },
           "variants": [
             { "id": "low", "body": { "reasoning_effort": "low" } },
-            { "id": "high", "body": { "reasoning_effort": "high" } }
+            { "id": "high", "body": { "reasoning_effort": "high" } },
+            { "id": "max", "body": { "reasoning_effort": "max" } }
           ]
         },
         // Qwen Cloud is an optional upstream, not part of the local 4-node

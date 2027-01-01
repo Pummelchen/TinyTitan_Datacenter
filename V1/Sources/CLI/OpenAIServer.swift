@@ -174,6 +174,8 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
     public let pdf: Bool
     public let tools: Bool
     public let reasoning: Bool
+    /// Canonical reasoning/thinking modes accepted by the model URL API.
+    public let reasoningEfforts: [String]?
     /// Sampling is supported: `temperature`/`top_p`/`top_k` reach the decoder.
     public let temperature: Bool
     /// Server-sent events are always available; the flag is advertised because
@@ -183,7 +185,9 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
 
     public init(
         vision: Bool = false, video: Bool = false, pdf: Bool = false,
-        tools: Bool = false, reasoning: Bool = false, temperature: Bool = false,
+        tools: Bool = false, reasoning: Bool = false,
+        reasoningEfforts: [String]? = nil,
+        temperature: Bool = false,
         streaming: Bool = true, contextWindow: Int
     ) {
         self.vision = vision
@@ -191,6 +195,7 @@ public struct OpenAIModelCapabilities: Codable, Equatable, Sendable {
         self.pdf = pdf
         self.tools = tools
         self.reasoning = reasoning
+        self.reasoningEfforts = reasoningEfforts
         self.temperature = temperature
         self.streaming = streaming
         self.contextWindow = contextWindow
@@ -238,8 +243,14 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
         public let pdf: Bool
         public let tools: Bool
         public let reasoning: Bool
+        public let reasoningEfforts: [String]?
         public let temperature: Bool
         public let streaming: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case vision, video, pdf, tools, reasoning, temperature, streaming
+            case reasoningEfforts = "reasoning_efforts"
+        }
 
         public init(_ capabilities: OpenAIModelCapabilities) {
             self.vision = capabilities.vision
@@ -247,6 +258,7 @@ public struct OpenAIModelInfo: Codable, Equatable, Sendable {
             self.pdf = capabilities.pdf
             self.tools = capabilities.tools
             self.reasoning = capabilities.reasoning
+            self.reasoningEfforts = capabilities.reasoningEfforts
             self.temperature = capabilities.temperature
             self.streaming = capabilities.streaming
         }
@@ -1641,13 +1653,15 @@ public final class OpenAIClusterRouter: @unchecked Sendable {
             // the prompt must end with a closed thinking block.
             templateOptions.enableThinking = false
         }
+        let acceptsThinkingOffAlias =
+            supportedReasoningEfforts == ChatTemplateOptions.supportedReasoningEfforts
         if let effort = templateOptions.reasoningEffort,
-            !supportedReasoningEfforts.contains(effort),
-            !ChatTemplateOptions.turnsThinkingOff(effort)
+            !supportedReasoningEfforts.contains(effort.lowercased()),
+            !(acceptsThinkingOffAlias && ChatTemplateOptions.turnsThinkingOff(effort))
         {
             let accepted =
                 supportedReasoningEfforts
-                + ChatTemplateOptions.thinkingOffEfforts
+                + (acceptsThinkingOffAlias ? ChatTemplateOptions.thinkingOffEfforts : [])
             return errorResponse(
                 400, "Bad Request",
                 "reasoning_effort must be one of \(accepted.joined(separator: ", "))")

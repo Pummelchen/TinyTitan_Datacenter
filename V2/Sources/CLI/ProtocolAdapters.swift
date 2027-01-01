@@ -1960,6 +1960,9 @@ extension OpenAIClusterRouter {
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
         }
+        if let error = unsupportedResponsesEffort(request.reasoning?.effort) {
+            return error
+        }
         let compactionTrigger = responsesCompactionTriggerState(request.input)
         if compactionTrigger.hasAny, !compactionTrigger.isLast {
             return openAIError("compaction_trigger must be the last input item")
@@ -2676,6 +2679,9 @@ extension OpenAIClusterRouter {
                 "model '\(model)' does not exist", status: 404,
                 statusText: "Not Found", type: "invalid_request_error",
                 code: "model_not_found")
+        }
+        if let error = unsupportedResponsesEffort(request.reasoning?.effort) {
+            return error
         }
         if let maxToolCalls = request.maxToolCalls, maxToolCalls < 1 {
             return openAIError("max_tool_calls must be positive")
@@ -3741,12 +3747,18 @@ extension OpenAIClusterRouter {
         return false
     }
 
-    /// `output_config.effort` (low/medium/high/xhigh/max) onto the union of
-    /// Qwen 3.8 and Qwen 4 template spellings; the tokenizer maps the remaining
-    /// Qwen 3.8 high/medium spelling before rendering.
+    /// Map `reasoning.effort` / `output_config.effort` onto the served model's
+    /// supported modes. Mistral 5 Nano (V3) uses only `low` / `high` / `max`;
+    /// legacy Qwen templates keep their xhigh/medium spellings.
     private func anthropicEffort(_ value: String?) -> String? {
-        switch value?.lowercased() {
-        case nil, "": return nil
+        guard let raw = value?.lowercased(), !raw.isEmpty else { return nil }
+        let mistralLadder =
+            supportedReasoningEfforts.contains("max")
+            && !supportedReasoningEfforts.contains("xhigh")
+        if mistralLadder {
+            return ["low", "high", "max"].contains(raw) ? raw : nil
+        }
+        switch raw {
         case "low": return "low"
         case "medium": return "medium"
         case "high": return "high"
@@ -3754,6 +3766,23 @@ extension OpenAIClusterRouter {
         case "minimal": return "low"
         default: return nil
         }
+    }
+
+    /// Fail closed on reasoning modes outside the served model's supported set.
+    private func unsupportedResponsesEffort(_ value: String?) -> OpenAIHTTPResponse? {
+        guard let value, !value.isEmpty,
+            !supportedReasoningEfforts.contains(value.lowercased())
+        else { return nil }
+        return openAIError(
+            "reasoning.effort must be one of \(supportedReasoningEfforts.joined(separator: ", "))")
+    }
+
+    private func unsupportedAnthropicEffort(_ value: String?) -> OpenAIHTTPResponse? {
+        guard let value, !value.isEmpty,
+            !supportedReasoningEfforts.contains(value.lowercased())
+        else { return nil }
+        return anthropicError(
+            "output_config.effort must be one of \(supportedReasoningEfforts.joined(separator: ", "))")
     }
 
     private func anthropicSystem(_ value: AnthropicRequest.ContentValue?) -> String {
@@ -4304,6 +4333,9 @@ extension OpenAIClusterRouter {
             return anthropicError(
                 "model: requested model is not available on this server",
                 type: "not_found_error", status: 404, statusText: "Not Found")
+        }
+        if let error = unsupportedAnthropicEffort(request.outputConfig?.effort) {
+            return error
         }
         guard let maxTokens = request.maxTokens, maxTokens > 0 else {
             return anthropicError("max_tokens: field required and must be positive")
@@ -5336,6 +5368,9 @@ extension OpenAIClusterRouter {
                 "model: requested model is not available on this server",
                 type: "not_found_error", status: 404, statusText: "Not Found",
                 code: "model_not_found")
+        }
+        if let error = unsupportedAnthropicEffort(request.outputConfig?.effort) {
+            return error
         }
         let toolPlan: ToolChoicePlan
         let toolSpecs: [SendableJSON]?

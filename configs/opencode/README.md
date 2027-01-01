@@ -58,11 +58,13 @@ opencode run -m ttdd/mistral-5-nano#low "difference swift vs c++ in detail in 10
 | `#off` | `enable_thinking: false` — the template prefills a closed scratchpad, the answer starts immediately |
 | `#low` / `#medium` / `#xhigh` | `reasoning_effort`; `xhigh` is the default |
 
-Mistral 5 Nano uses `#low` or `#high`; its tuned default is `#low` and it
-has no `#off` mode. The default body uses Mistral's reference sampling
-(`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.005`, penalties off) and
-`preserve_thinking=true`. `#high` is reserved for adversarial audits; legacy
-`max` requests map to `high` server-side. The model always emits reasoning
+Mistral 5 Nano uses only its native `#low`, `#high`, and `#max` ladder; the
+tuned standard default remains `#low`. The default body uses Mistral's
+reference sampling (`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.005`,
+penalties off) and `preserve_thinking=true`. `#high` is reserved for adversarial
+audits and `#max` is the deepest mode; omitted effort remains `low`, and other
+effort spellings are rejected by the URL API (there is no `medium`, `off`, or
+`xhigh` mode for V3 Nano). The model always emits reasoning
 between `[THINK]` and `[/THINK]`; its runner default of 64 tokens is too short
 to reach the final answer, so use a large output budget. The default selector
 is `ttdd/mistral-5-nano`, and the `ttdd` provider is consolidated under one
@@ -76,7 +78,7 @@ different TTDD endpoint.
 - Reasoning arrives in `reasoning_content` and is rendered by the clients
   separately; `preserve_thinking: true` sends prior turns' reasoning back inside
   `<think>…</think>` (and Mistral `[THINK]…[/THINK]` tokens for Nano history).
-- `/v1/models` advertises `capabilities.{vision,video,pdf,reasoning,temperature,streaming}`,
+- `/v1/models` advertises `capabilities.{vision,video,pdf,reasoning,reasoning_efforts,temperature,streaming}`,
   `architecture.modality`, `input_modalities`, `context_length` and
   `max_model_len`, so discovery does not depend on failing a request.
 - The model is served as `qwen3.8-flash-next`; the older
@@ -115,8 +117,8 @@ The hosted surfaces are:
 
 ## Limits worth knowing
 
-- Nano's `limit.context` is **1,048,576** and its default reasoning variant is
-  `#max`. The **32 K** window remains the conservative zero-swap qualification
+- Nano's `limit.context` is **1,048,576** and its standard default reasoning
+  variant is `#low` (`#high` and `#max` are opt-in variants). The **32 K** window remains the conservative zero-swap qualification
   baseline at the 3,392 cache budget; larger contexts can page, so keep agent
   sessions compact and qualify longer contexts before relying on them.
 - The engine decodes greedily unless temperature > 0; the defaults above sample.

@@ -138,6 +138,127 @@ final class V3PerformanceProbeTests: XCTestCase {
         ])
     }
 
+    /// Two-session shared/forked-prompt diagnostic (same prompt, forked prefix).
+    func testV3K0TwoSessionForkProbe() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_PROBE_S2_FORK"] == "1" else {
+            throw XCTSkip("set TTDD_V3_PROBE_S2_FORK=1 across all four ranks")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), (0...3).contains(rank) else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let srcRoot = home.appending(path: "Downloads/TTDD/models/mistral5nano-fast")
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let prompt = try promptTokens(rank: rank)
+        let env = ProcessInfo.processInfo.environment
+        let warmup = Int(env["TTDD_V3_PROBE_WARMUP"] ?? "") ?? 8
+        let steps = Int(env["TTDD_V3_PROBE_S2_STEPS"] ?? "") ?? 8
+        try runner.openSession(0)
+        try runner.openSession(1)
+        defer { try? runner.closeSession(0); try? runner.closeSession(1) }
+        var cur = [Int](repeating: 0, count: 2)
+        cur[0] = try runner.prefillSession(
+            sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false)
+        try runner.statePool.forkSessionBatch(from: 0, to: [1])
+        cur[1] = cur[0]
+        for _ in 0..<warmup {
+            cur = try runner.stepDecodeK0(activeSessions: (0..<2).map { ($0, cur[$0]) })
+        }
+        var seqs = [[Int]](repeating: [], count: 2)
+        let t0 = V2Trace.continuousTimeMicroseconds()
+        for _ in 0..<steps {
+            cur = try runner.stepDecodeK0(activeSessions: (0..<2).map { ($0, cur[$0]) })
+            for s in 0..<2 { seqs[s].append(cur[s]) }
+        }
+        let elapsed = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+        V2Trace.emit([
+            "task": "V3-PROBE-S2-FORK",
+            "rank": rank,
+            "steps": steps,
+            "warmup": warmup,
+            "s2_step_ms": elapsed / 1_000.0 / Double(steps),
+            "s2_tok_s": Double(2 * steps) / (elapsed / 1_000_000.0),
+            "prompt_token_counts": [prompt.count, prompt.count],
+            "seqs_head": seqs.map { Array($0.prefix(4)) },
+        ])
+    }
+
+    /// Two-session continuous batching with two distinct prompts (current S2
+    /// official hard-gate topology: two independent prompts from
+    /// `V3/BENCHMARK_PROMPTS.md`, decoded together in one `stepDecodeK0` batch).
+    func testV3K0TwoSessionDistinctPromptsProbe() throws {
+        guard ProcessInfo.processInfo.environment["TTDD_V3_PROBE_S2_DISTINCT"] == "1" else {
+            throw XCTSkip("set TTDD_V3_PROBE_S2_DISTINCT=1 across all four ranks")
+        }
+        guard let rank = Int(ProcessInfo.processInfo.environment["TTDD_V2_RANK"] ?? ""), (0...3).contains(rank) else {
+            throw XCTSkip("TTDD_V2_RANK required")
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let v2Root = home.appending(path: "Downloads/TTDD/models/mistral5nano-v2")
+        let srcRoot = home.appending(path: "Downloads/TTDD/models/mistral5nano-fast")
+        let runner = try V2DistributedModelRunner(
+            v2RootDirectory: v2Root,
+            rank: rank,
+            sourcePackagesDirectory: srcRoot,
+            loaderOptions: V2ArtifactLoader.Options(
+                verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
+                enforceProductionFileSizes: true,
+                preloadTier2WarmExperts: true
+            )
+        )
+        let reader = try Mistral5NanoPackageReader(
+            rootDirectory: srcRoot, rank: rank,
+            expectedManifestDigest: nil, verifyFileDigests: false
+        )
+        let tokenizer = try Mistral5NanoTokenizer(reader: reader)
+        let texts = [
+            "difference swift vs c++ in detail in 10 chapters",
+            "difference python vs c# in detail in 10 chapters",
+        ]
+        let prompts = texts.map { [1] + tokenizer.encode($0) }
+        let env = ProcessInfo.processInfo.environment
+        let warmup = Int(env["TTDD_V3_PROBE_WARMUP"] ?? "") ?? 8
+        let steps = Int(env["TTDD_V3_PROBE_S2_STEPS"] ?? "") ?? 8
+        for s in 0..<2 { try runner.openSession(s) }
+        defer { for s in 0..<2 { try? runner.closeSession(s) } }
+        var cur = [Int](repeating: 0, count: 2)
+        for s in 0..<2 {
+            cur[s] = try runner.prefillSession(
+                sessionID: s, promptTokens: prompts[s], captureAlignedPrefixCheckpoint: false
+            )
+        }
+        for _ in 0..<warmup {
+            cur = try runner.stepDecodeK0(activeSessions: (0..<2).map { ($0, cur[$0]) })
+        }
+        var seqs = [[Int]](repeating: [], count: 2)
+        let t0 = V2Trace.continuousTimeMicroseconds()
+        for _ in 0..<steps {
+            cur = try runner.stepDecodeK0(activeSessions: (0..<2).map { ($0, cur[$0]) })
+            for s in 0..<2 { seqs[s].append(cur[s]) }
+        }
+        let elapsed = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+        V2Trace.emit([
+            "task": "V3-PROBE-S2-DISTINCT",
+            "rank": rank,
+            "steps": steps,
+            "warmup": warmup,
+            "s2_step_ms": elapsed / 1_000.0 / Double(steps),
+            "s2_tok_s": Double(2 * steps) / (elapsed / 1_000_000.0),
+            "prompt_token_counts": prompts.map { $0.count },
+            "seqs_head": seqs.map { Array($0.prefix(4)) },
+        ])
+    }
+
     /// Single-session Tree-MTP speculative decode throughput probe.
     func testV3TreeMTPSingleSessionProbe() throws {
         guard ProcessInfo.processInfo.environment["TTDD_V3_TREE_PROBE"] == "1" else {

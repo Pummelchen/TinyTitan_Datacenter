@@ -7,8 +7,9 @@ import Foundation
 /// top_p = 1.0 and top_k disabled so min_p alone trims the noisy tail, and
 /// keep presence/repetition/frequency penalties off so valid SIMD/ASM
 /// register names, loop unrolling and repetitive SQL identifiers are not
-/// penalised into bugs.  Default reasoning effort is `low`; reserve `high`
-/// for adversarial audits and map legacy `max`/`xhigh` requests to `high`.
+/// penalised into bugs.  Default reasoning effort remains `low`. The only
+/// supported Mistral 5 Nano modes are the native `low` / `high` / `max` ladder;
+/// `high` is for adversarial audits and `max` is the deepest mode.
 public enum Mistral5NanoSamplingPolicy {
     public static let temperature: Float = 1.0
     public static let topP: Float = 1.0
@@ -19,7 +20,10 @@ public enum Mistral5NanoSamplingPolicy {
     public static let frequencyPenalty: Float = 0.0
     public static let defaultReasoningEffort = "low"
     public static let auditReasoningEffort = "high"
-    public static let supportedReasoningEfforts = ["low", "medium", "high", "max", "xhigh"]
+    public static let maxReasoningEffort = "max"
+    /// Supported and advertised native modes for the URL API.
+    public static let canonicalReasoningEfforts = ["low", "high", "max"]
+    public static let supportedReasoningEfforts = ["low", "high", "max"]
 }
 
 public enum Mistral5NanoSampler {

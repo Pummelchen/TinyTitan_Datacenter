@@ -489,6 +489,33 @@ final class V2SequentialPrefillTests: XCTestCase {
         )
         let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
 
+        // 0. Cold canonical-prompt TTFT gate (`<= 1.93 s`) plus deterministic exact replay.
+        var canonicalColdTTFTMs = 0.0
+        var canonicalToken = 0
+        var canonicalReplayToken = 0
+        if ProcessInfo.processInfo.environment["TTDD_V3_T40_SKIP_CANONICAL"] != "1" {
+            let canonicalPrompt = try V2TestSupport.canonicalBenchmarkPromptTokens(
+                sourcePackagesRoot: home.appending(
+                    path: "Downloads/TTDD/models/mistral5nano-fast",
+                    directoryHint: .isDirectory),
+                rank: rank)
+            try runner.openSession(4)
+            let tCanonical = V2Trace.continuousTimeMicroseconds()
+            canonicalToken = try runner.prefillSession(
+                sessionID: 4,
+                promptTokens: canonicalPrompt,
+                captureAlignedPrefixCheckpoint: false)
+            canonicalColdTTFTMs = V2Trace.elapsedMicroseconds(since: tCanonical) / 1_000.0
+            try runner.closeSession(4)
+            try runner.openSession(5)
+            canonicalReplayToken = try runner.prefillSession(
+                sessionID: 5,
+                promptTokens: canonicalPrompt,
+                captureAlignedPrefixCheckpoint: false)
+            try runner.closeSession(5)
+            XCTAssertEqual(canonicalToken, canonicalReplayToken)
+        }
+
         let prefix2048 = (0..<2_048).map { 256 + (($0 * 29) % 8_192) }
         let suffix128 = (0..<128).map { 1_024 + (($0 * 17) % 4_096) }
 
@@ -549,11 +576,15 @@ final class V2SequentialPrefillTests: XCTestCase {
         V2Trace.emit([
             "task": "V2-M5.1",
             "rank": rank,
+            "canonical_cold_ttft_ms": Double(String(format: "%.2f", canonicalColdTTFTMs)) ?? canonicalColdTTFTMs,
+            "canonical_terminal_token": canonicalToken,
+            "canonical_replay_token": canonicalReplayToken,
             "cold_prefill_tok_s": Double(String(format: "%.2f", coldPrefillTokS)) ?? coldPrefillTokS,
             "cached_prefix_ttft_ms": Double(String(format: "%.2f", warmTTFTMs)) ?? warmTTFTMs,
             "decode_p99_itl_ms": Double(String(format: "%.2f", p99ITLMs)) ?? p99ITLMs,
             "swapouts_delta": swapDelta
         ])
+        XCTAssertLessThanOrEqual(canonicalColdTTFTMs, 1_930.0)
         XCTAssertGreaterThanOrEqual(coldPrefillTokS, 115.0)
         XCTAssertLessThanOrEqual(warmTTFTMs, 250.0)
         XCTAssertLessThanOrEqual(p99ITLMs, 180.0)
