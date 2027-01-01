@@ -1230,17 +1230,31 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 }
             }
             requests.sort { $0.offset < $1.offset }
+            let bounceWindow = max(1, loaded.nvmeReader.bounceWindowSlices)
             let bounce = loaded.nvmeReader.bounceBuffer0
-            for item in requests {
-                do {
-                    try loaded.nvmeReader.readBatchLBASorted([
-                        V2NVMeReader.ReadRequest(fileOffset: item.offset, destination: bounce)
-                    ])
-                    _ = try loaded.expertCache.insertColdMiss(
-                        blockIdx: item.block, expertID: item.expert,
-                        sliceData: UnsafeRawPointer(bounce), epoch: 0, activeGPUEpoch: 0,
-                        intoMain: true
+            for batchStart in stride(from: 0, to: requests.count, by: bounceWindow) {
+                let batchEnd = min(batchStart + bounceWindow, requests.count)
+                var batchReqs: [V2NVMeReader.ReadRequest] = []
+                batchReqs.reserveCapacity(batchEnd - batchStart)
+                for idx in batchStart..<batchEnd {
+                    batchReqs.append(
+                        V2NVMeReader.ReadRequest(
+                            fileOffset: requests[idx].offset,
+                            destination: bounce.advanced(by: (idx - batchStart) * sliceBytes)
+                        )
                     )
+                }
+                do {
+                    try loaded.nvmeReader.readBatchLBASorted(batchReqs)
+                    for idx in batchStart..<batchEnd {
+                        let item = requests[idx]
+                        _ = try loaded.expertCache.insertColdMiss(
+                            blockIdx: item.block, expertID: item.expert,
+                            sliceData: UnsafeRawPointer(bounce.advanced(by: (idx - batchStart) * sliceBytes)),
+                            epoch: 0, activeGPUEpoch: 0,
+                            intoMain: true
+                        )
+                    }
                 } catch { break }
             }
         }

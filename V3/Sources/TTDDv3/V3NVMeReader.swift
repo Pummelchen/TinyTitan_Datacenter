@@ -313,6 +313,36 @@ public final class V2NVMeReader: @unchecked Sendable {
         }
 
         let batchStartUs = V2Trace.continuousTimeMicroseconds()
+        let skipEmptyWorkers = ProcessInfo.processInfo.environment["TTDD_V3_NVME_SKIP_EMPTY"] != "0"
+        if skipEmptyWorkers {
+            if !buckets[0].isEmpty { Self.dispatch(to: worker0, batch: buckets[0]) }
+            if !buckets[1].isEmpty { Self.dispatch(to: worker1, batch: buckets[1]) }
+            if !buckets[2].isEmpty { Self.dispatch(to: worker2, batch: buckets[2]) }
+            if !buckets[3].isEmpty { Self.dispatch(to: worker3, batch: buckets[3]) }
+            let result0 = buckets[0].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker0)
+            let result1 = buckets[1].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker1)
+            let result2 = buckets[2].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker2)
+            let result3 = buckets[3].isEmpty ? (error: nil, timings: [ReadTiming]()) : Self.waitIdle(context: worker3)
+            let batchElapsedUs = max(1.0, V2Trace.continuousTimeMicroseconds() - batchStartUs)
+            if let error = result0.error { throw error }
+            if let error = result1.error { throw error }
+            if let error = result2.error { throw error }
+            if let error = result3.error { throw error }
+            var merged = result0.timings
+            merged.append(contentsOf: result1.timings)
+            merged.append(contentsOf: result2.timings)
+            merged.append(contentsOf: result3.timings)
+            merged.sort { $0.requestIndex < $1.requestIndex }
+            let bytes = merged.reduce(0) { $0 + $1.bytesRead }
+            if bytes > 0 {
+                let gibPerSec = (Double(bytes) / 1_073_741_824.0) / (batchElapsedUs / 1_000_000.0)
+                statsLock.lock()
+                totalBytesRead &+= UInt64(bytes)
+                lastMeasuredGiBPerSecond = gibPerSec
+                statsLock.unlock()
+            }
+            return merged
+        }
         Self.dispatch(to: worker0, batch: buckets[0])
         Self.dispatch(to: worker1, batch: buckets[1])
         Self.dispatch(to: worker2, batch: buckets[2])
