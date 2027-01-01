@@ -47,6 +47,16 @@ private func tb4AllReduceBF16(
     _ stepSequence: UInt32
 ) -> Int32
 
+@_silgen_name("tb4_v2_allreduce_bf16_pair_chained")
+private func tb4AllReduceBF16Pair(
+    _ ring: OpaquePointer,
+    _ bufferA: UnsafeMutablePointer<UInt16>,
+    _ countA: Int,
+    _ bufferB: UnsafeMutablePointer<UInt16>,
+    _ countB: Int,
+    _ stepSequence: UInt32
+) -> Int32
+
 @_silgen_name("tb4_v2_broadcast_bf16")
 private func tb4BroadcastBF16(
     _ ring: OpaquePointer,
@@ -109,6 +119,13 @@ public func tb4V2WaitRingPublish(
     _ count: Int,
     _ timeoutMs: UInt32,
     _ sleepUs: UInt32
+) -> Int32
+
+@_silgen_name("tb4_v2_try_ring_publish")
+public func tb4V2TryRingPublish(
+    _ src: UnsafePointer<UInt32>,
+    _ tag16: UInt32,
+    _ count: Int
 ) -> Int32
 
 @_silgen_name("tb4_v2_decode_ring_publish")
@@ -484,6 +501,42 @@ public final class V2PolledRingEngine: @unchecked Sendable {
             fflush(stderr)
         }
         precondition(status == 0, "TB4 raw-L2 AllReduce failed: status=\(status) count=\(count) seq=\(seq)")
+        tb4ReleaseFence()
+        if profile {
+            let doneAt = V2Trace.continuousTimeMicroseconds()
+            lastPollWaitMicroseconds = 0
+            lastCollectiveMicroseconds = doneAt - start
+        }
+    }
+
+    /// Paired raw-L2 BF16 all-reduce (`V3-IDEA-04`): reduces two disjoint BF16
+    /// tensors (`ptrA[0..<countA]` and `ptrB[0..<countB]`) in a single 2-hop
+    /// raw-L2 round via 3-segment `writev()` scatter-gather TX, preserving exact
+    /// canonical 4-way FP32->BF16 reduction order for both tensors.
+    public func allReducePairOnlyBF16(
+        ptrA: UnsafeMutablePointer<UInt16>,
+        countA: Int,
+        ptrB: UnsafeMutablePointer<UInt16>,
+        countB: Int,
+        seq: UInt32
+    ) {
+        let profile = Self.profileEnabled
+        let start = profile ? V2Trace.continuousTimeMicroseconds() : 0
+        tb4AcquireFence()
+        let status: Int32
+        if let mockReduce {
+            let stA = mockReduce(ptrA, countA, seq)
+            status = (stA == 0) ? mockReduce(ptrB, countB, seq &+ 1) : stA
+        } else if let ring {
+            status = tb4AllReduceBF16Pair(ring, ptrA, countA, ptrB, countB, seq)
+        } else {
+            status = -1
+        }
+        if status != 0 {
+            fputs("TB4 raw-L2 Paired AllReduce failed: status=\(status) countA=\(countA) countB=\(countB) seq=\(seq)\n", stderr)
+            fflush(stderr)
+        }
+        precondition(status == 0, "TB4 raw-L2 Paired AllReduce failed: status=\(status) countA=\(countA) countB=\(countB) seq=\(seq)")
         tb4ReleaseFence()
         if profile {
             let doneAt = V2Trace.continuousTimeMicroseconds()

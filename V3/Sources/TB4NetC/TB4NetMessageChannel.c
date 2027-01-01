@@ -3495,6 +3495,14 @@ int32_t tb4_v2_wait_ring_publish(const uint32_t *src, uint32_t tag16, size_t cou
   }
   return 0;
 }
+int32_t tb4_v2_try_ring_publish(const uint32_t *src, uint32_t tag16, size_t count) {
+  if (src == NULL || count > 131072U) return 0;
+  for (size_t i = 0U; i < count; i++) {
+    const uint32_t word = __atomic_load_n(src + i, __ATOMIC_RELAXED);
+    if ((word >> 16) != tag16) return 0;
+  }
+  return 1;
+}
 void tb4_v2_decode_ring_publish(const uint32_t *src, uint16_t *dst, size_t count) {
   size_t i = 0;
 #if defined(__aarch64__)
@@ -3704,6 +3712,86 @@ static int32_t tb4_v2_send_raw(tb4_msg_channel_t *ring, int link,
   if (payload_bytes > 0U && payload != NULL) {
     memcpy(frame + hdr_bytes, payload, payload_bytes);
   }
+  if (total_len < 60U) {
+    memset(frame + total_len, 0, 60U - total_len);
+    total_len = 60U;
+  }
+  uint64_t deadline = 0ULL;
+  for (;;) {
+    ssize_t w = write(fd, frame, total_len);
+    if (w == (ssize_t)total_len) return WT_OK;
+    if (w < 0 && (errno == EINTR || wt_transient_send_error(errno))) {
+      if (deadline == 0ULL) deadline = wt_now_us() + 10000000ULL;
+      if (wt_now_us() >= deadline) return WT_ERR_TIMEOUT;
+      tb4_arm64_yield();
+      continue;
+    }
+    return wt_io_failure(w < 0 ? errno : EIO);
+  }
+}
+
+/* Direct raw-L2 two-segment scatter-gather write (`V3-IDEA-04`) for paired
+ * BF16 allreduce payloads (`payloadA` + `payloadB` in a single Ethernet frame,
+ * zero intermediate copy). */
+static int32_t tb4_v2_send_raw_pair(tb4_msg_channel_t *ring, int link,
+                                    uint32_t operation, uint32_t step_seq,
+                                    uint32_t group, uint32_t hop, uint32_t chunk,
+                                    const uint8_t *payloadA, size_t bytesA,
+                                    const uint8_t *payloadB, size_t bytesB) {
+  size_t payload_bytes = bytesA + bytesB;
+  if (bytesA > (size_t)TB4_V2_FRAME_BYTES ||
+      bytesB > (size_t)TB4_V2_FRAME_BYTES - bytesA ||
+      payloadA == NULL || payloadB == NULL) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  int fd = (link == 0) ? ring->fd_next : ring->fd_prev;
+  uint8_t *frame = (link == 0) ? ring->tx_frame_next : ring->tx_frame_prev;
+  const size_t hdr_bytes = WTB4_L2_HEADER_SIZE + TB4_V2_WIRE_HEADER_BYTES;
+  uint8_t *hdr = frame + WTB4_L2_HEADER_SIZE;
+  tb4_v2_store_u32(hdr + 0U, TB4_V2_HEADER_MAGIC);
+  tb4_v2_store_u32(hdr + 4U, TB4_V2_HEADER_VERSION);
+  tb4_v2_store_u32(hdr + 8U, operation);
+  tb4_v2_store_u32(hdr + 12U, step_seq);
+  tb4_v2_store_u32(hdr + 16U, group);
+  tb4_v2_store_u32(hdr + 20U, hop);
+  tb4_v2_store_u32(hdr + 24U, chunk);
+  tb4_v2_store_u32(hdr + 28U, (uint32_t)ring->rank);
+  tb4_v2_store_u32(hdr + 32U, (uint32_t)payload_bytes);
+  if (tb4_v2_no_crc_enabled()) {
+    tb4_v2_store_u32(hdr + 36U, 0U);
+  } else {
+    uint32_t crc = wt_crc32c_partial(0xFFFFFFFFU, hdr, 36U);
+    if (bytesA > 0U) crc = wt_crc32c_partial(crc, payloadA, bytesA);
+    if (bytesB > 0U) crc = wt_crc32c_partial(crc, payloadB, bytesB);
+    tb4_v2_store_u32(hdr + 36U, ~crc);
+  }
+  size_t total_len = hdr_bytes + payload_bytes;
+  if (payload_bytes >= 60U - hdr_bytes && tb4_v2_writev_enabled()) {
+    struct iovec iov[3];
+    uintptr_t addrA = (uintptr_t)payloadA;
+    uintptr_t addrB = (uintptr_t)payloadB;
+    iov[0].iov_base = frame;
+    iov[0].iov_len = hdr_bytes;
+    iov[1].iov_base = (void *)addrA;
+    iov[1].iov_len = bytesA;
+    iov[2].iov_base = (void *)addrB;
+    iov[2].iov_len = bytesB;
+    uint64_t deadline = 0ULL;
+    for (;;) {
+      ssize_t w = writev(fd, iov, 3);
+      if (w == (ssize_t)total_len) return WT_OK;
+      if (w < 0 && errno == EINVAL) break;
+      if (w < 0 && (errno == EINTR || wt_transient_send_error(errno))) {
+        if (deadline == 0ULL) deadline = wt_now_us() + 10000000ULL;
+        if (wt_now_us() >= deadline) return WT_ERR_TIMEOUT;
+        tb4_arm64_yield();
+        continue;
+      }
+      return wt_io_failure(w < 0 ? errno : EIO);
+    }
+  }
+  if (bytesA > 0U) memcpy(frame + hdr_bytes, payloadA, bytesA);
+  if (bytesB > 0U) memcpy(frame + hdr_bytes + bytesA, payloadB, bytesB);
   if (total_len < 60U) {
     memset(frame + total_len, 0, 60U - total_len);
     total_len = 60U;
@@ -5545,6 +5633,115 @@ int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
     if (status != WT_OK) goto cleanup;
   }
   ch->stats.broadcasts++;
+
+cleanup:
+  if (status != WT_OK) ch->stats.protocol_errors++;
+  pthread_mutex_unlock(&ch->mutex);
+  return status;
+}
+
+/* Paired BF16 AllReduce (`V3-IDEA-04`): fuses two disjoint BF16 tensors
+ * (`inoutA[0..countA)` and `inoutB[0..countB)`) into ONE 2-hop raw-L2
+ * collective round with 3-element `writev()` scatter-gather TX (`0` intermediate
+ * packing copies!) and canonical rank-ordered FP32->BF16 reduction into each
+ * destination buffer. Falls back cleanly to two chained calls if
+ * `countA + countB > TB4_V2_FRAME_ELEMS`. */
+int32_t tb4_v2_allreduce_bf16_pair_chained(tb4_msg_channel_t *ch,
+                                           uint16_t *inoutA, size_t countA,
+                                           uint16_t *inoutB, size_t countB,
+                                           uint32_t step_seq) {
+  if (ch == NULL || inoutA == NULL || inoutB == NULL || countA == 0U ||
+      countB == 0U || inoutA == inoutB ||
+      countA > SIZE_MAX / sizeof(uint16_t) ||
+      countB > SIZE_MAX / sizeof(uint16_t) - countA) {
+    return WT_ERR_INVALID_ARGUMENT;
+  }
+  const size_t total_count = countA + countB;
+  if (total_count > (size_t)TB4_V2_FRAME_ELEMS) {
+    int32_t stA = tb4_v2_allreduce_bf16_chained(ch, inoutA, countA, step_seq);
+    if (stA != WT_OK) return stA;
+    return tb4_v2_allreduce_bf16_chained(ch, inoutB, countB, step_seq + 1U);
+  }
+  pthread_mutex_lock(&ch->mutex);
+  int32_t status = WT_OK;
+  const uint8_t rank = ch->rank;
+  const uint8_t next_rank = (uint8_t)((rank + 1U) & 3U);
+  const uint8_t prev_rank = (uint8_t)((rank + 3U) & 3U);
+
+  if (ch->slice_elements < (size_t)TB4_V2_FRAME_ELEMS) {
+    size_t prev_elems = ch->slice_elements;
+    for (size_t r = 0U; r < 4U; r++) {
+      uint16_t *buf = (uint16_t *)calloc(TB4_V2_FRAME_ELEMS, sizeof(uint16_t));
+      if (buf == NULL) {
+        status = wt_io_failure(ENOMEM);
+        goto cleanup;
+      }
+      if (ch->peer_slices_mlocked[r] && ch->peer_slices[r] != NULL) {
+        (void)munlock(ch->peer_slices[r], prev_elems * sizeof(uint16_t));
+        ch->peer_slices_mlocked[r] = 0;
+      }
+      free(ch->peer_slices[r]);
+      ch->peer_slices[r] = buf;
+      tb4_v2_prefault_and_mlock(buf, (size_t)TB4_V2_FRAME_ELEMS * sizeof(uint16_t),
+                                &ch->peer_slices_mlocked[r]);
+    }
+    ch->slice_elements = TB4_V2_FRAME_ELEMS;
+  }
+
+  const size_t bytesA = countA * sizeof(uint16_t);
+  const size_t bytesB = countB * sizeof(uint16_t);
+  const size_t total_bytes = bytesA + bytesB;
+  uint16_t *b_prev = ch->peer_slices[0];
+  uint16_t *b_next = ch->peer_slices[1];
+  uint16_t *b_opp  = ch->peer_slices[2];
+
+  status = tb4_v2_send_raw_pair(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                                (const uint8_t *)inoutA, bytesA,
+                                (const uint8_t *)inoutB, bytesB);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw_pair(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U, rank,
+                                (const uint8_t *)inoutA, bytesA,
+                                (const uint8_t *)inoutB, bytesB);
+  if (status != WT_OK) goto cleanup;
+
+  status = tb4_v2_recv_raw(ch, 1, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 0U,
+                           prev_rank, prev_rank, (uint8_t *)b_prev,
+                           TB4_V2_FRAME_BYTES, total_bytes);
+  if (status != WT_OK) goto cleanup;
+  status = tb4_v2_send_raw(ch, 0, TB4_V2_OP_ALLREDUCE, step_seq, 0U, 1U,
+                           prev_rank, (const uint8_t *)b_prev, total_bytes);
+  if (status != WT_OK) goto cleanup;
+
+  status = tb4_v2_recv_two_raw(
+      ch, step_seq,
+      0, 0U, (uint32_t)next_rank, next_rank, (uint8_t *)b_next,
+      1, 1U, (uint32_t)((rank + 2U) & 3U), prev_rank, (uint8_t *)b_opp,
+      total_bytes);
+  if (status != WT_OK) goto cleanup;
+
+  const uint16_t *p0A = NULL, *p1A = NULL, *p2A = NULL, *p3A = NULL;
+  const uint16_t *p0B = NULL, *p1B = NULL, *p2B = NULL, *p3B = NULL;
+  switch (rank) {
+    case 0U:
+      p0A = inoutA; p1A = b_next; p2A = b_opp; p3A = b_prev;
+      p0B = inoutB; p1B = b_next + countA; p2B = b_opp + countA; p3B = b_prev + countA;
+      break;
+    case 1U:
+      p0A = b_prev; p1A = inoutA; p2A = b_next; p3A = b_opp;
+      p0B = b_prev + countA; p1B = inoutB; p2B = b_next + countA; p3B = b_opp + countA;
+      break;
+    case 2U:
+      p0A = b_opp; p1A = b_prev; p2A = inoutA; p3A = b_next;
+      p0B = b_opp + countA; p1B = b_prev + countA; p2B = inoutB; p3B = b_next + countA;
+      break;
+    default:
+      p0A = b_next; p1A = b_opp; p2A = b_prev; p3A = inoutA;
+      p0B = b_next + countA; p1B = b_opp + countA; p2B = b_prev + countA; p3B = inoutB;
+      break;
+  }
+  tb4_v2_bf16_reduce4(inoutA, p0A, p1A, p2A, p3A, countA);
+  tb4_v2_bf16_reduce4(inoutB, p0B, p1B, p2B, p3B, countB);
+  ch->stats.allreduces++;
 
 cleanup:
   if (status != WT_OK) ch->stats.protocol_errors++;

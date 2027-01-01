@@ -372,6 +372,56 @@ final class V2PolledRingTests: XCTestCase {
         summary["paused_helper_wake_mf65536_p50_us"] = Double(String(format: "%.2f", pausedWakeSamples[pausedWakeSamples.count / 2])) ?? pausedWakeSamples[pausedWakeSamples.count / 2]
         summary["paused_helper_wake_mf65536_max_us"] = Double(String(format: "%.2f", pausedWakeSamples.last ?? 0)) ?? 0
 
+        // V3-IDEA-04: Paired BF16 AllReduce parity + 4-rank latency vs 2x chained AllReduces (`3072` + `768` = M=1 MoE pair).
+        let pairA = PolledBufferBox(count: 3_072)
+        let pairB = PolledBufferBox(count: 768)
+        let refA = PolledBufferBox(count: 3_072)
+        let refB = PolledBufferBox(count: 768)
+        for i in 0..<3_072 {
+            let v = f32ToBF16RNE(Float(rankInt + 1) * 0.25 + Float(i % 97) * 0.03125 - 1.5)
+            pairA.pointer[i] = v
+            refA.pointer[i] = v
+        }
+        for i in 0..<768 {
+            let v = f32ToBF16RNE(Float(rankInt + 1) * -0.375 + Float(i % 89) * 0.0625 + 0.75)
+            pairB.pointer[i] = v
+            refB.pointer[i] = v
+        }
+        seqCursor &+= 1
+        ring.allReducePairOnlyBF16(ptrA: pairA.pointer, countA: 3_072, ptrB: pairB.pointer, countB: 768, seq: seqCursor)
+        seqCursor &+= 1
+        ring.allReduceOnlyBF16(ptr: refA.pointer, count: 3_072, seq: seqCursor)
+        seqCursor &+= 1
+        ring.allReduceOnlyBF16(ptr: refB.pointer, count: 768, seq: seqCursor)
+        for i in 0..<3_072 { XCTAssertEqual(pairA.pointer[i], refA.pointer[i], "pairA mismatch at \(i)") }
+        for i in 0..<768 { XCTAssertEqual(pairB.pointer[i], refB.pointer[i], "pairB mismatch at \(i)") }
+
+        var pairSamples = [Double]()
+        var twoSeqSamples = [Double]()
+        for _ in 0..<120 {
+            memset_pattern4(pairA.pointer, [UInt32(0x3F80_3F80)], 3_072 * 2)
+            memset_pattern4(pairB.pointer, [UInt32(0x3F80_3F80)], 768 * 2)
+            seqCursor &+= 1
+            let p0 = V2Trace.continuousTimeMicroseconds()
+            ring.allReducePairOnlyBF16(ptrA: pairA.pointer, countA: 3_072, ptrB: pairB.pointer, countB: 768, seq: seqCursor)
+            pairSamples.append(V2Trace.elapsedMicroseconds(since: p0))
+            XCTAssertEqual(pairA.pointer[0], 0x4080)
+            XCTAssertEqual(pairB.pointer[0], 0x4080)
+
+            memset_pattern4(refA.pointer, [UInt32(0x3F80_3F80)], 3_072 * 2)
+            memset_pattern4(refB.pointer, [UInt32(0x3F80_3F80)], 768 * 2)
+            seqCursor &+= 1
+            let s0 = V2Trace.continuousTimeMicroseconds()
+            ring.allReduceOnlyBF16(ptr: refA.pointer, count: 3_072, seq: seqCursor)
+            seqCursor &+= 1
+            ring.allReduceOnlyBF16(ptr: refB.pointer, count: 768, seq: seqCursor)
+            twoSeqSamples.append(V2Trace.elapsedMicroseconds(since: s0))
+        }
+        let pairMean = pairSamples.reduce(0, +) / Double(pairSamples.count)
+        let twoSeqMean = twoSeqSamples.reduce(0, +) / Double(twoSeqSamples.count)
+        summary["pair_3072_768_mean_us"] = Double(String(format: "%.2f", pairMean)) ?? pairMean
+        summary["twoseq_3072_768_mean_us"] = Double(String(format: "%.2f", twoSeqMean)) ?? twoSeqMean
+
         V2Trace.emit([
             "task": "V3-RING-MF-BENCH",
             "rank": rankInt,

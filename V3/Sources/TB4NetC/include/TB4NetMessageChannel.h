@@ -42,6 +42,7 @@ uint32_t tb4_v2_flag_load_acquire(const uint32_t *ptr);
 uint32_t tb4_v2_flag_load_relaxed(const uint32_t *ptr);
 int32_t tb4_v2_wait_ring_publish(const uint32_t *src, uint32_t tag16, size_t count,
                                  uint32_t timeout_ms, uint32_t sleep_us);
+int32_t tb4_v2_try_ring_publish(const uint32_t *src, uint32_t tag16, size_t count);
 void tb4_v2_flag_store_release(uint32_t *ptr, uint32_t value);
 void tb4_v2_decode_ring_publish(const uint32_t *src, uint16_t *dst, size_t count);
 
@@ -61,6 +62,10 @@ int32_t tb4_v2_ring_get_stats(tb4_msg_channel_t *ring,
 int32_t tb4_v2_allreduce_bf16_chained(tb4_msg_channel_t *ch,
                                       uint16_t *inout_bf16, size_t count,
                                       uint32_t step_seq);
+int32_t tb4_v2_allreduce_bf16_pair_chained(tb4_msg_channel_t *ch,
+                                           uint16_t *inoutA, size_t countA,
+                                           uint16_t *inoutB, size_t countB,
+                                           uint32_t step_seq);
 int32_t tb4_v2_broadcast_bf16(tb4_msg_channel_t *ch, uint16_t *inout_bf16,
                               size_t count, uint32_t step_seq,
                               uint8_t owner_rank);
