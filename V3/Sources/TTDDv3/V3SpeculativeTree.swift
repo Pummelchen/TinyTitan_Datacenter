@@ -85,6 +85,22 @@ public enum V2SpeculativeTree: Sendable {
         anc3: [-3, -2, -2, -1, -1, 0]
     )
 
+    /// Exact `S = 1` `K = 1, V = 2` template (`M_total = 2` verification on the
+    /// fast M=2 kernels; replaces the slow V=6 path for single-session Tree-MTP,
+    /// V3-IDEA-29): `[t0, d1a]`.
+    public static let singleSessionV2 = V2TreeTemplate(
+        activeSessionRange: 1...1,
+        treeWidthV: 2,
+        draftHopsK: 1,
+        nodeNames: ["t0", "d1a"],
+        parentIdx: [-1, 0],
+        depthOffset: [0, 1],
+        isPrimarySpine: [true, true],
+        anc1: [-1, 0],
+        anc2: [-2, -1],
+        anc3: [-3, -2]
+    )
+
     /// Exact `S = 2..4` symmetric two-branch `V = 5` (`K = 2` hops) template: `[t0, d1a, d1b, d2a, d2b]`.
     public static let multiSessionV5 = V2TreeTemplate(
         activeSessionRange: 2...4,
@@ -129,16 +145,22 @@ public enum V2SpeculativeTree: Sendable {
 
     public static let allTemplates: [V2TreeTemplate] = [
         singleSessionV6,
+        singleSessionV2,
         multiSessionV5,
         dualWaveSessionsV3,
         dualWaveSessionsV2
     ]
 
+    /// Opt-in `S = 1` `K = 1, V = 2` drafting template (`M_total = 2` verification
+    /// with `M=2` fast kernels, V3-IDEA-29).
+    private static let preferSingleSessionLegacyV6 =
+        ProcessInfo.processInfo.environment["TTDD_V3_MTP_S1_V2"] == "0"
+
     /// Selects the canonical template for `activeSessions S in 1...16`.
     public static func template(forActiveSessions activeSessions: Int) -> V2TreeTemplate {
         precondition((1...16).contains(activeSessions), "activeSessions must be 1..16")
         switch activeSessions {
-        case 1: return singleSessionV6
+        case 1: return preferSingleSessionLegacyV6 ? singleSessionV6 : singleSessionV2
         case 2...4: return multiSessionV5
         case 5...8: return dualWaveSessionsV3
         default: return dualWaveSessionsV2

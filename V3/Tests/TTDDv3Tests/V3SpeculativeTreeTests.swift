@@ -5,12 +5,11 @@ final class V2SpeculativeTreeTests: XCTestCase {
     func testExhaustiveVerbatimTreeTemplatesAndGraphInvariants() {
         let expected: [(S: [Int], V: Int, K: Int, names: [String], parent: [Int], depth: [Int], spine: [Bool], anc1: [Int], anc2: [Int], anc3: [Int], mask: [[Int]])] = [
             (
-                [1], 6, 3, ["t0", "d1a", "d1b", "d2a", "d2b", "d3a"],
-                [-1, 0, 0, 1, 1, 3], [0, 1, 1, 2, 2, 3], [true, true, false, true, false, true],
-                [-1, 0, 0, 1, 1, 3], [-2, -1, -1, 0, 0, 1], [-3, -2, -2, -1, -1, 0],
+                [1], 2, 1, ["t0", "d1a"],
+                [-1, 0], [0, 1], [true, true],
+                [-1, 0], [-2, -1], [-3, -2],
                 [
-                    [1,0,0,0,0,0], [1,1,0,0,0,0], [1,0,1,0,0,0],
-                    [1,1,0,1,0,0], [1,1,0,0,1,0], [1,1,0,1,0,1]
+                    [1,0], [1,1]
                 ]
             ),
             (
@@ -60,7 +59,7 @@ final class V2SpeculativeTreeTests: XCTestCase {
             XCTAssertTrue(t.activeSessionRange.contains(s))
             XCTAssertTrue(V2SpeculativeTree.validate(t), "invalid at S=\(s)")
         }
-        XCTAssertEqual(V2SpeculativeTree.allTemplates.count, 4)
+        XCTAssertEqual(V2SpeculativeTree.allTemplates.count, 5)
         XCTAssertTrue(V2SpeculativeTree.allTemplates.allSatisfy(V2SpeculativeTree.validate))
 
         // Sibling isolation checks: d1b never sees d1a; d2b sees d1b, never d1a/d2a.

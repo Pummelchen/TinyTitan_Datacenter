@@ -1019,6 +1019,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_RENDEZVOUS"] != "0"
     private static let v3GreedyGatherBatched: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_GREEDY_GATHER_BATCHED"] == "1"
+    private static let v3GDPK0V1: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1"] != "0"
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -5776,6 +5778,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let kConvOffset: Int             // [32, 2304] BF16 = 147,456 B
         let vConvOffset: Int             // [32, 1152] BF16 = 73,728 B
         let gatedOutOffset: Int          // [32, 384] BF16 = 24,576 B
+        let gdpGateFloatOffset: Int      // [32, 384] F32 = 49,152 B (V3-IDEA-34 split-column epilogue gate)
         let qNormF32Offset: Int          // [32, 6, 128] F32 = 98,304 B
         let kNormF32Offset: Int          // [32, 3, 6, 128] F32 = 294,912 B
         let decayF32Offset: Int          // [32, 3, 6] F32 = 2,304 B
@@ -5839,6 +5842,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let kConvOff    = gAlloc(32 * 2_304 * 2)
         let vConvOff    = gAlloc(32 * 1_152 * 2)
         let gOutOff     = gAlloc(32 * 384 * 2)
+        let gFloatOff   = gAlloc(32 * 384 * 4)
         let qNormOff    = gAlloc(32 * 6 * 128 * 4)
         let kNormOff    = gAlloc(32 * 3 * 6 * 128 * 4)
         let decF32Off   = gAlloc(32 * 3 * 6 * 4)
@@ -5906,6 +5910,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             kConvOffset: kConvOff,
             vConvOffset: vConvOff,
             gatedOutOffset: gOutOff,
+            gdpGateFloatOffset: gFloatOff,
             qNormF32Offset: qNormOff,
             kNormF32Offset: kNormOff,
             decayF32Offset: decF32Off,
@@ -9072,22 +9077,52 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     var rp = TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams(
                         sessionsS: sessS, treeWidthV: treeV, gdpBlockOrdinal: gOrd, secondCheckpointNode: ctx.secondCheckpointNode
                     )
-                    encoder.setComputePipelineState(exec.attnPipelines.gdpTreeInSRAMPSO)
-                    encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
-                    encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
-                    encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 2)
-                    encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 3)
-                    encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 4)
-                    encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 5)
-                    encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 6)
-                    encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 7)
-                    encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 8)
-                    encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 9)
-                    encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 10)
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: 6, height: sessS, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-                    )
+                    if Self.v3GDPK0V1 && treeV == 1 {
+                        encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1ColHalfPSO)
+                        encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
+                        encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 2)
+                        encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 3)
+                        encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 4)
+                        encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 5)
+                        encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 6)
+                        encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 7)
+                        encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 8)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 9)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 10)
+                        encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 11)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: 12, height: sessS, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        )
+                        encoder.memoryBarrier(scope: .buffers)
+                        encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1NormEpiloguePSO)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 0)
+                        encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 2)
+                        encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 3)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: 6, height: sessS, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                        )
+                    } else {
+                        encoder.setComputePipelineState(exec.attnPipelines.gdpTreeInSRAMPSO)
+                        encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
+                        encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 2)
+                        encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 3)
+                        encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 4)
+                        encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 5)
+                        encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 6)
+                        encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 7)
+                        encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 8)
+                        encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 9)
+                        encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 10)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: 6, height: sessS, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                        )
+                    }
 
                     }
                     if (Self.v3AttnMask & 0x10) != 0 {
