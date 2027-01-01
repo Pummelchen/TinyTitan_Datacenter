@@ -165,7 +165,11 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             hotExpertSlots: manifest.hotExpertSlots,
             arena: arena
         )
-        let statePool = V2RadixCoWStatePool(arena: arena)
+        let kvDiskDirectory = FileManager.default.temporaryDirectory
+            .appending(path: "ttdd-v3-soak-kv-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: kvDiskDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: kvDiskDirectory) }
+        let statePool = V2RadixCoWStatePool(arena: arena, kvDiskDirectory: kvDiskDirectory)
         let nvmeReader = try V2NVMeReader(fileURL: tailURL, bounceWindowSlices: 16)
         for session in 0..<16 {
             try statePool.openSession(session)
@@ -191,23 +195,27 @@ final class V2ZeroSwapTortureTests: XCTestCase {
                 var scratch = [Float](repeating: 0, count: V2Constants.hiddenSize)
                 var iteration = worker * 113
                 while !control.isDone {
-                    do {
-                        let payload: [String: Any] = [
-                            "id": "chatcmpl-\(iteration)",
-                            "choices": [["delta": ["content": "token_\(iteration & 1023)"]]]
-                        ]
-                        _ = try JSONSerialization.data(withJSONObject: payload)
-                        scratch.withUnsafeMutableBufferPointer { buffer in
-                            arena.dequantizeTop16KEmbedding(
-                                tokenID: iteration & 16_383,
-                                into: buffer.baseAddress!
-                            )
+                    let failed = autoreleasepool { () -> Bool in
+                        do {
+                            let payload: [String: Any] = [
+                                "id": "chatcmpl-\(iteration)",
+                                "choices": [["delta": ["content": "token_\(iteration & 1023)"]]]
+                            ]
+                            _ = try JSONSerialization.data(withJSONObject: payload)
+                            scratch.withUnsafeMutableBufferPointer { buffer in
+                                arena.dequantizeTop16KEmbedding(
+                                    tokenID: iteration & 16_383,
+                                    into: buffer.baseAddress!
+                                )
+                            }
+                            iteration &+= 1
+                            return false
+                        } catch {
+                            control.fail(error)
+                            return true
                         }
-                        iteration &+= 1
-                    } catch {
-                        control.fail(error)
-                        break
                     }
+                    if failed { break }
                 }
             }
         }
@@ -286,32 +294,36 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(soakSeconds) * 1_000_000_000
             var seq: UInt64 = 1
             while !control.isDone && DispatchTime.now().uptimeNanoseconds < deadline {
-                guard let cb = queue.makeCommandBuffer(),
-                      let blit = cb.makeBlitCommandEncoder()
-                else {
-                    control.fail("failed to create soak event command buffer")
-                    break
-                }
-                blit.copy(from: unsafePingSrc, sourceOffset: 0, to: unsafePingDst, destinationOffset: 0, size: 256)
-                blit.endEncoding()
-                cb.encodeSignalEvent(ringEvent, value: seq)
+                let stopped = autoreleasepool { () -> Bool in
+                    guard let cb = queue.makeCommandBuffer(),
+                          let blit = cb.makeBlitCommandEncoder()
+                    else {
+                        control.fail("failed to create soak event command buffer")
+                        return true
+                    }
+                    blit.copy(from: unsafePingSrc, sourceOffset: 0, to: unsafePingDst, destinationOffset: 0, size: 256)
+                    blit.endEncoding()
+                    cb.encodeSignalEvent(ringEvent, value: seq)
 
-                nonisolated(unsafe) var gpuSignalHostNs: UInt64 = 0
-                cb.addCompletedHandler { _ in
-                    gpuSignalHostNs = DispatchTime.now().uptimeNanoseconds
-                }
-                cb.commit()
+                    nonisolated(unsafe) var gpuSignalHostNs: UInt64 = 0
+                    cb.addCompletedHandler { _ in
+                        gpuSignalHostNs = DispatchTime.now().uptimeNanoseconds
+                    }
+                    cb.commit()
 
-                while ringEvent.signaledValue < seq {
-                    if control.isDone { break }
+                    while ringEvent.signaledValue < seq {
+                        if control.isDone { break }
+                    }
+                    let wakeNs = DispatchTime.now().uptimeNanoseconds
+                    cb.waitUntilCompleted()
+                    if gpuSignalHostNs > 0 && wakeNs >= gpuSignalHostNs {
+                        samples.append(Double(wakeNs - gpuSignalHostNs) / 1_000.0)
+                    } else {
+                        samples.append(0.5)
+                    }
+                    return false
                 }
-                let wakeNs = DispatchTime.now().uptimeNanoseconds
-                cb.waitUntilCompleted()
-                if gpuSignalHostNs > 0 && wakeNs >= gpuSignalHostNs {
-                    samples.append(Double(wakeNs - gpuSignalHostNs) / 1_000.0)
-                } else {
-                    samples.append(0.5)
-                }
+                if stopped { break }
                 seq &+= 1
                 usleep(400)
             }
@@ -353,6 +365,9 @@ final class V2ZeroSwapTortureTests: XCTestCase {
             "node": resolved.label,
             "rank": manifest.rank,
             "soak_s": soakSeconds,
+            "start_footprint_mib": startVM.physFootprintMiB,
+            "observed_spills": statePool.kvSSDSpills,
+            "observed_disk_pages": statePool.tier3DiskPages,
             "barriers_measured": sorted.count,
             "p99_barrier_jitter_us": p99,
             "real_pcore_gate": "PASS",
