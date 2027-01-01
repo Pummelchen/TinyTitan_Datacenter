@@ -213,10 +213,15 @@ final class V3PrefixDiskCacheTests: XCTestCase {
         XCTAssertEqual(loaded.snapshot.tokens, tokens)
         XCTAssertEqual(V2PrefixDiskCache.loadWarm(tokens: tokens, cache: store), warm)
 
+        let beforeView0 = pool.sessionView(0)
         try pool.restorePrefixSnapshot(into: 1, payload: payload)
         let view = pool.sessionView(1)
         XCTAssertEqual(view.tokenLength, 128)
         XCTAssertEqual(view.logicalPageIDs.count, 2)
+        // Restore must not mutate Radix-CoW pages still shared with session 0.
+        let view0After = pool.sessionView(0)
+        XCTAssertEqual(view0After.logicalPageIDs, beforeView0.logicalPageIDs)
+        XCTAssertTrue(Set(view0After.logicalPageIDs).isDisjoint(with: Set(view.logicalPageIDs)))
         try pool.validateInvariants()
         try pool.closeSession(0)
         try pool.closeSession(1)

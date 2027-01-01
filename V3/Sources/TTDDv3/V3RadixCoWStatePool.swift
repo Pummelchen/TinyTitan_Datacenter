@@ -1089,7 +1089,32 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             throw StatePoolError.corruptSessionState(sessionID)
         }
 
-        for (index, pid) in view.logicalPageIDs.enumerated() {
+        // `appendTokens` may have reused full Radix-CoW pages shared with other
+        // sessions (`radixIndex`). Writing snapshot payload bytes into a shared
+        // page would corrupt those sessions, so clone every shared page first.
+        var payloadPageIDs = view.logicalPageIDs
+        os_unfair_lock_lock(&lock)
+        do {
+            for index in payloadPageIDs.indices {
+                let pid = payloadPageIDs[index]
+                guard var meta = pages[pid], meta.refCount > 0 else {
+                    throw StatePoolError.invalidPageID(pid)
+                }
+                if meta.refCount > 1 {
+                    let clonedID = try cloneLogicalPageLocked(pid)
+                    meta.refCount &-= 1
+                    pages[pid] = meta
+                    sessionPages[sessionID][index] = clonedID
+                    payloadPageIDs[index] = clonedID
+                }
+            }
+        } catch {
+            os_unfair_lock_unlock(&lock)
+            throw error
+        }
+        os_unfair_lock_unlock(&lock)
+
+        for (index, pid) in payloadPageIDs.enumerated() {
             _ = try ensurePagesInTier1IOGPU(
                 logicalPageIDs: [pid],
                 epoch: nil,
