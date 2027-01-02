@@ -976,3 +976,7 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 - 4-node paired A/B (`flag=0` vs fused, bundle `f8c63a5d`, 2 pairs before gating): S2d `−0.89/−0.68` and `−1.07/−0.46 ms` (mean ≈−0.77 ms, exact `seqs_head`); S1 `−0.84/0.00` and `−1.97(outlier)/+0.25 ms`; S4 `+0.21/+0.17` and outlier/`+0.39 ms` → gated to `sessS <= 2`.
 - Final bundle `cdeaf10593f9861c62dc732a0ca17def` (identical on all 4 nodes): `V3GDPFusedPrepTests` PASS; 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`); default-on vs opt-out probe S1 `64.75/66.20 → 63.07/62.81 ms`, S2d `81.69/81.06 → 81.59/81.27 ms` (neutral/noisy; S4 gate kept old path).
 - **Full 2,048-token holdout quality gate on final bundle `cdeaf10593f9861c62dc732a0ca17def` (Batch 30 fused GDP prep+rollout): PASS 4/4** (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`; `355.6/355.5/355.5/355.3 s`).
+
+## 2027-01-02 — Batch 31: `V3-IDEA-34` decay/beta pair-linear retest (rejected)
+
+- Re-tested existing `TTDD_V3_FUSE_GDP_PAIR=1` on final bundle `cdeaf105` after the fused prep change (2 interleaved 4-node pairs): S2d `+0.49/+0.82 ms` slower in both pairs, S1 `−1.29/+0.44 ms` mixed (mean −0.43), S4 `−0.82/−0.14 ms` faster. Because it hurts S2-distinct (the primary fused-prep win target) and S1 is mixed, default remains **off**; no code change. Remaining `V3-IDEA-34` item is true mixed Q8+BF16 multi5 fusion (not just pairing the two BF16 dispatches).
