@@ -12,11 +12,19 @@
 # Bring-up mirrors ttdd-watchdog.sh restart_all() (proven sequence):
 #   stop all -> start ranks 1,2,3 over ssh -> sleep -> start rank 0 -> health wait.
 #
-# MTP is OFF (TTDD_NANO_MTP=0) for clean single-token capture.
+# Capture modes (CAPTURE_MODE env var):
+#   decode  — MTP OFF (TTDD_NANO_MTP=0), hook at advanceSingleToken.
+#             One record per generated token. ~12-17 tok/s.
+#   prefill — MTP ON (TTDD_NANO_MTP=1), hook at advancePrefillChunk.
+#             N-1 records per prefill chunk (all input tokens).
+#             ~49-56 tok/s, ~3-4x more data per prompt.
+#   Default: decode
+#
 # Greedy (temperature=0). Prompts sourced from pilot shards.
 #
 # Usage (on node1):
 #   ./eval/run_dht_capture.sh [run_name] [num_prompts]
+#   CAPTURE_MODE=prefill ./eval/run_dht_capture.sh run2 3
 #   default: run1, 3 prompts from pilot-00000.jsonl
 #
 # Safety: uses ttdd-dht-lab only; stops the ranks it started at the end.
@@ -31,6 +39,13 @@ MAX_TOKENS="${MAX_TOKENS:-128}"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-300}"
 RUN_NAME="${1:-run1}"
 NUM_PROMPTS="${2:-3}"
+CAPTURE_MODE="${CAPTURE_MODE:-decode}"
+
+if [[ "$CAPTURE_MODE" == "prefill" ]]; then
+  MTP_ENV="TTDD_NANO_MTP=1"
+else
+  MTP_ENV="TTDD_NANO_MTP=0"
+fi
 
 CAPTURE_DIR="$TTDD_ROOT/DraftHeadLab/capture/$RUN_NAME"
 LAB_BINARY="$TTDD_ROOT/ttdd-dht-lab"
@@ -75,7 +90,7 @@ start_one_rank() {
   local node_root="/Users/${USERS[$rank]}/Downloads/TTDD"
   local capture_prefix="$node_root/DraftHeadLab/capture/$RUN_NAME/cap"
   local logfile="/tmp/dht05-rank${rank}-${RUN_NAME}.log"
-  local command="cd '$node_root' && rm -f '$logfile' '$capture_prefix'.rank${rank}.bin && set -a && . '$node_root/run/cluster.env' && set +a && ( nohup env TTDD_NANO_MTP=0 TTDD_DHT_CAPTURE='$capture_prefix' MISTRAL_SERVE_TRACE_TIMING=1 '$node_root/ttdd-dht-lab' serve --engine mistral --max-context 1048576 --rank $rank --packages '$node_root/models/mistral5nano-fast' --port $PORT --timeout 300 >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/dht05-rank${rank}.pid )"
+  local command="cd '$node_root' && rm -f '$logfile' '$capture_prefix'.rank${rank}.bin && set -a && . '$node_root/run/cluster.env' && set +a && ( nohup env $MTP_ENV TTDD_DHT_CAPTURE='$capture_prefix' MISTRAL_SERVE_TRACE_TIMING=1 '$node_root/ttdd-dht-lab' serve --engine mistral --max-context 1048576 --rank $rank --packages '$node_root/models/mistral5nano-fast' --port $PORT --timeout 300 >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/dht05-rank${rank}.pid )"
   run_rank "$rank" "$command" && log "started rank $rank"
 }
 
@@ -159,7 +174,7 @@ verify_capture() {
 }
 
 # Main
-log "=== DHT-05 capture run: $RUN_NAME ($NUM_PROMPTS prompts) ==="
+log "=== DHT-05 capture run: $RUN_NAME ($NUM_PROMPTS prompts, mode=$CAPTURE_MODE) ==="
 stop_ranks
 start_ranks
 if ! wait_healthy; then

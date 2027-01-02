@@ -1,0 +1,17 @@
+--- a/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift	2027-01-02 20:56:34
++++ b/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift	2027-01-02 20:56:34
+@@ -5733,6 +5733,14 @@
+             try commitAndWait(finalReadCB, label: "nano.prefill.mtpFinalHiddens")
+ 
+             let hiddensPtr = state.mixerNormedBuf.contents().bindMemory(to: Float.self, capacity: N * hidden)
++            // DHT-05 prefill capture: record all N-1 EAGLE pairs from this chunk
++            NanoDHTCapture.shared?.recordPrefillBatch(
++                rank: rank,
++                startPosition: startPosition,
++                tokens: tokens,
++                hiddensPtr: hiddensPtr,
++                count: N
++            )
+             // If a previous chunk left its final token's hidden state waiting for `tokens[0]`:
+             if mtpPendingEagleHiddens.count == (mtpPendingEagleTokens.count + 1) * hidden {
+                 mtpPendingEagleTokens.append(tokens[0])
