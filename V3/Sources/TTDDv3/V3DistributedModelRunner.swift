@@ -599,6 +599,9 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
     private var cachedSurfacePairOrder: [String] = []
     private var cachedSurfacePairBytes = 0
     private let maxCachedSurfacePairBytes = 64 * 1024 * 1024
+    private var cachedFootprintSnapshot: (uptime: Double, footprintMiB: Double)?
+    private let snapshotTTLSeconds: Double = 0.05
+    public private(set) var footprintSnapshotRefreshes: Int = 0
     private let lock = NSLock()
 
     private static func envMaxCachedChunks() -> Int {
@@ -618,6 +621,29 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
 
     deinit {
         for pair in cachedSurfacePairs.values { pair.release() }
+    }
+
+    /// Caller-side prefill chunk boundary: captures one Mach `task_info`/`host_statistics64`
+    /// footprint snapshot for all subsequent projections in the chunk (cached snapshots are
+    /// also refreshed at most every `snapshotTTLSeconds` to keep the fallback ceiling fresh).
+    public func beginPrefillChunk() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let snap = V2AdaptiveWaveEngine.swapSnapshot()
+        lock.lock()
+        cachedFootprintSnapshot = (now, snap.physicalFootprintMiB)
+        footprintSnapshotRefreshes += 1
+        lock.unlock()
+    }
+
+    private func currentFootprintMiBLocked() -> Double {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedFootprintSnapshot, now - cached.uptime < snapshotTTLSeconds {
+            return cached.footprintMiB
+        }
+        let snap = V2AdaptiveWaveEngine.swapSnapshot()
+        cachedFootprintSnapshot = (now, snap.physicalFootprintMiB)
+        footprintSnapshotRefreshes += 1
+        return snap.physicalFootprintMiB
     }
 
     private func cachedSurfacePair(for layout: V2ANERelayout.Layout) throws -> V2ANISurfacePair {
@@ -662,9 +688,9 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let snap = V2AdaptiveWaveEngine.swapSnapshot()
+        let currentFootprint = currentFootprintMiBLocked()
         guard let decision = try? V2ANEPrefillHelper.fallbackDecision(
-            currentFootprintMiB: snap.physicalFootprintMiB,
+            currentFootprintMiB: currentFootprint,
             modelWindowMiB: cachedModels[modelName] == nil ? modelWindowMiB : 0.0,
             iogpuMiB: iogpuMiB
         ), !decision.shouldFallback else {

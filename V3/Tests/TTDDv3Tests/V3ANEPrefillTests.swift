@@ -340,4 +340,30 @@ final class V2ANEPrefillTests: XCTestCase {
         XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir, maxCachedChunks: 0).maxCachedChunks, 1)
         XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir, maxCachedChunks: 99).maxCachedChunks, 8)
     }
+
+    func testPrefillChunkSnapshotHoist() throws {
+        let dir = URL(fileURLWithPath: "/tmp/ttdd-ane-snapshot-test", isDirectory: true)
+        let runner = V2ANEPrefillRunner(compiledModelsDirectory: dir)
+        XCTAssertEqual(runner.footprintSnapshotRefreshes, 0)
+        runner.beginPrefillChunk()
+        runner.beginPrefillChunk()
+        XCTAssertEqual(runner.footprintSnapshotRefreshes, 2)
+        let input = [UInt16](repeating: 0x3F80, count: 16)
+        var output = [UInt16](repeating: 0, count: 16)
+        let projected = input.withUnsafeBufferPointer { inBuf in
+            output.withUnsafeMutableBufferPointer { outBuf in
+                runner.tryProjectTokenMajorBF16(
+                    modelName: "missing_chunk",
+                    inputBF16: inBuf.baseAddress!,
+                    validTokens: 1,
+                    inputChannels: 16,
+                    outputChannels: 16,
+                    iogpuMiB: 0,
+                    outputBF16: outBuf.baseAddress!
+                )
+            }
+        }
+        XCTAssertFalse(projected)
+        XCTAssertEqual(runner.footprintSnapshotRefreshes, 2, "missing-model check should return before snapshot")
+    }
 }
