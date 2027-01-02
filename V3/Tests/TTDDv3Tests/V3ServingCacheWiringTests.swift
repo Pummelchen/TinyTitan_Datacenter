@@ -600,4 +600,44 @@ final class V3ServingCacheWiringTests: XCTestCase {
             "V3_IDEA_72_BENCH lookup_4000_ms=\(String(format: "%.2f", elapsedMs)) lookups_per_sec=\(String(format: "%.0f", opsPerSec)) medium_192k_32x_us=\(String(format: "%.1f", medium32Us))"
         )
     }
+
+    func testNextStepContinuationWireCodecAndSteadyStateGate() throws {
+        let cont = Mistral5NanoServeControl.NextStepContinuation(
+            continueMask: 0b0101,
+            cancelMask: 0,
+            pendingAdmitFlag: 0,
+            reserved: 0x2A
+        )
+        XCTAssertTrue(cont.isValid)
+        XCTAssertTrue(cont.canAdvanceSteadyState(expectedActiveMask: 0b0101))
+        XCTAssertFalse(cont.canAdvanceSteadyState(expectedActiveMask: 0b0111))
+        XCTAssertFalse(cont.canAdvanceSteadyState(expectedActiveMask: 0))
+
+        var buf = [UInt8](repeating: 0, count: 16)
+        buf.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress {
+                cont.store(to: base, byteOffset: 8)
+            }
+        }
+        let decoded = buf.withUnsafeBytes { raw -> Mistral5NanoServeControl.NextStepContinuation in
+            guard let base = raw.baseAddress else { return .none }
+            return .load(from: base, byteOffset: 8)
+        }
+        XCTAssertEqual(decoded, cont)
+
+        let cancelled = Mistral5NanoServeControl.NextStepContinuation(
+            continueMask: 0b0011,
+            cancelMask: 0b0010,
+            pendingAdmitFlag: 0
+        )
+        XCTAssertFalse(cancelled.canAdvanceSteadyState(expectedActiveMask: 0b0011))
+
+        let pending = Mistral5NanoServeControl.NextStepContinuation(
+            continueMask: 0b0011,
+            cancelMask: 0,
+            pendingAdmitFlag: 1
+        )
+        XCTAssertFalse(pending.canAdvanceSteadyState(expectedActiveMask: 0b0011))
+        XCTAssertFalse(Mistral5NanoServeControl.NextStepContinuation.none.canAdvanceSteadyState(expectedActiveMask: 0b0001))
+    }
 }

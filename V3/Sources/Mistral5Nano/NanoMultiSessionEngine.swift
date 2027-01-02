@@ -2301,6 +2301,27 @@ extension NanoDistributedBackend {
         stepIndices: [Int],
         cancelMask: UInt8 = 0
     ) throws -> [Int?] {
+        let res = try stepMultiSessionDecodeWithContinuation(
+            activeSlots: activeSlots,
+            inputTokens: inputTokens,
+            stepIndices: stepIndices,
+            cancelMask: cancelMask,
+            localContinuation: nil
+        )
+        return res.tokens
+    }
+
+    /// Lockstep batched `D`-slot decode step that optionally piggybacks an 8-byte `NextStepContinuation` trailer
+    /// onto Rank 0's contribution in the final greedy / `min_p` sampling `allGatherRaw` (`V3-IDEA-74`).
+    /// When `localContinuation == nil` (or when constrained/logprob/non-`min_p` fallback sampling runs), the wire
+    /// format is unchanged and `receivedContinuation` is `.none`.
+    public func stepMultiSessionDecodeWithContinuation(
+        activeSlots: [Int],
+        inputTokens: [Int],
+        stepIndices: [Int],
+        cancelMask: UInt8 = 0,
+        localContinuation: Mistral5NanoServeControl.NextStepContinuation?
+    ) throws -> (tokens: [Int?], continuation: Mistral5NanoServeControl.NextStepContinuation) {
         let D = activeSlots.count
         guard D >= 1, D <= NanoSessionSlot.maxSlots,
             inputTokens.count == D,
@@ -2398,14 +2419,15 @@ extension NanoDistributedBackend {
                 captureLogprobs: slot0.baseSampling.captureLogprobs,
                 topLogprobs: slot0.baseSampling.topLogprobs
             )
-            let tok = try sampleSingleSlotFromLocalLogits(
+            let singleRes = try sampleSingleSlotFromLocalLogitsWithContinuation(
                 slot: slot0,
                 localPtr: UnsafePointer(
                     state.localLogitsBuf.contents().bindMemory(to: Float.self, capacity: trunk.topLevel.lmHeadLocalRows)),
                 sampling: s0,
-                cancelSlot: (cancelMask & 1) != 0
+                cancelSlot: (cancelMask & 1) != 0,
+                localContinuation: localContinuation
             )
-            return [tok]
+            return (tokens: [singleRes.token], continuation: singleRes.continuation)
         }
 
         // Batched `D`-Slot (`D in 1..4`) Forward Pass:
@@ -2956,11 +2978,12 @@ extension NanoDistributedBackend {
             }
         }
 
-        // 5. Batched Single-Hop `D`-Slot Distributed Sampling (`Milestone M2.4`):
+        // 5. Batched Single-Hop `D`-Slot Distributed Sampling (`Milestone M2.4` + `V3-IDEA-74` continuation trailer):
         return try sampleMultiSlotBatch(
             slots: slots,
             stepIndices: stepIndices,
-            cancelMask: cancelMask
+            cancelMask: cancelMask,
+            localContinuation: localContinuation
         )
     }
 
@@ -4362,10 +4385,28 @@ extension NanoDistributedBackend {
         sampling: Mistral5NanoServeSampling,
         cancelSlot: Bool
     ) throws -> Int? {
+        let res = try sampleSingleSlotFromLocalLogitsWithContinuation(
+            slot: slot,
+            localPtr: localPtr,
+            sampling: sampling,
+            cancelSlot: cancelSlot,
+            localContinuation: nil
+        )
+        return res.token
+    }
+
+    private func sampleSingleSlotFromLocalLogitsWithContinuation(
+        slot: NanoSessionSlot,
+        localPtr: UnsafePointer<Float>,
+        sampling: Mistral5NanoServeSampling,
+        cancelSlot: Bool,
+        localContinuation: Mistral5NanoServeControl.NextStepContinuation?
+    ) throws -> (token: Int?, continuation: Mistral5NanoServeControl.NextStepContinuation) {
         slot.lastTokenLogprob = nil
         slot.lastTopLogprobs.removeAll(keepingCapacity: true)
         let localCount = trunk.topLevel.lmHeadLocalRows
         let localCancel = (rank == 0 && cancelSlot)
+        let attachTrailer = (localContinuation != nil)
 
         if let ringColl = collectives as? Mistral5NanoRingCollectives,
             !slot.constraintActive,
@@ -4379,33 +4420,45 @@ extension NanoDistributedBackend {
                     if v > bestVal { bestVal = v; bestIdx = i }
                 }
                 let encIdx = UInt32(bestIdx) | (localCancel ? Self.cancelWireBit : 0)
-                var pkt = (bestVal.bitPattern, encIdx)
-                var gathered = [(UInt32, UInt32)](repeating: (0, 0), count: worldSize)
-                try withUnsafeBytes(of: &pkt) { sRaw in
+                let wordsPerRank = attachTrailer ? 4 : 2
+                var sendWords = [UInt32](repeating: 0, count: wordsPerRank)
+                sendWords[0] = bestVal.bitPattern
+                sendWords[1] = encIdx
+                if attachTrailer, rank == 0, let cont = localContinuation {
+                    sendWords[2] = cont.magic
+                    sendWords[3] = cont.packedWord1
+                }
+                var gathered = [UInt32](repeating: 0, count: worldSize * wordsPerRank)
+                try sendWords.withUnsafeBytes { sRaw in
                     try gathered.withUnsafeMutableBytes { rRaw in
                         if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
-                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: 8, layer: 0xFE)
+                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: wordsPerRank * 4, layer: 0xFE)
                         }
                     }
                 }
-                if (gathered[0].1 & Self.cancelWireBit) != 0 {
-                    return nil
+                let rxCont: Mistral5NanoServeControl.NextStepContinuation = attachTrailer
+                    ? .fromWords(gathered[2], gathered[3])
+                    : .none
+                if (gathered[1] & Self.cancelWireBit) != 0 {
+                    return (nil, rxCont)
                 }
                 var gBest = -Float.infinity
                 var gID = Int.max
                 for r in 0..<worldSize {
-                    let val = Float(bitPattern: gathered[r].0)
-                    let gid = r * localCount + Int(gathered[r].1 & ~Self.cancelWireBit)
+                    let baseOff = r * wordsPerRank
+                    let val = Float(bitPattern: gathered[baseOff])
+                    let gid = r * localCount + Int(gathered[baseOff + 1] & ~Self.cancelWireBit)
                     if val > gBest || (val == gBest && gid < gID) { gBest = val; gID = gid }
                 }
                 guard gBest.isFinite else {
                     throw Mistral5NanoMetalError.invalidBuffer("slot argmax found no finite logits")
                 }
-                return gID
+                return (gID, rxCont)
             }
 
             if sampling.temperature > 0, sampling.topK == nil, sampling.topP == 1, sampling.minP > 0 {
                 let recBytes = NanoSessionState.minPRecordBytes
+                let chunkBytes = recBytes + (attachTrailer ? Mistral5NanoServeControl.NextStepContinuation.byteCount : 0)
                 let logMinP = log(Double(sampling.minP))
                 var localMax = -Float.infinity
                 for i in 0..<localCount {
@@ -4432,24 +4485,32 @@ extension NanoDistributedBackend {
                         }
                     }
                     base.storeBytes(of: candCount | (localCancel ? Self.cancelWireBit : 0), toByteOffset: 0, as: UInt32.self)
+                    if attachTrailer {
+                        let cont = (rank == 0) ? (localContinuation ?? .none) : .none
+                        cont.store(to: base, byteOffset: recBytes)
+                    }
                 }
                 try state.minPSendBuf.withUnsafeBytes { sRaw in
                     try state.minPRecvBuf.withUnsafeMutableBytes { rRaw in
                         if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
-                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: recBytes, layer: 0xFE)
+                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: chunkBytes, layer: 0xFE)
                         }
                     }
                 }
-                let fastRes = try state.minPRecvBuf.withUnsafeBytes { raw -> (cancelled: Bool, token: Int?) in
-                    guard let base = raw.baseAddress else { return (false, nil) }
+                let fastRes = try state.minPRecvBuf.withUnsafeBytes {
+                    raw -> (cancelled: Bool, token: Int?, continuation: Mistral5NanoServeControl.NextStepContinuation) in
+                    guard let base = raw.baseAddress else { return (false, nil, .none) }
+                    let rxCont: Mistral5NanoServeControl.NextStepContinuation = attachTrailer
+                        ? .load(from: base, byteOffset: recBytes)
+                        : .none
                     if (base.loadUnaligned(fromByteOffset: 0, as: UInt32.self) & Self.cancelWireBit) != 0 {
-                        return (true, nil)
+                        return (true, nil, rxCont)
                     }
                     var gMax = -Float.infinity
                     for r in 0..<worldSize {
-                        let rOff = r * recBytes
+                        let rOff = r * chunkBytes
                         let rCount = base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self) & ~Self.cancelWireBit
-                        if rCount > 255 { return (false, nil) }
+                        if rCount > 255 { return (false, nil, .none) }
                         let rm = Float(bitPattern: base.loadUnaligned(fromByteOffset: rOff + 4, as: UInt32.self))
                         if rm.isFinite && rm > gMax { gMax = rm }
                     }
@@ -4462,7 +4523,7 @@ extension NanoDistributedBackend {
                     var keptWts: [Float] = []
                     var total: Double = 0
                     for r in 0..<worldSize {
-                        let rOff = r * recBytes
+                        let rOff = r * chunkBytes
                         let rCount = Int(base.loadUnaligned(fromByteOffset: rOff, as: UInt32.self) & ~Self.cancelWireBit)
                         for c in 0..<rCount {
                             let cOff = rOff + 8 + c * 8
@@ -4483,12 +4544,12 @@ extension NanoDistributedBackend {
                     var target = rng.nextUnit() * total
                     for (pos, id) in keptIDs.enumerated() {
                         target -= Double(keptWts[pos])
-                        if target <= 0 { return (false, id) }
+                        if target <= 0 { return (false, id, rxCont) }
                     }
-                    return (false, keptIDs[keptIDs.count - 1])
+                    return (false, keptIDs[keptIDs.count - 1], rxCont)
                 }
-                if fastRes.cancelled { return nil }
-                if let tok = fastRes.token { return tok }
+                if fastRes.cancelled { return (nil, fastRes.continuation) }
+                if let tok = fastRes.token { return (tok, fastRes.continuation) }
             }
         }
 
@@ -4502,14 +4563,14 @@ extension NanoDistributedBackend {
                     }
                 }
             }
-            if gatheredCancel[0] != 0 { return nil }
+            if gatheredCancel[0] != 0 { return (nil, .none) }
         } else if cancelSlot {
-            return nil
+            return (nil, .none)
         }
 
         let localSlice = Array(UnsafeBufferPointer(start: localPtr, count: localCount))
         if !slot.constraintActive, !sampling.captureLogprobs, sampling.temperature == 0 {
-            return try collectives.globalArgmax(localLogits: localSlice)
+            return (try collectives.globalArgmax(localLogits: localSlice), .none)
         }
         var logits = try collectives.allGatherLogits(localSlice)
         if slot.constraintActive {
@@ -4538,16 +4599,18 @@ extension NanoDistributedBackend {
             slot.lastTokenLogprob = info.logprob
             slot.lastTopLogprobs = info.top
         }
-        return tok
+        return (tok, .none)
     }
 
     private func sampleMultiSlotBatch(
         slots: [NanoSessionSlot],
         stepIndices: [Int],
-        cancelMask: UInt8
-    ) throws -> [Int?] {
+        cancelMask: UInt8,
+        localContinuation: Mistral5NanoServeControl.NextStepContinuation? = nil
+    ) throws -> (tokens: [Int?], continuation: Mistral5NanoServeControl.NextStepContinuation) {
         let D = slots.count
         let localCount = trunk.topLevel.lmHeadLocalRows
+        let attachTrailer = (localContinuation != nil)
         let anySpecial = slots.contains {
             $0.constraintActive || $0.baseSampling.captureLogprobs
                 || ($0.baseSampling.temperature > 0 && ($0.baseSampling.topK != nil || $0.baseSampling.topP != 1 || $0.baseSampling.minP <= 0))
@@ -4556,7 +4619,8 @@ extension NanoDistributedBackend {
         if !anySpecial, let ringColl = collectives as? Mistral5NanoRingCollectives {
             let allGreedy = slots.allSatisfy { $0.baseSampling.temperature == 0 }
             if allGreedy {
-                var sendPairs = [UInt32](repeating: 0, count: D * 2)
+                let wordsPerRank = D * 2 + (attachTrailer ? 2 : 0)
+                var sendPairs = [UInt32](repeating: 0, count: wordsPerRank)
                 for (lane, slot) in slots.enumerated() {
                     let lPtr = verifyLocalLogitsPointer(slot: lane)
                     var bestVal = -Float.infinity
@@ -4569,14 +4633,21 @@ extension NanoDistributedBackend {
                     sendPairs[lane * 2] = bestVal.bitPattern
                     sendPairs[lane * 2 + 1] = UInt32(bestIdx) | (slotCancelled ? Self.cancelWireBit : 0)
                 }
-                var gathered = [UInt32](repeating: 0, count: worldSize * D * 2)
+                if attachTrailer, rank == 0, let cont = localContinuation {
+                    sendPairs[D * 2] = cont.magic
+                    sendPairs[D * 2 + 1] = cont.packedWord1
+                }
+                var gathered = [UInt32](repeating: 0, count: worldSize * wordsPerRank)
                 try sendPairs.withUnsafeBytes { sRaw in
                     try gathered.withUnsafeMutableBytes { rRaw in
                         if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
-                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: D * 8, layer: 0xFE)
+                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: wordsPerRank * 4, layer: 0xFE)
                         }
                     }
                 }
+                let rxCont: Mistral5NanoServeControl.NextStepContinuation = attachTrailer
+                    ? .fromWords(gathered[D * 2], gathered[D * 2 + 1])
+                    : .none
                 var out = [Int?](repeating: nil, count: D)
                 for lane in 0..<D {
                     if (gathered[lane * 2 + 1] & Self.cancelWireBit) != 0 {
@@ -4586,7 +4657,7 @@ extension NanoDistributedBackend {
                     var gBest = -Float.infinity
                     var gID = Int.max
                     for r in 0..<worldSize {
-                        let off = (r * D + lane) * 2
+                        let off = r * wordsPerRank + lane * 2
                         let val = Float(bitPattern: gathered[off])
                         let gid = r * localCount + Int(gathered[off + 1] & ~Self.cancelWireBit)
                         if val > gBest || (val == gBest && gid < gID) { gBest = val; gID = gid }
@@ -4596,7 +4667,7 @@ extension NanoDistributedBackend {
                     }
                     out[lane] = gID
                 }
-                return out
+                return (out, rxCont)
             }
 
             let allMinP = slots.allSatisfy {
@@ -4605,6 +4676,7 @@ extension NanoDistributedBackend {
             }
             if allMinP {
                 let recBytes = NanoSessionState.minPRecordBytes
+                let rankChunkBytes = D * recBytes + (attachTrailer ? Mistral5NanoServeControl.NextStepContinuation.byteCount : 0)
                 state.verifyMinPSendBuf.withUnsafeMutableBytes { raw in
                     guard let sendBase = raw.baseAddress else { return }
                     for (lane, slot) in slots.enumerated() {
@@ -4637,8 +4709,11 @@ extension NanoDistributedBackend {
                         let slotCancelled = (rank == 0) && ((cancelMask & (1 << slot.slotID)) != 0)
                         dst.storeBytes(of: candCount | (slotCancelled ? Self.cancelWireBit : 0), toByteOffset: 0, as: UInt32.self)
                     }
+                    if attachTrailer {
+                        let cont = (rank == 0) ? (localContinuation ?? .none) : .none
+                        cont.store(to: sendBase, byteOffset: D * recBytes)
+                    }
                 }
-                let rankChunkBytes = D * recBytes
                 try state.verifyMinPSendBuf.withUnsafeBytes { sRaw in
                     try state.verifyMinPRecvBuf.withUnsafeMutableBytes { rRaw in
                         if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
@@ -4646,8 +4721,12 @@ extension NanoDistributedBackend {
                         }
                     }
                 }
-                let fastOut = try state.verifyMinPRecvBuf.withUnsafeBytes { raw -> [Int?]? in
+                let fastOut = try state.verifyMinPRecvBuf.withUnsafeBytes {
+                    raw -> (tokens: [Int?], continuation: Mistral5NanoServeControl.NextStepContinuation)? in
                     guard let base = raw.baseAddress else { return nil }
+                    let rxCont: Mistral5NanoServeControl.NextStepContinuation = attachTrailer
+                        ? .load(from: base, byteOffset: D * recBytes)
+                        : .none
                     var results = [Int?](repeating: nil, count: D)
                     for (lane, slot) in slots.enumerated() {
                         if (base.loadUnaligned(fromByteOffset: lane * recBytes, as: UInt32.self) & Self.cancelWireBit) != 0 {
@@ -4699,7 +4778,7 @@ extension NanoDistributedBackend {
                         }
                         results[lane] = chosen
                     }
-                    return results
+                    return (results, rxCont)
                 }
                 if let fastOut { return fastOut }
             }
@@ -4724,6 +4803,6 @@ extension NanoDistributedBackend {
                 cancelSlot: (cancelMask & (1 << slot.slotID)) != 0
             )
         }
-        return results
+        return (results, .none)
     }
 }

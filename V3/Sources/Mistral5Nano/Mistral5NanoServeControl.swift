@@ -343,6 +343,90 @@ public final class Mistral5NanoServeControl: @unchecked Sendable {
 
     public static let maxContinuousSlots = 4
 
+    /// 8-byte trailer piggybacked onto Rank 0's contribution in step `t`'s final sampling `allGatherRaw`
+    /// (`V3-IDEA-74`) so steady-state decode steps advance directly into step `t + 1` across all 4 ranks
+    /// without a separate 384-byte `broadcastContinuousStep(.decodeStep(...))` ring collective.
+    public struct NextStepContinuation: Equatable, Sendable {
+        public static let wireMagic: UInt32 = 0x4E58_5431 // "NXT1"
+        public static let byteCount: Int = 8
+
+        public let magic: UInt32
+        public let continueMask: UInt8
+        public let cancelMask: UInt8
+        public let pendingAdmitFlag: UInt8
+        public let reserved: UInt8
+
+        public init(
+            magic: UInt32 = Self.wireMagic,
+            continueMask: UInt8,
+            cancelMask: UInt8,
+            pendingAdmitFlag: UInt8,
+            reserved: UInt8 = 0
+        ) {
+            self.magic = magic
+            self.continueMask = continueMask
+            self.cancelMask = cancelMask
+            self.pendingAdmitFlag = pendingAdmitFlag
+            self.reserved = reserved
+        }
+
+        public static let none = NextStepContinuation(
+            magic: 0,
+            continueMask: 0,
+            cancelMask: 0,
+            pendingAdmitFlag: 0,
+            reserved: 0
+        )
+
+        @inline(__always)
+        public var isValid: Bool {
+            magic == Self.wireMagic
+        }
+
+        /// Returns `true` iff every active slot in `expectedActiveMask` continues unchanged into step `t + 1`
+        /// with zero cancellations and zero newly arrived/due requests (`pendingAdmitFlag == 0`).
+        @inline(__always)
+        public func canAdvanceSteadyState(expectedActiveMask: UInt8) -> Bool {
+            isValid
+                && expectedActiveMask != 0
+                && continueMask == expectedActiveMask
+                && cancelMask == 0
+                && pendingAdmitFlag == 0
+        }
+
+        @inline(__always)
+        public var packedWord1: UInt32 {
+            UInt32(continueMask)
+                | (UInt32(cancelMask) << 8)
+                | (UInt32(pendingAdmitFlag) << 16)
+                | (UInt32(reserved) << 24)
+        }
+
+        @inline(__always)
+        public static func fromWords(_ word0: UInt32, _ word1: UInt32) -> NextStepContinuation {
+            NextStepContinuation(
+                magic: word0,
+                continueMask: UInt8(truncatingIfNeeded: word1),
+                cancelMask: UInt8(truncatingIfNeeded: word1 >> 8),
+                pendingAdmitFlag: UInt8(truncatingIfNeeded: word1 >> 16),
+                reserved: UInt8(truncatingIfNeeded: word1 >> 24)
+            )
+        }
+
+        @inline(__always)
+        public func store(to base: UnsafeMutableRawPointer, byteOffset: Int) {
+            base.storeBytes(of: magic, toByteOffset: byteOffset, as: UInt32.self)
+            base.storeBytes(of: packedWord1, toByteOffset: byteOffset + 4, as: UInt32.self)
+        }
+
+        @inline(__always)
+        public static func load(from base: UnsafeRawPointer, byteOffset: Int) -> NextStepContinuation {
+            let w0 = base.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self)
+            let w1 = base.loadUnaligned(fromByteOffset: byteOffset + 4, as: UInt32.self)
+            return fromWords(w0, w1)
+        }
+    }
+
     /// Deterministic per-epoch action broadcast by Rank 0 to Ranks 1–3 for `NanoSessionSlot[0..3]`.
     public enum ContinuousStepAction: Equatable, Sendable {
         /// Shutdown the worker loop cleanly.

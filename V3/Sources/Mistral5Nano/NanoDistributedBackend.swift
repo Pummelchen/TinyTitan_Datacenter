@@ -377,16 +377,16 @@ public final class NanoSessionState: @unchecked Sendable {
         self.dcpLocalIndices.reserveCapacity(2_048)
         self.dcpColdIndices = []
         self.dcpColdIndices.reserveCapacity(2_048)
-        self.minPSendBuf = [UInt8](repeating: 0, count: Self.minPRecordBytes)
-        self.minPRecvBuf = [UInt8](repeating: 0, count: worldSize * Self.minPRecordBytes)
+        self.minPSendBuf = [UInt8](repeating: 0, count: Self.minPRecordBytes + 8)
+        self.minPRecvBuf = [UInt8](repeating: 0, count: worldSize * (Self.minPRecordBytes + 8))
 
         self.finalHiddenBuf = try alloc(3_072 * 4, label: "finalHidden")
         self.localLogitsBuf = try alloc(65_536 * 4, label: "localLogits")
         self.verifyWideCkptBuf = try alloc(V * 3 * 3_072 * 2, label: "verifyWideCkpt")
         self.verifyFinalHiddenBuf = try alloc(V * 3_072 * 4, label: "verifyFinalHidden")
         self.verifyLocalLogitsBuf = try alloc(V * 65_536 * 4, label: "verifyLocalLogits")
-        self.verifyMinPSendBuf = [UInt8](repeating: 0, count: V * Self.minPRecordBytes)
-        self.verifyMinPRecvBuf = [UInt8](repeating: 0, count: worldSize * V * Self.minPRecordBytes)
+        self.verifyMinPSendBuf = [UInt8](repeating: 0, count: V * Self.minPRecordBytes + 8)
+        self.verifyMinPRecvBuf = [UInt8](repeating: 0, count: worldSize * (V * Self.minPRecordBytes + 8))
     }
 
     public func ensureIndexerScratchCapacity(device: MTLDevice, keyCount: Int, context: MetalContext? = nil) throws {

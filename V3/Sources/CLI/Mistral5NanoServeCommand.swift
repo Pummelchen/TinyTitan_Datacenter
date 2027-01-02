@@ -1150,16 +1150,72 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                             liveMetrics.decodeProgress(generated: cumulativeDecode)
                         }
                     } else {
-                        let sampled = try backend.stepMultiSessionDecode(
-                            activeSlots: activeSlots,
-                            inputTokens: inputTokens,
-                            stepIndices: stepIndices,
-                            cancelMask: cancelMask
-                        )
-                        let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
-                        if validEmitted > 0 {
-                            cumulativeDecode += validEmitted
-                            liveMetrics.decodeProgress(generated: cumulativeDecode)
+                        let allowContinuation =
+                            ProcessInfo.processInfo.environment["TTDD_NANO_CONTINUATION_PIGGYBACK"] != "0"
+                        let curSlots = activeSlots
+                        var curTokens = inputTokens
+                        var curSteps = stepIndices
+                        var curCancel = cancelMask
+                        var expectedMask: UInt8 = 0
+                        for sid in curSlots { expectedMask |= (1 << sid) }
+                        // Piggyback `NextStepContinuation` onto multi-slot (`D >= 2`) steady-state decode steps
+                        // (`V3-IDEA-74` 4-rank ABBA: `-1.396 ms/step` at `D = 2` [`6/8` wins], whereas `D = 1`
+                        // 8-byte argmax extension was neutral/slightly slower by `+0.569 ms/step`; `TTDD_NANO_CONTINUATION_D1=1`
+                        // enables `D = 1` piggyback explicitly for testing).
+                        let allowD1 = ProcessInfo.processInfo.environment["TTDD_NANO_CONTINUATION_D1"] == "1"
+                        let trailerCapable: Bool
+                        if allowContinuation && (curSlots.count >= 2 || allowD1) {
+                            trailerCapable = try curSlots.allSatisfy { sid in
+                                let s = try backend.sessionSlot(sid)
+                                if s.constraintActive || s.baseSampling.captureLogprobs { return false }
+                                if s.baseSampling.temperature == 0 { return true }
+                                return s.baseSampling.temperature > 0
+                                    && s.baseSampling.topK == nil
+                                    && s.baseSampling.topP == 1
+                                    && s.baseSampling.minP > 0
+                            }
+                        } else {
+                            trailerCapable = false
+                        }
+                        let workerTrailer: Mistral5NanoServeControl.NextStepContinuation? =
+                            trailerCapable ? Mistral5NanoServeControl.NextStepContinuation.none : nil
+                        while true {
+                            let stepRes = try backend.stepMultiSessionDecodeWithContinuation(
+                                activeSlots: curSlots,
+                                inputTokens: curTokens,
+                                stepIndices: curSteps,
+                                cancelMask: curCancel,
+                                localContinuation: workerTrailer
+                            )
+                            let sampled = stepRes.tokens
+                            let validEmitted = sampled.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+                            if validEmitted > 0 {
+                                cumulativeDecode += validEmitted
+                                liveMetrics.decodeProgress(generated: cumulativeDecode)
+                            }
+                            guard trailerCapable,
+                                stepRes.continuation.canAdvanceSteadyState(expectedActiveMask: expectedMask)
+                            else {
+                                break
+                            }
+                            var anyStoppedOrNil = false
+                            for lane in 0..<curSlots.count {
+                                guard let tok = sampled[lane] else {
+                                    anyStoppedOrNil = true
+                                    break
+                                }
+                                let s = try backend.sessionSlot(curSlots[lane])
+                                if tok == s.eosID {
+                                    anyStoppedOrNil = true
+                                    break
+                                }
+                                curTokens[lane] = tok
+                                curSteps[lane] += 1
+                            }
+                            if anyStoppedOrNil {
+                                break
+                            }
+                            curCancel = 0
                         }
                     }
                 } catch {
@@ -1627,36 +1683,125 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         finishSlot(0, stopped: false, cancelled: false)
                     }
                 } else {
-                    let sampled = try backend.stepMultiSessionDecode(
-                        activeSlots: decodingIDs,
-                        inputTokens: inTokens,
-                        stepIndices: stepIdxs,
-                        cancelMask: cancelMask
-                    )
-                    decodeStepsSincePrefill += 1
-
-                    for (lane, sid) in decodingIDs.enumerated() {
-                        guard let st = activeSlots[sid] else { continue }
-                        guard let tok = sampled[lane] else {
-                            finishSlot(sid, stopped: false, cancelled: true)
-                            continue
+                    let allowContinuation =
+                        ProcessInfo.processInfo.environment["TTDD_NANO_CONTINUATION_PIGGYBACK"] != "0"
+                    var curTokens = inTokens
+                    var curSteps = stepIdxs
+                    var curCancel = cancelMask
+                    var expectedMask: UInt8 = 0
+                    for sid in decodingIDs { expectedMask |= (1 << sid) }
+                    let allowD1 = ProcessInfo.processInfo.environment["TTDD_NANO_CONTINUATION_D1"] == "1"
+                    let trailerCapable: Bool
+                    if allowContinuation && (decodingIDs.count >= 2 || allowD1) {
+                        trailerCapable = try decodingIDs.allSatisfy { sid in
+                            let s = try backend.sessionSlot(sid)
+                            if s.constraintActive || s.baseSampling.captureLogprobs { return false }
+                            if s.baseSampling.temperature == 0 { return true }
+                            return s.baseSampling.temperature > 0
+                                && s.baseSampling.topK == nil
+                                && s.baseSampling.topP == 1
+                                && s.baseSampling.minP > 0
                         }
-                        epochDecodeTokens += 1
-                        liveMetrics.decodeProgress(generated: epochDecodeTokens)
-                        if tok == st.job.eosID {
-                            finishSlot(sid, stopped: true, cancelled: false)
-                        } else {
-                            st.generated.append(tok)
-                            st.currentInputToken = tok
-                            st.stepIndex += 1
-                            let slotRef = try backend.sessionSlot(sid)
-                            st.job.asyncEmitter.enqueue(
-                                token: tok,
-                                logprob: slotRef.lastTokenLogprob,
-                                topLogprobs: slotRef.lastTopLogprobs
+                    } else {
+                        trailerCapable = false
+                    }
+
+                    while true {
+                        let localTrailer: Mistral5NanoServeControl.NextStepContinuation?
+                        if trailerCapable {
+                            // Inspect whether step `t + 1` can advance directly in steady-state across all 4 ranks
+                            // without returning to the outer `broadcastContinuousStep` loop:
+                            var nextContinueMask: UInt8 = 0
+                            for sid in decodingIDs {
+                                guard let st = activeSlots[sid] else { continue }
+                                if (curCancel & (1 << sid)) != 0 { continue }
+                                // Need at least 2 tokens remaining before sampling step `t` (`generated.count + 1 < maxTokens`)
+                                // AND room for step `t + 1` inside `contextLimit` (`processedTokens + 2 <= contextLimit`).
+                                let slotObj = try backend.sessionSlot(sid)
+                                if st.generated.count + 1 < st.job.maxTokens,
+                                    slotObj.processedTokens + 2 <= backend.state.contextLimit
+                                {
+                                    nextContinueMask |= (1 << sid)
+                                }
+                            }
+                            let prefillDueNext = !prefillingIDs.isEmpty
+                                && (decodeStepsSincePrefill + 1 >= interleaveDecodeSteps)
+                            let slotLimitNow = max(1, min(NanoSessionSlot.maxSlots, backend.sessionSlotCount))
+                            var hasPendingAdmit = false
+                            if activeSlots.count < slotLimitNow {
+                                condition.lock()
+                                hasPendingAdmit = !pendingQueue.isEmpty
+                                condition.unlock()
+                            }
+                            let pendingFlag: UInt8 = (hasPendingAdmit || prefillDueNext || !initialSampleIDs.isEmpty) ? 1 : 0
+                            localTrailer = Mistral5NanoServeControl.NextStepContinuation(
+                                continueMask: nextContinueMask,
+                                cancelMask: curCancel,
+                                pendingAdmitFlag: pendingFlag
                             )
-                            if st.generated.count >= st.job.maxTokens {
-                                finishSlot(sid, stopped: false, cancelled: false)
+                        } else {
+                            localTrailer = nil
+                        }
+
+                        let stepRes = try backend.stepMultiSessionDecodeWithContinuation(
+                            activeSlots: decodingIDs,
+                            inputTokens: curTokens,
+                            stepIndices: curSteps,
+                            cancelMask: curCancel,
+                            localContinuation: localTrailer
+                        )
+                        let sampled = stepRes.tokens
+                        decodeStepsSincePrefill += 1
+
+                        var anyFinishedOrStopped = false
+                        for (lane, sid) in decodingIDs.enumerated() {
+                            guard let st = activeSlots[sid] else {
+                                anyFinishedOrStopped = true
+                                continue
+                            }
+                            guard let tok = sampled[lane] else {
+                                finishSlot(sid, stopped: false, cancelled: true)
+                                anyFinishedOrStopped = true
+                                continue
+                            }
+                            epochDecodeTokens += 1
+                            liveMetrics.decodeProgress(generated: epochDecodeTokens)
+                            if tok == st.job.eosID {
+                                finishSlot(sid, stopped: true, cancelled: false)
+                                anyFinishedOrStopped = true
+                            } else {
+                                st.generated.append(tok)
+                                st.currentInputToken = tok
+                                st.stepIndex += 1
+                                curTokens[lane] = tok
+                                curSteps[lane] = st.stepIndex
+                                let slotRef = try backend.sessionSlot(sid)
+                                st.job.asyncEmitter.enqueue(
+                                    token: tok,
+                                    logprob: slotRef.lastTokenLogprob,
+                                    topLogprobs: slotRef.lastTopLogprobs
+                                )
+                                if st.generated.count >= st.job.maxTokens {
+                                    finishSlot(sid, stopped: false, cancelled: false)
+                                    anyFinishedOrStopped = true
+                                }
+                            }
+                        }
+
+                        guard trailerCapable,
+                            !anyFinishedOrStopped,
+                            stepRes.continuation.canAdvanceSteadyState(expectedActiveMask: expectedMask)
+                        else {
+                            break
+                        }
+
+                        // Re-sample per-slot disconnect cancellation right before step `t + 1` so if a client disconnects
+                        // mid-burst, step `t + 1`'s piggybacked `cancelMask` cancels that slot in 4-rank lockstep!
+                        curCancel = 0
+                        for sid in decodingIDs {
+                            guard let st = activeSlots[sid] else { continue }
+                            if st.job.shouldCancel() || st.job.asyncEmitter.hasWriteFailure {
+                                curCancel |= (1 << sid)
                             }
                         }
                     }
