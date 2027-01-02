@@ -115,9 +115,11 @@ public final class TTDDExpertHotness: @unchecked Sendable {
 
         os_unfair_lock_lock(&unfairLock)
         defer { os_unfair_lock_unlock(&unfairLock) }
+        var persistedDecidedAt: TimeInterval? = nil
         if let data = fetched {
             let decoder = JSONDecoder()
             if let wire = try? decoder.decode(PersistedWire.self, from: data) {
+                persistedDecidedAt = wire.decidedAt
                 for (blockString, map) in wire.blocks {
                     guard let block = Int(blockString),
                         block >= 0, block < Self.maxBlocks
@@ -149,6 +151,14 @@ public final class TTDDExpertHotness: @unchecked Sendable {
                     blockNonEmpty[block] = any
                 }
             }
+        }
+        // Recency-gate persisted seeds: decay counts from the persisted
+        // `decidedAt` timestamp so stale prompt hotness cannot crowd T1.
+        if let decidedAt = persistedDecidedAt, decidedAt.isFinite, decidedAt > 0, decidedAt < now {
+            lastDecayTime = decidedAt
+            decayLocked(now: now, force: true)
+        } else {
+            lastDecayTime = now
         }
         for i in 0..<seededBitmap.count { seededBitmap[i] = 0 }
         let seeds = topSeedsLocked()
