@@ -1,0 +1,2 @@
+NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=978 decodeGen=256 wall=22.235s(agg=11.51tok/s) mtp[steps=112 acc=75/112 sl=148 fb=31 desync=0] L1hit=49793 L2hit=1877 PFhit=10475 NVMe=10614 swapIn=12 swapOut=0 IOGPU=4038.1MiB
+NANO_CONTINUOUS4_EPOCH rank=0 prefillNew=1 decodeGen=256 wall=22.465s(agg=11.40tok/s) mtp[steps=116 acc=78/116 sl=148 fb=28 desync=0] L1hit=49093 L2hit=1700 PFhit=11716 NVMe=11014 swapIn=0 swapOut=0 IOGPU=4038.1MiB
