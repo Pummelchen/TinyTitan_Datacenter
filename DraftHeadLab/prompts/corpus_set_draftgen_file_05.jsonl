@@ -1,0 +1,221 @@
+{"domain": 1, "prompt": "How do you use Swift actors to safely manage a shared in-memory cache with TTL and eviction?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between actor isolation and global actor isolation in Swift 6 concurrency?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a Metal compute shader for particle simulation with efficient threadgroup scheduling.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the role of atomic operations in implementing lock-free data structures on Apple Silicon?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use NEON instructions to accelerate string comparison and pattern matching?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to optimize a Metal shader for memory bandwidth by minimizing texture fetches.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between threadgroup memory and device memory in Metal compute shaders?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you design a distributed system with geographic replication for low-latency access?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of consensus protocols like Raft and Paxos in distributed systems.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between strong and eventual consistency in distributed databases?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a ring buffer with efficient wraparound handling in C99?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of memory-mapped I/O in low-level device communication.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between zero-copy and copy-on-write techniques for data sharing?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift Package Manager to structure a multi-platform library with shared code?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to debug a crash in a Swift application using symbolication and stack traces.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the role of profile-guided optimization in improving Swift application performance?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a lock-free queue with efficient memory reclamation in C?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the difference between memory ordering and memory consistency models in concurrent programming.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use NEON instructions to implement efficient vectorized numerical computations?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the role of Metal's resource binding model in managing GPU memory efficiently?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you design a distributed cache with automatic eviction and consistency guarantees?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of gossip protocols in maintaining cluster membership in distributed systems.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between pull-based and push-based data replication in distributed systems?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement efficient serialization and deserialization for network protocols in C?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of checksums and CRCs in detecting data corruption in distributed storage.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift's concurrency features to implement a resilient retry mechanism with backoff?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between exponential backoff and jitter in distributed system retry policies?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement efficient memory pooling to reduce allocation overhead in C applications?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of memory arenas in reducing fragmentation and improving cache locality.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift's structured concurrency to implement a fault-tolerant data pipeline?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a Swift plugin that can be dynamically loaded and unloaded without crashing?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the role of dependency injection in making financial plugins testable and maintainable?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement robust error handling in a financial data processing pipeline.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between fail-fast and graceful degradation in financial API integrations?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use JSON Schema to enforce data quality constraints in financial data ingestion?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement efficient caching for financial reference data with invalidation strategies.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the role of data validation in preventing fraudulent or erroneous financial transactions?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a financial calculation engine that supports custom rules and formulas?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement automated report generation with customizable templates and branding.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between synchronous and asynchronous processing in financial plugin architectures?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use Swift's plugin architecture to support third-party financial integrations securely?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of audit logging in ensuring compliance and traceability in financial applications.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between immutable and mutable data structures in financial data processing?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement efficient data transformation pipelines for heterogeneous financial data sources?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of data lineage in building trust and accountability in financial analytics.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between batch and incremental processing for updating financial datasets?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use Python's type hints and validation to catch errors early in financial pipelines?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement secure API key management for financial data integrations.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the role of rate limiting in protecting financial APIs from abuse and ensuring fair access?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a financial data pipeline that can recover from partial failures gracefully?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement efficient data compression for storing large volumes of financial time-series data.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between lossless and lossy compression in the context of financial data archiving?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use time-series databases to efficiently store and query high-frequency financial data?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of downsampling and aggregation in managing the scale of financial datasets.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between real-time and near-real-time processing for financial analytics?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement out-of-order data handling in financial data streams with watermarking?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of exactly-once semantics in ensuring financial transaction integrity.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between at-least-once and at-most-once delivery in financial messaging?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use dead letter queues to handle and analyze failed financial data processing?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement comprehensive monitoring and alerting for financial data pipelines.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient sparse matrix operations for large-scale numerical computations?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of matrix factorization in decomposing and solving large linear systems?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain how to use LU decomposition for solving linear systems efficiently.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between Cholesky and QR decomposition for numerical stability?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement iterative solvers like Jacobi and Gauss-Seidel for sparse systems?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of preconditioners in accelerating the convergence of iterative methods.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between direct and iterative solvers in terms of scalability?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use multigrid methods to solve large sparse linear systems efficiently?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of smoothing in multigrid algorithms for error reduction.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between geometric and algebraic multigrid approaches?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient eigenvalue computation for large matrices?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of power iteration in approximating dominant eigenvalues.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between QR algorithm and power iteration for eigenvalue computation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use singular value decomposition for matrix approximation and dimensionality reduction?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of truncated SVD in reducing the rank of large matrices.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between truncated SVD and random projection for matrix approximation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient polynomial approximation for function evaluation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of Chebyshev polynomials in minimizing approximation error.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between Taylor series and Chebyshev approximation for numerical functions?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use rational approximation to improve the efficiency of function evaluation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of Padé approximants in approximating transcendental functions.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between Padé and polynomial approximation in terms of accuracy and range?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient interpolation for large datasets with smooth results?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of spline interpolation in providing smooth curve fitting.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between linear and cubic spline interpolation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use B-splines for flexible and smooth function representation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of control points in B-spline curve design.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between uniform and non-uniform B-splines in terms of flexibility?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient numerical integration for smooth and non-smooth functions?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of Gaussian quadrature in high-accuracy numerical integration.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you construct a portfolio that minimizes tracking error against a benchmark?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the role of optimization in portfolio construction with transaction cost constraints?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to use mean-variance optimization with realistic constraints and assumptions.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between long-only and long-short portfolio optimization strategies?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement risk parity allocation to balance risk contributions across assets?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of leverage in risk parity portfolios and its risk implications.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between equal-weight and risk-parity portfolio allocation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use factor models to understand and control portfolio risk exposures?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of factor exposure in attributing portfolio returns to systematic sources.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between style factors and sector factors in portfolio analysis?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement smart beta strategies that target specific factor exposures?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of factor timing in enhancing smart beta portfolio performance.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between factor investing and traditional active management?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use machine learning for portfolio optimization with non-linear constraints?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of reinforcement learning in dynamic portfolio management.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between supervised and unsupervised learning for portfolio optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement robust optimization to handle uncertainty in portfolio inputs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of scenario analysis in stress-testing portfolio robustness.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between stochastic and deterministic optimization for portfolio construction?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use Bayesian methods to incorporate prior beliefs into portfolio optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of posterior distributions in Bayesian portfolio optimization.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between frequentist and Bayesian approaches to portfolio risk estimation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement tail-risk management strategies to protect against extreme losses?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of put options in hedging portfolio downside risk.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between protective puts and covered call strategies for risk management?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use volatility targeting to control portfolio risk dynamically?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of volatility scaling in adjusting portfolio exposure based on market conditions.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between static and dynamic volatility targeting approaches?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement drawdown control mechanisms to limit portfolio losses?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of stop-loss orders in managing portfolio drawdown risk.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a Swift actor that coordinates concurrent file operations safely?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between @Sendable closures and actor methods in Swift concurrency?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to write a Metal compute shader that performs a parallel reduction with atomic operations.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the role of memory barriers in Metal shader synchronization between passes?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use NEON to implement fast conditional selection without branches?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to debug Metal shader compilation errors and performance regressions systematically.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between indirect and direct command buffers in Metal?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you design a distributed system that survives node failures without data loss?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of heartbeats and failure detection in distributed cluster management.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between leaderless and leader-based consensus in distributed systems?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a ring network with efficient token passing for message ordering?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of flow control in preventing congestion in ring network topologies.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between circuit switching and packet switching in network design?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement zero-copy parsing of binary protocols in C99 with minimal overhead?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of endianness handling in portable binary data formats.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between struct packing and alignment in C99 binary layouts?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift Package Manager to create a versioned library with semantic versioning?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the role of build settings and conditional compilation in SPM multi-platform projects.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What is the difference between static and dynamic linking for Swift libraries?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you analyze a Swift crash log to identify the root cause of a memory corruption bug?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement a plugin lifecycle manager that handles initialization, updates, and shutdown?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the role of capability-based security in sandboxing financial plugins?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement circuit breakers for resilient financial API integrations.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between retry budgets and token buckets for API rate limiting?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use schema validation to reject malformed financial data at the ingestion boundary?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement stale-while-revalidate caching for slowly-changing financial reference data.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the role of tolerance thresholds in financial data validation rules?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a rule engine for financial calculations that non-engineers can configure?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to implement versioned report templates with approval workflows.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between event-driven and request-driven plugin communication patterns?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use code signing and notarization to secure Swift financial plugins?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of tamper-evident logs in financial application auditing.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between persistent and ephemeral storage for financial plugin state?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement schema mapping between heterogeneous financial data sources?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of canonical data models in integrating diverse financial datasets.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between full and incremental refresh strategies for financial caches?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you use static analysis tools to catch type errors in financial Python pipelines?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain the role of secrets management in financial API integrations.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What is the difference between per-request and global rate limits for financial APIs?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement checkpointing for resumable financial data pipelines?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient sparse matrix-vector multiplication for iterative solvers?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of sparse storage formats like CSR and COO in numerical computing?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain how to convert between sparse matrix storage formats efficiently.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between symmetric and asymmetric sparse matrix storage?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement blocked sparse matrix operations for cache efficiency?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of banded matrices in efficiently solving structured linear systems.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between banded and general sparse solvers in performance?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use tridiagonal solvers like Thomas algorithm for special matrix structures?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of cyclic tridiagonal systems in periodic boundary value problems.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between Toeplitz and circulant matrices in numerical solving?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient FFT-based convolution for large-scale computations?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of the FFT in fast polynomial and convolution multiplication.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between direct and FFT-based convolution in computational complexity?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use Winograd convolution for efficient small-kernel filtering?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of overlap-add and overlap-save in long signal convolution.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between streaming and block-based convolution processing?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient polynomial evaluation using Horner's method?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of polynomial basis choice in numerical conditioning.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between monomial and orthogonal polynomial bases?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use Lagrange interpolation for exact polynomial fitting through data points?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use quantization-aware training to minimize accuracy degradation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of straight-through estimators in differentiable quantization.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between simulated and actual quantization during training?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient dequantization for fast inference from quantized weights?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of fused dequantization operations in reducing memory bandwidth.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between on-the-fly and precomputed dequantization?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you use weight packing to efficiently store quantized neural network parameters?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of bit-packing in reducing memory footprint of quantized models.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between byte-aligned and bit-packed quantized storage?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement efficient quantized matrix multiplication with integer arithmetic?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of integer accumulation in quantized GEMM operations.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement portfolio optimization with cardinality constraints?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the role of regularization in preventing overfitting in portfolio optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to use L1 and L2 regularization for sparse portfolio construction.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between elastic net and ridge regression for portfolio weights?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement robust optimization with uncertainty sets for portfolio inputs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of budget uncertainty sets in robust portfolio optimization.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between box and ellipsoidal uncertainty in robust optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use Bayesian optimization for portfolio allocation with expensive evaluations?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of acquisition functions in Bayesian portfolio optimization.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between expected improvement and upper confidence bound in Bayesian optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement multi-objective optimization for risk-return tradeoffs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of Pareto frontiers in multi-objective portfolio construction.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between scalarization and Pareto-based multi-objective optimization?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use online learning for adaptive portfolio allocation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of regret bounds in online portfolio selection.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between follow-the-leader and follow-the-regularized-leader strategies?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement ensemble methods for robust return forecasting?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of model averaging in reducing forecast variance.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between bagging and boosting for financial forecasting?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use walk-forward analysis to validate trading strategies honestly?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of out-of-sample validation in avoiding strategy overfitting.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between in-sample and out-of-sample performance in backtesting?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement economic regime detection for adaptive portfolio allocation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of hidden Markov models in identifying market regimes.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between supervised and unsupervised regime detection methods?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you use stress testing to evaluate portfolio resilience under correlated shocks?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of correlation breakdown in stress testing scenarios.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What is the difference between historical and hypothetical stress scenarios?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you implement reverse stress testing to find portfolio failure conditions?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of tail dependence in modeling joint extreme losses.", "source": "set_draftgen"}

@@ -1,0 +1,8 @@
+Reconcile GAAP net income to unlevered free cash flow for a capital-intensive semiconductor manufacturer, detailing working-capital swings, capitalized R&D, stock-based compensation, and maintenance vs growth capex.
+Explain how point-in-time corporate fundamentals snapshots prevent look-ahead bias in backtesting quarterly earnings-revision signals when companies file 10-Q restatements months after the fiscal period closes.
+Derive the annualized Sharpe ratio, Sortino ratio, and maximum drawdown duration of an intraday mean-reversion strategy after incorporating tiered maker/taker fees and square-root market-impact slippage.
+Evaluate the balance-sheet and covenant risks of a leveraged industrial issuer facing a maturity wall in 18 months when SOFR rises 250 bps and interest-coverage covenants step up from 2.5x to 3.25x.
+Compare Black-Scholes implied-volatility surface skew dynamics around quarterly earnings announcements against post-announcement variance crush in liquid large-cap equities.
+Write a Python time-series validation check that detects unadjusted reverse stock splits, dividend ex-date jumps, and survivorship gaps in daily OHLCV equity feeds without peeking at future bars.
+Analyze the regulatory and disclosure obligations under SEC Rule 10b5-1 and Item 1A Risk Factors when an issuer experiences a material customer concentration loss mid-quarter.
+Explain how LSTM and causal dilated-convolution sequence encoders differ from causal self-attention transformers on non-stationary financial return series with regime shifts and heavy-tailed noise.

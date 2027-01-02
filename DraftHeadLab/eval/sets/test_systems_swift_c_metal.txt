@@ -1,0 +1,8 @@
+difference rust vs go in detail in 10 chapters
+Implement a branchless C99 bfloat16-to-float32 and float32-to-bfloat16 round-to-nearest-even converter that preserves IEEE-754 quiet NaNs and subnormals, and prove its ULP error bound.
+Diagnose a deadlock in a four-node raw-L2 token-ring collective where rank 0 broadcasts a multi-chunk prefill control message while worker ranks are polling a single-frame receive ring.
+Compare copy-on-write radix-tree KV page sharing against contiguous per-session ring buffers for serving four concurrent long-context coding-agent sessions under an 8 GiB unified RAM ceiling.
+Write a Metal Shading Language compute kernel that fuses RMSNorm, residual addition, and group-64 int8 activation quantization in a single 256-thread threadgroup using simd_sum reductions.
+Explain how speculative tree rejection sampling preserves the exact target min_p probability distribution when draft logits and target logits are computed in bfloat16.
+Design an automated binary artifact validator for safetensors and raw packed weight slabs that catches NaN/Inf exponents, shape mismatches, and shard-offset overlaps before cluster rollout.
+Compare LFU-decayed expert hotness preloading against one-layer-ahead router gate lookahead prefetching when expert working sets exceed wired GPU memory by 3x.

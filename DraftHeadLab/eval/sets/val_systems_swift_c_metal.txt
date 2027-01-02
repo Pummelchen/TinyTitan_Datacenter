@@ -1,0 +1,8 @@
+difference swift vs c++ in detail in 10 chapters
+Explain how ARM64 NEON float16x8_t vector intrinsics interact with register pressure and instruction-level parallelism on Apple M2 Firestorm cores when implementing a group-32 quantized matrix-vector multiply.
+Write a strict C99 ring-buffer frame assembler with sequence-number wraparound checks, explicit little-endian wire decoding, and zero dynamic heap allocations on the receive hot path.
+Compare Metal MTLSharedEvent cross-queue signaling overhead against single-queue intra-command-buffer compute dispatches on Apple Silicon unified memory architectures.
+Walk through a Swift 6 strict-concurrency actor isolation redesign that replaces NSLock-guarded mutable dictionaries with lock-free atomic telemetry counters without violating Sendable checking.
+Analyze the trade-offs between block-32 MXFP4 E2M1 weights with E8M0 shared exponents and group-32 symmetric INT8 quantization for bandwidth-bound mixture-of-experts FFN layers.
+Design a crash-safe SQLite WAL blob metadata store paired with F_NOCACHE direct POSIX pread/pwrite files so multi-gigabyte KV page spills never evict executable pages from the unified buffer cache.
+Explain why speculative decoding acceptance rates decay exponentially with draft depth K and derive the break-even acceptance probability when a V-token verification pass adds 35% NVMe demand read latency.

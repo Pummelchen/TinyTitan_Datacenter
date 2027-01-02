@@ -17,16 +17,14 @@ the target model's verification emits it as part of the accepted prefix.
   `TTDD_NANO_MTP_K`, cache state (warm/cold) recorded per run.
 - Reported separately for **greedy** and **stochastic min_p** sampling modes.
 
-## 2. E[A] (accepted tokens per step)
+## 2. E[A] (accepted tokens per step — reconciled with engine counters, BUG-07)
 
-`E[A] = total_emitted_tokens / total_steps` over the eval run, where
-`total_emitted_tokens` **includes the bonus token** (the target-sampled token that
-follows the accepted prefix in the same step).
+Two exact `E[A]` views are reported by `eval/summarize_mtp_baseline.py` from `NANO_CONTINUOUS4_EPOCH`:
 
-- Emission convention: **K drafts + 1 bonus = at most K+1 tokens per step**.
-  (The K vs K+1 question is resolved HERE: bonus included in E[A], excluded from p.)
-- Derived check: `tok/s = E[A] / step_time`. Example: Nano MTP v2 measured
-  12.69 tok/s at 87.9 ms warm step → E[A] ≈ 1.115.
+1. **`E[A]_verify = 1 + acc / steps`** (`steps = mtpVerifySteps`): tokens emitted per multi-token `verifyCausalTokens` pass (`1` verified bonus token + `acc / steps` accepted drafts). Strictly bounded in `[1.0, K + 1]`.
+2. **`E[A]_overall = decodeGen / (decodeGen - acc)`**: effective tokens emitted per total model forward pass across `1` initial TTFT sample + `steps` verify passes + `bypass_steps` (`bypass_steps = (decodeGen - 1) - (steps + acc)` single-token `advanceSingleToken` passes when `NanoAdaptiveMTPGate` recommends `K = 0` or `c1.top1Margin < c1MinMargin`). Strictly bounded in `[1.0, K + 1]`, satisfying `tok/s = E[A]_overall / step_time_overall`.
+
+- Emission convention: **K drafts + 1 bonus = at most K+1 tokens per verify step** (bonus included in `E[A]`, excluded from `p`).
 
 ## 3. Step time
 
@@ -64,11 +62,9 @@ position of the retained eval captures.
 4. Record: p, E[A], stepTime(K), tok/s, swapouts_delta (must be 0), parity gates.
 5. Append results to wiki §15 — never overwrite previous entries.
 
-## 7. Baseline status
+## 7. Baseline status (MEASURED 2027-01-02 — see `docs/dht04-baseline-results.md`)
 
-- **True Nano-engine baseline: NOT yet measured** (cluster deferred).
-- Documented reference values (docs/redesign/2026-12-25-nano-phase1-mtp-v2-
-  phase2-four-session-results.md): MTP v2 K=2 opt-in, 51.7–64.7% acceptance,
-  12.69 tok/s sustained / 21.7–24.6 peak; K=0 default 12.14 cold / 13.75–14.19 warm.
-- The previously circulated p=0.714 / E[A]=1.391 / 17.26 tok/s are **V3-engine**
-  numbers — do not use (wiki §20-U1).
+- **Greedy `D = 1` (`K = 0..3`, production `cluster.env`):** `K = 0` `10.84 / 10.91 tok/s`; **`K = 1` `11.51 / 11.40 tok/s` (`p = 0.670 / 0.672`, `E[A]_verify = 1.67`, `E[A]_overall = 1.41 / 1.44`)**; `K = 2` `11.19 / 10.34 tok/s` (`p = 0.622 / 0.547`); `K = 3` `10.51 / 10.82 tok/s` (`p = 0.536 / 0.563`).
+- **Stochastic `min_p` `D = 1` (`temp = 0.7, min_p = 0.05`, `K = 0..2`):** `K = 0` `11.69 / 11.76 tok/s`; `K = 1` `11.02 / 11.31 tok/s` (`p = 0.590 / 0.693`, `E[A]_verify = 1.59 / 1.69`); `K = 2` `10.85 / 10.98 tok/s` (`p = 0.575 / 0.606`).
+- **Concurrent `D = 2` aggregate (`SESSIONS = 2`, greedy):** `K = 0` `12.74 / 13.39 tok/s`; `K = 1` `12.31 / 13.34 tok/s` (MTP solo-gated at `D >= 2`).
+- Zero swapouts (`swapOut = 0`) across all 18 cluster requests; max IOGPU `4,038 MiB < 4,300 MiB`.

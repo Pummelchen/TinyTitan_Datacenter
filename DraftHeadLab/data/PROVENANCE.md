@@ -26,8 +26,8 @@ Residual risk accepted by owner: unknown ToS constraints on Yahoo/DeepSeek data 
 
 | Item | Status |
 |---|---|
-| Mistral 5 Nano weights (`models/mistral5nano-fast`) | License text not present in repo; Mistral support declined documentation requests (2027-01-02). Private internal use per PD-01. **Owner to confirm weight license terms if known** |
-| Tekken tokenizer (vocab 262144) | License not verified (ToS/license checks skipped per owner instruction) |
+| Mistral 5 Nano weights (`models/mistral5nano-fast`) | **VERIFIED 2027-01-02 (`models/mistral5nano-fast/metadata/LICENSE.md` on node1–node4): Mistral 5 Ecosystem Open-Weight License** (modified MIT, © 2026 Mistral). Explicitly grants permission free of charge to *(b) "run, deploy, further train or otherwise modify the Model and create derivative works from it"*. Section 2 commercial/MaaS threshold (> $1B USD annual revenue or third-party MaaS hosting) does not apply to our private internal use, and Section 3(a) additionally exempts internal testing, evaluation, and benchmarking. **BUG-11 CLOSED.** |
+| Tekken tokenizer (`metadata/tekken.json`, vocab 262,144) | Covered by the same **Mistral 5 Ecosystem Open-Weight License** (`"including the model weights, parameters, configuration files, and associated documentation"`) |
 | MLX (training framework) | Apache-2.0 (MLX is Apple open source) — selected DHT-02 |
 | Unsloth Desktop | Rejected (PD-08); UI AGPL-3.0 noted, not integrated |
 
@@ -44,6 +44,6 @@ Residual risk accepted by owner: unknown ToS constraints on Yahoo/DeepSeek data 
 
 ## Owner action items
 
-1. Confirm/rotate the GitHub PAT (exposed in an early chat session).
-2. Confirm Mistral 5 Nano weight license terms if known.
+1. Confirm/rotate the GitHub PAT (exposed in an early chat session — BUG-04).
+2. *(Resolved 2027-01-02 — BUG-11)* Mistral 5 Nano weight license verified directly from `models/mistral5nano-fast/metadata/LICENSE.md` (`Mistral 5 Ecosystem Open-Weight License`, modified MIT explicitly granting `"further train or otherwise modify the Model and create derivative works"`).
 3. Sign off this register (wiki DHT-03 acceptance).

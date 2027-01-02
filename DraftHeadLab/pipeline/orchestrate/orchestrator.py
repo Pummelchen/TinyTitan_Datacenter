@@ -82,7 +82,9 @@ def plan_steps() -> list[dict]:
          "cmd": ["python3", "eval/proxy_compare.py", "--draft", "reports/nightly/draft.jsonl", "--target", "data/shards/*.jsonl"]},
         {"step": 7, "task": "DHT-26", "action": "validate re-packed artifact (if repack ran)",
          "cmd": ["python3", "tools/validate_artifact.py", "reports/nightly/head.safetensors"]},
-        {"step": 8, "task": "§22-E", "action": "morning report -> append wiki §15 progress log",
+        {"step": 8, "task": "§22-D", "action": "nightly backup of data, reports, eval sets & node1 capture artifacts",
+         "cmd": ["./tools/backup.sh", "--pull-node1"]},
+        {"step": 9, "task": "§22-E", "action": "morning report -> append wiki §15 progress log",
          "cmd": None},
     ]
 

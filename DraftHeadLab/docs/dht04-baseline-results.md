@@ -1,75 +1,44 @@
-# DHT-04 — True Nano-Engine MTP Baseline (measured 2027-01-02 on node1–node4)
+# DHT-04 — True Nano-Engine MTP Baseline (measured 2027-01-02 on `node1`–`node4`)
 
-First real cluster measurement of the production Nano engine's MTP v2 behavior.
-Run with `bin/ttdd-test` (same code as production `bin/ttdd`; the latter untouched —
-owned by the other AI agent). Bring-up mirrors `ttdd-watchdog.sh restart_all()`;
-serve args mirror production (`--engine mistral --max-context 1048576`); env =
-`run/cluster.env` (production 2-session profile: MAX_SESSIONS=2, KV_BITS=8,
-KV_EXPAND_HOT=1, L2=128, QUALITY_LOSS_PCT=0) + per-K MTP overrides.
+Complete cluster baseline measurement of the production Nano engine's MTP v2 behavior across:
+1. **Greedy (`temperature=0`, `D = 1`)** across `K ∈ {0, 1, 2, 3}` × `cold / warm`
+2. **Stochastic `min_p` (`temperature=0.7, min_p=0.05, seed=42`, `D = 1`, `BUG-05`)** across `K ∈ {0, 1, 2}` × `cold / warm`
+3. **Two-session `D = 2` concurrent aggregate (`SESSIONS=2`, greedy, `BUG-06`)** across `K ∈ {0, 1}` × `cold / warm` (Swift/C++ + Rust/Go canonical prompts)
 
-Protocol: canonical prompt `"difference swift vs c++ in detail in 10 chapters"`
-(978 prompt tokens), `max_tokens=256`, greedy (temperature=0), cold request then
-warm repeat, per K ∈ {0,1,2,3}. Counters from `NANO_CONTINUOUS4_EPOCH` log lines
-(`MISTRAL_SERVE_TRACE_TIMING=1`), reset per request. Runner:
-`eval/run_mtp_baseline.sh`; parser: `eval/summarize_mtp_baseline.py`;
-raw reports: `reports/dht04/`.
+Run with `bin/ttdd-test` (`bin/ttdd` untouched); bring-up mirrors `ttdd-watchdog.sh restart_all()`; env = `run/cluster.env` (`MAX_SESSIONS=2`, `KV_BITS=8`, `KV_EXPAND_HOT=1`, `L2=128`, `QUALITY_LOSS_PCT=0`). Runner: `eval/run_mtp_baseline.sh`; reconciled parser: `eval/summarize_mtp_baseline.py` (`BUG-07`); raw reports: `reports/dht04/`.
 
-## Results
+## 1. Greedy `D = 1` Baseline (`temperature = 0`, 978-tok prompt, `max_tokens = 256`)
 
-| K | cold tok/s | warm tok/s | p (acc/prop) cold | p warm | E[A] cold | E[A] warm | NVMe reads cold/warm | swapOut | IOGPU |
-|---|---|---|---|---|---|---|---|---|---|
-| 0 (MTP off) | 10.84 | 10.91 | — | — | — | — | 7,215 / 7,304 | 0 | 3,988 MiB |
-| **1** | **11.51** | **11.40** | **0.670** | **0.672** | 1.67 | 1.67 | 10,614 / 11,014 | 0 | 4,038 MiB |
-| 2 | 11.19 | 10.34 | 0.622 | 0.547 | 1.97 | 1.85 | 12,291 / 12,925 | 0 | 4,038 MiB |
-| 3 | 10.51 | 10.82 | 0.536 | 0.563 | 1.95 | 2.01 | 12,987 / 12,518 | 0 | 4,038 MiB |
+| K | cold tok/s | warm tok/s | `p` cold / warm | `E[A]_verify` cold / warm | `E[A]_overall` cold / warm | verify / bypass steps (cold) | NVMe cold / warm | swapOut | IOGPU |
+|---|---:|---:|---|---|---|---|---|---:|---:|
+| `0` (MTP off) | 10.84 | 10.91 | — | — | 1.00 / 1.00 | `0 / 255` | 7,215 / 7,304 | 0 | 3,988 MiB |
+| **`1`** | **11.51** | **11.40** | **0.670 / 0.672** | **1.67 / 1.67** | **1.41 / 1.44** | `112 / 68` | 10,614 / 11,014 | 0 | 4,038 MiB |
+| `2` | 11.19 | 10.34 | 0.622 / 0.547 | 1.97 / 1.85 | 1.61 / 1.51 | `100 / 58` | 12,291 / 12,925 | 0 | 4,038 MiB |
+| `3` | 10.51 | 10.82 | 0.536 / 0.563 | 1.95 / 2.01 | 1.61 / 1.62 | `102 / 56` | 12,987 / 12,518 | 0 | 4,038 MiB |
 
-Gates: **zero swapouts in all 8 requests**; max IOGPU 4,038 MiB < 4,300 MiB cliff.
-K=3 ran cleanly — empirically confirming the DHT-23 design-note prediction that
-buffer/slot sizing is K-independent (PD-12b).
+## 2. Stochastic `min_p` `D = 1` Baseline (`temperature = 0.7, min_p = 0.05, seed = 42`, `BUG-05`)
 
-## Key findings
+| K | cold tok/s | warm tok/s | `p` cold / warm | `E[A]_verify` cold / warm | `E[A]_overall` cold / warm | verify / bypass steps (cold / warm) | NVMe cold / warm | swapOut | IOGPU |
+|---|---:|---:|---|---|---|---|---|---:|---:|
+| **`0` (MTP off)** | **11.69** | **11.76** | — | — | 1.00 / 1.00 | `0/255` · `0/255` | 7,346 / 7,433 | 0 | 3,988 MiB |
+| `1` | 11.02 | 11.31 | **0.590 / 0.693** | 1.59 / 1.69 | 1.37 / 1.45 | `117/69` · `114/62` | 10,564 / 10,921 | 0 | 4,038 MiB |
+| `2` | 10.85 | 10.98 | 0.575 / 0.606 | 1.86 / 1.90 | 1.52 / 1.67 | `102/65` · `115/37` | 12,142 / 12,648 | 0 | 4,038 MiB |
 
-1. **K=1 is the sweet spot under the production 2-session profile**: +6.2% cold,
-   +4.5% warm vs K=0. MTP at K=1 *wins* — this contradicts the older "MTP regresses
-   at 0% tier" note (that was measured at K=2 in a different configuration).
-2. **K=2 and K=3 lose to K=1** despite higher E[A]: per-draft acceptance decays with
-   depth (p: 0.67 → 0.62/0.55 → 0.54/0.56) and NVMe demand reads grow ~1.8× vs K=0,
-   so draft+verify cost outpaces the acceptance gain. Deeper K needs a *better draft
-   head*, not just more depth — this is the quantitative case for this project.
-3. **True Nano baseline re-anchored**: p ≈ 0.67 (K=1), E[A] ≈ 1.67, best sustained
-   11.51 tok/s cold under the production profile. The plan's old numbers
-   (p=0.714, E[A]=1.391, 17.26 tok/s) were V3-engine misattributions (§20-U1/U2);
-   the docs/redesign MTP-v2 numbers (51.7–64.7% acceptance, 12.69 tok/s sustained)
-   were measured in yet another config (single-stream, different L1). All KPI
-   targets must be re-derived from THIS table (same config as production).
-4. **Training target quantified**: at K=1, raising p from 0.67 toward 0.85 lifts
-   E[A] from 1.67 to 1.85 (+11% tokens/step); at K=2, raising per-draft p from
-   ~0.59 avg toward 0.85 lifts E[A] from ~1.9 toward ~2.4 (+26%). Whether that
-   converts to tok/s depends on step-time growth — measured next via the
-   stepTime(K, acceptance) model fit (draftTime/verifyTime per K from these runs).
+## 3. Concurrent Two-Session `D = 2` Aggregate Baseline (`SESSIONS = 2`, 2×256 = 512 tok, `BUG-06`)
 
-## Open details / follow-ups
+| Config | cold agg tok/s | warm agg tok/s | step_ms cold / warm | MTP verify steps | NVMe cold / warm | swapOut | IOGPU |
+|---|---:|---:|---|---:|---|---:|---:|
+| **`D2_K0` (MTP off)** | **12.74** | **13.39** | 78.5 / 74.7 ms | 0 | 15,901 / 13,528 | 0 | 3,988 MiB |
+| `D2_K1` (`MTP=1, K=1`) | 12.31 | 13.34 | 81.2 / 75.0 ms | 0 (solo-only gate) | 17,226 / 14,171 | 0 | 4,038 MiB |
 
-- **Counter semantics nuance**: at K=1, decodeGen/steps = 256/112 = 2.29 tokens per
-  verify step > the K+1=2 theoretical max — `steps`/`prop` counters don't map 1:1 to
-  verify steps (shortlist `sl` vs full-head-fallback `fb` paths propose different
-  counts; some decode steps run outside MTP). p = acc/prop is solid; the E[A]
-  formula vs engine counters needs reconciliation with the engine's exact
-  accounting before fitting stepTime constants. (DHT-04 follow-up.)
-- **Stochastic (min_p) baseline not yet measured** — greedy only so far; pinned
-  protocol requires both modes (docs/metrics.md). Follow-up run with sampling on.
-- Warm ≈ cold here (10.91 vs 10.84 at K=0): the 978-token prompt + 256-token
-  generation touches enough distinct experts that L1 doesn't stay warm between
-  requests under the L1=2048 two-session clamp — consistent with the main-tracker
-  OPT-01 finding (reclaiming +160..272 L1 slots should improve exactly this).
-- Single-request D=1 only; D=2 aggregate baseline not yet measured.
+*(Note on `D = 2`: `Mistral5NanoServeCommand.swift:1632` intentionally engages `soloMTPBudget > 0` only when `decodingIDs.count == 1 && decodingIDs[0] == 0`; during `D >= 2` batched decode, `stepMultiSessionDecode` runs `K = 0` `batch2_fast` across both sessions, while enabling `TTDD_NANO_MTP=1` still reserves the MTP L1 carve-out [+50 MiB IOGPU, slightly more cold NVMe reads].)*
 
-## Incident note (for the owner)
+## 4. Exact Counter Reconciliation (`BUG-07` — CLOSED)
 
-`start-ttdd-test.sh` on node1 (and its repo source) has a latent bug: its
-`SSH_OPTS` array is missing the leading `ssh` command, so `run_rank` for ranks 1–3
-executes `-F` as a command ("command not found") and the emergency fallback
-launcher **cannot start remote ranks as written**. The production watchdog
-(`ttdd-watchdog.sh`) has the correct `SSH=(ssh ...)` array. Recommend fixing
-`start-ttdd-test.sh` (repo + all nodes) — not done here (outside this task's
-scope; the other AI owns main-line files).
+Why `decodeGen / mtpVerifySteps = 256 / 112 = 2.29 > K + 1 = 2.0` at `K = 1`:
+- `mtpVerifySteps` (`steps`) increments **only** inside `verifyCausalTokens` (`V = 1 + drafts.count >= 2`).
+- Whenever `NanoAdaptiveMTPGate` recommends `K = 0` (the 2 mandatory cold warmup steps or `< 88%` L1 hit rate) **or** `c1.top1Margin < c1MinMargin` (`1.25` default at `0%`), `stepSpeculativeMTP` executes the fast 1-token `advanceSingleToken` bypass (`1` token emitted, `0` verify steps, `0` proposed drafts, while `sl + fb` still increments for `c1`'s margin evaluation!).
+- Plus `1` initial post-prefill TTFT token (`sampleSlotInitialToken`).
+- Exact identity across every run:
+  - `total_model_passes = decodeGen - acc = 1 (TTFT) + steps + bypass_steps`
+  - At `K = 1` cold (`gen = 256, steps = 112, acc = 75`): `bypass_steps = (256 - 1) - (112 + 75) = 68`, `total_model_passes = 256 - 75 = 181` (`1 + 112 + 68 = 181`), **`E[A]_verify = 1 + 75/112 = 1.670 <= 2.0`**, and **`E[A]_overall = 256 / 181 = 1.414 <= 2.0`**.

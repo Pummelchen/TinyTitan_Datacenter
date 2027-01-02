@@ -1,28 +1,14 @@
 #!/bin/bash
-# DHT-04 — true Nano-engine MTP baseline measurement. RUN ON node1 ONLY.
+# DHT-04 / BUG-05 / BUG-06 — true Nano-engine MTP baseline measurement. RUN ON node1 ONLY.
 #
-# Measures, per K config, on the production Nano engine config (bin/ttdd-test binary,
-# same code as production; bin/ttdd itself is NOT touched — other AI owns it):
-#   - draft acceptance p = mtpAcc / mtpProp (per request; counters reset per request)
-#   - E[A] = 1 + mtpAcc / mtpSteps (bonus token included, docs/metrics.md convention)
-#   - decode tok/s, L1/L2/PF hits, NVMe demand reads, swapIn/Out, IOGPU
-# via the NANO_CONTINUOUS4_EPOCH log line (MISTRAL_SERVE_TRACE_TIMING=1), emitted at
-# end of each request on rank 0. No engine changes required.
+# Supports:
+#   - `SAMPLING_MODE=greedy` (default: `temperature=0`)
+#   - `SAMPLING_MODE=stochastic` (`temperature=0.7, min_p=0.05, seed=42`, BUG-05)
+#   - `SESSIONS=1` (default solo canonical prompt)
+#   - `SESSIONS=2` (concurrent 2-session D=2 aggregate baseline on canonical Swift/C++ + Rust/Go prompts, BUG-06)
+#   - `REPORT_PREFIX` (default: auto-derived `"K"` for greedy D=1, `"stoch_K"` for stochastic D=1, `"D2_K"` for D=2)
 #
-# Bring-up mirrors ttdd-watchdog.sh restart_all() (the proven-working sequence):
-#   stop all -> start ranks 1,2,3 over ssh -> sleep -> start rank 0 -> health wait.
-# Serve args mirror production: --engine mistral --max-context 1048576.
-# Env: run/cluster.env sourced on every rank (production profile) + per-K MTP overrides.
-#
-# Canonical prompt (AGENTS.md): "difference swift vs c++ in detail in 10 chapters"
-# Greedy (temperature=0) — the pinned eval mode (docs/metrics.md).
-#
-# Usage (on node1):
-#   ./eval/run_mtp_baseline.sh [K ...]      # default: 0 1 2 3
-# Env overrides: TTDD_ROOT, TTDD_HEALTH_HOST, TTDD_PORT, MAX_TOKENS, LOAD_TIMEOUT
-#
-# Safety: uses bin/ttdd-test only; never modifies any binary; stops the ranks it
-# started at the end. Zero-swap gate checked from epoch lines.
+# Safety: uses `bin/ttdd-test` only; never modifies `bin/ttdd` or `bin/ttdd-test`; stops ranks at end.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"          # DraftHeadLab dir
@@ -32,14 +18,29 @@ HEALTH_HOST="${TTDD_HEALTH_HOST:-100.121.201.101}"
 HEALTH_URL="http://${HEALTH_HOST}:${PORT}/v1/models"
 MAX_TOKENS="${MAX_TOKENS:-256}"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-300}"
-PROMPT='difference swift vs c++ in detail in 10 chapters'
+SAMPLING_MODE="${SAMPLING_MODE:-greedy}"
+SESSIONS="${SESSIONS:-1}"
+PROMPT_0='difference swift vs c++ in detail in 10 chapters'
+PROMPT_1='difference rust vs go in detail in 10 chapters'
 KS="${*:-0 1 2 3}"
+
+if [[ -z "${REPORT_PREFIX:-}" ]]; then
+  if [[ "$SESSIONS" == "2" ]]; then
+    if [[ "$SAMPLING_MODE" == "stochastic" ]]; then
+      REPORT_PREFIX="D2_stoch_K"
+    else
+      REPORT_PREFIX="D2_K"
+    fi
+  elif [[ "$SAMPLING_MODE" == "stochastic" ]]; then
+    REPORT_PREFIX="stoch_K"
+  else
+    REPORT_PREFIX="K"
+  fi
+fi
 
 REPORTS="$ROOT/reports/dht04"
 mkdir -p "$REPORTS"
 
-# NOTE: unlike start-ttdd-test.sh (which is missing the leading `ssh` in its
-# SSH_OPTS array — latent bug, reported to owner), this array is complete.
 SSH=(ssh -F /dev/null -T
   -o BatchMode=yes
   -o ConnectTimeout=6
@@ -64,11 +65,11 @@ run_rank() {
 
 stop_ranks() {
   for rank in 0 1 2 3; do
-    run_rank "$rank" "pkill -TERM -f '^\./bin/ttdd-test serve' 2>/dev/null || true; pkill -TERM -f '^\./bin/ttdd serve' 2>/dev/null || true" || true
+    run_rank "$rank" "pkill -TERM -f 'ttdd-dht-lab serve' 2>/dev/null || true; pkill -TERM -f '^\./bin/ttdd-test serve' 2>/dev/null || true; pkill -TERM -f '^\./bin/ttdd serve' 2>/dev/null || true" || true
   done
   sleep 2
   for rank in 0 1 2 3; do
-    run_rank "$rank" "pkill -KILL -f '^\./bin/ttdd-test serve' 2>/dev/null || true; pkill -KILL -f '^\./bin/ttdd serve' 2>/dev/null || true" || true
+    run_rank "$rank" "pkill -KILL -f 'ttdd-dht-lab serve' 2>/dev/null || true; pkill -KILL -f '^\./bin/ttdd-test serve' 2>/dev/null || true; pkill -KILL -f '^\./bin/ttdd serve' 2>/dev/null || true" || true
   done
   sleep 1
 }
@@ -81,7 +82,9 @@ start_ranks() {
   else
     mtp_env="TTDD_NANO_MTP=1 TTDD_NANO_MTP_K=$k"
   fi
-  # ranks 1..3 first (watchdog restart_all order), then rank 0 after a grace sleep
+  if [[ "$SESSIONS" -ge 2 ]]; then
+    mtp_env="$mtp_env TTDD_NANO_MAX_SESSIONS=$SESSIONS"
+  fi
   for rank in 1 2 3; do
     start_one_rank "$rank" "$k" "$mtp_env"
   done
@@ -92,10 +95,9 @@ start_ranks() {
 start_one_rank() {
   local rank="$1" k="$2" mtp_env="$3"
   local node_root="/Users/${USERS[$rank]}/Downloads/TTDD"
-  local logfile="/tmp/dht04-rank${rank}-K${k}.log"
-  # source production cluster.env (set -a exports), then apply MTP overrides
-  local command="cd '$node_root' && rm -f '$logfile' && set -a && . '$node_root/run/cluster.env' && set +a && ( nohup env $mtp_env MISTRAL_SERVE_TRACE_TIMING=1 ./bin/ttdd-test serve --engine mistral --max-context 1048576 --rank $rank --packages '$node_root/models/mistral5nano-fast' --port $PORT --timeout 300 >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/dht04-rank${rank}-K${k}.pid )"
-  run_rank "$rank" "$command" && log "started rank $rank (K=$k)"
+  local logfile="/tmp/dht04-rank${rank}-${REPORT_PREFIX}${k}.log"
+  local command="cd '$node_root' && rm -f '$logfile' && set -a && . '$node_root/run/cluster.env' && set +a && ( nohup env $mtp_env MISTRAL_SERVE_TRACE_TIMING=1 ./bin/ttdd-test serve --engine mistral --max-context 1048576 --rank $rank --packages '$node_root/models/mistral5nano-fast' --port $PORT --timeout 300 >> '$logfile' 2>&1 < /dev/null & echo \$! > /tmp/dht04-rank${rank}-${REPORT_PREFIX}${k}.pid )"
+  run_rank "$rank" "$command" && log "started rank $rank (${REPORT_PREFIX}${k})"
 }
 
 wait_healthy() {
@@ -104,11 +106,10 @@ wait_healthy() {
     if curl -fsS --noproxy '*' --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
       return 0
     fi
-    # fail fast if any rank process died
     for rank in 0 1 2 3; do
       if ! run_rank "$rank" "pgrep -f 'ttdd-test serve.*--rank $rank' >/dev/null 2>&1"; then
-        log "ERROR: rank $rank process died during K=$k startup; log tail:"
-        run_rank "$rank" "tail -n 15 /tmp/dht04-rank${rank}-K${k}.log 2>/dev/null" || true
+        log "ERROR: rank $rank process died during ${REPORT_PREFIX}${k} startup; log tail:"
+        run_rank "$rank" "tail -n 15 /tmp/dht04-rank${rank}-${REPORT_PREFIX}${k}.log 2>/dev/null" || true
         return 1
       fi
     done
@@ -117,54 +118,116 @@ wait_healthy() {
   return 1
 }
 
-send_prompt() {
+send_wave() {
   local k="$1" tag="$2"
-  local model
-  model=$(curl -fsS --noproxy '*' --max-time 5 "$HEALTH_URL" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
-  log "K=$k sending $tag request (model=$model, max_tokens=$MAX_TOKENS, greedy)"
-  curl -fsS --noproxy '*' --max-time 900 "http://${HEALTH_HOST}:${PORT}/v1/chat/completions" \
-    -H 'Content-Type: application/json' \
-    -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS,\"temperature\":0}" \
-    -o "$REPORTS/K${k}_${tag}_response.json"
-  python3 - "$REPORTS/K${k}_${tag}_response.json" "$k" "$tag" <<'PY'
-import json, sys
-r = json.load(open(sys.argv[1]))
-usage = r.get("usage", {})
-choice = r["choices"][0]
-print(f"[K={sys.argv[2]} {sys.argv[3]}] finish={choice.get('finish_reason')} "
-      f"prompt_tok={usage.get('prompt_tokens')} completion_tok={usage.get('completion_tokens')} "
-      f"total={usage.get('total_tokens')}")
+  local label="${REPORT_PREFIX}${k}"
+  python3 - "$HEALTH_URL" "http://${HEALTH_HOST}:${PORT}/v1/chat/completions" "$SAMPLING_MODE" "$SESSIONS" "$MAX_TOKENS" "$PROMPT_0" "$PROMPT_1" "$REPORTS" "$label" "$tag" <<'PY'
+import concurrent.futures
+import json
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+(
+    health_url,
+    chat_url,
+    sampling_mode,
+    sessions,
+    max_tokens,
+    prompt_0,
+    prompt_1,
+    reports_dir,
+    label,
+    tag,
+) = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    int(sys.argv[4]),
+    int(sys.argv[5]),
+    sys.argv[6],
+    sys.argv[7],
+    Path(sys.argv[8]),
+    sys.argv[9],
+    sys.argv[10],
+)
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(health_url, timeout=10) as resp:
+    model_id = json.loads(resp.read().decode("utf-8"))["data"][0]["id"]
+
+prompts = [prompt_0] if sessions <= 1 else [prompt_0, prompt_1]
+
+def one_req(item):
+    idx, prompt = item
+    body = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+    }
+    if sampling_mode == "stochastic":
+        body["temperature"] = 0.7
+        body["min_p"] = 0.05
+        body["seed"] = 42 + idx
+    else:
+        body["temperature"] = 0
+    req = urllib.request.Request(
+        chat_url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    with opener.open(req, timeout=900) as resp:
+        raw = resp.read()
+    dt = time.perf_counter() - t0
+    suffix = "" if sessions <= 1 else f"_s{idx}"
+    out_file = reports_dir / f"{label}_{tag}{suffix}_response.json"
+    out_file.write_bytes(raw)
+    r = json.loads(raw.decode("utf-8"))
+    usage = r.get("usage", {})
+    choice = r["choices"][0]
+    print(
+        f"[{label} {tag}{suffix}] mode={sampling_mode} finish={choice.get('finish_reason')} "
+        f"prompt_tok={usage.get('prompt_tokens')} completion_tok={usage.get('completion_tokens')} "
+        f"wall={dt:.2f}s",
+        flush=True,
+    )
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+    list(pool.map(one_req, enumerate(prompts)))
 PY
 }
 
 collect_epoch() {
   local k="$1"
-  grep -h "NANO_CONTINUOUS4_EPOCH" "/tmp/dht04-rank0-K${k}.log" > "$REPORTS/K${k}_epoch.txt" || true
+  local label="${REPORT_PREFIX}${k}"
+  grep -h "NANO_CONTINUOUS4_EPOCH" "/tmp/dht04-rank0-${label}.log" > "$REPORTS/${label}_epoch.txt" || true
   local n
-  n=$(wc -l < "$REPORTS/K${k}_epoch.txt" | tr -d ' ')
-  log "K=$k: collected $n epoch line(s) -> $REPORTS/K${k}_epoch.txt"
-  cat "$REPORTS/K${k}_epoch.txt"
+  n=$(wc -l < "$REPORTS/${label}_epoch.txt" | tr -d ' ')
+  log "${label}: collected $n epoch line(s) -> $REPORTS/${label}_epoch.txt"
+  cat "$REPORTS/${label}_epoch.txt"
 }
 
 for K in $KS; do
-  log "=== config K=$K ==="
+  log "=== config ${REPORT_PREFIX}${K} (mode=$SAMPLING_MODE, sessions=$SESSIONS) ==="
   stop_ranks
   start_ranks "$K"
   if ! wait_healthy "$K"; then
-    log "ERROR: K=$K cluster did not become healthy within ${LOAD_TIMEOUT}s — aborting"
+    log "ERROR: ${REPORT_PREFIX}${K} cluster did not become healthy within ${LOAD_TIMEOUT}s — aborting"
     stop_ranks
     exit 1
   fi
-  log "K=$K healthy"
-  send_prompt "$K" "cold"
+  log "${REPORT_PREFIX}${K} healthy"
+  send_wave "$K" "cold"
   sleep 2
-  send_prompt "$K" "warm"
+  send_wave "$K" "warm"
   sleep 3
   collect_epoch "$K"
-  if grep -q "swapOut=[1-9]" "$REPORTS/K${K}_epoch.txt"; then
-    log "GATE FAIL K=$K: swapouts detected"
+  if grep -q "swapOut=[1-9]" "$REPORTS/${REPORT_PREFIX}${K}_epoch.txt"; then
+    log "GATE FAIL ${REPORT_PREFIX}${K}: swapouts detected"
   else
-    log "zero-swap gate PASS K=$K"
+    log "zero-swap gate PASS ${REPORT_PREFIX}${K}"
   fi
 done
 

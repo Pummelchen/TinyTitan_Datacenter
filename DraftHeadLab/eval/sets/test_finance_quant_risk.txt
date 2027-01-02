@@ -1,0 +1,8 @@
+Perform a forensic quality-of-earnings audit on a SaaS company whose non-GAAP operating margin expanded by 600 bps while operating cash flow declined, focusing on billings, deferred revenue, capitalized commissions, and DSOs.
+Design a walk-forward cross-validation protocol with embargo windows for overlapping 20-trading-day forward equity return labels so serial correlation cannot inflate out-of-sample information coefficients.
+Compare Ornstein-Uhlenbeck pairs-trading cointegration tests (Engle-Granger vs Johansen) on sector ETFs and explain why structural breaks invalidate static hedge ratios during macro liquidity shocks.
+Assess the off-balance-sheet liquidity and counterparty risks of supply-chain finance (reverse factoring) programs and operating-lease commitments in retail corporate credit analysis.
+Derive Kelly-criterion fractional position sizing under parameter uncertainty and fat-tailed return distributions, showing why half-Kelly dominates full-Kelly for drawdown-constrained portfolios.
+Write a deterministic Swift 6 decimal fixed-point order-book matching and PnL attribution module that eliminates binary floating-point rounding drift across millions of partial fills.
+Analyze how changes in deferred tax valuation allowances and uncertain tax positions (ASC 740) can distort effective tax rates and mask deteriorating core pre-tax profitability.
+Compare GARCH(1,1), realized bipower variation, and HAR-RV volatility forecasting models when high-frequency intraday jumps occur around macroeconomic CPI and FOMC releases.

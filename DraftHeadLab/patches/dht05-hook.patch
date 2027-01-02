@@ -1,12 +1,360 @@
+diff --git a/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift b/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift
+index ce0f399..d26bbfd 100644
 --- a/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift
 +++ b/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift
-@@ -2402,6 +2402,9 @@
+@@ -1330,6 +1330,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+     }
+ 
+     private func forceResetSequenceState() {
++        NanoDHTCapture.shared?.resetSlot(-1)
+         deferredFinalTail = nil
+         processedTokens = 0
+         processedTokenHistory.removeAll(keepingCapacity: true)
+@@ -1915,6 +1916,23 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+             resetSequenceAfterFailedRestore()
+             return 0
          }
-         try flushDeferredFinalTailIfNeeded()
-         let hidden = Mistral5NanoModelGeometry.hiddenSize
-+        NanoDHTCapture.shared?.record(
-+            rank: rank, position: processedTokens, token: token,
-+            hiddenBuf: state.finalHiddenBuf)
-         if let mtp = mtpDraftEngine, mediaEmbedding == nil {
-             if mtpPendingEagleHiddens.count == hidden && mtpPendingEagleTokens.isEmpty {
-                 mtpPendingEagleTokens.append(token)
++        if let cap = NanoDHTCapture.shared, snap.tokenIDs.count > 0 {
++            let hidden = Mistral5NanoModelGeometry.hiddenSize
++            if let cb = try? makeCommandBuffer(), let enc = context.makeDecodeComputeEncoder(cb) {
++                encodeWideRead(
++                    encoder: enc,
++                    streamsOffset: 0,
++                    readHandles: trunk.topLevel.finalReadLogitAndNorm,
++                    output: state.finalHiddenBuf,
++                    tokens: 1,
++                    eps: Float(Mistral5NanoModelGeometry.rmsNormEps)
++                )
++                enc.endEncoding()
++                try? commitAndWait(cb, label: "nano.dht.seedRestoreSingle")
++                let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
++                cap.seedSlotHidden(slotID: -1, position: snap.tokenIDs.count - 1, hiddenPtr: hPtr)
++            }
++        }
+         NanoPrefixCachePersistence.recordRestoreMetric(for: snap, kind: snapKind)
+         NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
+         return snap.tokenIDs.count
+@@ -2770,12 +2788,27 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+         let captureLogprobs = sampling.captureLogprobs
+         if !needsMask && !captureLogprobs {
+             if sampling.temperature == 0, let ringColl = collectives as? Mistral5NanoRingCollectives {
+-                return try Self.fastRingArgmax(
++                let tok = try Self.fastRingArgmax(
+                     localPtr: localPtr,
+                     localCount: localCount,
+                     ringColl: ringColl,
+                     cancelRequested: localCancel
+                 )
++                if tokenSlot == 0, let cap = NanoDHTCapture.shared, processedTokens > 0,
++                    let lastIn = processedTokenHistory.last
++                {
++                    let hPtr = state.finalHiddenBuf.contents().bindMemory(
++                        to: Float.self, capacity: Mistral5NanoModelGeometry.hiddenSize)
++                    cap.observeDecodeStep(
++                        rank: rank,
++                        slotID: -1,
++                        tokenPosition: processedTokens - 1,
++                        inputToken: lastIn,
++                        currentHiddenPtr: hPtr,
++                        currentArgmax: tok
++                    )
++                }
++                return tok
+             }
+             if sampling.temperature > 0,
+                 sampling.topK == nil,
+@@ -5772,6 +5805,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+             )
+         }
+ 
++        try capturePrefillEAGLEBatchIfEnabled(
++            slotID: -1,
++            startPosition: startPosition,
++            tokens: tokens,
++            streamsBuffer: state.wideStreamsBuf,
++            baseStreamsOffset: 0
++        )
++
+         // Record in-place prefix snapshot at slot `sc - 1` (including exact `inPlaceSnapMTPCursor` at `sc == N - 1`!):
+         if let sc = snapCount, let wideCopy = pendingWideCopy {
+             let snapMTPCursor = (sc == N - 1) ? inPlaceSnapMTPCursor : nil
+@@ -6487,6 +6528,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+             }
+         }
+ 
++        try capturePrefillEAGLEBatchIfEnabled(
++            slotID: -1,
++            startPosition: basePosition,
++            tokens: tokens,
++            streamsBuffer: state.superWideStreamsBuf,
++            baseStreamsOffset: 0
++        )
++
+         // 4. Copy final token `(M - 1)`'s wide residual into `state.wideStreamsBuf` slot `0`:
+         memcpy(
+             state.wideStreamsBuf.contents(),
+@@ -6497,6 +6546,118 @@ public final class NanoDistributedBackend: @unchecked Sendable {
+         processedTokenHistory.append(contentsOf: tokens)
+     }
+ 
++
++    /// DHT-05 exact prefill EAGLE capture helper: tiles `tokens[0..<totalCount]` from `streamsBuffer` (`baseStreamsOffset`)
++    /// in `V <= 4` batches through `wideRead + lmHead` (`batch4_fast`) + 1-hop `allGatherRaw` greedy argmax across all 4 ranks!
++    /// Records `(pos - 1, tokens[p], argmax(lm_head * hidden_p), hidden_{pos - 1})` for every position and leaves `prevBySlot[slotID]`
++    /// seeded with `hidden_{startPosition + totalCount - 1}` for the first decode token!
++    internal func capturePrefillEAGLEBatchIfEnabled(
++        slotID: Int,
++        startPosition: Int,
++        tokens: [Int],
++        streamsBuffer: MTLBuffer,
++        baseStreamsOffset: Int = 0
++    ) throws {
++        guard let cap = NanoDHTCapture.shared, cap.capturePrefill, !tokens.isEmpty else { return }
++        let hidden = Mistral5NanoModelGeometry.hiddenSize
++        let wideBytesPerToken = 3 * hidden * 2
++        let localCount = trunk.topLevel.lmHeadLocalRows
++        let eps = Float(Mistral5NanoModelGeometry.rmsNormEps)
++        var offset = 0
++        while offset < tokens.count {
++            let V = min(NanoSessionState.maxVerifyV, tokens.count - offset)
++            let cb = try makeCommandBuffer()
++            guard let enc = context.makeDecodeComputeEncoder(cb) else {
++                throw Mistral5NanoMetalError.commandFailed("cannot create DHT prefill capture encoder")
++            }
++            encodeWideRead(
++                encoder: enc,
++                streamsBuffer: streamsBuffer,
++                streamsOffset: baseStreamsOffset + offset * wideBytesPerToken,
++                readHandles: trunk.topLevel.finalReadLogitAndNorm,
++                output: state.verifyFinalHiddenBuf,
++                tokens: V,
++                eps: eps
++            )
++            dispatchVerifyBatchBF16(
++                encoder: enc,
++                weightsOffset: trunk.topLevel.lmHead.offset,
++                x: state.verifyFinalHiddenBuf,
++                y: state.verifyLocalLogitsBuf,
++                rows: localCount,
++                cols: hidden,
++                tokens: V
++            )
++            enc.endEncoding()
++            try commitAndWait(cb, label: "nano.dht.prefillLMHead")
++
++            var argmaxes = [Int](repeating: 0, count: V)
++            if let ringColl = collectives as? Mistral5NanoRingCollectives {
++                let wordsPerRank = V * 2
++                var sendPairs = [UInt32](repeating: 0, count: wordsPerRank)
++                for p in 0..<V {
++                    let lPtr = verifyLocalLogitsPointer(slot: p)
++                    var bestVal = -Float.infinity
++                    var bestIdx = 0
++                    for idx in 0..<localCount {
++                        let v = lPtr[idx].isNaN ? -Float.infinity : lPtr[idx]
++                        if v > bestVal {
++                            bestVal = v
++                            bestIdx = idx
++                        }
++                    }
++                    sendPairs[p * 2] = bestVal.bitPattern
++                    sendPairs[p * 2 + 1] = UInt32(bestIdx)
++                }
++                var gathered = [UInt32](repeating: 0, count: worldSize * wordsPerRank)
++                try sendPairs.withUnsafeBytes { sRaw in
++                    try gathered.withUnsafeMutableBytes { rRaw in
++                        if let sb = sRaw.baseAddress, let rb = rRaw.baseAddress {
++                            try ringColl.allGatherRaw(local: sb, output: rb, chunkBytes: wordsPerRank * 4, layer: 0xFD)
++                        }
++                    }
++                }
++                for p in 0..<V {
++                    var gBest = -Float.infinity
++                    var gID = Int.max
++                    for r in 0..<worldSize {
++                        let off = r * wordsPerRank + p * 2
++                        let val = Float(bitPattern: gathered[off])
++                        let gid = r * localCount + Int(gathered[off + 1])
++                        if val > gBest || (val == gBest && gid < gID) {
++                            gBest = val
++                            gID = gid
++                        }
++                    }
++                    argmaxes[p] = gID
++                }
++            } else {
++                for p in 0..<V {
++                    let lPtr = verifyLocalLogitsPointer(slot: p)
++                    let slice = Array(UnsafeBufferPointer(start: lPtr, count: localCount))
++                    argmaxes[p] = try collectives.globalArgmax(localLogits: slice)
++                }
++            }
++
++            let hidPtr = state.verifyFinalHiddenBuf.contents().bindMemory(to: Float.self, capacity: V * hidden)
++            tokens.withUnsafeBufferPointer { tokBuf in
++                argmaxes.withUnsafeBufferPointer { argBuf in
++                    guard let tBase = tokBuf.baseAddress, let aBase = argBuf.baseAddress else { return }
++                    cap.observePrefillTile(
++                        rank: rank,
++                        slotID: slotID,
++                        startPosition: startPosition + offset,
++                        tokens: tBase.advanced(by: offset),
++                        argmaxes: aBase,
++                        hiddensPtr: hidPtr,
++                        count: V
++                    )
++                }
++            }
++            offset += V
++        }
++    }
++
+     private func executePrefillGDP(
+         blockIndex: Int,
+         handles: NanoGDPHandles,
+diff --git a/V3/Sources/Mistral5Nano/NanoMultiSessionEngine.swift b/V3/Sources/Mistral5Nano/NanoMultiSessionEngine.swift
+index 5530aeb..d724394 100644
+--- a/V3/Sources/Mistral5Nano/NanoMultiSessionEngine.swift
++++ b/V3/Sources/Mistral5Nano/NanoMultiSessionEngine.swift
+@@ -366,6 +366,7 @@ extension NanoDistributedBackend {
+             slot.processedTokens = processedTokens
+             slot.processedTokenHistory = processedTokenHistory
+         }
++        NanoDHTCapture.shared?.resetSlot(slotID)
+         slot.isAcquired = true
+         slot.needsFreshResetIfNoRestore = true
+         slot.requestID = requestID
+@@ -1029,6 +1030,24 @@ extension NanoDistributedBackend {
+             resetSlotAfterFailedRestore(slot, slotID: slotID)
+             return 0
+         }
++        if let cap = NanoDHTCapture.shared, snap.tokenIDs.count > 0 {
++            let hidden = Mistral5NanoModelGeometry.hiddenSize
++            if let cb = try? makeCommandBuffer(), let enc = context.makeDecodeComputeEncoder(cb) {
++                encodeWideRead(
++                    encoder: enc,
++                    streamsBuffer: slot.wideStreamsBuf,
++                    streamsOffset: 0,
++                    readHandles: trunk.topLevel.finalReadLogitAndNorm,
++                    output: state.finalHiddenBuf,
++                    tokens: 1,
++                    eps: Float(Mistral5NanoModelGeometry.rmsNormEps)
++                )
++                enc.endEncoding()
++                try? commitAndWait(cb, label: "nano.dht.seedRestoreSlot")
++                let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
++                cap.seedSlotHidden(slotID: slotID, position: snap.tokenIDs.count - 1, hiddenPtr: hPtr)
++            }
++        }
+         NanoPrefixCachePersistence.recordRestoreMetric(for: snap, kind: snapKind)
+         NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
+         return snap.tokenIDs.count
+@@ -1278,6 +1297,13 @@ extension NanoDistributedBackend {
+                 try advanceSingleToken(token: tokens[0])
+                 try flushDeferredFinalTailIfNeeded()
+                 memcpy(slot.wideStreamsBuf.contents(), state.wideStreamsBuf.contents(), 3 * Mistral5NanoModelGeometry.hiddenSize * 2)
++                try capturePrefillEAGLEBatchIfEnabled(
++                    slotID: slotID,
++                    startPosition: processedTokens - 1,
++                    tokens: tokens,
++                    streamsBuffer: slot.wideStreamsBuf,
++                    baseStreamsOffset: 0
++                )
+                 slot.processedTokens = processedTokens
+                 slot.processedTokenHistory = processedTokenHistory
+                 if let mtp = mtpDraftEngine,
+@@ -1821,6 +1847,16 @@ extension NanoDistributedBackend {
+             )
+         }
+ 
++        if !mediaActive {
++            try capturePrefillEAGLEBatchIfEnabled(
++                slotID: slotID,
++                startPosition: startPosition,
++                tokens: tokens,
++                streamsBuffer: state.wideStreamsBuf,
++                baseStreamsOffset: 0
++            )
++        }
++
+         // Persist the final token `(N - 1)`'s wide residual into `slot.wideStreamsBuf`:
+         memcpy(
+             slot.wideStreamsBuf.contents(),
+@@ -2430,6 +2466,16 @@ extension NanoDistributedBackend {
+             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+         }
+ 
++        if !hasMedia {
++            try capturePrefillEAGLEBatchIfEnabled(
++                slotID: slotID,
++                startPosition: basePosition,
++                tokens: tokens,
++                streamsBuffer: state.superWideStreamsBuf,
++                baseStreamsOffset: 0
++            )
++        }
++
+         memcpy(
+             slot.wideStreamsBuf.contents(),
+             state.superWideStreamsBuf.contents().advanced(by: (M - 1) * wideBytesPerToken),
+@@ -2512,6 +2558,10 @@ extension NanoDistributedBackend {
+             sampling: stepSampling,
+             cancelSlot: cancelSlot
+         )
++        if sampled != nil, let cap = NanoDHTCapture.shared, slot.processedTokens > 0 {
++            let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
++            cap.seedSlotHidden(slotID: slotID, position: slot.processedTokens - 1, hiddenPtr: hPtr)
++        }
+         return sampled
+     }
+ 
+@@ -2707,6 +2757,19 @@ extension NanoDistributedBackend {
+                 cancelSlot: (cancelMask & 1) != 0,
+                 localContinuation: localContinuation
+             )
++            if let tok = singleRes.token, s0.temperature == 0, let cap = NanoDHTCapture.shared,
++                slot0.processedTokens > 0
++            {
++                let hPtr = state.finalHiddenBuf.contents().bindMemory(to: Float.self, capacity: hidden)
++                cap.observeDecodeStep(
++                    rank: rank,
++                    slotID: 0,
++                    tokenPosition: slot0.processedTokens - 1,
++                    inputToken: inputTokens[0],
++                    currentHiddenPtr: hPtr,
++                    currentArgmax: tok
++                )
++            }
+             return (tokens: [singleRes.token], continuation: singleRes.continuation)
+         }
+ 
+@@ -3253,12 +3316,28 @@ extension NanoDistributedBackend {
+         }
+ 
+         // 5. Batched Single-Hop `D`-Slot Distributed Sampling (`Milestone M2.4` + `V3-IDEA-74` continuation trailer):
+-        return try sampleMultiSlotBatch(
++        let multiRes = try sampleMultiSlotBatch(
+             slots: slots,
+             stepIndices: stepIndices,
+             cancelMask: cancelMask,
+             localContinuation: localContinuation
+         )
++        if let cap = NanoDHTCapture.shared {
++            let hidBase = state.verifyFinalHiddenBuf.contents().bindMemory(to: Float.self, capacity: D * hidden)
++            for (lane, slot) in slots.enumerated() {
++                if let tok = multiRes.tokens[lane], slot.baseSampling.temperature == 0, slot.processedTokens > 0 {
++                    cap.observeDecodeStep(
++                        rank: rank,
++                        slotID: slot.slotID,
++                        tokenPosition: slot.processedTokens - 1,
++                        inputToken: inputTokens[lane],
++                        currentHiddenPtr: hidBase.advanced(by: lane * hidden),
++                        currentArgmax: tok
++                    )
++                }
++            }
++        }
++        return multiRes
+     }
+ 
+     // MARK: - Internal Multi-Session GDP, Sparse & Sampling Helpers

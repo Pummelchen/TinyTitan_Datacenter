@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""DHT-04 pilot eval — run trained draft head against captured labels.
+"""DHT-04 / BUG-02 pilot eval — evaluate trained draft head against captured target argmaxes.
 
-Loads a trained checkpoint and measures top-1 agreement between the draft
-head's predictions and the trunk model's argmax (captured labels).
+Automatically reads `vocab` and `draft_dim` from `<checkpoint>.config.json` (or `config.json`
+in the checkpoint directory) when present, defaulting to full Tekken `262,144` vocab (`0%` OOV loss!).
 
 Usage:
   ./.venv/bin/python eval/pilot_eval.py --data training.jsonl \
@@ -17,45 +17,36 @@ import sys
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 from mlx.utils import tree_unflatten
 
-HIDDEN = 3072
-DRAFT_DIM = 768
-VOCAB_SHORT = 16_384
-
-
-class DraftHead(nn.Module):
-    def __init__(self, vocab: int = VOCAB_SHORT, hidden: int = HIDDEN, draft_dim: int = DRAFT_DIM):
-        super().__init__()
-        self.embedding = nn.Embedding(vocab, hidden)
-        self.norm_e = nn.RMSNorm(hidden)
-        self.norm_h = nn.RMSNorm(hidden)
-        self.mtp_linear = nn.Linear(2 * hidden, draft_dim)
-        self.expert_block = nn.Sequential(
-            nn.Linear(draft_dim, draft_dim), nn.SiLU(), nn.Linear(draft_dim, draft_dim)
-        )
-        self.lm_head = nn.Linear(draft_dim, vocab, bias=False)
-
-    def __call__(self, toks: mx.array, target_hidden: mx.array):
-        emb = self.embedding(toks)
-        concat = mx.concatenate(
-            [self.norm_e(emb), self.norm_h(target_hidden)], axis=-1
-        )
-        d = self.mtp_linear(concat)
-        d = d + self.expert_block(d)
-        logits = self.lm_head(d)
-        return logits, d
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline" / "train"))
+from train_head import DraftHead, HIDDEN, VOCAB_FULL  # noqa: E402
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data", required=True, help="training JSONL")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data", required=True, help="training or DHT2 capture JSONL")
     ap.add_argument("--checkpoint", required=True, help="checkpoint .npz")
-    ap.add_argument("--vocab", type=int, default=VOCAB_SHORT)
+    ap.add_argument("--vocab", type=int, default=None)
+    ap.add_argument("--draft-dim", type=int, default=None)
     args = ap.parse_args()
 
-    # Load data
+    ckpt_path = Path(args.checkpoint)
+    if not ckpt_path.exists() and ckpt_path.suffix == ".npz":
+        alt = ckpt_path.with_suffix(".safetensors")
+        if alt.exists():
+            ckpt_path = alt
+    cfg = {}
+    for cand in (ckpt_path.with_suffix(".config.json"), ckpt_path.parent / "config.json"):
+        if cand.exists():
+            cfg = json.loads(cand.read_text())
+            break
+
+    vocab = args.vocab or int(cfg.get("vocab", VOCAB_FULL))
+    draft_dim = args.draft_dim or int(cfg.get("draft_dim", 768))
+    seed = int(cfg.get("seed", 42))
+    mx.random.seed(seed)
+
     records = []
     with open(args.data) as f:
         for line in f:
@@ -64,37 +55,51 @@ def main() -> int:
                 records.append(json.loads(line))
     print(f"loaded {len(records)} records")
 
-    # Load model
-    model = DraftHead(vocab=args.vocab)
-    ck = mx.load(args.checkpoint)
+    model = DraftHead(vocab=vocab, hidden=HIDDEN, draft_dim=draft_dim)
+    if not cfg.get("fp32", False):
+        model.set_dtype(mx.bfloat16)
+    if cfg.get("init_trunk") and Path(cfg["init_trunk"]).exists():
+        from train_head import load_trunk_init  # noqa: E402
+        load_trunk_init(Path(cfg["init_trunk"]), model, mx.float32 if cfg.get("fp32", False) else mx.bfloat16)
+    ck = mx.load(str(ckpt_path))
     weights = {k[2:]: v for k, v in ck.items() if k.startswith("w.")}
     model.update(tree_unflatten(list(weights.items())))
+    mx.eval(model.parameters())
     step = int(ck["step"].item()) if "step" in ck else -1
-    print(f"loaded checkpoint (step={step})")
+    print(f"loaded checkpoint (step={step}, vocab={vocab}, draft_dim={draft_dim})")
 
-    # Run inference in batches
     batch_size = 64
     correct = 0
-    total = 0
+    in_vocab_total = 0
+    all_total = len(records)
+    param_dtype = mx.float32 if cfg.get("fp32", False) else mx.bfloat16
+
     for i in range(0, len(records), batch_size):
         batch = records[i : i + batch_size]
         toks = mx.array([r["token"] for r in batch], dtype=mx.int32)
-        # Clamp token IDs to vocab range
-        toks = mx.clip(toks, 0, args.vocab - 1)
-        hid = mx.array([r["hidden"] for r in batch], dtype=mx.float32)
+        toks = mx.clip(toks, 0, vocab - 1)
+        hid = mx.array([r["hidden"] for r in batch], dtype=param_dtype)
         am = mx.array([r["argmax"] for r in batch], dtype=mx.int32)
 
         logits, _ = model(toks, hid)
-        preds = mx.argmax(logits, axis=-1)
+        preds = mx.argmax(logits.astype(mx.float32), axis=-1)
 
-        # Only count argmax labels within vocab range
-        valid = am < args.vocab
-        correct += int((preds == am).sum().item())
-        total += int(valid.sum().item())
+        valid = am < vocab
+        correct += int(mx.sum((preds == am) & valid).item())
+        in_vocab_total += int(mx.sum(valid).item())
 
-    acc = correct / total if total > 0 else 0.0
-    print(f"top-1 agreement: {correct}/{total} = {acc:.4f} ({acc*100:.2f}%)")
-    print(f"random baseline: 1/{args.vocab} = {1/args.vocab:.6f} ({100/args.vocab:.4f}%)")
+    in_vocab_acc = correct / in_vocab_total if in_vocab_total > 0 else 0.0
+    end_to_end_acc = correct / all_total if all_total > 0 else 0.0
+    oov_count = all_total - in_vocab_total
+    print(
+        f"top-1 agreement (all records):     {correct}/{all_total} = {end_to_end_acc:.4f} "
+        f"({end_to_end_acc * 100:.2f}%, OOV={oov_count})"
+    )
+    print(
+        f"top-1 agreement (in-vocab <{vocab}): {correct}/{in_vocab_total} = {in_vocab_acc:.4f} "
+        f"({in_vocab_acc * 100:.2f}%)"
+    )
+    print(f"random baseline: 1/{vocab} = {1 / vocab:.7f} ({100 / vocab:.5f}%)")
     return 0
 
 
