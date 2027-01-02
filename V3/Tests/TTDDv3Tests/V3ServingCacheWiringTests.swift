@@ -1,10 +1,10 @@
-import Core
 import Foundation
 import Package
 import Runtime
 import TTDDv3
 import XCTest
 @testable import CLI
+@testable import Core
 @testable import Mistral5Nano
 
 /// Verifies that the buildable V3 serving CLI (`ttdd-v3 serve --engine mistral-v3`)
@@ -506,5 +506,98 @@ final class V3ServingCacheWiringTests: XCTestCase {
             XCTAssertLessThan(meanRAMUs * 100.0, meanSQLiteUs)
             XCTAssertLessThanOrEqual(ram.currentGrammarByteCount, 8 * 1024 * 1024)
         }
+    }
+
+    func testCacheStoreLockFreeAtomicsAsyncCoalescedTouchesAndSelectiveNoCache() throws {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appending(
+                path: "Downloads/TTDD/.v3-idea72-cache-\(UUID().uuidString)",
+                directoryHint: .isDirectory)
+        let metricsURL = dir.appending(path: "ttdd-cache.metrics.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var storeOpt: TTDDCacheStore? = TTDDCacheStore(
+            directory: dir,
+            metricsPath: metricsURL,
+            quotaBytes: 64 * 1024 * 1024,
+            rank: 0,
+            enabled: true
+        )
+        let threads = 8
+        let itersPerThread = 500
+        var elapsedMs = 0.0
+        var opsPerSec = 0.0
+        var medium32Us = 0.0
+
+        do {
+            let store = try XCTUnwrap(storeOpt)
+            XCTAssertTrue(store.operational)
+            XCTAssertEqual(TTDDCacheStore.noCacheBlobThresholdBytes, 256 * 1024)
+
+            // 1. Store an inline entry (`4 KiB`), a `< 256 KiB` buffered blob (`192 KiB`), and a `>= 256 KiB` `F_NOCACHE` blob (`320 KiB`):
+            let inlinePayload = Data(repeating: 0x11, count: 4 * 1024)
+            let mediumBlobPayload = Data(repeating: 0x22, count: 192 * 1024)
+            let largeNoCachePayload = Data(repeating: 0x33, count: 320 * 1024)
+
+            XCTAssertTrue(store.putData(.tokenization, key: "inline-k", data: inlinePayload, ttlSeconds: 300))
+            XCTAssertTrue(store.putData(.exactResponse, key: "medium-blob", data: mediumBlobPayload, ttlSeconds: 300))
+            XCTAssertTrue(store.putData(.prefixTrie, key: "large-blob", data: largeNoCachePayload, ttlSeconds: 300))
+
+            // 2. Concurrent multi-thread `lookupData` + `recordHits` / `recordMisses` stress (8 threads x 500 ops = 4,000 hits + 800 misses):
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            DispatchQueue.concurrentPerform(iterations: threads) { worker in
+                for i in 0..<itersPerThread {
+                    let d = store.lookupData(.tokenization, key: "inline-k")
+                    XCTAssertEqual(d?.count, inlinePayload.count)
+                    if i % 5 == 0 {
+                        _ = store.lookupData(.tokenization, key: "missing-\(worker)-\(i)")
+                    }
+                }
+            }
+            elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            opsPerSec = Double(threads * itersPerThread) / max(1e-6, elapsedMs / 1_000.0)
+
+            // Both medium (<256 KiB OS page-cached) and large (>=256 KiB F_NOCACHE) blobs must round-trip byte-identically:
+            let tm0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<32 {
+                XCTAssertEqual(store.lookupData(.exactResponse, key: "medium-blob"), mediumBlobPayload)
+            }
+            medium32Us = Double(DispatchTime.now().uptimeNanoseconds - tm0) / 1_000.0
+            XCTAssertEqual(store.lookupData(.prefixTrie, key: "large-blob"), largeNoCachePayload)
+
+            let snapBeforeAsync = store.snapshotMetrics()
+            XCTAssertEqual(snapBeforeAsync.caches["tokenization"]?.hits, UInt64(threads * itersPerThread))
+            XCTAssertEqual(snapBeforeAsync.caches["tokenization"]?.misses, UInt64(threads * (itersPerThread / 5)))
+
+            // 3. Wait ~2.4 s for `backgroundFlushTimer` (~2.0 s period) to asynchronously commit atomic stats + coalesced `last_used` touches
+            //    to SQLite AND refresh `ttdd-cache.metrics.json` (preserving `ttdd-monitor` v91 `LIVE` freshness)!
+            Thread.sleep(forTimeInterval: 2.4)
+            let metricsBytes = try Data(contentsOf: metricsURL)
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let diskMetrics = try decoder.decode(TTDDCacheMetricsFile.self, from: metricsBytes)
+            XCTAssertTrue(diskMetrics.enabled)
+            XCTAssertEqual(diskMetrics.operational, true)
+            XCTAssertEqual(diskMetrics.caches["tokenization"]?.hits, UInt64(threads * itersPerThread))
+            XCTAssertEqual(diskMetrics.caches["tokenization"]?.misses, UInt64(threads * (itersPerThread / 5)))
+            XCTAssertLessThan(abs(Date().timeIntervalSince1970 - diskMetrics.updatedAt), 10.0)
+
+            // 4. Clean `deinit` shutdown flush: record 7 more hits without calling `flushMetrics()`, let `store` go out of scope,
+            //    and drop `storeOpt` so `deinit` flushes to SQLite!
+            store.recordHits(.grammar, count: 7)
+        }
+        storeOpt = nil
+        let reopened = TTDDCacheStore(
+            directory: dir,
+            metricsPath: metricsURL,
+            quotaBytes: 64 * 1024 * 1024,
+            rank: 0,
+            enabled: true
+        )
+        XCTAssertEqual(reopened.snapshotMetrics().caches["grammar"]?.hits, 7)
+        XCTAssertEqual(reopened.snapshotMetrics().caches["tokenization"]?.hits, UInt64(threads * itersPerThread))
+        print(
+            "V3_IDEA_72_BENCH lookup_4000_ms=\(String(format: "%.2f", elapsedMs)) lookups_per_sec=\(String(format: "%.0f", opsPerSec)) medium_192k_32x_us=\(String(format: "%.1f", medium32Us))"
+        )
     }
 }

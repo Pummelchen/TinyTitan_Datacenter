@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
+import Synchronization
 
 /// The nine persistent cache layers tracked by TTDD and shown on the monitor cache page.
 public enum TTDDCacheKind: Int, CaseIterable, Codable, Sendable {
@@ -342,9 +343,23 @@ public final class TTDDCacheStore: @unchecked Sendable {
     /// (`512 MiB`; larger quantized trunk slabs stream directly into `MTLBuffer` pointers via `fetchFile`).
     public static let maxInMemoryBlobReadBytes: Int64 = 512 * 1024 * 1024
     private static let blobThreshold = 128 * 1024
+    /// Minimum blob byte size before applying `F_NOCACHE` (`256 KiB`). Blobs in `(128 KiB, 256 KiB)`
+    /// (such as medium tokenizations, grammars, or structured responses) benefit from macOS unified
+    /// buffer cache hits without polluting RAM like multi-megabyte KV/weight slabs.
+    internal static let noCacheBlobThresholdBytes: Int64 = 256 * 1024
     private static let schemaVersion: Int32 = 3
     private static let orphanSweepIntervalSeconds: TimeInterval = 300
     private static let walCheckpointThresholdBytes: Int64 = 32 * 1024 * 1024
+    private static let asyncFlushIntervalSeconds: TimeInterval = 2.0
+
+    private final class AtomicCounterSlot: @unchecked Sendable {
+        let value = Atomic<UInt64>(0)
+    }
+
+    private struct TouchKey: Hashable, Sendable {
+        let kind: TTDDCacheKind
+        let key: String
+    }
 
     public let directory: URL
     public let blobDirectory: URL
@@ -365,10 +380,13 @@ public final class TTDDCacheStore: @unchecked Sendable {
     private var cachedActualDiskBytes: Int64 = 0
     private var metricsWritePending = false
     private var latestKVStats: TTDDKVStatsFile?
-    private var pendingHits = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
-    private var pendingMisses = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
+    private let pendingHits: [AtomicCounterSlot] = (0..<TTDDCacheKind.allCases.count).map { _ in AtomicCounterSlot() }
+    private let pendingMisses: [AtomicCounterSlot] = (0..<TTDDCacheKind.allCases.count).map { _ in AtomicCounterSlot() }
+    private let lastMetricsWriteBits = Atomic<UInt64>(0)
     private var pendingSub: [String: (kind: TTDDCacheKind, hits: UInt64, misses: UInt64)] = [:]
+    private var pendingTouches: [TouchKey: TimeInterval] = [:]
     private let metricsQueue = DispatchQueue(label: "ttdd.cache.metrics", qos: .utility)
+    private var backgroundFlushTimer: DispatchSourceTimer?
 
     public static let shared: TTDDCacheStore = {
         let env = ProcessInfo.processInfo.environment
@@ -438,10 +456,46 @@ public final class TTDDCacheStore: @unchecked Sendable {
             lock.lock()
             maybeWriteMetricsLocked(force: true)
             lock.unlock()
+            startBackgroundFlushTimer()
         }
     }
 
+    private func startBackgroundFlushTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: metricsQueue)
+        timer.schedule(
+            deadline: .now() + Self.asyncFlushIntervalSeconds,
+            repeating: Self.asyncFlushIntervalSeconds,
+            leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.periodicAsyncFlushTick()
+        }
+        backgroundFlushTimer = timer
+        timer.resume()
+    }
+
+    private func periodicAsyncFlushTick() {
+        guard enabled, operational else { return }
+        lock.lock()
+        guard db != nil else {
+            lock.unlock()
+            return
+        }
+        let hadAny = hasPendingStatsOrTouchesLocked()
+        if hadAny {
+            if flushPendingStatsLocked() {
+                lastStatsFlush = Date().timeIntervalSince1970
+            }
+            maybeWriteMetricsLocked(force: false)
+        }
+        lock.unlock()
+    }
+
     deinit {
+        if let timer = backgroundFlushTimer {
+            timer.setEventHandler {}
+            timer.cancel()
+            backgroundFlushTimer = nil
+        }
         lock.lock()
         if db != nil {
             _ = flushPendingStatsLocked()
@@ -467,18 +521,24 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     public func recordHits(_ kind: TTDDCacheKind, count: UInt64) {
         guard enabled, operational, count > 0 else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        pendingHits[kind.rawValue] &+= count
-        maybeWriteMetricsLocked(force: false)
+        pendingHits[kind.rawValue].value.wrappingAdd(count, ordering: .relaxed)
+        let now = Date().timeIntervalSince1970
+        let lastWrite = Double(bitPattern: lastMetricsWriteBits.load(ordering: .relaxed))
+        if now - lastWrite >= 1.5, lock.try() {
+            maybeWriteMetricsLocked(force: false)
+            lock.unlock()
+        }
     }
 
     public func recordMisses(_ kind: TTDDCacheKind, count: UInt64) {
         guard enabled, operational, count > 0 else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        pendingMisses[kind.rawValue] &+= count
-        maybeWriteMetricsLocked(force: false)
+        pendingMisses[kind.rawValue].value.wrappingAdd(count, ordering: .relaxed)
+        let now = Date().timeIntervalSince1970
+        let lastWrite = Double(bitPattern: lastMetricsWriteBits.load(ordering: .relaxed))
+        if now - lastWrite >= 1.5, lock.try() {
+            maybeWriteMetricsLocked(force: false)
+            lock.unlock()
+        }
     }
 
     /// Records a sub-kind cache event (e.g. tokenization `chatwire`/`tokseg`/`tok` or
@@ -505,20 +565,14 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return true
     }
 
-    /// Records hit/miss and returns stored data.
+    /// Records hit/miss and returns stored data (lock-free atomic counter update; zero synchronous SQLite UPDATE on calling thread).
     public func lookupData(_ kind: TTDDCacheKind, key: String) -> Data? {
         guard enabled, operational else { return nil }
         if let data = fetchData(kind, key: key) {
-            lock.lock()
-            bumpStatLocked(kind: kind, hit: true, miss: false)
-            maybeWriteMetricsLocked(force: false)
-            lock.unlock()
+            recordHits(kind, count: 1)
             return data
         }
-        lock.lock()
-        bumpStatLocked(kind: kind, hit: false, miss: true)
-        maybeWriteMetricsLocked(force: false)
-        lock.unlock()
+        recordMisses(kind, count: 1)
         return nil
     }
 
@@ -659,18 +713,17 @@ public final class TTDDCacheStore: @unchecked Sendable {
         maybeWriteMetricsLocked(force: false)
     }
 
-    /// Returns a cache file URL and records hit/miss.
+    /// Returns a cache file URL and records hit/miss via lock-free atomic counters.
     public func lookupFile(_ kind: TTDDCacheKind, key: String) -> URL? {
         guard enabled, operational else { return nil }
         lock.lock()
-        defer { lock.unlock() }
-        if let url = fetchFileLocked(kind: kind, key: key) {
-            bumpStatLocked(kind: kind, hit: true, miss: false)
-            maybeWriteMetricsLocked(force: false)
+        let url = fetchFileLocked(kind: kind, key: key)
+        lock.unlock()
+        if let url {
+            recordHits(kind, count: 1)
             return url
         }
-        bumpStatLocked(kind: kind, hit: false, miss: true)
-        maybeWriteMetricsLocked(force: false)
+        recordMisses(kind, count: 1)
         return nil
     }
 
@@ -1137,7 +1190,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
         let fd = Darwin.open(
             tempURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { return false }
-        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        if Int64(data.count) >= Self.noCacheBlobThresholdBytes {
+            _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        }
         var ok = true
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else {
@@ -1170,8 +1225,8 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return ok
     }
 
-    /// Reads a blob file using `F_NOCACHE`, rejecting zero-length files, unexpected file sizes,
-    /// and blobs larger than `maximumBytes` BEFORE allocating memory.
+    /// Reads a blob file (applying `F_NOCACHE` only when `>= 256 KiB`), rejecting zero-length files,
+    /// unexpected file sizes, and blobs larger than `maximumBytes` BEFORE allocating memory.
     static func readFileNoCache(
         _ path: String,
         expectedBytes: Int64? = nil,
@@ -1180,7 +1235,6 @@ public final class TTDDCacheStore: @unchecked Sendable {
         let fd = Darwin.open(path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
-        _ = Darwin.fcntl(fd, F_NOCACHE, 1)
         var st = stat()
         let maxCap = min(maximumBytes, Int64(Int32.max))
         guard Darwin.fstat(fd, &st) == 0,
@@ -1190,6 +1244,10 @@ public final class TTDDCacheStore: @unchecked Sendable {
         else { return nil }
         if let expectedBytes, expectedBytes > 0, Int64(st.st_size) != expectedBytes {
             return nil
+        }
+        let targetNoCacheBytes = expectedBytes ?? Int64(st.st_size)
+        if targetNoCacheBytes >= Self.noCacheBlobThresholdBytes {
+            _ = Darwin.fcntl(fd, F_NOCACHE, 1)
         }
         let size = Int(st.st_size)
         var data = Data(count: size)
@@ -1220,11 +1278,11 @@ public final class TTDDCacheStore: @unchecked Sendable {
         if metricsWritePending, !force { return }
         metricsWritePending = true
         lastMetricsWrite = now
-        // Avoid synchronous SQLite write transactions (`BEGIN IMMEDIATE ... COMMIT`) on the
-        // inference thread every 0.5-1.5 s: `buildMetricsLocked` already folds `pendingHits`,
-        // `pendingMisses`, and `pendingSub` directly into the live metrics snapshot, so we only
-        // commit counters to SQLite every 30 s or when `force == true` (`flushMetrics`/`checkpoint`/`deinit`).
-        if force || (now - lastStatsFlush >= 30.0) {
+        lastMetricsWriteBits.store(now.bitPattern, ordering: .relaxed)
+        // Background `DispatchSourceTimer` flushes pending atomic hit/miss counters and coalesced
+        // `last_used` touches every ~2 s off the calling thread; only force synchronous flush here
+        // when `force == true` (`flushMetrics`/`checkpoint`/`deinit`).
+        if force {
             if flushPendingStatsLocked() {
                 lastStatsFlush = now
             }
@@ -1282,21 +1340,70 @@ public final class TTDDCacheStore: @unchecked Sendable {
         }
     }
 
+    private func hasPendingStatsOrTouchesLocked() -> Bool {
+        if !pendingSub.isEmpty || !pendingTouches.isEmpty { return true }
+        for idx in 0..<TTDDCacheKind.allCases.count {
+            if pendingHits[idx].value.load(ordering: .relaxed) > 0 { return true }
+            if pendingMisses[idx].value.load(ordering: .relaxed) > 0 { return true }
+        }
+        return false
+    }
+
+    @discardableResult
+    private func flushPendingTouchesOnlyLocked() -> Bool {
+        guard !pendingTouches.isEmpty else { return true }
+        let snapshot = pendingTouches
+        for (tk, touchedAt) in snapshot {
+            guard let stmt = prepareLocked(
+                "UPDATE cache_entries SET last_used = ?, expires_at = CASE WHEN expires_at > last_used THEN expires_at + (? - last_used) ELSE expires_at END WHERE kind = ? AND key = ?")
+            else {
+                return false
+            }
+            sqlite3_bind_double(stmt, 1, touchedAt)
+            sqlite3_bind_double(stmt, 2, touchedAt)
+            sqlite3_bind_int(stmt, 3, Int32(tk.kind.rawValue))
+            bindString(stmt, 4, tk.key)
+            let rc = sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            if rc != SQLITE_DONE {
+                return false
+            }
+        }
+        pendingTouches.removeAll(keepingCapacity: true)
+        return true
+    }
+
     @discardableResult
     internal func flushPendingStatsLocked() -> Bool {
-        var any = false
-        if pendingHits.contains(where: { $0 > 0 }) || pendingMisses.contains(where: { $0 > 0 }) {
-            any = true
+        var snappedHits = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
+        var snappedMisses = [UInt64](repeating: 0, count: TTDDCacheKind.allCases.count)
+        var any = !pendingSub.isEmpty || !pendingTouches.isEmpty
+        for kind in TTDDCacheKind.allCases {
+            let h = pendingHits[kind.rawValue].value.exchange(0, ordering: .acquiringAndReleasing)
+            let m = pendingMisses[kind.rawValue].value.exchange(0, ordering: .acquiringAndReleasing)
+            snappedHits[kind.rawValue] = h
+            snappedMisses[kind.rawValue] = m
+            if h > 0 || m > 0 { any = true }
         }
-        if !pendingSub.isEmpty { any = true }
         guard any else { return true }
+
+        let restoreAtomicDeltas = { [pendingHits, pendingMisses] in
+            for kind in TTDDCacheKind.allCases {
+                let h = snappedHits[kind.rawValue]
+                let m = snappedMisses[kind.rawValue]
+                if h > 0 { pendingHits[kind.rawValue].value.wrappingAdd(h, ordering: .relaxed) }
+                if m > 0 { pendingMisses[kind.rawValue].value.wrappingAdd(m, ordering: .relaxed) }
+            }
+        }
+
         guard execLocked("BEGIN IMMEDIATE;") else {
+            restoreAtomicDeltas()
             return false
         }
         var ok = true
         for kind in TTDDCacheKind.allCases {
-            let h = pendingHits[kind.rawValue]
-            let m = pendingMisses[kind.rawValue]
+            let h = snappedHits[kind.rawValue]
+            let m = snappedMisses[kind.rawValue]
             guard h > 0 || m > 0 else { continue }
             guard let stmt = prepareLocked(
                 "UPDATE cache_stats SET hits = hits + ?, misses = misses + ? WHERE kind = ?")
@@ -1347,14 +1454,13 @@ public final class TTDDCacheStore: @unchecked Sendable {
                 }
             }
         }
+        if ok, !pendingTouches.isEmpty {
+            ok = flushPendingTouchesOnlyLocked()
+        }
         guard ok, execLocked("COMMIT;") else {
             _ = execLocked("ROLLBACK;")
+            restoreAtomicDeltas()
             return false
-        }
-        // Zero in-memory pending counters ONLY after the SQLite transaction commits cleanly.
-        for kind in TTDDCacheKind.allCases {
-            pendingHits[kind.rawValue] = 0
-            pendingMisses[kind.rawValue] = 0
         }
         pendingSub.removeAll(keepingCapacity: true)
         return true
@@ -1366,8 +1472,10 @@ public final class TTDDCacheStore: @unchecked Sendable {
         for kind in TTDDCacheKind.allCases {
             let row = statRowLocked(kind: kind)
             used += row.bytes
-            let pendingH = kind.rawValue < pendingHits.count ? pendingHits[kind.rawValue] : 0
-            let pendingM = kind.rawValue < pendingMisses.count ? pendingMisses[kind.rawValue] : 0
+            let pendingH = kind.rawValue < pendingHits.count
+                ? pendingHits[kind.rawValue].value.load(ordering: .relaxed) : 0
+            let pendingM = kind.rawValue < pendingMisses.count
+                ? pendingMisses[kind.rawValue].value.load(ordering: .relaxed) : 0
             stats[kind.id] = TTDDCacheStat(
                 id: kind.id, kindId: kind.rawValue, label: kind.label,
                 hits: row.hits + pendingH, misses: row.misses + pendingM,
@@ -1456,16 +1564,6 @@ public final class TTDDCacheStore: @unchecked Sendable {
         )
     }
 
-    private func bumpStatLocked(kind: TTDDCacheKind, hit: Bool, miss: Bool) {
-        let sql = hit
-            ? "UPDATE cache_stats SET hits = hits + 1 WHERE kind = ?"
-            : "UPDATE cache_stats SET misses = misses + 1 WHERE kind = ?"
-        guard let stmt = prepareLocked(sql) else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
-        _ = sqlite3_step(stmt)
-    }
-
     private func updateEntryStatsLocked(
         kind: TTDDCacheKind, entriesDelta: Int, bytesDelta: Int64
     ) {
@@ -1505,15 +1603,23 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     private func entryExistsLocked(kind: TTDDCacheKind, key: String) -> Bool {
         guard let stmt = prepareLocked(
-            "SELECT file_path FROM cache_entries WHERE kind = ? AND key = ? AND expires_at > ?")
+            "SELECT file_path, last_used, expires_at FROM cache_entries WHERE kind = ? AND key = ?")
         else { return false }
+        let now = Date().timeIntervalSince1970
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
-        sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
         let row = sqlite3_step(stmt) == SQLITE_ROW
         let path = row ? columnString(stmt, 0) : nil
+        let lastUsed = row ? sqlite3_column_double(stmt, 1) : 0
+        let rawExpires = row ? sqlite3_column_double(stmt, 2) : 0
         sqlite3_finalize(stmt)
         guard row else { return false }
+        let effectiveExpires = effectiveExpiresAtLocked(
+            kind: kind, key: key, lastUsed: lastUsed, expiresAt: rawExpires)
+        if effectiveExpires <= now {
+            deleteEntryLocked(kind: kind, key: key)
+            return false
+        }
         if let path {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                 let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0
@@ -1538,7 +1644,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
 
     private func fetchFileLocked(kind: TTDDCacheKind, key: String) -> URL? {
         guard let stmt = prepareLocked(
-            "SELECT file_path, bytes, expires_at FROM cache_entries WHERE kind = ? AND key = ?")
+            "SELECT file_path, bytes, last_used, expires_at FROM cache_entries WHERE kind = ? AND key = ?")
         else { return nil }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
@@ -1548,9 +1654,12 @@ public final class TTDDCacheStore: @unchecked Sendable {
         }
         let path = columnString(stmt, 0)
         let expectedBytes = sqlite3_column_int64(stmt, 1)
-        let expires = sqlite3_column_double(stmt, 2)
+        let lastUsed = sqlite3_column_double(stmt, 2)
+        let rawExpires = sqlite3_column_double(stmt, 3)
         sqlite3_finalize(stmt)
-        if expires <= Date().timeIntervalSince1970 {
+        let effectiveExpires = effectiveExpiresAtLocked(
+            kind: kind, key: key, lastUsed: lastUsed, expiresAt: rawExpires)
+        if effectiveExpires <= Date().timeIntervalSince1970 {
             deleteEntryLocked(kind: kind, key: key)
             return nil
         }
@@ -1572,7 +1681,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         kind: TTDDCacheKind, key: String
     ) -> (inlineValue: Data?, filePath: String?, expectedBytes: Int64)? {
         guard let stmt = prepareLocked(
-            "SELECT value, file_path, expires_at, bytes FROM cache_entries WHERE kind = ? AND key = ?")
+            "SELECT value, file_path, expires_at, bytes, last_used FROM cache_entries WHERE kind = ? AND key = ?")
         else { return nil }
         sqlite3_bind_int(stmt, 1, Int32(kind.rawValue))
         bindString(stmt, 2, key)
@@ -1580,12 +1689,15 @@ public final class TTDDCacheStore: @unchecked Sendable {
             sqlite3_finalize(stmt)
             return nil
         }
-        let expires = sqlite3_column_double(stmt, 2)
+        let rawExpires = sqlite3_column_double(stmt, 2)
         let path = columnString(stmt, 1)
         let value = columnData(stmt, 0)
         let expectedBytes = sqlite3_column_int64(stmt, 3)
+        let lastUsed = sqlite3_column_double(stmt, 4)
         sqlite3_finalize(stmt)
-        if expires <= Date().timeIntervalSince1970 {
+        let effectiveExpires = effectiveExpiresAtLocked(
+            kind: kind, key: key, lastUsed: lastUsed, expiresAt: rawExpires)
+        if effectiveExpires <= Date().timeIntervalSince1970 {
             deleteEntryLocked(kind: kind, key: key)
             return nil
         }
@@ -1608,18 +1720,22 @@ public final class TTDDCacheStore: @unchecked Sendable {
         return meta.inlineValue
     }
 
+    private func effectiveExpiresAtLocked(
+        kind: TTDDCacheKind, key: String, lastUsed: Double, expiresAt: Double
+    ) -> Double {
+        guard let touched = pendingTouches[TouchKey(kind: kind, key: key)],
+            touched > lastUsed, expiresAt > lastUsed
+        else {
+            return expiresAt
+        }
+        return expiresAt + (touched - lastUsed)
+    }
+
     private func touchEntryLocked(kind: TTDDCacheKind, key: String) {
-        // Sliding TTL: extend expiry by the elapsed wall time since the previous touch/access.
-        guard let stmt = prepareLocked(
-            "UPDATE cache_entries SET last_used = ?, expires_at = CASE WHEN expires_at > last_used THEN expires_at + (? - last_used) ELSE expires_at END WHERE kind = ? AND key = ?")
-        else { return }
-        defer { sqlite3_finalize(stmt) }
-        let now = Date().timeIntervalSince1970
-        sqlite3_bind_double(stmt, 1, now)
-        sqlite3_bind_double(stmt, 2, now)
-        sqlite3_bind_int(stmt, 3, Int32(kind.rawValue))
-        bindString(stmt, 4, key)
-        _ = sqlite3_step(stmt)
+        // Coalesce sliding-TTL `last_used` touches in memory; flushed asynchronously every ~2 s
+        // by `backgroundFlushTimer` (and before LRU quota eviction / `checkpoint` / `deinit`),
+        // removing per-lookup synchronous SQLite WAL writes from the Rank-0 serving thread!
+        pendingTouches[TouchKey(kind: kind, key: key)] = Date().timeIntervalSince1970
     }
 
     @discardableResult
@@ -1627,6 +1743,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
         kind: TTDDCacheKind, key: String, tokenCount: Int, tokenIDs: Data?,
         value: Data?, filePath: String?, bytes: Int64, createdAt: Double, expiresAt: Double
     ) -> Bool {
+        pendingTouches.removeValue(forKey: TouchKey(kind: kind, key: key))
         guard tokenCount >= 0, tokenCount <= Int(Int32.max) else { return false }
         if let tokenIDs, tokenIDs.count > Int(Int32.max) { return false }
         if let value, value.count > Int(Int32.max) { return false }
@@ -1655,6 +1772,7 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     private func deleteEntryLocked(kind: TTDDCacheKind, key: String) {
+        pendingTouches.removeValue(forKey: TouchKey(kind: kind, key: key))
         guard let stmt = prepareLocked(
             "SELECT file_path, bytes + COALESCE(length(token_ids), 0) FROM cache_entries WHERE kind = ? AND key = ?")
         else { return }
@@ -1689,6 +1807,9 @@ public final class TTDDCacheStore: @unchecked Sendable {
     }
 
     private func purgeExpiredLocked() {
+        if !pendingTouches.isEmpty {
+            _ = flushPendingTouchesOnlyLocked()
+        }
         let now = Date().timeIntervalSince1970
         var expired: [(TTDDCacheKind, String)] = []
         if let stmt = prepareLocked(
