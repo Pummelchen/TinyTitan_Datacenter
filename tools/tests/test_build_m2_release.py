@@ -57,6 +57,33 @@ class BuildCommandTests(unittest.TestCase):
             check.contains("-O2", release.passed_flags(command, language_flag))
             check.contains("-mcpu=apple-m2", release.passed_flags(command, language_flag))
 
+    def test_v3_package_and_product_selection_supports_ttdd_v3(self) -> None:
+        check.equal(release.select_product(["ttdd-pack-v3", "ttdd-v3"]), "ttdd-v3")
+        check.equal(release.select_product(["ttdd", "ttdd-monitor"]), "ttdd")
+        check.equal(release.select_product(["ttdd-pack-v3", "ttdd-v3"], "ttdd-pack-v3"), "ttdd-pack-v3")
+        with check.raises(release.BuildVerificationError):
+            release.select_product(["ttdd-pack-v3"], "ttdd")
+
+        command = release.build_command(
+            pathlib.Path("/tmp/ttdd-v3-scratch"),
+            product="ttdd-v3",
+            package_path=pathlib.Path("/tmp/repo/V3"),
+        )
+        check.contains("--package-path", command)
+        check.equal(command[command.index("--package-path") + 1], "/tmp/repo/V3")
+        check.contains("--product", command)
+        check.equal(command[command.index("--product") + 1], "ttdd-v3")
+
+    def test_ttddv3_build_dir_requires_warnings_as_errors_in_compiler_log(self) -> None:
+        v3_valid = (
+            "builtin-SwiftDriver -- /usr/bin/swiftc -c -O -warnings-as-errors "
+            "-target arm64-apple-macos27.0 -target-cpu apple-m2 "
+            "-output-file-map /tmp/TTDDV3.build/TTDDv3-output.json\n"
+        )
+        check.equal(release.verify_compiler_log(v3_valid)["swift"], 1)
+        with check.raises(release.BuildVerificationError):
+            release.verify_compiler_log(v3_valid.replace("-warnings-as-errors ", ""))
+
 
 class CompilerLogTests(unittest.TestCase):
     def test_swift_compiler_invocations_require_release_m2_and_arm64(self) -> None:

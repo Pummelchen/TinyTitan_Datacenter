@@ -2,14 +2,20 @@ included:
   - Sources
   - Tests
   - Package.swift
+  - V3/Sources
+  - V3/Tests
+  - V3/Package.swift
   - benchmark
   - tools
 
 excluded:
   - .build
+  - V3/.build
   - .runtime
   - Vendor
   - legacy
+  - V1
+  - V2
 
 opt_in_rules:
   - force_unwrapping

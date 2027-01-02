@@ -1,5 +1,7 @@
 """Small test checks that keep running under Python's optimized mode."""
 
+from __future__ import annotations
+
 from collections.abc import Container, Iterator
 from contextlib import contextmanager
 import re
