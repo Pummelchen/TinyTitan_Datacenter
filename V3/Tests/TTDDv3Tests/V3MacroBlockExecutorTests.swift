@@ -196,7 +196,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                 commitImmediately: false,
                 callbacks: callbacks
             )
-            XCTAssertEqual(plan.macroCommandBuffers.count, 10)
+            XCTAssertEqual(plan.macroCommandBuffers.count, V2MacroBlockExecutor.macroCBCount)
             XCTAssertEqual(plan.ringBarriers.count, 72)
             XCTAssertEqual(plan.slotHandshakes.count, 28)
             XCTAssertEqual(plan.nextRingSequence &- rStart, 144)
@@ -667,7 +667,7 @@ final class V2MacroBlockExecutorTests: XCTestCase {
                     commitImmediately: false,
                     callbacks: callbacks
                 )
-                XCTAssertEqual(plan.macroCommandBuffers.count, 10)
+                XCTAssertEqual(plan.macroCommandBuffers.count, V2MacroBlockExecutor.macroCBCount)
                 XCTAssertEqual(plan.ringBarriers.count, 72)
                 XCTAssertEqual(plan.slotHandshakes.count, 28)
 

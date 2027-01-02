@@ -1004,3 +1004,14 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 - Implemented `TTDD_V3_LOOKAHEAD_STRIDE=2` (skip projection for odd target ordinals, predict from persisted hotness seeds) and a `TTDD_V3_LOOKAHEAD_HOTNESS_ONLY` toggle in `V2LookaheadStreamer.planLookahead` to assess the value of per-layer Q8 gate projection traffic (`~40.5 MiB/step`, `~1–2 ms` worker CPU).
 - 4-node paired A/B (2 pairs, bundle `7b0e133d`, exact sequences): stride-2 **worse in every pair**: S1 `64.98/63.81` vs `66.71/67.35 ms` (+2.64 ms mean), S4 `84.23/84.44` vs `85.59/86.25 ms` (+1.59 ms mean), S2d `83.21/81.97` vs `87.36/86.17 ms` (+4.18 ms mean). Hotness-seed predictions lose enough recall that additional demand misses dominate the saved projection work.
 - **Rejected & reverted** (default projection retained). Remaining `V3-IDEA-44` traffic reductions (4-bit gate table) must preserve >~99% top-K recall to avoid this miss cliff.
+
+## 2027-01-02 — Batch 35: single command buffer 40-block pass (`V3-IDEA-25` macro-CB collapse)
+
+- Generalized `V2MacroBlockExecutor.encodeForwardPass40Blocks` macro-CB grouping via `TTDD_V3_MACRO_CB_COUNT` (divisors of 40; previously hardcoded 10 × 4-block CBs). With 1 CB the entire 40-block forward pass (72 ring barriers + 28 slot handshakes, ~73 encoders, below the ~80-encoder/CB architecture guideline) is encoded into a single `MTLCommandBuffer`, eliminating 9 inter-CB handoff gaps and 9 per-macro boundary waits/commits. Default is now `1` (`TTDD_V3_MACRO_CB_COUNT=10|5|4|2` restores finer CB splitting for A/B).
+- 4-node paired A/B (bundle `d0bb7b94`, 2 interleaved pairs, arms default 10 CBs / 2 CBs / 1 CB / 4 CBs):
+  - S1: 10 CBs `63.00/63.26` (mean 63.13) vs **1 CB `61.35/61.79` (mean 61.57, −1.56 ms)**; 2 CBs 62.44 (−0.70); 4 CBs 61.94 (−1.19).
+  - S4: 10 CBs `83.92/84.04` (83.98) vs **1 CB `82.90/82.76` (82.83, −1.15 ms)**; 2 CBs 83.10 (−0.89); 4 CBs 83.68 (−0.30).
+  - S2-distinct: 10 CBs `81.65/81.48` (81.57) vs **1 CB `80.34/79.90` (80.12, −1.45 ms)**; 2 CBs 81.13 (−0.44); 4 CBs mixed/outlier (83.58/80.39).
+  - Exact greedy sequences (`V3-PROBE-SEQ` `1654fc495c` S1 / `e67c282821` S4, exact `seqs_head` S2-distinct) identical across every arm and all 4 ranks; `swapouts_delta == 0`.
+- Final keyed bundle `558af98ce11da9fd58a7ca73a04ba646` (identical on all 4 nodes): `V2MacroBlockExecutorTests` PASS; 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
+- **Full 2,048-token holdout quality gate on final bundle `558af98ce11da9fd58a7ca73a04ba646` (Batch 35 single 40-block CB): PASS 4/4** (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`; `353.2/353.0/353.0/352.8 s`, ~5.6 s faster than 10-CB `358.6 s`).

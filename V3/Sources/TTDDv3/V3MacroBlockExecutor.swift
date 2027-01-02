@@ -11,6 +11,17 @@ import Package
 /// - `slotEvent` (polled by `P-Core 2`): **exactly `28` early `gateReady -> slotsReady` handshakes** (advancing `sSeq` by `56`!).
 /// - Strictly ends every `MTLComputeCommandEncoder` (`enc.endEncoding()`) BEFORE issuing `cb.encodeSignalEvent(...)` / `cb.encodeWaitForEvent(...)`!
 public final class V2MacroBlockExecutor: @unchecked Sendable {
+    /// `V3-IDEA-25`: macro-CB grouping count (must divide 40).
+    /// Default `1` = one 40-block CB (`~73` encoders, under the `~80`/CB
+    /// scheduler guideline), which removed `9` inter-CB handoff gaps
+    /// (`-1.56 ms` S1, `-1.15 ms` S4, `-1.45 ms` S2-distinct paired A/B, exact
+    /// greedy sequences). `TTDD_V3_MACRO_CB_COUNT=10|5|4|2` restores finer
+    /// CB splitting for A/B.
+    public static let macroCBCount: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["TTDD_V3_MACRO_CB_COUNT"],
+              let v = Int(raw), v >= 1, v <= 40, 40 % v == 0 else { return 1 }
+        return v
+    }()
     public struct BlockKindDescriptor: Equatable, Sendable {
         public let blockIndex: Int
         public let mixer: Mistral5NanoModelGeometry.Mixer
@@ -139,7 +150,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
     }
 
     public struct EncodedPassPlan: @unchecked Sendable {
-        public let macroCommandBuffers: [MTLCommandBuffer] // exact count == 10 (`4` blocks per CB)
+        public let macroCommandBuffers: [MTLCommandBuffer] // exact count == macroCBCount (`40 / count` blocks per CB)
         public let ringBarriers: [BarrierEventRecord]      // exact count == 72 (`rSeq` advances by 144)
         public let slotHandshakes: [SlotHandshakeRecord]   // exact count == 28 (`sSeq` advances by 56)
         public let ringEvent: MTLSharedEvent               // retained until GPU completion
@@ -480,14 +491,16 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
 
         var rSeq = initialRingSeq
         var sSeq = initialSlotSeq
+        let macroCount = Self.macroCBCount
+        let blocksPerMacro = 40 / macroCount
         var macroCBs: [MTLCommandBuffer] = []
-        macroCBs.reserveCapacity(10)
+        macroCBs.reserveCapacity(macroCount)
         var ringBarriers: [BarrierEventRecord] = []
         ringBarriers.reserveCapacity(72)
         var slotHandshakes: [SlotHandshakeRecord] = []
         slotHandshakes.reserveCapacity(28)
 
-        for macroIdx in 0..<10 {
+        for macroIdx in 0..<macroCount {
             guard let cb = queue.makeCommandBuffer() else {
                 throw NSError(domain: "V2MacroBlockExecutor", code: 2, userInfo: [NSLocalizedDescriptionKey: "failed to create Macro-CB #\(macroIdx)"])
             }
@@ -499,8 +512,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 cb.encodeWaitForEvent(ringEvent, value: rSeq &- 1)
             }
 
-            let blockStart = macroIdx * 4
-            let blockEnd = blockStart + 4
+            let blockStart = macroIdx * blocksPerMacro
+            let blockEnd = blockStart + blocksPerMacro
             for bIdx in blockStart..<blockEnd {
                 let blk = blocks[bIdx]
                 switch blk.ffn {
@@ -656,7 +669,7 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 }
             }
 
-            if macroIdx == 9 {
+            if macroIdx == macroCount - 1 {
                 try withEncoder(cb) { encoder in callbacks.encodeFinalReadoutAndLMHead(encoder, batchM) }
             }
             if commitImmediately {
