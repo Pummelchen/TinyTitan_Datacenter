@@ -71,6 +71,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
     public let gemmBF16Batch4PSO: MTLComputePipelineState
     public let gemmBF16Batch4FastPSO: MTLComputePipelineState
     public let gemmBF16Batch4F32XFastPSO: MTLComputePipelineState
+    public let gemmBF16Batch2FastPSO: MTLComputePipelineState
+    public let gemmBF16Batch2F32XFastPSO: MTLComputePipelineState
     public let gdpConvPrepVerifyPSO: MTLComputePipelineState
     public let gdpVerifyCheckpointedPSO: MTLComputePipelineState
     public let eagleDualRMSNormConcatPSO: MTLComputePipelineState
@@ -156,6 +158,8 @@ public final class NanoMetalPipelines: @unchecked Sendable {
         self.gemmBF16Batch4PSO = try pso("nano_gemm_bf16_batch4")
         self.gemmBF16Batch4FastPSO = try pso("nano_gemm_bf16_batch4_fast")
         self.gemmBF16Batch4F32XFastPSO = try pso("nano_gemm_bf16_batch4_f32x_fast")
+        self.gemmBF16Batch2FastPSO = try pso("nano_gemm_bf16_batch2_fast")
+        self.gemmBF16Batch2F32XFastPSO = try pso("nano_gemm_bf16_batch2_f32x_fast")
         self.gdpConvPrepVerifyPSO = try pso("nano_gdp_conv_prep_verify")
         self.gdpVerifyCheckpointedPSO = try pso("nano_gdp_verify_checkpointed")
         self.eagleDualRMSNormConcatPSO = try pso("nano_eagle_dual_rmsnorm_concat")
@@ -4787,6 +4791,216 @@ public final class NanoMetalPipelines: @unchecked Sendable {
                         if (V > 1u) Y[ulong(M) + rIdx] = val.y;
                         if (V > 2u) Y[2ul * ulong(M) + rIdx] = val.z;
                         if (V > 3u) Y[3ul * ulong(M) + rIdx] = val.w;
+                    };
+                    storeRow(row0 + 0u, a0); storeRow(row0 + 1u, a1);
+                    storeRow(row0 + 2u, a2); storeRow(row0 + 3u, a3);
+                    storeRow(row0 + 4u, a4); storeRow(row0 + 5u, a5);
+                    storeRow(row0 + 6u, a6); storeRow(row0 + 7u, a7);
+                }
+            }
+        }
+
+        // Dedicated `V == 2` (`M=2` token/slot) `8.0 KiB` BF16-Packed-SRAM (`4` TGs/core, `8` simdgroups/TG = `256` threads/TG)
+        // `64`-Row/TG (`8` rows/simdgroup x `8` simdgroups) BF16 GEMM (`K <= 3072`, `(K & 3) == 0`, `X` BF16-rounded):
+        // - Unrolled 2-lane accumulators (`acc0`, `acc1` via `float2`) with zero runtime `if (V > 1..3)` dead-lane branches or registers,
+        // - Doubles weight rows per threadgroup to `64` rows/TG (`2x` fewer TGs and `2x` higher `sx` SRAM reuse than `batch4_fast`),
+        // - Uses `2,048` BF16 elements/slot (`2 x 4.0 KiB = 8.0 KiB` SRAM -> `4` TGs/core!) strip-mined cleanly over `K <= 3,072`,
+        // - `0.0`-ULP bit-for-bit identical `dot(nano_bf16x4_to_f32x4(wRow + k), xv)` + `simd_sum` accumulation order vs `batch4_fast(V=2)`!
+        kernel void nano_gemm_bf16_batch2_fast(
+            device const ushort* W [[buffer(0)]],
+            device const float*  X [[buffer(1)]],
+            device float*        Y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup ushort sx0[2048]; // 4.0 KiB
+            threadgroup ushort sx1[2048]; // 4.0 KiB (8.0 KiB total -> 4 TGs/core!)
+
+            const uint row0 = tgid * 64u + simd_id * 8u;
+            const bool activeSG = (row0 < M);
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = activeSG ? (W + ulong(row0) * row_stride) : W;
+            const bool full8 = activeSG && (row0 + 7u < M);
+
+            float2 a0 = float2(0.0f), a1 = float2(0.0f), a2 = float2(0.0f), a3 = float2(0.0f);
+            float2 a4 = float2(0.0f), a5 = float2(0.0f), a6 = float2(0.0f), a7 = float2(0.0f);
+
+            for (uint kBase = 0u; kBase < K; kBase += 2048u) {
+                const uint tileK = min(2048u, K - kBase);
+                for (uint i = tid * 4u; i < tileK; i += 1024u) {
+                    const uint4 xb0 = *(device const uint4*)(X + kBase + i);
+                    *(threadgroup uint2*)(sx0 + i) = uint2(
+                        (xb0.x >> 16) | (xb0.y & 0xFFFF0000u),
+                        (xb0.z >> 16) | (xb0.w & 0xFFFF0000u)
+                    );
+                    const uint4 xb1 = *(device const uint4*)(X + row_stride + kBase + i);
+                    *(threadgroup uint2*)(sx1 + i) = uint2(
+                        (xb1.x >> 16) | (xb1.y & 0xFFFF0000u),
+                        (xb1.z >> 16) | (xb1.w & 0xFFFF0000u)
+                    );
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (full8) {
+                    device const ushort* p0 = w0 + kBase;
+                    device const ushort* p1 = p0 + row_stride;
+                    device const ushort* p2 = p1 + row_stride;
+                    device const ushort* p3 = p2 + row_stride;
+                    device const ushort* p4 = p3 + row_stride;
+                    device const ushort* p5 = p4 + row_stride;
+                    device const ushort* p6 = p5 + row_stride;
+                    device const ushort* p7 = p6 + row_stride;
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = nano_bf16x4_to_f32x4_tg(sx0 + dk);
+                        const float4 xv1 = nano_bf16x4_to_f32x4_tg(sx1 + dk);
+                        const float4 wv0 = nano_bf16x4_to_f32x4(p0 + dk);
+                        const float4 wv1 = nano_bf16x4_to_f32x4(p1 + dk);
+                        const float4 wv2 = nano_bf16x4_to_f32x4(p2 + dk);
+                        const float4 wv3 = nano_bf16x4_to_f32x4(p3 + dk);
+                        const float4 wv4 = nano_bf16x4_to_f32x4(p4 + dk);
+                        const float4 wv5 = nano_bf16x4_to_f32x4(p5 + dk);
+                        const float4 wv6 = nano_bf16x4_to_f32x4(p6 + dk);
+                        const float4 wv7 = nano_bf16x4_to_f32x4(p7 + dk);
+                        a0.x += dot(wv0, xv0); a1.x += dot(wv1, xv0); a2.x += dot(wv2, xv0); a3.x += dot(wv3, xv0);
+                        a4.x += dot(wv4, xv0); a5.x += dot(wv5, xv0); a6.x += dot(wv6, xv0); a7.x += dot(wv7, xv0);
+                        a0.y += dot(wv0, xv1); a1.y += dot(wv1, xv1); a2.y += dot(wv2, xv1); a3.y += dot(wv3, xv1);
+                        a4.y += dot(wv4, xv1); a5.y += dot(wv5, xv1); a6.y += dot(wv6, xv1); a7.y += dot(wv7, xv1);
+                    }
+                } else if (activeSG) {
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = nano_bf16x4_to_f32x4_tg(sx0 + dk);
+                        const float4 xv1 = nano_bf16x4_to_f32x4_tg(sx1 + dk);
+                        auto accumPartial = [&](uint dr, thread float2& acc) {
+                            if (row0 + dr >= M) return;
+                            const float4 wv = nano_bf16x4_to_f32x4(w0 + ulong(dr) * row_stride + kBase + dk);
+                            acc.x += dot(wv, xv0);
+                            acc.y += dot(wv, xv1);
+                        };
+                        accumPartial(0u, a0); accumPartial(1u, a1); accumPartial(2u, a2); accumPartial(3u, a3);
+                        accumPartial(4u, a4); accumPartial(5u, a5); accumPartial(6u, a6);
+                    }
+                }
+                if (kBase + 2048u < K) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (activeSG) {
+                auto reduce2 = [](float2 v) -> float2 {
+                    return float2(simd_sum(v.x), simd_sum(v.y));
+                };
+                a0 = reduce2(a0); a1 = reduce2(a1); a2 = reduce2(a2); a3 = reduce2(a3);
+                a4 = reduce2(a4); a5 = reduce2(a5); a6 = reduce2(a6); a7 = reduce2(a7);
+                if (simd_lane == 0u) {
+                    auto storeRow = [&](uint rIdx, float2 val) {
+                        if (rIdx >= M) return;
+                        Y[rIdx] = val.x;
+                        Y[ulong(M) + rIdx] = val.y;
+                    };
+                    storeRow(row0 + 0u, a0); storeRow(row0 + 1u, a1);
+                    storeRow(row0 + 2u, a2); storeRow(row0 + 3u, a3);
+                    storeRow(row0 + 4u, a4); storeRow(row0 + 5u, a5);
+                    storeRow(row0 + 6u, a6); storeRow(row0 + 7u, a7);
+                }
+            }
+        }
+
+        // Dedicated `V == 2` (`M=2` token/slot) Lossless Exact-FP32-Input `8.0 KiB`-SRAM (`4` TGs/core, `8` simdgroups/TG = `256` threads/TG)
+        // `64`-Row/TG (`8` rows/simdgroup x `8` simdgroups) BF16 GEMM:
+        // - Unrolled 2-lane accumulators (`acc0`, `acc1` via `float2`) with zero runtime `if (V > 1..3)` dead-lane branches or registers,
+        // - Uses `1,024` FP32 elements/slot (`2 x 4.0 KiB = 8.0 KiB` SRAM -> `4` TGs/core!),
+        // - `0.0`-ULP bit-for-bit parity against `nano_gemm_bf16_batch4_f32x_fast(V=2)`!
+        kernel void nano_gemm_bf16_batch2_f32x_fast(
+            device const ushort* W [[buffer(0)]],
+            device const float*  X [[buffer(1)]],
+            device float*        Y [[buffer(2)]],
+            constant uint&       M [[buffer(3)]],
+            constant uint&       K [[buffer(4)]],
+            uint tgid      [[threadgroup_position_in_grid]],
+            uint tid       [[thread_index_in_threadgroup]],
+            uint simd_id   [[simdgroup_index_in_threadgroup]],
+            uint simd_lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float sx0[1024]; // 4.0 KiB
+            threadgroup float sx1[1024]; // 4.0 KiB (8.0 KiB total -> 4 TGs/core!)
+
+            const uint row0 = tgid * 64u + simd_id * 8u;
+            const bool activeSG = (row0 < M);
+            const ulong row_stride = ulong(K);
+            device const ushort* w0 = activeSG ? (W + ulong(row0) * row_stride) : W;
+            const bool full8 = activeSG && (row0 + 7u < M);
+
+            float2 a0 = float2(0.0f), a1 = float2(0.0f), a2 = float2(0.0f), a3 = float2(0.0f);
+            float2 a4 = float2(0.0f), a5 = float2(0.0f), a6 = float2(0.0f), a7 = float2(0.0f);
+
+            for (uint kBase = 0u; kBase < K; kBase += 1024u) {
+                const uint tileK = min(1024u, K - kBase);
+                if (tid * 4u < tileK) {
+                    const uint i = tid * 4u;
+                    *(threadgroup float4*)(sx0 + i) = *(device const float4*)(X + kBase + i);
+                    *(threadgroup float4*)(sx1 + i) = *(device const float4*)(X + row_stride + kBase + i);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (full8) {
+                    device const ushort* p0 = w0 + kBase;
+                    device const ushort* p1 = p0 + row_stride;
+                    device const ushort* p2 = p1 + row_stride;
+                    device const ushort* p3 = p2 + row_stride;
+                    device const ushort* p4 = p3 + row_stride;
+                    device const ushort* p5 = p4 + row_stride;
+                    device const ushort* p6 = p5 + row_stride;
+                    device const ushort* p7 = p6 + row_stride;
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = *(threadgroup const float4*)(sx0 + dk);
+                        const float4 xv1 = *(threadgroup const float4*)(sx1 + dk);
+                        const float4 wv0 = nano_bf16x4_to_f32x4(p0 + dk);
+                        const float4 wv1 = nano_bf16x4_to_f32x4(p1 + dk);
+                        const float4 wv2 = nano_bf16x4_to_f32x4(p2 + dk);
+                        const float4 wv3 = nano_bf16x4_to_f32x4(p3 + dk);
+                        const float4 wv4 = nano_bf16x4_to_f32x4(p4 + dk);
+                        const float4 wv5 = nano_bf16x4_to_f32x4(p5 + dk);
+                        const float4 wv6 = nano_bf16x4_to_f32x4(p6 + dk);
+                        const float4 wv7 = nano_bf16x4_to_f32x4(p7 + dk);
+                        a0.x += dot(wv0, xv0); a1.x += dot(wv1, xv0); a2.x += dot(wv2, xv0); a3.x += dot(wv3, xv0);
+                        a4.x += dot(wv4, xv0); a5.x += dot(wv5, xv0); a6.x += dot(wv6, xv0); a7.x += dot(wv7, xv0);
+                        a0.y += dot(wv0, xv1); a1.y += dot(wv1, xv1); a2.y += dot(wv2, xv1); a3.y += dot(wv3, xv1);
+                        a4.y += dot(wv4, xv1); a5.y += dot(wv5, xv1); a6.y += dot(wv6, xv1); a7.y += dot(wv7, xv1);
+                    }
+                } else if (activeSG) {
+                    for (uint dk = simd_lane * 4u; dk < tileK; dk += 128u) {
+                        const float4 xv0 = *(threadgroup const float4*)(sx0 + dk);
+                        const float4 xv1 = *(threadgroup const float4*)(sx1 + dk);
+                        auto accumPartial = [&](uint dr, thread float2& acc) {
+                            if (row0 + dr >= M) return;
+                            const float4 wv = nano_bf16x4_to_f32x4(w0 + ulong(dr) * row_stride + kBase + dk);
+                            acc.x += dot(wv, xv0);
+                            acc.y += dot(wv, xv1);
+                        };
+                        accumPartial(0u, a0); accumPartial(1u, a1); accumPartial(2u, a2); accumPartial(3u, a3);
+                        accumPartial(4u, a4); accumPartial(5u, a5); accumPartial(6u, a6);
+                    }
+                }
+                if (kBase + 1024u < K) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (activeSG) {
+                auto reduce2 = [](float2 v) -> float2 {
+                    return float2(simd_sum(v.x), simd_sum(v.y));
+                };
+                a0 = reduce2(a0); a1 = reduce2(a1); a2 = reduce2(a2); a3 = reduce2(a3);
+                a4 = reduce2(a4); a5 = reduce2(a5); a6 = reduce2(a6); a7 = reduce2(a7);
+                if (simd_lane == 0u) {
+                    auto storeRow = [&](uint rIdx, float2 val) {
+                        if (rIdx >= M) return;
+                        Y[rIdx] = val.x;
+                        Y[ulong(M) + rIdx] = val.y;
                     };
                     storeRow(row0 + 0u, a0); storeRow(row0 + 1u, a1);
                     storeRow(row0 + 2u, a2); storeRow(row0 + 3u, a3);

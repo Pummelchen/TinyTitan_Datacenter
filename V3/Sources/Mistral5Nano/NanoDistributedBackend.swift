@@ -764,7 +764,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         let envL1 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L1_SLOTS"] ?? "")
         let envL2 = Int(ProcessInfo.processInfo.environment["TTDD_NANO_L2_SLOTS"] ?? "")
         let sharedKVMode = ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV"] == "1"
-        let sharedKVL1Cap = max(1_024, Int(ProcessInfo.processInfo.environment["TTDD_NANO_SHARED_KV_L1_SLOTS"] ?? "") ?? 2_048)
         let indexerPrecision = Mistral5NanoIndexerKeyStorage.Precision.resolved(
             environment: ProcessInfo.processInfo.environment)
         let envChunk = Int(ProcessInfo.processInfo.environment["TTDD_NANO_PREFILL_CHUNK"] ?? "")
@@ -785,38 +784,24 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 && (l1Slots == nil || (l1Slots ?? 0) >= 1_024)
         }
         let isolatedMTPSlotsForMode: Int? = enableMTP
-            ? (resolvedQualityProfile.bonusL1SlotsFromQ8Trunk >= 1_000 ? 224 : nil)
+            ? (resolvedQualityProfile.bonusL1SlotsFromQ8Trunk >= 1_000
+                ? 224
+                : NanoExpertResidency.defaultMTPIsolatedSlots)
             : 0
-        let baseDefaultL1ForMode = (shardDown && shardUp)
-            ? Self.defaultL1SlotsShardedDownUp
-            : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
-        // Zero-Swap 8 GB Unified-Memory Residency Sizing (`IOGPU <= 3,981 MiB` + `L2 = 832/768` slots):
-        // - `trunkSlab` (`2,246.5 MiB`) + `expertSlab` (`1,984` L1 slots = `1,856` target + `128` isolated MTP + `32` prefetch)
-        //   wired at startup via `slabResidencySet` (`0` WKdm page decompressions during cold Request 1, `0` swapouts!).
-        // - `POSIXExpertVictimCache` (`L2 = 832` in `single-stream`, `768` in `continuous-four`) holds the remaining
-        //   `384` protected `mtp_experts.bin` slices (`100%` of all `512` MTP experts permanently in RAM -> `0` MTP SSD reads!)
-        //   plus `448` / `384` lazy target L2 victim slots (`before == boot == after` `0` swapouts across all 4 nodes!):
         let expandKVHot = NanoQualityLossProfile.shouldExpandKVHotWindow(
             kvMode: resolvedQualityProfile.kvMode
         )
-        let kvBonusL1 = resolvedQualityProfile.bonusL1SlotsFromKVCompression(
-            multiSession: enableMultiSessionSlots,
-            expandHotWindow: expandKVHot
+        let defaultL1ForMode = Self.resolvedDefaultL1Slots(
+            enableMultiSessionSlots: enableMultiSessionSlots,
+            maxSessions: resolvedMaxSessions,
+            sharedKV: sharedKVMode,
+            shardDown: shardDown,
+            shardUp: shardUp,
+            qualityProfile: resolvedQualityProfile,
+            kvMode: resolvedQualityProfile.kvMode,
+            expandHotKV: expandKVHot,
+            enableMTP: enableMTP
         )
-        let defaultL1AfterMTP = enableMTP ? max(1_024, baseDefaultL1ForMode - 128) : baseDefaultL1ForMode
-        // In `continuous-four` (`enableMultiSessionSlots`), when `enableMTP` is active (`1%..5%`),
-        // `L2` permanently pins `288..384` protected MTP slices (`230..306 MiB`) on top of `mtp` trunk
-        // weights (`48.5 MiB`), `NanoMTPDraftEngine` (`35 MiB`), and `B = 128` prefill scratch (`35 MiB`).
-        // Deducting `384` L1 slots (`306 MiB`) in multi-session MTP mode + using power-of-2 `L2` budgets
-        // (`256` at `0%` without MTP; `512` at `1%..5%` with MTP) keeps `IOGPU` (`3,705..4,109 MiB`) strictly
-        // below the `4,135 MiB` 8 GB zero-swap cliff even with all 4 slots running `32K` zero-spill hot KV rings!
-        let multiSessionMTPL1Reserve = (enableMultiSessionSlots && enableMTP) ? 384 : 0
-        let computedDefaultL1 = (enableMultiSessionSlots
-            ? max(1_024, defaultL1AfterMTP - 96 - multiSessionMTPL1Reserve)
-            : defaultL1AfterMTP) + resolvedQualityProfile.bonusL1SlotsFromQ8Trunk + kvBonusL1
-        let defaultL1ForMode = sharedKVMode
-            ? min(computedDefaultL1, sharedKVL1Cap)
-            : (twoSessionDefault ? 2_048 : computedDefaultL1)
         let defaultL2ForMode = sharedKVMode
             ? 0
             : (twoSessionDefault
@@ -10550,6 +10535,203 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         )
     }
 
+    // MARK: - Session-Aware L1 Sizing (`V3-IDEA-65`) & Rolling 16-Step Adaptive MTP `K` Gate (`V3-IDEA-67`)
+
+    private final class AdaptiveMTPGateRegistry: @unchecked Sendable {
+        let lock = NSLock()
+        var gates: [ObjectIdentifier: NanoAdaptiveMTPGate] = [:]
+        var lastProfileTokens: [ObjectIdentifier: Int] = [:]
+    }
+
+    private static let adaptiveMTPGateRegistry = AdaptiveMTPGateRegistry()
+
+    /// Resolves session-count-aware default `expertSlab` `L1` slots (`V3-IDEA-65` + `V3-IDEA-67`):
+    /// - `sharedKV == true` (`4x1M` profile): capped at `2,048` (`TTDD_NANO_SHARED_KV_L1_SLOTS`).
+    /// - `1`-session (`!enableMultiSessionSlots || maxSessions <= 1`): preserves `2,224` (`0%` `shardDown` + `q8` expanded KV)
+    ///   plus `qualityProfile.bonusL1SlotsFromQ8Trunk`, keeping main target L1 `>= 2,144` alongside `mtpCache` (`160..224`) when `enableMTP`.
+    /// - `2`-session (`enableMultiSessionSlots && maxSessions == 2`): `2` slots x `16,384` hot KV rows/rank uses the exact same
+    ///   KV hot RAM as `4` slots x `8,192` rows/rank while saving `2` GDP slot arenas (`+12.76 MiB` = `+16` slots) plus `L2 = 128`
+    ///   vs `256` (`+104 MiB` RAM), unlocking **`2,256` wired L1 slots** at `0%` BF16 trunk + `q8` expanded KV (`IOGPU < 4,270 MiB < 4,300 MiB`),
+    ///   scaling cleanly with `shardDown`/`shardUp`, `kvMode`, and Q8-trunk bonus slots (and keeping main target L1 `>= 2,144` when `enableMTP`!).
+    ///   Optional env override: `TTDD_NANO_TWO_SESSION_L1_BASE` (default `2,200` before `+16` `shardDown` and `+40` `q8` expanded KV = `2,256`).
+    /// - `3..4`-session (`enableMultiSessionSlots && maxSessions >= 3`): preserves `2,152..2,224` + Q8-trunk bonus.
+    public static func resolvedDefaultL1Slots(
+        enableMultiSessionSlots: Bool,
+        maxSessions: Int,
+        sharedKV: Bool,
+        shardDown: Bool,
+        shardUp: Bool,
+        qualityProfile: NanoQualityLossProfile,
+        kvMode: NanoKVCompressionMode,
+        expandHotKV: Bool,
+        enableMTP: Bool
+    ) -> Int {
+        let env = ProcessInfo.processInfo.environment
+        let sharedKVL1Cap = max(1_024, Int(env["TTDD_NANO_SHARED_KV_L1_SLOTS"] ?? "") ?? 2_048)
+        let effectiveSessions = enableMultiSessionSlots ? max(1, maxSessions) : 1
+        let isMulti = enableMultiSessionSlots && effectiveSessions > 1
+
+        let kvProfile = (qualityProfile.kvMode == kvMode)
+            ? qualityProfile
+            : NanoQualityLossProfile(
+                tierPercent: qualityProfile.tierPercent,
+                q8TrunkScope: qualityProfile.q8TrunkScope,
+                decodeActiveExperts: qualityProfile.decodeActiveExperts,
+                prefillActiveExperts: qualityProfile.prefillActiveExperts,
+                prefillMaxUniqueExpertsPerBlock: qualityProfile.prefillMaxUniqueExpertsPerBlock,
+                prefillChunkTokens: qualityProfile.prefillChunkTokens,
+                routerCumulativeMassCap: qualityProfile.routerCumulativeMassCap,
+                kvMode: kvMode,
+                dsaWindowTokens: qualityProfile.dsaWindowTokens,
+                mtpRelaxLogitTolerance: qualityProfile.mtpRelaxLogitTolerance,
+                mtpMinProbRatio: qualityProfile.mtpMinProbRatio,
+                mtpMaxDrafts: qualityProfile.mtpMaxDrafts,
+                mtpDraftActiveExperts: qualityProfile.mtpDraftActiveExperts,
+                skippedMoEBlockNumbers: qualityProfile.skippedMoEBlockNumbers
+            )
+        let kvBonusL1 = kvProfile.bonusL1SlotsFromKVCompression(
+            multiSession: isMulti,
+            expandHotWindow: expandHotKV
+        )
+        let q8Bonus = qualityProfile.bonusL1SlotsFromQ8Trunk
+        let isolatedMTPSlots = enableMTP ? (q8Bonus >= 1_000 ? 224 : NanoExpertResidency.defaultMTPIsolatedSlots) : 0
+
+        if sharedKV {
+            let baseL1 = (shardDown && shardUp)
+                ? Self.defaultL1SlotsShardedDownUp
+                : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
+            let afterMTP = enableMTP ? max(1_024, baseL1 - 128) : baseL1
+            let multiReserve = (isMulti && enableMTP) ? 384 : 0
+            let computed = (isMulti ? max(1_024, afterMTP - 96 - multiReserve) : afterMTP) + q8Bonus + kvBonusL1
+            return min(computed, sharedKVL1Cap)
+        }
+
+        if !isMulti {
+            // 1-Session profile (`single-stream` or `maxSessions == 1`):
+            let baseL1 = (shardDown && shardUp)
+                ? Self.defaultL1SlotsShardedDownUp
+                : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
+            var total = baseL1 + q8Bonus + kvBonusL1
+            if enableMTP {
+                // Keep main routed L1 (`total - isolatedMTPSlots`) >= 2,144 (`2,304` total with `160` isolated MTP slots
+                // at `0%` `shardDown` + `q8` expanded KV, well within 1-session `IOGPU` budget since `L2` isn't multi-slot!).
+                total = max(2_144 + isolatedMTPSlots, (baseL1 - 128) + q8Bonus + kvBonusL1)
+            }
+            return total
+        }
+
+        if effectiveSessions == 2 {
+            // 2-Session profile (`V3-IDEA-65`):
+            // Default base = `2,200` (+16 for `shardDown` -> `2,216`; +80 for `shardDown && shardUp` -> `2,280`)
+            // + `kvBonusL1` (`+40` for `q8Group64` expanded hot = `2,256` at `0%` default!) + `q8Bonus`.
+            let twoSessionBase = max(1_024, Int(env["TTDD_NANO_TWO_SESSION_L1_BASE"] ?? "") ?? 2_200)
+            let shardBonus = (shardDown && shardUp)
+                ? (Self.defaultL1SlotsShardedDownUp - Self.defaultL1Slots) // +80
+                : (shardDown ? (Self.defaultL1SlotsShardedDown - Self.defaultL1Slots) : 0) // +16 or 0
+            var total = twoSessionBase + shardBonus + q8Bonus + kvBonusL1
+            if enableMTP {
+                // Keep main routed L1 (`total - isolatedMTPSlots`) >= 2,144 at `0%` (`2,304` total with `160` MTP slots,
+                // verified `0` swapouts), while reserving `-384` multi-session MTP headroom (`NanoMTPDraftEngine` KV/linear
+                // + concurrent `64K` 2-slot hot KV + `128`-slot L2) when `q8Bonus > 0` (`1%..5%` tiers) so 8 GB nodes boot
+                // and run concurrent `D = 2` + `MTP` with `0` swapouts (`2,448` total at `1%`, matching `4`-session MTP + `+224` 2-slot headroom!).
+                let mtpReserve = q8Bonus > 0 ? 384 : 96
+                let afterReserve = max(1_024, (twoSessionBase - mtpReserve) + shardBonus) + q8Bonus + kvBonusL1
+                total = max(2_144 + isolatedMTPSlots, afterReserve)
+            }
+            return total
+        }
+
+        // 3..4-Session profile (`continuous-four` with `maxSessions in 3..4`):
+        let baseL1 = (shardDown && shardUp)
+            ? Self.defaultL1SlotsShardedDownUp
+            : (shardDown ? Self.defaultL1SlotsShardedDown : Self.defaultL1Slots)
+        let afterMTP = enableMTP ? max(1_024, baseL1 - 128) : baseL1
+        let multiSessionMTPL1Reserve = enableMTP ? 384 : 0
+        return max(1_024, afterMTP - 96 - multiSessionMTPL1Reserve) + q8Bonus + kvBonusL1
+    }
+
+    /// Snapshot of this backend instance's rolling 16-step adaptive MTP gate (`V3-IDEA-67`).
+    public var currentAdaptiveMTPGate: NanoAdaptiveMTPGate {
+        let id = ObjectIdentifier(self)
+        Self.adaptiveMTPGateRegistry.lock.lock()
+        defer { Self.adaptiveMTPGateRegistry.lock.unlock() }
+        if let existing = Self.adaptiveMTPGateRegistry.gates[id] {
+            return existing
+        }
+        let fresh = NanoAdaptiveMTPGate()
+        Self.adaptiveMTPGateRegistry.gates[id] = fresh
+        return fresh
+    }
+
+    private func defaultAdaptiveMTPEnabled() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if let explicit = env["TTDD_NANO_MTP_ADAPTIVE"] {
+            return explicit != "0"
+        }
+        // At `0%` lossless (`tierPercent == 0`, no Q8 trunk bonus slots and strict exact verification) without an
+        // explicit `TTDD_NANO_MTP_K` override, enable rolling 16-step L1 hit-rate gating by default so cold `< 88%`
+        // sessions run at `K = 0` (`0` speculative NVMe reads) and ramp to `K = 2` once L1 warms (`>= 93%`).
+        // Quality-loss tiers (`1%..5%`) and explicit `TTDD_NANO_MTP_K` probes keep eager `K = maxConfiguredK` unless
+        // `TTDD_NANO_MTP_ADAPTIVE=1` is explicitly requested.
+        return qualityProfile.tierPercent == 0 && env["TTDD_NANO_MTP_K"] == nil
+    }
+
+    public func resetAdaptiveMTPGate() {
+        let id = ObjectIdentifier(self)
+        let enabled = defaultAdaptiveMTPEnabled()
+        Self.adaptiveMTPGateRegistry.lock.lock()
+        Self.adaptiveMTPGateRegistry.gates[id] = NanoAdaptiveMTPGate(adaptiveEnabled: enabled)
+        Self.adaptiveMTPGateRegistry.lastProfileTokens[id] = stageProfile.tokens
+        Self.adaptiveMTPGateRegistry.lock.unlock()
+    }
+
+    private func queryAdaptiveMTPDraftCount(maxConfiguredK: Int) -> Int {
+        let id = ObjectIdentifier(self)
+        let enabled = defaultAdaptiveMTPEnabled()
+        Self.adaptiveMTPGateRegistry.lock.lock()
+        defer { Self.adaptiveMTPGateRegistry.lock.unlock() }
+        // Optional automatic reset when `resetProfile()` zeroed `stageProfile.tokens` and
+        // `TTDD_NANO_MTP_ADAPTIVE_RESET_ON_PROFILE == "1"`.
+        let curProfTokens = stageProfile.tokens
+        if let prevProfTokens = Self.adaptiveMTPGateRegistry.lastProfileTokens[id],
+            curProfTokens < prevProfTokens,
+            ProcessInfo.processInfo.environment["TTDD_NANO_MTP_ADAPTIVE_RESET_ON_PROFILE"] == "1"
+        {
+            Self.adaptiveMTPGateRegistry.gates[id] = NanoAdaptiveMTPGate(adaptiveEnabled: enabled)
+        }
+        Self.adaptiveMTPGateRegistry.lastProfileTokens[id] = curProfTokens
+        var gate = Self.adaptiveMTPGateRegistry.gates[id] ?? NanoAdaptiveMTPGate(adaptiveEnabled: enabled)
+        if gate.adaptiveEnabled != enabled {
+            var next = NanoAdaptiveMTPGate(adaptiveEnabled: enabled)
+            if enabled {
+                next.recordExpertStep(l1Hits: UInt64(gate.sumHits16), nonL1Lookups: gate.sumTotal16 >= gate.sumHits16 ? (gate.sumTotal16 - gate.sumHits16) : 0)
+            }
+            gate = next
+        }
+        let recommended = gate.recommendedDraftCount(maxConfiguredK: maxConfiguredK)
+        Self.adaptiveMTPGateRegistry.gates[id] = gate
+        return recommended
+    }
+
+    private func recordAdaptiveMTPStepTelemetry(
+        l1HitsDelta: UInt64,
+        nonL1Delta: UInt64,
+        proposedDrafts: Int,
+        acceptedDrafts: Int
+    ) {
+        let id = ObjectIdentifier(self)
+        let enabled = defaultAdaptiveMTPEnabled()
+        Self.adaptiveMTPGateRegistry.lock.lock()
+        var gate = Self.adaptiveMTPGateRegistry.gates[id] ?? NanoAdaptiveMTPGate(adaptiveEnabled: enabled)
+        gate.recordExpertStep(l1Hits: l1HitsDelta, nonL1Lookups: nonL1Delta)
+        if proposedDrafts > 0 {
+            gate.recordDraftOutcome(proposed: proposedDrafts, accepted: acceptedDrafts)
+        }
+        Self.adaptiveMTPGateRegistry.gates[id] = gate
+        Self.adaptiveMTPGateRegistry.lastProfileTokens[id] = stageProfile.tokens
+        Self.adaptiveMTPGateRegistry.lock.unlock()
+    }
+
     /// Runs ONE complete Clean-Sheet MTP v2 speculative cycle (`Phase 1B Milestones D0–D3`):
     /// 1. Given `currentBonusToken` (already sampled from the previous step, not yet advanced through target!),
     ///    batches any accepted Eagle prefix pairs + `(currentBonusToken, h_last)` through `NanoMTPDraftEngine` (`Draft Step 1`),
@@ -10569,14 +10751,34 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         eosID: Int,
         cancelRequested: Bool = false
     ) throws -> (acceptedDrafts: [Int], nextBonusToken: Int) {
-        let clampedK = min(NanoSessionState.maxVerifyV - 1, max(1, maxDrafts))
+        let configuredK = min(NanoSessionState.maxVerifyV - 1, max(1, maxDrafts))
+        let adaptiveK = queryAdaptiveMTPDraftCount(maxConfiguredK: configuredK)
+        let l1Before = experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount
+        let nonL1Before = experts.nvmeDemandCount
+
         guard let mtp = mtpDraftEngine,
+            adaptiveK > 0,
             !tokenMaskActive,
             !baseSampling.captureLogprobs,
-            processedTokens + clampedK + 1 <= state.contextLimit
+            processedTokens + adaptiveK + 1 <= state.contextLimit
         else {
-            // Clean lockstep fallback to 1-token `K = 0` step when constrained/logprobs or near context ceiling:
+            // Fast `K = 0` single-token path when adaptive gate holds `K = 0` (cold resident hit `< 88%` or 2-step warmup)
+            // or when constrained/logprobs/near context ceiling (`0` MTP draft overhead, 100% bit-identical greedy & `min_p` RNG `stepSeedBase`!):
+            let mtpL1Before = experts.mtpCache?.hits ?? 0
+            let mtpMissBefore = experts.mtpCache?.misses ?? 0
             try advanceSingleToken(token: currentBonusToken)
+            let mtpL1Delta = (experts.mtpCache?.hits ?? 0) &- mtpL1Before
+            let mtpMissDelta = (experts.mtpCache?.misses ?? 0) &- mtpMissBefore
+            let rawL1Delta = (experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount) &- l1Before
+            let rawNonL1Delta = experts.nvmeDemandCount &- nonL1Before
+            let mainL1Delta = rawL1Delta >= mtpL1Delta ? (rawL1Delta &- mtpL1Delta) : 0
+            let mainNonL1Delta = rawNonL1Delta >= mtpMissDelta ? (rawNonL1Delta &- mtpMissDelta) : 0
+            recordAdaptiveMTPStepTelemetry(
+                l1HitsDelta: mainL1Delta,
+                nonL1Delta: mainNonL1Delta,
+                proposedDrafts: 0,
+                acceptedDrafts: 0
+            )
             let s = Mistral5NanoServeSampling(
                 temperature: baseSampling.temperature,
                 topK: baseSampling.topK,
@@ -10589,6 +10791,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             let nextTok = try sampleNextToken(sampling: s, cancelRequested: cancelRequested)
             return ([], nextTok)
         }
+        let clampedK = adaptiveK
 
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         // Ensure `mtpPendingEagleHiddens` has `(mtpPendingEagleTokens.count + 1) * hidden` floats AND `mtp.nextPosition`
@@ -10600,6 +10803,14 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             mtpPendingEagleTokens.removeAll(keepingCapacity: true)
             mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
             try advanceSingleToken(token: currentBonusToken)
+            let mainL1Delta = (experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount) &- l1Before
+            let mainNonL1Delta = experts.nvmeDemandCount &- nonL1Before
+            recordAdaptiveMTPStepTelemetry(
+                l1HitsDelta: mainL1Delta,
+                nonL1Delta: mainNonL1Delta,
+                proposedDrafts: 0,
+                acceptedDrafts: 0
+            )
             let s = Mistral5NanoServeSampling(
                 temperature: baseSampling.temperature,
                 topK: baseSampling.topK,
@@ -10676,7 +10887,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             // Rewind MTP cursors to `mtpSnapAfterBonus` (`mtpPendingEagleTokens/Hiddens` were already drained in `mtp.forwardBatch(catchupTokens)` above!),
             // advance `currentBonusToken` via fast 1-token decode (`computeLocalLogitsPointer` automatically queues `h_{currentBonus}`!), and sample `nextTok`!
             try mtp.rewind(to: mtpSnapAfterBonus)
+            let mainL1BeforeSingle = experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount
+            let mainNonL1BeforeSingle = experts.nvmeDemandCount
             try advanceSingleToken(token: currentBonusToken)
+            recordAdaptiveMTPStepTelemetry(
+                l1HitsDelta: (experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount) &- mainL1BeforeSingle,
+                nonL1Delta: experts.nvmeDemandCount &- mainNonL1BeforeSingle,
+                proposedDrafts: 0,
+                acceptedDrafts: 0
+            )
             let s = Mistral5NanoServeSampling(
                 temperature: baseSampling.temperature,
                 topK: baseSampling.topK,
@@ -10732,11 +10951,15 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         }
 
         // 2. Single-pass Causal `V`-Token Target Verification (`V = 1 + drafts.count in 2..4`):
+        let mainL1BeforeVerify = experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount
+        let mainNonL1BeforeVerify = experts.nvmeDemandCount
         var verifyBatch = [Int]()
         verifyBatch.reserveCapacity(1 + drafts.count)
         verifyBatch.append(currentBonusToken)
         verifyBatch.append(contentsOf: drafts)
         try verifyCausalTokens(tokens: verifyBatch)
+        let mainL1VerifyDelta = (experts.l1HitCount &+ experts.l2HitCount &+ experts.prefetchHitCount) &- mainL1BeforeVerify
+        let mainNonL1VerifyDelta = experts.nvmeDemandCount &- mainNonL1BeforeVerify
 
         // 3. Single-Hop Multi-Position Distributed Sampling & Verification (`Milestone D2.1`):
         let V = verifyBatch.count
@@ -10789,6 +11012,12 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             }
         }
         mtpAcceptedDraftCount &+= UInt64(acceptedCount)
+        recordAdaptiveMTPStepTelemetry(
+            l1HitsDelta: mainL1VerifyDelta,
+            nonL1Delta: mainNonL1VerifyDelta,
+            proposedDrafts: drafts.count,
+            acceptedDrafts: acceptedCount
+        )
         let nextBonus = targetTokens[acceptedCount]
 
         // 4. `< 0.08 ms` Zero-Replay Rollback / Commit to `acceptedCount`:
@@ -11191,14 +11420,30 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             && (weightsOffset & 7) == 0
             && (xOffset & 15) == 0
             && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH4_FAST"] != "0"
-        // BF16-rounded inputs (`K <= 3072`) use `8.0 KiB` BF16-SRAM `nano_gemm_bf16_batch4_fast` (`32` rows/TG, `4` TGs/core);
+        let useBatch2 = (V == 2)
+            && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH2_GEMM"] != "0"
+        // BF16-rounded inputs (`K <= 3072`) use `8.0 KiB` BF16-SRAM `nano_gemm_bf16_batch2_fast` (`64` rows/TG, `V == 2`)
+        // or `nano_gemm_bf16_batch4_fast` (`32` rows/TG, `4` TGs/core);
         // unrounded FP32 inputs (`ffnActBuf`, `moeLatentNormedBuf`, `sparseLNOutBuf`) use `8.0 KiB` exact-FP32-SRAM
-        // `nano_gemm_bf16_batch4_f32x_fast` (`32` rows/TG, `4` TGs/core, `0.0`-ULP lossless!).
+        // `nano_gemm_bf16_batch2_f32x_fast` (`64` rows/TG, `V == 2`) or `nano_gemm_bf16_batch4_f32x_fast` (`32` rows/TG, `0.0`-ULP lossless!).
         if fastAligned && K <= 3_072
             && x !== state.ffnActBuf
             && x !== state.moeLatentNormedBuf
             && x !== state.sparseLNOutBuf
         {
+            if useBatch2 {
+                encoder.setComputePipelineState(pipelines.gemmBF16Batch2FastPSO)
+                encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+                encoder.setBuffer(x, offset: xOffset, index: 1)
+                encoder.setBuffer(y, offset: yOffset, index: 2)
+                encoder.setBytes(&rowsU, length: 4, index: 3)
+                encoder.setBytes(&colsU, length: 4, index: 4)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (M + 63) / 64, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+                return
+            }
             encoder.setComputePipelineState(pipelines.gemmBF16Batch4FastPSO)
             encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
             encoder.setBuffer(x, offset: xOffset, index: 1)
@@ -11213,6 +11458,19 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             return
         }
         if fastAligned && ProcessInfo.processInfo.environment["TTDD_NANO_BATCH4_F32X_FAST"] != "0" {
+            if useBatch2 {
+                encoder.setComputePipelineState(pipelines.gemmBF16Batch2F32XFastPSO)
+                encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
+                encoder.setBuffer(x, offset: xOffset, index: 1)
+                encoder.setBuffer(y, offset: yOffset, index: 2)
+                encoder.setBytes(&rowsU, length: 4, index: 3)
+                encoder.setBytes(&colsU, length: 4, index: 4)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (M + 63) / 64, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                )
+                return
+            }
             encoder.setComputePipelineState(pipelines.gemmBF16Batch4F32XFastPSO)
             encoder.setBuffer(trunk.buffer, offset: weightsOffset, index: 0)
             encoder.setBuffer(x, offset: xOffset, index: 1)

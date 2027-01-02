@@ -7,6 +7,221 @@ import Package
 import Runtime
 import Transport
 
+/// Zero-allocation rolling 16-step L1 expert hit-rate & draft acceptance-rate hysteresis gate for `MTP v2` (`V3-IDEA-67`).
+///
+/// Prevents speculative NVMe thrashing during cold decode (`L1 hit rate < 88%` -> `K = 0` single-token fast path, `0` MTP
+/// draft overhead, `0` speculative SSD reads, and `100%` bit-identical greedy & `min_p` RNG `stepSeedBase` progression!),
+/// while ramping automatically to `K = 1` (`[88%, 93%)`) and `K = 2..maxConfiguredK` (`>= 93%` and `acceptRate16 >= 45%`)
+/// as soon as the L1 expert working set warms up (within `2` steps on already-warm persistent serving sessions!).
+public struct NanoAdaptiveMTPGate: Sendable {
+    public static let windowCapacity = 16
+    public static let defaultLowHitThreshold: Double = 0.88
+    public static let defaultHighHitThreshold: Double = 0.93
+    public static let defaultMinAcceptThreshold: Double = 0.45
+    /// Minimum warmup step count (`2` steps, `>= 56` routed expert lookups) so already-warm persistent serving
+    /// sessions immediately measure `hitRate16 >= 0.93` after step 2 and jump to `K = 2..maxConfiguredK`, while
+    /// cold sessions measure `< 0.88` on steps 1–2 and stay at `K = 0` until L1 warms!
+    public static let defaultMinWarmupSteps = 2
+    public static let defaultMinWarmupLookups = 56
+    public static let defaultMinDraftStepsForAcceptClamp = 4
+
+    public let adaptiveEnabled: Bool
+    public let lowHitThreshold: Double
+    public let highHitThreshold: Double
+    public let minAcceptThreshold: Double
+    public let minWarmupSteps: Int
+    public let minWarmupLookups: Int
+    public let minDraftStepsForAcceptClamp: Int
+
+    // Fixed-size inline tuple ring buffers (`16` entries -> zero heap allocations!)
+    private var hitWindow: (
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    private var totalWindow: (
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    private var hitCursor: Int = 0
+    public private(set) var recordedHitSteps: Int = 0
+    public private(set) var sumHits16: UInt64 = 0
+    public private(set) var sumTotal16: UInt64 = 0
+
+    private var acceptedWindow: (
+        UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16,
+        UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    private var proposedWindow: (
+        UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16,
+        UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    private var draftCursor: Int = 0
+    public private(set) var recordedDraftSteps: Int = 0
+    public private(set) var sumAccepted16: UInt64 = 0
+    public private(set) var sumProposed16: UInt64 = 0
+
+    /// Last recommended `K` (`0..3`) for clean upward/downward hysteresis around the `[lowHit, highHit]` band.
+    public private(set) var lastRecommendedK: Int = 0
+
+    public init(
+        adaptiveEnabled: Bool? = nil,
+        lowHitThreshold: Double? = nil,
+        highHitThreshold: Double? = nil,
+        minAcceptThreshold: Double? = nil,
+        minWarmupSteps: Int = Self.defaultMinWarmupSteps,
+        minWarmupLookups: Int = Self.defaultMinWarmupLookups,
+        minDraftStepsForAcceptClamp: Int = Self.defaultMinDraftStepsForAcceptClamp,
+        environment env: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let resolvedEnabled: Bool
+        if let adaptiveEnabled {
+            resolvedEnabled = adaptiveEnabled
+        } else {
+            resolvedEnabled = env["TTDD_NANO_MTP_ADAPTIVE"] != "0"
+        }
+        let rawLow = lowHitThreshold
+            ?? Double(env["TTDD_NANO_MTP_LOW_HIT"] ?? "")
+            ?? Self.defaultLowHitThreshold
+        let clampedLow = min(0.99, max(0.0, rawLow))
+        let rawHigh = highHitThreshold
+            ?? Double(env["TTDD_NANO_MTP_HIGH_HIT"] ?? "")
+            ?? Self.defaultHighHitThreshold
+        let clampedHigh = min(1.0, max(clampedLow, rawHigh))
+        let rawAccept = minAcceptThreshold
+            ?? Double(env["TTDD_NANO_MTP_MIN_ACCEPT"] ?? "")
+            ?? Self.defaultMinAcceptThreshold
+        self.adaptiveEnabled = resolvedEnabled
+        self.lowHitThreshold = clampedLow
+        self.highHitThreshold = clampedHigh
+        self.minAcceptThreshold = min(1.0, max(0.0, rawAccept))
+        self.minWarmupSteps = max(1, minWarmupSteps)
+        self.minWarmupLookups = max(1, minWarmupLookups)
+        self.minDraftStepsForAcceptClamp = max(1, minDraftStepsForAcceptClamp)
+    }
+
+    /// Rolling 16-step L1 expert hit rate (`0.0 .. 1.0`).
+    public var hitRate16: Double {
+        guard sumTotal16 > 0 else { return 0.0 }
+        return Double(sumHits16) / Double(sumTotal16)
+    }
+
+    /// Rolling 16-draft-step acceptance rate (`0.0 .. 1.0`).
+    public var acceptRate16: Double {
+        guard sumProposed16 > 0 else { return 1.0 }
+        return Double(sumAccepted16) / Double(sumProposed16)
+    }
+
+    public mutating func reset() {
+        hitWindow = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        totalWindow = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        hitCursor = 0
+        recordedHitSteps = 0
+        sumHits16 = 0
+        sumTotal16 = 0
+
+        acceptedWindow = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        proposedWindow = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        draftCursor = 0
+        recordedDraftSteps = 0
+        sumAccepted16 = 0
+        sumProposed16 = 0
+        lastRecommendedK = 0
+    }
+
+    /// Records one decode step's main-model routed expert L1 hits vs total lookups (`l1Hits + l2Hits + prefetchHits + nvmeMisses`).
+    @inline(__always)
+    public mutating func recordExpertStep(l1Hits: UInt64, nonL1Lookups: UInt64) {
+        let stepTotal = l1Hits &+ nonL1Lookups
+        guard stepTotal > 0 else { return }
+        let clampedHits = UInt32(min(UInt64(UInt32.max), l1Hits))
+        let clampedTotal = UInt32(min(UInt64(UInt32.max), stepTotal))
+        let slot = hitCursor
+        let oldH = withUnsafePointer(to: &hitWindow) { ptr in
+            UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt32.self)[slot]
+        }
+        let oldT = withUnsafePointer(to: &totalWindow) { ptr in
+            UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt32.self)[slot]
+        }
+        withUnsafeMutablePointer(to: &hitWindow) { ptr in
+            UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: UInt32.self)[slot] = clampedHits
+        }
+        withUnsafeMutablePointer(to: &totalWindow) { ptr in
+            UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: UInt32.self)[slot] = clampedTotal
+        }
+        sumHits16 = (sumHits16 &- UInt64(oldH)) &+ UInt64(clampedHits)
+        sumTotal16 = (sumTotal16 &- UInt64(oldT)) &+ UInt64(clampedTotal)
+        hitCursor = (slot + 1) & (Self.windowCapacity - 1)
+        if recordedHitSteps < Self.windowCapacity {
+            recordedHitSteps += 1
+        }
+    }
+
+    /// Records one speculative MTP draft/verify step (`proposed >= 1`, `0 <= accepted <= proposed`).
+    @inline(__always)
+    public mutating func recordDraftOutcome(proposed: Int, accepted: Int) {
+        guard proposed > 0 else { return }
+        let clampedP = UInt16(clamping: proposed)
+        let clampedA = UInt16(clamping: min(proposed, max(0, accepted)))
+        let slot = draftCursor
+        let oldA = withUnsafePointer(to: &acceptedWindow) { ptr in
+            UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt16.self)[slot]
+        }
+        let oldP = withUnsafePointer(to: &proposedWindow) { ptr in
+            UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt16.self)[slot]
+        }
+        withUnsafeMutablePointer(to: &acceptedWindow) { ptr in
+            UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: UInt16.self)[slot] = clampedA
+        }
+        withUnsafeMutablePointer(to: &proposedWindow) { ptr in
+            UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: UInt16.self)[slot] = clampedP
+        }
+        sumAccepted16 = (sumAccepted16 &- UInt64(oldA)) &+ UInt64(clampedA)
+        sumProposed16 = (sumProposed16 &- UInt64(oldP)) &+ UInt64(clampedP)
+        draftCursor = (slot + 1) & (Self.windowCapacity - 1)
+        if recordedDraftSteps < Self.windowCapacity {
+            recordedDraftSteps += 1
+        }
+    }
+
+    /// Computes the recommended draft count `K in 0...maxConfiguredK` from the rolling 16-step L1 hit-rate & acceptance window.
+    @inline(__always)
+    public mutating func recommendedDraftCount(maxConfiguredK: Int) -> Int {
+        let capK = max(0, maxConfiguredK)
+        guard capK > 0 else {
+            lastRecommendedK = 0
+            return 0
+        }
+        guard adaptiveEnabled else {
+            lastRecommendedK = capK
+            return capK
+        }
+        // Require minimum warmup telemetry (`2` steps and `>= 56` routed expert lookups) before drafting on a cold epoch.
+        guard recordedHitSteps >= minWarmupSteps, sumTotal16 >= UInt64(minWarmupLookups) else {
+            lastRecommendedK = 0
+            return 0
+        }
+        let hr = hitRate16
+        if hr < lowHitThreshold {
+            lastRecommendedK = 0
+            return 0
+        }
+        if hr < highHitThreshold {
+            let k = min(capK, 1)
+            lastRecommendedK = k
+            return k
+        }
+        // `hr >= highHitThreshold` (`>= 0.93`): allow full `capK` (`2` at `0%`, `3` at `1%..5%`) unless
+        // `>= 4` draft steps have been observed and rolling acceptance fell below `minAcceptThreshold` (`0.45`).
+        if recordedDraftSteps >= minDraftStepsForAcceptClamp && acceptRate16 < minAcceptThreshold {
+            let k = min(capK, 1)
+            lastRecommendedK = k
+            return k
+        }
+        lastRecommendedK = capK
+        return capK
+    }
+}
+
 /// Clean-Sheet TTDD Drafting Engine (`MTP v2`, `Phase 1B Milestones D0–D3`) mounted directly on
 /// `NanoDistributedBackend`'s persistent zero-swap residency spine:
 ///
