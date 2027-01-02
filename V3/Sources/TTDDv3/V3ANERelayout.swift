@@ -97,6 +97,35 @@ public enum V2ANERelayout {
         )
     }
 
+    /// Pointer overload of contiguous `[validTokens, channels]` relayout (`V3-IDEA-28`):
+    /// reads directly from the caller's BF16 buffer instead of copying into a
+    /// temporary Swift `Array` first.
+    public static func relayout(
+        tokenMajorPointer values: UnsafePointer<UInt16>,
+        channels: Int,
+        validTokens: Int
+    ) throws -> RelayoutResult {
+        let layout = try makeLayout(channels: channels, validTokens: validTokens)
+        let (expectedElements, overflow) = validTokens.multipliedReportingOverflow(by: channels)
+        guard !overflow, expectedElements > 0 || validTokens == 0 else {
+            throw Error.invalidShape("invalid BF16 element count")
+        }
+        var output = [UInt16](repeating: 0, count: layout.elementCount)
+        for token in 0..<validTokens {
+            for channel in 0..<channels {
+                let sourceIndex = token * channels + channel
+                let float = Float(bitPattern: UInt32(values[sourceIndex]) << 16)
+                output[channel * V2ANEPrefillHelper.fixedTokens + token] = Float16(float).bitPattern
+            }
+        }
+        return RelayoutResult(
+            layout: layout,
+            values: output,
+            sourceShape: [validTokens, channels],
+            sourceStrides: [channels, 1]
+        )
+    }
+
     /// Relayouts a contiguous `[validTokens, channels]` BF16 matrix. Every
     /// output element is newly allocated and converted; no source pointer is
     /// reinterpreted as FP16 or as a channel-major tensor.

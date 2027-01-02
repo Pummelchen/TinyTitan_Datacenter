@@ -947,3 +947,8 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
   - Default S=1 `K=1, V=2` template: **PASS 4/4** ranks (`65.2/65.0/64.9/64.7 s`), `V2-M4.3 {"greedy_parity":true,"greedy_tokens":512,"synthetic_reference":false}`.
   - `TTDD_V3_MTP_S1_V2=0` legacy `V=6` template: **PASS 4/4** ranks (`93.0/92.9/92.8/92.7 s`), identical `greedy_parity:true, greedy_tokens:512`.
 - Both templates produce 100% bit-exact 512-token greedy sequences matching `stepDecodeK0` across all four ranks.
+
+## 2027-01-02 — Batch 26: ANE prefill runner allocation/cache fixes (`V3-IDEA-28a`)
+
+- `V2ANEPrefillRunner`: configurable model cache cap `TTDD_V3_ANE_CHUNK_CACHE` / `maxCachedChunks` (default 2, clamped 1...8); cache negative model-file lookups (`missingModelNames`) so absent `.mlmodelc` chunks skip repeated `FileManager.fileExists`; pool `V2ANISurfacePair` backings keyed by `(channels, validTokens)` with 64 MiB / 8-entry LRU cap (released in `deinit`) instead of allocating/freeing IOSurface + CoreML backing per projection; added pointer-based `V2ANERelayout.relayout(tokenMajorPointer:channels:validTokens:)` and use it in `tryProjectTokenMajorBF16` to remove the temporary Swift `[UInt16]` input copy.
+- Bundle `9fcede789a4ba90e1cc2dfc6f407686a` (distributed identically to all 4 nodes): `V2ANERelayoutTests` 5/5 PASS (new pointer/array bit-exact test), `V2ANEPrefillTests` 5/5 PASS (new cache-cap clamp test); 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`). ANE chunk runner is not on the active V3 prefill path, so no probe A/B applies.

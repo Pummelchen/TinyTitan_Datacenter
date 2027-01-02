@@ -332,4 +332,12 @@ final class V2ANEPrefillTests: XCTestCase {
         XCTAssertLessThanOrEqual(arena.wiredIOGPUMiB, 4036.0)
         XCTAssertEqual(swapDelta, 0)
     }
+
+    func testChunkCacheCapClamp() throws {
+        let dir = URL(fileURLWithPath: "/tmp/ttdd-ane-cache-test", isDirectory: true)
+        XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir).maxCachedChunks, 2)
+        XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir, maxCachedChunks: 4).maxCachedChunks, 4)
+        XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir, maxCachedChunks: 0).maxCachedChunks, 1)
+        XCTAssertEqual(V2ANEPrefillRunner(compiledModelsDirectory: dir, maxCachedChunks: 99).maxCachedChunks, 8)
+    }
 }

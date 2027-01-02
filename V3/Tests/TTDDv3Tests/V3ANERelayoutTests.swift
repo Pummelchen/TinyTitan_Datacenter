@@ -128,4 +128,26 @@ final class V2ANERelayoutTests: XCTestCase {
             XCTFail("unexpected backing error: \(error)")
         }
     }
+
+    func testPointerRelayoutMatchesArrayRelayout() throws {
+        let channels = 5
+        let validTokens = 7
+        let values = (0..<(channels * validTokens)).map { index in
+            bf16(Float((index % 17) - 8) / 4)
+        }
+        let arrayResult = try V2ANERelayout.relayout(
+            tokenMajor: values,
+            channels: channels,
+            validTokens: validTokens,
+            sourceStrides: [channels, 1]
+        )
+        let pointerResult = try values.withUnsafeBufferPointer { buffer in
+            try V2ANERelayout.relayout(
+                tokenMajorPointer: buffer.baseAddress!,
+                channels: channels,
+                validTokens: validTokens
+            )
+        }
+        XCTAssertEqual(pointerResult, arrayResult)
+    }
 }

@@ -591,14 +591,52 @@ internal final class V2RunnerAuxPipelines: @unchecked Sendable {
 public final class V2ANEPrefillRunner: @unchecked Sendable {
     public let compiledModelsDirectory: URL
     public let modelWindowMiB: Double
+    public let maxCachedChunks: Int
     private var cachedModels: [String: MLModel] = [:]
     private var cachedOrder: [String] = []
-    private let maxCachedChunks: Int = 2
+    private var missingModelNames: Set<String> = []
+    private var cachedSurfacePairs: [String: V2ANISurfacePair] = [:]
+    private var cachedSurfacePairOrder: [String] = []
+    private var cachedSurfacePairBytes = 0
+    private let maxCachedSurfacePairBytes = 64 * 1024 * 1024
     private let lock = NSLock()
 
-    public init(compiledModelsDirectory: URL, modelWindowMiB: Double = 64.0) {
+    private static func envMaxCachedChunks() -> Int {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_ANE_CHUNK_CACHE"] ?? "") ?? 2
+        return max(1, min(8, raw))
+    }
+
+    public init(
+        compiledModelsDirectory: URL,
+        modelWindowMiB: Double = 64.0,
+        maxCachedChunks: Int? = nil
+    ) {
         self.compiledModelsDirectory = compiledModelsDirectory
         self.modelWindowMiB = modelWindowMiB
+        self.maxCachedChunks = max(1, min(8, maxCachedChunks ?? Self.envMaxCachedChunks()))
+    }
+
+    deinit {
+        for pair in cachedSurfacePairs.values { pair.release() }
+    }
+
+    private func cachedSurfacePair(for layout: V2ANERelayout.Layout) throws -> V2ANISurfacePair {
+        let key = "\(layout.channels)x\(layout.validTokens)"
+        if let existing = cachedSurfacePairs[key] { return existing }
+        let allocation = try layout.surfacePairAllocationBytes()
+        while !cachedSurfacePairOrder.isEmpty,
+              (cachedSurfacePairBytes + allocation > maxCachedSurfacePairBytes || cachedSurfacePairs.count >= 8) {
+            let oldKey = cachedSurfacePairOrder.removeFirst()
+            if let old = cachedSurfacePairs.removeValue(forKey: oldKey) {
+                cachedSurfacePairBytes -= (try? old.layout.surfacePairAllocationBytes()) ?? 0
+                old.release()
+            }
+        }
+        let pair = try V2ANISurfacePair(layout: layout)
+        cachedSurfacePairs[key] = pair
+        cachedSurfacePairOrder.append(key)
+        cachedSurfacePairBytes += allocation
+        return pair
     }
 
     /// Evaluates one `[validTokens, inputChannels] -> [validTokens, outputChannels]` BF16 linear projection
@@ -614,8 +652,12 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
         outputBF16: UnsafeMutablePointer<UInt16>
     ) -> Bool {
         guard (1...V2ANEPrefillHelper.fixedTokens).contains(validTokens) else { return false }
+        if missingModelNames.contains(modelName) { return false }
         let modelURL = compiledModelsDirectory.appendingPathComponent("\(modelName).mlmodelc", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: modelURL.path) else { return false }
+        guard FileManager.default.fileExists(atPath: modelURL.path) else {
+            missingModelNames.insert(modelName)
+            return false
+        }
 
         lock.lock()
         defer { lock.unlock() }
@@ -646,17 +688,14 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
                 model = loaded
             }
 
-            let inValues = Array(UnsafeBufferPointer(start: inputBF16, count: validTokens * inputChannels))
             let relayouted = try V2ANERelayout.relayout(
-                tokenMajor: inValues,
+                tokenMajorPointer: inputBF16,
                 channels: inputChannels,
-                validTokens: validTokens,
-                sourceStrides: [inputChannels, 1]
+                validTokens: validTokens
             )
             let outLayout = try V2ANERelayout.makeLayout(channels: outputChannels, validTokens: validTokens)
             if inputChannels == outputChannels {
-                let pair = try V2ANISurfacePair(layout: relayouted.layout)
-                defer { pair.release() }
+                let pair = try cachedSurfacePair(for: relayouted.layout)
                 try pair.writeInput(relayouted)
                 guard let provider = pair.inputFeatureProvider else { return false }
                 let opts = MLPredictionOptions()
@@ -673,12 +712,8 @@ public final class V2ANEPrefillRunner: @unchecked Sendable {
                 }
                 return true
             } else {
-                let inPair = try V2ANISurfacePair(layout: relayouted.layout)
-                let outPair = try V2ANISurfacePair(layout: outLayout)
-                defer {
-                    inPair.release()
-                    outPair.release()
-                }
+                let inPair = try cachedSurfacePair(for: relayouted.layout)
+                let outPair = try cachedSurfacePair(for: outLayout)
                 try inPair.writeInput(relayouted)
                 guard let provider = inPair.inputFeatureProvider else { return false }
                 let opts = MLPredictionOptions()
