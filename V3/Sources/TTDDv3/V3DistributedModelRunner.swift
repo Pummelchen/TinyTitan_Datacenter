@@ -897,6 +897,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let mtpLmheadShareRows: [Int] = [1_920, 1_888, 1_888]
     private static let mtpLmheadSlotStride: Int = 6_291_456
     private static let mtpLmheadSlotBase: Int = V2MemoryArena.scratchRingBytes - 26 * 1_024 * 1_024
+    /// `3 MiB` gap (`2 MiB` gdp + `1 MiB` sparse) between ring-publish scratch (ends ≈27.2 MiB)
+    /// and MTP lm-head share slots (starts at `30.6875 MiB`): used by Block-40 MTP hop scratch so it
+    /// no longer clobbers target wave-0 router-bias/GDP staging (`V3-IDEA-21b`).
+    private static let mtpHopScratchBase: Int = V2MemoryArena.scratchRingBytes - 29 * 1_024 * 1_024
+    private static let v3MTPSeparateScratch: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_MTP_SEPARATE_SCRATCH"] != "0"
     private static let mtpLmheadLogitsShareOff: Int = 2_097_152
     private var stepEpoch: UInt64 = 1_024
     private var mtpSlotDescriptorTableStaged: Bool = false
@@ -1490,10 +1496,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             mtpSlotDescriptorTableStaged = true
         }
         let mtpBiasDst = scratchPtr
-            .advanced(by: wave0Scratch.gdpProjScratchOffset)
+            .advanced(by: Self.v3MTPSeparateScratch ? Self.mtpHopScratchBase : wave0Scratch.gdpProjScratchOffset)
             .assumingMemoryBound(to: Float.self)
         memcpy(mtpBiasDst, artifacts.routerBiasPointer(moeOrdinal: 28), 512 * 4)
-        self.staticWave0Staged = false
+        if !Self.v3MTPSeparateScratch { self.staticWave0Staged = false }
 
         let dummyHidden = [UInt16](repeating: 0x3C00, count: V2Constants.hiddenSize)
         let sessions = (0..<batchM).map { s in TreeDecodeSessionInput(sessionID: s, rootTokenID: 10 + s) }
@@ -3607,9 +3613,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 "session0_prop_keys": drafted.proposalsBySession[0].keys.sorted()
             ])
         }
-        // `draftSpeculativeTreesBlock40` uses `wave0Scratch.gdpProjScratchOffset` + `sparseScratchOffset`,
-        // so mark `staticWave0Staged = false` to re-stage target router biases + GDP `a_log`/`dt_bias` before verification!
-        self.staticWave0Staged = false
+        // `draftSpeculativeTreesBlock40` uses `wave0Scratch.gdpProjScratchOffset` + `sparseScratchOffset`
+        // unless the dedicated MTP hop scratch gap is enabled; mark `staticWave0Staged = false` to
+        // re-stage target router biases + GDP `a_log`/`dt_bias` before verification in the shared case!
+        if !Self.v3MTPSeparateScratch { self.staticWave0Staged = false }
 
         // 2. Acquire `(V - 1)` speculative scratch `GDP` slots per session (`S * (V - 1) <= 16` of the `36` slots `16..<52`)
         let scratchPerSession = V - 1
@@ -4015,7 +4022,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             mtpSlotDescriptorTableStaged = true
         }
         let mtpBiasDst = scratchPtr
-            .advanced(by: wave0Scratch.gdpProjScratchOffset)
+            .advanced(by: Self.v3MTPSeparateScratch ? Self.mtpHopScratchBase : wave0Scratch.gdpProjScratchOffset)
             .assumingMemoryBound(to: Float.self)
         memcpy(mtpBiasDst, artifacts.routerBiasPointer(moeOrdinal: 28), 512 * 4)
         self.staticWave0Staged = false
@@ -4255,8 +4262,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let codebooksOffset = artifacts.trunkLayout.codebooksOffsetInTrunk
         let ws = wave0Scratch
 
-        // Carve temporary MTP hop sub-offsets cleanly inside `ws.gdpProjScratchOffset` (2 MiB) + `ws.sparseScratchOffset` (1 MiB):
-        let mtpBiasOff    = ws.gdpProjScratchOffset // [512] F32 = 2,048 B (already staged by caller)
+        // Carve temporary MTP hop sub-offsets cleanly inside `ws.gdpProjScratchOffset` (2 MiB) + `ws.sparseScratchOffset` (1 MiB)
+        // or the dedicated 3 MiB scratch gap (`V3-IDEA-21b`, preserves target router-bias/GDP staging).
+        let mtpBiasOff    = Self.v3MTPSeparateScratch ? Self.mtpHopScratchBase : ws.gdpProjScratchOffset // [512] F32 = 2,048 B
         let embOff        = mtpBiasOff + 4_096      // [32, 3072] BF16 = 196,608 B
         let hidInOff      = embOff + 32 * 3_072 * 2 // [32, 3072] BF16 = 196,608 B
         let slice1536Off  = hidInOff + 32 * 3_072 * 2 // [32, 1536] BF16 = 98,304 B
@@ -4267,7 +4275,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let frontierHOff  = hOutOff + 32 * 3_072 * 2 // [32, 3072] BF16 = 196,608 B
 
         let maxVis = 264
-        let spQOff        = ws.sparseScratchOffset // [32, 1024] BF16 = 65,536 B
+        let spQOff        = Self.v3MTPSeparateScratch ? (Self.mtpHopScratchBase + 2 * 1_024 * 1_024) : ws.sparseScratchOffset // [32, 1024] BF16 = 65,536 B
         let spKOff        = spQOff + 32 * 1_024 * 2 // [32, 256] BF16 = 16,384 B
         let spVOff        = spKOff + 32 * 256 * 2   // [32, 256] BF16 = 16,384 B
         let spKIdxRawOff  = spVOff + 32 * 256 * 2   // [32, 128] BF16 = 8,192 B

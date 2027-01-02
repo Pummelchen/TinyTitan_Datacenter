@@ -885,3 +885,10 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
   - S2-distinct: A1 82.09 → B1 81.34 (−0.75 ms), A2 81.41 → B2 80.89 (−0.52 ms) — mean **−0.64 ms**; `seqs_head` identical.
   - S1: A1 63.60 → B1 64.37 (`+0.77`, outlier), A2 62.66 → B2 62.58 (−0.08); S4 `+0.72/−0.07` mixed/neutral; all `V3-PROBE-SEQ` hashes identical (`1654fc495c` / `e67c282821`).
 - Tree-MTP single-session probe identical all 4 ranks (`accept_per_step=1.5853658536585367`, `tokens=65`, `16.72 tok/s`); 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
+
+## 2027-01-02 — Batch 15: dedicated 3 MiB MTP hop scratch (`V3-IDEA-21b`)
+
+- Carved Block-40 MTP hop scratch (`2 MiB` gdp-equivalent + `1 MiB` sparse-equivalent, 804 KB used max) into the unused gap `[scratchRingBytes - 29 MiB, scratchRingBytes - 26 MiB)` = `[27.6875 MiB, 30.6875 MiB)` between ring-publish scratch (ends ≈27.2 MiB) and MTP lm-head share slots (starts `30.6875 MiB`); `mtpHopScratchBase = scratchRingBytes - 29 MiB` is 16 KiB aligned and exactly 3 MiB before `mtpLmheadSlotBase`. Default-on `TTDD_V3_MTP_SEPARATE_SCRATCH=0` restores the old `wave0Scratch.gdpProjScratchOffset`/`sparseScratchOffset` aliasing.
+- With separate scratch, `draftSpeculativeTreesBlock40` no longer clobbers target wave-0 router-bias/GDP staging (`routerBiasStagingOffset` 57 KiB + `a_log`/`dt_bias`), so `staticWave0Staged` is no longer reset after each draft and `stageRouterBiasesAndGDPParams` is not re-run before verification.
+- Interleaved 4-node paired A/B on Tree-MTP single-session probe (`A=off, B=on`): A1 `99.18 ms / 15.98 tok/s`, B1 `94.78 ms / 16.73 tok/s` (−4.41 ms); A2 `100.09 ms / 15.84 tok/s`, B2 `96.02 ms / 16.51 tok/s` (−4.07 ms); `accept_per_step=1.5853658536585367`, `tokens=65` identical on ranks 0 and 3.
+- Default-on verification on bundle `b8493d613c467d04dc3a0525982b2540`: Tree-MTP single-session probe all 4 ranks identical (`94.947 ms / 16.70 tok/s`, `tokens=65`, `accept_per_step=1.5853658536585367`); Tree-MTP stochastic probe PASS 4/4 (1 test, 0 failures, ~6.3 s/rank).
