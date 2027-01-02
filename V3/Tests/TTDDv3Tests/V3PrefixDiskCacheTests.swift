@@ -160,6 +160,25 @@ final class V3PrefixDiskCacheTests: XCTestCase {
         let warm = [3: [7, 9, 11], 28: [1, 2]]
         let warmData = try XCTUnwrap(V2PrefixDiskCache.encodeWarm(warm))
         XCTAssertEqual(V2PrefixDiskCache.decodeWarm(warmData), warm)
+
+        // Verify `maxSnapshotTokens` supports up to `65,536` wired tokens and streaming SHA-256 round-trips
+        // `> 16,384`-token (`16,448`-token = `257`-page) snapshots cleanly (`V3-IDEA-49`)!
+        XCTAssertGreaterThanOrEqual(V2PrefixDiskCache.maxSnapshotTokens, 65_536)
+        let largePages = 257 // 16,448 tokens (> old 16,384 clamp!)
+        let largeSnap = V2PrefixSnapshot(
+            tokens: Array(0..<(largePages * 64)),
+            createdAt: 4567.0,
+            ttlSeconds: 7200,
+            isPinned: false,
+            pageData: Array(repeating: page, count: largePages),
+            indexerData: Array(repeating: indexer, count: largePages),
+            gdpData: gdp
+        )
+        let largeEncoded = try XCTUnwrap(V2PrefixDiskCache.encode(largeSnap))
+        let largeDecoded = try XCTUnwrap(V2PrefixDiskCache.decode(largeEncoded))
+        XCTAssertEqual(largeDecoded.tokens.count, largePages * 64)
+        XCTAssertEqual(largeDecoded.pageData.count, largePages)
+        XCTAssertEqual(largeDecoded.gdpData[0], 0x5A)
     }
 
     func testPoolPrefixExportRestoreAndCacheStoreLayers() throws {

@@ -305,6 +305,11 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
 
     private var lock = os_unfair_lock_s()
     private var accessTick: UInt64 = 1
+    /// Monotonic counter incremented whenever ANY Tier-1 KV page slot is evicted/demoted/freed
+    /// or ANY session's page-ID list changes (open/close/fork/restore/new page/CoW clone/Radix dedup).
+    /// Unchanged on the `63/64` single-token decode steps that merely append into an already-Tier-1
+    /// unshared partial tail page (`V3-IDEA-22` / `V3-IDEA-51` `O(1)` `selectedRows` cache!).
+    private var tier1TopologyGeneration: UInt64 = 1
 
     // Logical pages
     private var pages: [LogicalPageMeta?] = []
@@ -529,6 +534,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                         throw StatePoolError.hashCollision(h)
                     }
                     accessTick &+= 1
+                    tier1TopologyGeneration &+= 1
                     var updated = meta
                     updated.refCount &+= 1
                     updated.lastAccessTick = accessTick
@@ -546,6 +552,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                     chunkHash: h,
                     tokenIDs: chunkTokens
                 )
+                tier1TopologyGeneration &+= 1
                 sessionPages[sessionID].append(newPageID)
                 sessionChainHashes[sessionID].append(h)
                 sessionPartialTokens[sessionID].removeAll(keepingCapacity: true)
@@ -561,6 +568,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 }
                 let parentHash = sessionChainHashes[sessionID].last ?? seedHash
                 let tailID = try allocateFreshLogicalPageLocked(tokenFill: 0, chunkHash: nil, tokenIDs: [])
+                tier1TopologyGeneration &+= 1
                 sessionPages[sessionID].append(tailID)
                 // This entry remains the parent hash until the tail becomes full.
                 sessionChainHashes[sessionID].append(parentHash)
@@ -582,6 +590,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                     }
                     oldAfterClone.refCount &-= 1
                     pages[tailID] = oldAfterClone
+                    tier1TopologyGeneration &+= 1
                     sessionPages[sessionID][lastIdx] = clonedID
                 }
             }
@@ -622,6 +631,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                         throw StatePoolError.hashCollision(foldedHash)
                     }
                     accessTick &+= 1
+                    tier1TopologyGeneration &+= 1
                     var updated = existingMeta
                     updated.refCount &+= 1
                     updated.lastAccessTick = accessTick
@@ -1112,19 +1122,20 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         var payloadPageIDs = view.logicalPageIDs
         os_unfair_lock_lock(&lock)
         do {
-            for index in payloadPageIDs.indices {
-                let pid = payloadPageIDs[index]
-                guard var meta = pages[pid], meta.refCount > 0 else {
-                    throw StatePoolError.invalidPageID(pid)
-                }
+        for (index, pid) in payloadPageIDs.enumerated() {
+            if var meta = pages[pid], meta.refCount > 0 {
                 if meta.refCount > 1 {
                     let clonedID = try cloneLogicalPageLocked(pid)
                     meta.refCount &-= 1
                     pages[pid] = meta
+                    tier1TopologyGeneration &+= 1
                     sessionPages[sessionID][index] = clonedID
                     payloadPageIDs[index] = clonedID
                 }
+            } else {
+                throw StatePoolError.invalidPageID(pid)
             }
+        }
         } catch {
             os_unfair_lock_unlock(&lock)
             throw error
@@ -1282,6 +1293,86 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             if returnedSlots.insert(dstT1).inserted { t1Slots.append(dstT1) }
         }
         return t1Slots
+    }
+
+    /// Ensures all `logicalPageIDs` reside in Tier-1 `IOGPU`, updates their pin epochs,
+    /// and returns `(bindings, tier1TopologyGeneration)` in a single lock acquisition
+    /// (`V3-IDEA-22`: halves `os_unfair_lock` acquisitions vs separate `ensure` + `describe`!).
+    public func ensureAndDescribeTier1Pages(
+        logicalPageIDs: [Int],
+        epoch: UInt64? = nil,
+        activeGPUEpoch: UInt64 = 0
+    ) throws -> (bindings: [LogicalPageBinding], generation: UInt64) {
+        _ = try ensurePagesInTier1IOGPU(
+            logicalPageIDs: logicalPageIDs,
+            epoch: epoch,
+            activeGPUEpoch: activeGPUEpoch
+        )
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        var out: [LogicalPageBinding] = []
+        out.reserveCapacity(logicalPageIDs.count)
+        for pid in logicalPageIDs {
+            guard pid >= 0 && pid < pages.count,
+                  let meta = pages[pid],
+                  meta.refCount > 0 && !deferredFreePages.contains(pid) else {
+                throw StatePoolError.invalidPageID(pid)
+            }
+            out.append(
+                LogicalPageBinding(
+                    logicalPageID: pid,
+                    tokenFill: meta.tokenFill,
+                    indexerBaseSlot: meta.indexerBaseSlot,
+                    location: meta.location
+                )
+            )
+        }
+        return (out, tier1TopologyGeneration)
+    }
+
+    /// `O(pages)` fast path for `populateSelectedPrefixRows` (`<= 2,048` tokens, `V3-IDEA-22`):
+    /// If `tier1TopologyGeneration == expectedGeneration`, verifies every page of `sessionID` is still
+    /// resident in Tier-1 `IOGPU`, refreshes `lastAccessTick` + `tier1PinEpoch` under ONE lock without
+    /// allocating `Set<Int>` or `[LogicalPageBinding]`, and returns the tail page's `(t1Slot, tokenFill)`.
+    public func tryPinUnchangedTier1SessionPrefix(
+        sessionID: Int,
+        expectedGeneration: UInt64,
+        expectedTokenLength: Int,
+        epoch: UInt64
+    ) -> (tailT1Slot: Int, tailTokenFill: Int)? {
+        guard (0..<configuredMaxSessions).contains(sessionID) else { return nil }
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        guard sessionActive[sessionID],
+              tier1TopologyGeneration == expectedGeneration,
+              sessionTokenCount[sessionID] == expectedTokenLength,
+              expectedTokenLength > 0
+        else { return nil }
+        let pageIDs = sessionPages[sessionID]
+        guard !pageIDs.isEmpty else { return nil }
+        for pid in pageIDs {
+            guard pid >= 0 && pid < pages.count,
+                  let meta = pages[pid],
+                  meta.refCount > 0 && !deferredFreePages.contains(pid),
+                  case .tier1IOGPU(_) = meta.location
+            else { return nil }
+        }
+        var lastSlot = -1
+        var lastFill = 0
+        for pid in pageIDs {
+            var meta = pages[pid]!
+            guard case .tier1IOGPU(let slot) = meta.location else { return nil }
+            accessTick &+= 1
+            meta.lastAccessTick = accessTick
+            if epoch > tier1PinEpoch[slot] {
+                tier1PinEpoch[slot] = epoch
+            }
+            pages[pid] = meta
+            lastSlot = slot
+            lastFill = meta.tokenFill
+        }
+        guard lastSlot >= 0, lastFill > 0 else { return nil }
+        return (lastSlot, lastFill)
     }
 
     // MARK: - Speculative Tree-GDP Scratch Slot Management (`36` Scratch Slots `16..<52`)
@@ -1982,6 +2073,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         pages[pid] = updated
         tier1SlotOwner[slot] = -1
         tier1PinEpoch[slot] = 0
+        tier1TopologyGeneration &+= 1
         return true
     }
 
@@ -2138,6 +2230,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         pages[pid] = updated
         tier1SlotOwner[slot] = -1
         tier1PinEpoch[slot] = 0
+        tier1TopologyGeneration &+= 1
         tier3DiskPageCount += 1
         kvSSDSpills &+= 1
         return true
@@ -2343,6 +2436,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             }
             tier1SlotOwner[slot] = -1
             tier1PinEpoch[slot] = 0
+            tier1TopologyGeneration &+= 1
             freeTier1Slots.append(slot)
         case .tier2PosixQ8(let slot):
             freeTier2RangeLocked(slot, count: Self.tier2Q8AddressPages)
@@ -2366,6 +2460,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     }
 
     private func releaseSessionPagesLocked(_ sessionID: Int) throws {
+        tier1TopologyGeneration &+= 1
         for pid in sessionPages[sessionID] {
             try releasePageReferenceLocked(pid)
         }
@@ -2417,7 +2512,23 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         return UInt8(clamping: Int(clamped))
     }
 
+    private static let useNEONQ4KVCodec: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_NEON_KV_Q4"] != "0"
+
     public static func packQ8PageToQ4(srcQ8: UnsafeRawPointer, dstQ4: UnsafeMutableRawPointer) {
+        let groups = kvPageTokens * sparseLayerCount * 8
+        if useNEONQ4KVCodec {
+            ttddKVPackQ8ToQ4Groups(
+                srcQ8.assumingMemoryBound(to: UInt8.self),
+                dstQ4.assumingMemoryBound(to: UInt8.self),
+                Int32(groups)
+            )
+            return
+        }
+        packQ8PageToQ4ScalarReference(srcQ8: srcQ8, dstQ4: dstQ4)
+    }
+
+    public static func packQ8PageToQ4ScalarReference(srcQ8: UnsafeRawPointer, dstQ4: UnsafeMutableRawPointer) {
         // Each 64-element Group-64 half-row is independently dequantized and
         // requantized with the same affine rules as NanoKVCompressionMode.q4Group64.
         let groups = kvPageTokens * sparseLayerCount * 8
@@ -2464,6 +2575,19 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     }
 
     public static func unpackQ4PageToQ8(srcQ4: UnsafeRawPointer, dstQ8: UnsafeMutableRawPointer) {
+        let groups = kvPageTokens * sparseLayerCount * 8
+        if useNEONQ4KVCodec {
+            ttddKVUnpackQ4ToQ8Groups(
+                srcQ4.assumingMemoryBound(to: UInt8.self),
+                dstQ8.assumingMemoryBound(to: UInt8.self),
+                Int32(groups)
+            )
+            return
+        }
+        unpackQ4PageToQ8ScalarReference(srcQ4: srcQ4, dstQ8: dstQ8)
+    }
+
+    public static func unpackQ4PageToQ8ScalarReference(srcQ4: UnsafeRawPointer, dstQ8: UnsafeMutableRawPointer) {
         let groups = kvPageTokens * sparseLayerCount * 8
         let src = srcQ4.assumingMemoryBound(to: UInt8.self)
         let dst = dstQ8.assumingMemoryBound(to: UInt8.self)

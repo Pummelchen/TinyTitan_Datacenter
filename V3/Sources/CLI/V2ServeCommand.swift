@@ -293,12 +293,15 @@ public enum V2ServeCommand {
                 }
 
                 let promptIDs: [Int]
+                let promptMilestones: [Int]
                 do {
-                    promptIDs = try Mistral5NanoServeCommand.tokenizePrompt(
+                    let detailed = try Mistral5NanoServeCommand.tokenizePromptDetailed(
                         prompt,
                         tokenizer: tokenizer,
                         mediaExpansions: attachments.isEmpty ? nil : mediaExpansions
                     )
+                    promptIDs = detailed.tokens
+                    promptMilestones = detailed.milestones
                 } catch {
                     throw OpenAIServerError.invalidRequest("invalid Mistral V2 prompt: \(error)")
                 }
@@ -461,6 +464,7 @@ public enum V2ServeCommand {
                     temperature: effectiveTemp,
                     minP: effectiveMinP,
                     seed: sampling.seed,
+                    prefixMilestones: attachments.isEmpty ? promptMilestones : [],
                     visionEmbeddingsBF16: visionEmbeddingsBF16,
                     tokenMaskSource: tokenMaskSource,
                     onKeepalive: {

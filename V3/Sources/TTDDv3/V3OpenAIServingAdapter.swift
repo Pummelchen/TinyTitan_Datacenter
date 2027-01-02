@@ -24,6 +24,10 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
         public let temperature: Float
         public let minP: Float
         public let seed: UInt64
+        /// Aligned `64`-token prefix milestones (e.g., end of static system+tools preamble) to capture
+        /// into `pinnedPrefixCheckpoints` + `V2PrefixDiskCache` during prefill so requests carrying
+        /// the same `tools` catalog hit the system+tools prefix even when user messages differ (`V3-IDEA-49`)!
+        public let prefixMilestones: [Int]
         /// Optional Pixtral multimodal vision `BF16` `[3072]` embeddings keyed by prompt token index.
         public let visionEmbeddingsBF16: [Int: [UInt16]]
         /// Optional stateful XGrammar token mask source (updated after every accepted token on Rank 0 & broadcast per step).
@@ -40,6 +44,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             temperature: Float = Mistral5NanoSamplingPolicy.temperature,
             minP: Float = Mistral5NanoSamplingPolicy.minP,
             seed: UInt64 = 0x5454_4444_5632_0001,
+            prefixMilestones: [Int] = [],
             visionEmbeddingsBF16: [Int: [UInt16]] = [:],
             tokenMaskSource: (any DistributedTokenMaskSource)? = nil,
             onKeepalive: (@Sendable () throws -> Void)? = nil,
@@ -52,6 +57,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             self.temperature = temperature
             self.minP = minP
             self.seed = seed
+            self.prefixMilestones = prefixMilestones
             self.visionEmbeddingsBF16 = visionEmbeddingsBF16
             self.tokenMaskSource = tokenMaskSource
             self.onKeepalive = onKeepalive
@@ -545,17 +551,30 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
                     // Advance up to `64` tokens when no decode sessions are waiting (`2 x 32`-token batched GEMMs)
                     // or `16` tokens interleaved between decode steps (`active decode p99 ITL <= 180 ms`),
-                    // stopping cleanly at `alignedTarget` (`>= 128`) so multi-chunk prompts also pin a reusable prefix!
-                    let alignedTarget = (job.promptTokens.count / V2SequentialPrefill.radixPageTokens)
-                        * V2SequentialPrefill.radixPageTokens
+                    // stopping cleanly at any `64`-aligned system+tools milestone (`>= 64`) and `alignedTarget` (`>= 128`)
+                    // so tool-bearing requests with distinct user queries share the system+tools prefix (`V3-IDEA-49`)!
+                    let pageToks = V2SequentialPrefill.radixPageTokens
+                    let alignedTarget = (job.promptTokens.count / pageToks) * pageToks
+                    var candidateCheckpoints = Set<Int>()
+                    if alignedTarget >= 128 && alignedTarget < job.promptTokens.count {
+                        candidateCheckpoints.insert(alignedTarget)
+                    }
+                    for rawMilestone in job.prefixMilestones {
+                        let alignedMilestone = (rawMilestone / pageToks) * pageToks
+                        if alignedMilestone >= pageToks && alignedMilestone < job.promptTokens.count {
+                            candidateCheckpoints.insert(alignedMilestone)
+                        }
+                    }
+                    let sortedCheckpoints = candidateCheckpoints.sorted()
                     let maxChunk = decodeReadyIDs.isEmpty ? 64 : 16
                     let rangeStart = pfSlot.prefillCursor
                     let rem = job.promptTokens.count - rangeStart
                     var take = min(maxChunk, rem)
-                    if job.visionEmbeddingsBF16.isEmpty && alignedTarget >= 128
-                        && rangeStart < alignedTarget && (rangeStart + take) > alignedTarget
+                    if job.visionEmbeddingsBF16.isEmpty,
+                       let nextCkpt = sortedCheckpoints.first(where: { $0 > rangeStart }),
+                       (rangeStart + take) > nextCkpt
                     {
-                        take = alignedTarget - rangeStart
+                        take = nextCkpt - rangeStart
                     }
                     let rangeEnd = rangeStart + take
                     let slice = Array(job.promptTokens[rangeStart..<rangeEnd])
@@ -570,8 +589,8 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     }
 
                     let captureAlignedPrefix: [Int]? = (
-                        job.visionEmbeddingsBF16.isEmpty && alignedTarget >= 128 && rangeEnd == alignedTarget
-                    ) ? Array(job.promptTokens.prefix(alignedTarget)) : nil
+                        job.visionEmbeddingsBF16.isEmpty && candidateCheckpoints.contains(rangeEnd)
+                    ) ? Array(job.promptTokens.prefix(rangeEnd)) : nil
                     let isTerminalChunk = (rangeEnd >= job.promptTokens.count)
 
                     let lastTok = try runLockstepPrefillChunk(

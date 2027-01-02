@@ -431,31 +431,77 @@ final class V3PerformanceProbeTests: XCTestCase {
                 arenaProfile: officialServeArenaProfile()
             )
         )
-        let prompt = try promptTokens(rank: rank)
+        let basePrompt = try promptTokens(rank: rank)
+        let env = ProcessInfo.processInfo.environment
+        let targetTokens = Int(env["TTDD_V3_PREFILL_LONG_TOKENS"] ?? "") ?? 0
+        let decodeSteps = max(1, Int(env["TTDD_V3_PREFILL_DECODE_STEPS"] ?? "") ?? 4)
+        let testWarmReuse = env["TTDD_V3_PREFILL_WARM_REUSE"] == "1"
+        let prompt: [Int]
+        if targetTokens > basePrompt.count {
+            let body = basePrompt.count > 1 ? Array(basePrompt.dropFirst()) : basePrompt
+            var expanded = [basePrompt[0]]
+            expanded.reserveCapacity(targetTokens)
+            while expanded.count < targetTokens {
+                let take = min(body.count, targetTokens - expanded.count)
+                expanded.append(contentsOf: body.prefix(take))
+            }
+            prompt = expanded
+        } else {
+            prompt = basePrompt
+        }
+
+        let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
         try runner.openSession(0, seed: 0x2026_0102_4800)
         defer { try? runner.closeSession(0) }
         let tP0 = V2Trace.continuousTimeMicroseconds()
         var next = try runner.prefillSession(
-            sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false
+            sessionID: 0,
+            promptTokens: prompt,
+            captureAlignedPrefixCheckpoint: testWarmReuse
         )
         let prefillUs = V2Trace.continuousTimeMicroseconds() - tP0
+        let coldFirstToken = next
         var stepMs: [Double] = []
-        for _ in 0..<4 {
+        for _ in 0..<decodeSteps {
             let t0 = V2Trace.continuousTimeMicroseconds()
             let out = try runner.stepDecodeK0(activeSessions: [(0, next)])
             next = out[0]
             stepMs.append(Double(V2Trace.continuousTimeMicroseconds() - t0) / 1_000.0)
         }
-        V2Trace.emit([
+
+        var warmPrefillMs: Double? = nil
+        var warmFirstToken: Int? = nil
+        if testWarmReuse {
+            try runner.openSession(1, seed: 0x2026_0102_4801)
+            defer { try? runner.closeSession(1) }
+            let tW0 = V2Trace.continuousTimeMicroseconds()
+            let wNext = try runner.prefillSession(
+                sessionID: 1,
+                promptTokens: prompt,
+                captureAlignedPrefixCheckpoint: false
+            )
+            warmPrefillMs = Double(V2Trace.continuousTimeMicroseconds() - tW0) / 1_000.0
+            warmFirstToken = wNext
+            XCTAssertEqual(wNext, coldFirstToken, "warm pinned-checkpoint prefill must emit identical greedy token")
+        }
+        let swapAfter = V2AdaptiveWaveEngine.swapSnapshot()
+        let swapDelta = Int(V2AdaptiveWaveEngine.swapoutsDelta(before: swapBefore, after: swapAfter))
+        var payload: [String: Any] = [
             "task": "V3-PREFILL-PROBE",
             "rank": rank,
             "prompt_tokens": prompt.count,
             "prefill_ms": Double(prefillUs) / 1_000.0,
+            "prefill_tok_s": Double(prompt.count) / max(1e-6, Double(prefillUs) / 1_000_000.0),
             "first_step_ms": stepMs[0],
-            "step2_ms": stepMs[1],
+            "step2_ms": stepMs.count > 1 ? stepMs[1] : stepMs[0],
             "steps_ms": stepMs,
-            "first_token": next,
-        ])
+            "first_token": coldFirstToken,
+            "last_token": next,
+            "swapouts_delta": swapDelta,
+        ]
+        if let warmPrefillMs { payload["warm_prefill_ms"] = warmPrefillMs }
+        if let warmFirstToken { payload["warm_first_token"] = warmFirstToken }
+        V2Trace.emit(payload)
     }
 }
 

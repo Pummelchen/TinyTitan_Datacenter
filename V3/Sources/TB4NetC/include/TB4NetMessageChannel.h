@@ -293,6 +293,13 @@ void ttdd_shortcut_pool_submit_async(ttdd_shortcut_pool_t *pool,
                                      int chunk_rows);
 void ttdd_shortcut_pool_wait_async(ttdd_shortcut_pool_t *pool);
 
+/* Bit-exact NEON Group-64 `q8 <-> q4` Sparse MQA KV page pack/unpack
+ * (`V3-IDEA-22` / `V3-IDEA-51`: `68 B <-> 36 B` per 64-element half-row group). */
+void ttdd_kv_pack_q8_to_q4_groups(const uint8_t *src_q8, uint8_t *dst_q4, int groups);
+void ttdd_kv_unpack_q4_to_q8_groups(const uint8_t *src_q4, uint8_t *dst_q8, int groups);
+float ttdd_dsa_sum_layer_page_max(const float *scores_base, int num_layers,
+                                  int clamped_tokens, int tok_start, int tok_end);
+
 #ifdef __cplusplus
 }
 #endif

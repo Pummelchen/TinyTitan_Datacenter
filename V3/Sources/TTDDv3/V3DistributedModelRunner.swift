@@ -925,9 +925,38 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private var wave1GDPMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
     private var wave0SparseMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
     private var wave1SparseMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
+    private var sparseBlockHandlesList: [(Int, V2TrunkTensorLayout.SparseBlockHandles)] = []
     private var shortcutWorkerPool: OpaquePointer? = nil
     private var profile0Streamer: V2Profile0MXFP4Streamer?
     public let sourcePackagesDirectory: URL?
+
+    // Per-session KV `selectedRows` cache (`<= 2,048` tokens) + `> 2,048` DSA interior-page stride cache (`V3-IDEA-22`)
+    private struct SessionKVRowCacheEntry {
+        var valid: Bool = false
+        var generation: UInt64 = 0
+        var tokenLength: Int = 0
+        var waveRingOffset: Int = -1
+        var waveSessions: Int = 0
+        var sIdx: Int = -1
+        var maxU: Int = 0
+        var selectedRowsOffset: Int = -1
+    }
+    private struct SessionDSAPageCacheEntry {
+        var valid: Bool = false
+        var generation: UInt64 = 0
+        var baseTokenLength: Int = 0
+        var pageCount: Int = 0
+        var neededCount: Int = 0
+        var scoredTopPages: [Int] = []
+    }
+    private var sessionKVRowCaches: [SessionKVRowCacheEntry] = Array(
+        repeating: SessionKVRowCacheEntry(),
+        count: V2RadixCoWStatePool.maxSessions
+    )
+    private var sessionDSAPageCaches: [SessionDSAPageCacheEntry] = Array(
+        repeating: SessionDSAPageCacheEntry(),
+        count: V2RadixCoWStatePool.maxSessions
+    )
 
     // Per-session Tree-MTP v3 state (`0..<16`) + pinned Radix-CoW prefix checkpoints (`<= 5` slots `52..<57`)
     private var sessionMTPStates: [V2SessionTreeMTPState]
@@ -1147,6 +1176,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_BF16_TAIL"] != "0"
     private static let v3PrecomputeMulti4: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_PRECOMPUTE_MULTI4"] != "0"
+    private static let v3KVRowCacheEnabled: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_KV_ROW_CACHE"] == "1"
+    private static let v3KVRowCacheVerify: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_KV_ROW_CACHE_VERIFY"] == "1"
+    private static let v3DSAVectorMaxEnabled: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_DSA_VEC_MAX"] != "0"
+    private static let v3DSAPageCacheStride: Int = {
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_DSA_PAGE_CACHE_STRIDE"] ?? "") ?? 1
+        return max(1, min(64, raw))
+    }()
     /// `V3-IDEA-33` persistent lock-free/condvar-parked `CPU_SHORTCUT` worker pool (default `"2p2e"`):
     /// `"0"` / `"off"` = legacy GCD `concurrentPerform` + `DispatchGroup`;
     /// `"2p2e"` (default) = 2 P-core + 2 E-core helpers; `"2p"` = 2 P-core helpers; `"1p2e"` = 1 P-core + 2 E-core helpers.
@@ -1606,6 +1645,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         self.wave0SparseMulti4Templates = t0.sparse
         self.wave1GDPMulti4Templates = t1.gdp
         self.wave1SparseMulti4Templates = t1.sparse
+        self.sparseBlockHandlesList = loaded.trunkLayout.blocks.compactMap { bh -> (Int, V2TrunkTensorLayout.SparseBlockHandles)? in
+            if case .sparse(let spH) = bh.attention {
+                return (bh.descriptor.sparseOrdinal, spH)
+            }
+            return nil
+        }
         if let cfg = Self.v3ShortcutPoolConfig {
             self.shortcutWorkerPool = ttddShortcutPoolCreate(cfg.pWorkers, cfg.eWorkers)
         }
@@ -2811,6 +2856,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         try statePool.openSession(sessionID)
         let effectiveSeed = seed ?? (0x5454_4444_5632_0000 &+ UInt64(sessionID))
         sessionMTPStates[sessionID].reset(seed: effectiveSeed)
+        if (0..<sessionKVRowCaches.count).contains(sessionID) {
+            sessionKVRowCaches[sessionID].valid = false
+            sessionDSAPageCaches[sessionID].valid = false
+        }
     }
 
     public func closeSession(_ sessionID: Int) throws {
@@ -2818,6 +2867,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         defer { stepLock.unlock() }
         try statePool.closeSession(sessionID)
         sessionMTPStates[sessionID].reset(seed: 0x5454_4444_5632_0000 &+ UInt64(sessionID))
+        if (0..<sessionKVRowCaches.count).contains(sessionID) {
+            sessionKVRowCaches[sessionID].valid = false
+            sessionDSAPageCaches[sessionID].valid = false
+        }
     }
 
     // MARK: - Persistent Prefix Disk Cache (`.prefixSnapshot` / `.prefixTrie` / `.expertWarm`)
@@ -2895,6 +2948,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             gdpState: snap.gdpData
         )
         try statePool.restorePrefixSnapshot(into: sessionID, payload: payload)
+        if (0..<sessionKVRowCaches.count).contains(sessionID) {
+            sessionKVRowCaches[sessionID].valid = false
+            sessionDSAPageCaches[sessionID].valid = false
+        }
         sessionMTPStates[sessionID].mtpCommittedPosition = 0
         sessionMTPStates[sessionID].pendingEagleTokens.removeAll(keepingCapacity: true)
         sessionMTPStates[sessionID].pendingEagleHiddensBF16.removeAll(keepingCapacity: true)
@@ -3007,6 +3064,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             checkpoint: entry.checkpoint,
             expectedPrefixTokens: prefixTokens
         )
+        if (0..<sessionKVRowCaches.count).contains(sessionID) {
+            sessionKVRowCaches[sessionID].valid = false
+            sessionDSAPageCaches[sessionID].valid = false
+        }
         sessionMTPStates[sessionID].mtpCommittedPosition = 0
         sessionMTPStates[sessionID].pendingEagleTokens.removeAll(keepingCapacity: true)
         sessionMTPStates[sessionID].pendingEagleHiddensBF16.removeAll(keepingCapacity: true)
@@ -3057,7 +3118,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if let alignedPrefix = fullAlignedPrefixIfCapturing, visionEmbeddingsBF16.isEmpty {
             try maybeCaptureAlignedPrefixCheckpoint(
                 sessionID: sessionID,
-                alignedPrefixTokens: alignedPrefix
+                alignedPrefixTokens: alignedPrefix,
+                forcePersistMilestone: alignedPrefix.count < 128
             )
         }
         return lastTok
@@ -3078,6 +3140,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         promptTokens: [Int],
         visionEmbeddingsBF16: [Int: [UInt16]] = [:],
         captureAlignedPrefixCheckpoint: Bool = true,
+        prefixMilestones: [Int] = [],
         activeDecodeSessions: @escaping () -> Int = { 0 },
         onDecodeYield: @escaping () throws -> Void = {},
         onBoundary: @escaping () throws -> Void = {},
@@ -3111,6 +3174,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         checkpoint: match.checkpoint,
                         expectedPrefixTokens: match.tokens
                     )
+                    if (0..<sessionKVRowCaches.count).contains(sessionID) {
+                        sessionKVRowCaches[sessionID].valid = false
+                        sessionDSAPageCaches[sessionID].valid = false
+                    }
                     sessionMTPStates[sessionID].mtpCommittedPosition = 0
                     sessionMTPStates[sessionID].pendingEagleTokens.removeAll(keepingCapacity: true)
                     sessionMTPStates[sessionID].pendingEagleHiddensBF16.removeAll(keepingCapacity: true)
@@ -3147,7 +3214,20 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         var lastGreedyToken = 0
         // 2. Execute each `<= 512`-token chunk in batched `B <= 32`-token causal sub-batches inside `wave0Scratch`
         //    (`32x` higher trunk arithmetic intensity than 1-token loops -> `> 130..170 tok/s` cold prefill with `0` extra buffers!)
-        let alignedTarget = (promptTokens.count / V2SequentialPrefill.radixPageTokens) * V2SequentialPrefill.radixPageTokens
+        let pageToks = V2SequentialPrefill.radixPageTokens
+        let alignedTarget = (promptTokens.count / pageToks) * pageToks
+        var milestoneBoundaries = Set<Int>()
+        for rawM in prefixMilestones {
+            let alignedM = (rawM / pageToks) * pageToks
+            if alignedM >= pageToks && alignedM < promptTokens.count {
+                milestoneBoundaries.insert(alignedM)
+            }
+        }
+        var captureBoundaries = milestoneBoundaries
+        if alignedTarget >= 128 && alignedTarget < promptTokens.count {
+            captureBoundaries.insert(alignedTarget)
+        }
+        let sortedCaptureBoundaries = captureBoundaries.sorted()
         for chunk in plan.chunks {
             var cursor = chunk.tokenRange.lowerBound
             while cursor < chunk.tokenRange.upperBound {
@@ -3158,13 +3238,14 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 let activeDec = activeDecodeSessions()
                 // Use 32-token batched GEMM when idle (maximum prefill tok/s) or 16-token sub-batches when interleaving with decode.
                 // Because `restoredPrefixCount` is always a multiple of `64` and `maxSubBatch` (`16` or `32`) divides `64`,
-                // `subEnd` hits `alignedTarget` (`>= 128`) on the dot when `alignedTarget < promptTokens.count`!
+                // `subEnd` hits every `64`-aligned milestone / `alignedTarget` boundary on the dot!
                 let maxSubBatch = activeDec > 0 ? 16 : 32
                 var subEnd = min(chunk.tokenRange.upperBound, cursor + maxSubBatch)
-                if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty
-                    && alignedTarget >= 128 && cursor < alignedTarget && subEnd > alignedTarget
+                if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty,
+                   let nextBound = sortedCaptureBoundaries.first(where: { $0 > cursor }),
+                   subEnd > nextBound
                 {
-                    subEnd = alignedTarget
+                    subEnd = nextBound
                 }
                 let subTokens = Array(promptTokens[cursor..<subEnd])
                 var subVision: [Int: [UInt16]] = [:]
@@ -3184,14 +3265,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 )
                 cursor = subEnd
 
-                // Pin an aligned 64-token-multiple prefix checkpoint right when `sessionTokenCount == alignedTarget` (`< promptTokens.count`
-                // so subsequent identical-prefix requests restore `alignedTarget` tokens in `< 0.5 ms` and prefill only the suffix!)
+                // Pin an aligned 64-token-multiple prefix checkpoint right when `sessionTokenCount` hits a static
+                // system+tools milestone (`>= 64`) or `alignedTarget` (`>= 128`) so subsequent identical-prefix requests
+                // restore in `< 0.5 ms` and prefill only the suffix!
                 if captureAlignedPrefixCheckpoint && visionEmbeddingsBF16.isEmpty
-                    && alignedTarget >= 128 && cursor == alignedTarget
+                    && captureBoundaries.contains(cursor)
                 {
                     try maybeCaptureAlignedPrefixCheckpoint(
                         sessionID: sessionID,
-                        alignedPrefixTokens: Array(promptTokens.prefix(alignedTarget))
+                        alignedPrefixTokens: Array(promptTokens.prefix(cursor)),
+                        forcePersistMilestone: milestoneBoundaries.contains(cursor)
                     )
                 }
 
@@ -3203,34 +3286,38 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         return lastGreedyToken
     }
 
-    private func maybeCaptureAlignedPrefixCheckpoint(sessionID: Int, alignedPrefixTokens: [Int]) throws {
-        guard alignedPrefixTokens.count >= 128,
+    private func maybeCaptureAlignedPrefixCheckpoint(
+        sessionID: Int,
+        alignedPrefixTokens: [Int],
+        forcePersistMilestone: Bool = false
+    ) throws {
+        let minTokens = forcePersistMilestone ? V2SequentialPrefill.radixPageTokens : 128
+        guard alignedPrefixTokens.count >= minTokens,
               alignedPrefixTokens.count % V2SequentialPrefill.radixPageTokens == 0
         else { return }
         stepLock.lock()
         defer { stepLock.unlock() }
-        if pinnedPrefixCheckpoints.contains(where: { $0.tokens == alignedPrefixTokens }) {
-            return
-        }
-        var canCapturePinned = true
-        while pinnedPrefixCheckpoints.count >= maxPinnedPrefixCheckpoints {
-            guard let evictIdx = pinnedPrefixCheckpoints.firstIndex(where: { !$0.isProtected }) else {
-                canCapturePinned = false
-                break
+        if !pinnedPrefixCheckpoints.contains(where: { $0.tokens == alignedPrefixTokens }) {
+            var canCapturePinned = true
+            while pinnedPrefixCheckpoints.count >= maxPinnedPrefixCheckpoints {
+                guard let evictIdx = pinnedPrefixCheckpoints.firstIndex(where: { !$0.isProtected }) else {
+                    canCapturePinned = false
+                    break
+                }
+                let evicted = pinnedPrefixCheckpoints.remove(at: evictIdx)
+                try? statePool.releaseTokenPrefixCheckpoint(evicted.checkpoint)
             }
-            let evicted = pinnedPrefixCheckpoints.remove(at: evictIdx)
-            try? statePool.releaseTokenPrefixCheckpoint(evicted.checkpoint)
-        }
-        if canCapturePinned,
-           let ckpt = try? statePool.captureTokenPrefixCheckpoint(
-            sessionID: sessionID,
-            tokenCount: alignedPrefixTokens.count,
-            prefixTokens: alignedPrefixTokens
-        ) {
-            pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt, isProtected: false))
+            if canCapturePinned,
+               let ckpt = try? statePool.captureTokenPrefixCheckpoint(
+                sessionID: sessionID,
+                tokenCount: alignedPrefixTokens.count,
+                prefixTokens: alignedPrefixTokens
+            ) {
+                pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt, isProtected: false))
+            }
         }
         if persistentPrefixEnabled,
-           alignedPrefixTokens.count >= V2PrefixDiskCache.blockCheckpointTokens {
+           (forcePersistMilestone || alignedPrefixTokens.count >= V2PrefixDiskCache.blockCheckpointTokens) {
             _ = persistPrefixSnapshotHeldLock(
                 sessionID: sessionID,
                 prefixTokens: alignedPrefixTokens,
@@ -6483,8 +6570,23 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let S = sessions.count
         let selCountsPtr = scratchPtr.advanced(by: ctx.selectedCountsOffset).assumingMemoryBound(to: UInt32.self)
         let selRowsBase = scratchPtr.advanced(by: ctx.selectedRowsOffset).assumingMemoryBound(to: UInt32.self)
+        let waveRingOff = waveScratch.ringBufferOffset
+        // Whenever another session wrote into this same wave's `selectedRowsOffset` with a different `(S, maxU)` stride,
+        // invalidate stale cache entries for that wave so no session ever assumes a foreign wave buffer layout!
+        if Self.v3KVRowCacheEnabled {
+            for sid in 0..<sessionKVRowCaches.count where sessionKVRowCaches[sid].valid
+                && sessionKVRowCaches[sid].waveRingOffset == waveRingOff
+            {
+                let c = sessionKVRowCaches[sid]
+                if c.waveSessions != S || c.maxU != maxU || c.selectedRowsOffset != ctx.selectedRowsOffset
+                    || c.sIdx >= S || sessions[c.sIdx] != sid
+                {
+                    sessionKVRowCaches[sid].valid = false
+                }
+            }
+        }
 
-        for (sIdx, _) in sessions.enumerated() {
+        for (sIdx, sid) in sessions.enumerated() {
             let preView = preViews[sIdx]
             if preView.tokenLength == 0 {
                 selCountsPtr[sIdx] = 0
@@ -6492,18 +6594,80 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     let dst = selRowsBase.advanced(by: (spOrd * S + sIdx) * maxU)
                     memset(dst, 0, maxU * 4)
                 }
+                if (0..<sessionKVRowCaches.count).contains(sid) {
+                    sessionKVRowCaches[sid].valid = false
+                }
                 continue
             }
 
             if preView.tokenLength <= 2_048 {
+                let cappedU = min(maxU, preView.tokenLength)
+                // `V3-IDEA-22` `O(1)` incremental `selectedRows` fast path (`63/64` single-token decode steps!):
+                // When the session grew by 0 or 1 token inside an already-Tier-1 unshared partial tail page and the
+                // wave's `(S, sIdx, maxU, selectedRowsOffset)` layout matches, write ONLY the 1 new physical row
+                // per sparse layer (`8` `UInt32` stores instead of `Set<Int>` + 2 locks + up to `16,384` stores!).
+                if Self.v3KVRowCacheEnabled,
+                   (0..<sessionKVRowCaches.count).contains(sid),
+                   sessionKVRowCaches[sid].valid
+                {
+                    let c = sessionKVRowCaches[sid]
+                    let delta = preView.tokenLength - c.tokenLength
+                    if c.waveRingOffset == waveRingOff,
+                       c.waveSessions == S,
+                       c.sIdx == sIdx,
+                       c.maxU == maxU,
+                       c.selectedRowsOffset == ctx.selectedRowsOffset,
+                       (delta == 0 || delta == 1),
+                       cappedU <= maxU,
+                       let pinnedTail = statePool.tryPinUnchangedTier1SessionPrefix(
+                           sessionID: sid,
+                           expectedGeneration: c.generation,
+                           expectedTokenLength: preView.tokenLength,
+                           epoch: epoch
+                       )
+                    {
+                        selCountsPtr[sIdx] = UInt32(cappedU)
+                        if delta == 1 && cappedU > c.tokenLength {
+                            let tokOff = pinnedTail.tailTokenFill - 1
+                            let writeIdx = cappedU - 1
+                            for spOrd in 0..<V2RadixCoWStatePool.sparseLayerCount {
+                                let layerRowsDst = selRowsBase.advanced(by: (spOrd * S + sIdx) * maxU)
+                                let physRow = (pinnedTail.tailT1Slot * 64 + tokOff) * V2RadixCoWStatePool.sparseLayerCount + spOrd
+                                layerRowsDst[writeIdx] = UInt32(physRow)
+                            }
+                        }
+                        sessionKVRowCaches[sid].tokenLength = preView.tokenLength
+                        if Self.v3KVRowCacheVerify {
+                            let refBindings = try statePool.describeLogicalPages(preView.logicalPageIDs)
+                            for spOrd in 0..<V2RadixCoWStatePool.sparseLayerCount {
+                                let layerRowsDst = selRowsBase.advanced(by: (spOrd * S + sIdx) * maxU)
+                                var idx = 0
+                                for b in refBindings where idx < cappedU {
+                                    guard case .tier1IOGPU(let t1Slot) = b.location else {
+                                        preconditionFailure("KV row cache verify found non-T1 page")
+                                    }
+                                    for tokOff in 0..<b.tokenFill where idx < cappedU {
+                                        let expected = UInt32((t1Slot * 64 + tokOff) * V2RadixCoWStatePool.sparseLayerCount + spOrd)
+                                        precondition(
+                                            layerRowsDst[idx] == expected,
+                                            "KV row cache mismatch at layer=\(spOrd) idx=\(idx): \(layerRowsDst[idx]) != \(expected)"
+                                        )
+                                        idx += 1
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                }
+
                 let allPages = preView.logicalPageIDs
-                _ = try statePool.ensurePagesInTier1IOGPU(
+                let ensured = try statePool.ensureAndDescribeTier1Pages(
                     logicalPageIDs: allPages,
                     epoch: epoch,
                     activeGPUEpoch: activeGPUEpoch
                 )
-                let updatedBindings = try statePool.describeLogicalPages(allPages)
-                let cappedU = min(maxU, preView.tokenLength)
+                let updatedBindings = ensured.bindings
                 selCountsPtr[sIdx] = UInt32(cappedU)
 
                 for spOrd in 0..<V2RadixCoWStatePool.sparseLayerCount {
@@ -6522,7 +6686,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         written += 1
                     }
                 }
+                if Self.v3KVRowCacheEnabled, (0..<sessionKVRowCaches.count).contains(sid) {
+                    sessionKVRowCaches[sid] = SessionKVRowCacheEntry(
+                        valid: true,
+                        generation: ensured.generation,
+                        tokenLength: preView.tokenLength,
+                        waveRingOffset: waveRingOff,
+                        waveSessions: S,
+                        sIdx: sIdx,
+                        maxU: maxU,
+                        selectedRowsOffset: ctx.selectedRowsOffset
+                    )
+                }
             } else {
+                if (0..<sessionKVRowCaches.count).contains(sid) {
+                    sessionKVRowCaches[sid].valid = false
+                }
                 // `> 2,048` context: run the GPU `q8` DSA Indexer (`LayerNorm3072(x_query)` -> `wq_b [512, 3072]` ->
                 // `weights_proj [4, 3072] * (1 / sqrt(512))` -> `v2_aux_score_q8_indexer_pages`) over ALL `preView.tokenLength`
                 // permanently wired `132 B` `q8` DSA Indexer keys in `stateAndKVBuffer + indexerPoolOffset` across all 8 sparse layers!
@@ -6539,30 +6718,56 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 for i in 0..<sinkPages { chosenPageIndices.insert(i) }
                 for i in (totalPages - recentTail)..<totalPages { chosenPageIndices.insert(i) }
 
-                if chosenPageIndices.count < 32 && totalPages > chosenPageIndices.count {
-                    let scoredTopPages = try scoreInteriorPagesOnGPUWithDSAIndexer(
-                        sessionID: sessions[sIdx],
-                        bindings: bindings,
-                        totalTokens: preView.tokenLength,
-                        excludedPages: chosenPageIndices,
-                        neededCount: 32 - chosenPageIndices.count,
-                        waveScratch: waveScratch,
-                        queryRowIndexInEmbStaging: sIdx * max(1, ctx.treeWidthV),
-                        embStagingOffset: ctx.embStagingOffset
-                    )
-                    for pIdx in scoredTopPages {
+                let neededInterior = 32 - chosenPageIndices.count
+                if neededInterior > 0 && totalPages > chosenPageIndices.count {
+                    let stride = Self.v3DSAPageCacheStride
+                    let scoredTopPages: [Int]
+                    if stride > 1,
+                       (0..<sessionDSAPageCaches.count).contains(sid),
+                       sessionDSAPageCaches[sid].valid,
+                       sessionDSAPageCaches[sid].pageCount == totalPages,
+                       sessionDSAPageCaches[sid].neededCount == neededInterior,
+                       preView.tokenLength >= sessionDSAPageCaches[sid].baseTokenLength,
+                       (preView.tokenLength - sessionDSAPageCaches[sid].baseTokenLength) < stride,
+                       (preView.tokenLength / V2RadixCoWStatePool.kvPageTokens)
+                           == (sessionDSAPageCaches[sid].baseTokenLength / V2RadixCoWStatePool.kvPageTokens)
+                    {
+                        scoredTopPages = sessionDSAPageCaches[sid].scoredTopPages
+                    } else {
+                        let computed = try scoreInteriorPagesOnGPUWithDSAIndexer(
+                            sessionID: sid,
+                            bindings: bindings,
+                            totalTokens: preView.tokenLength,
+                            excludedPages: chosenPageIndices,
+                            neededCount: neededInterior,
+                            waveScratch: waveScratch,
+                            queryRowIndexInEmbStaging: sIdx * max(1, ctx.treeWidthV),
+                            embStagingOffset: ctx.embStagingOffset
+                        )
+                        scoredTopPages = computed
+                        if stride > 1, (0..<sessionDSAPageCaches.count).contains(sid) {
+                            sessionDSAPageCaches[sid] = SessionDSAPageCacheEntry(
+                                valid: true,
+                                generation: 0,
+                                baseTokenLength: preView.tokenLength,
+                                pageCount: totalPages,
+                                neededCount: neededInterior,
+                                scoredTopPages: computed
+                            )
+                        }
+                    }
+                    for pIdx in scoredTopPages where pIdx >= 0 && pIdx < totalPages {
                         chosenPageIndices.insert(pIdx)
                     }
                 }
 
                 let orderedPageIndices = chosenPageIndices.sorted()
                 let selectedLogicalIDs = orderedPageIndices.map { allPages[$0] }
-                _ = try statePool.ensurePagesInTier1IOGPU(
+                let promotedBindings = try statePool.ensureAndDescribeTier1Pages(
                     logicalPageIDs: selectedLogicalIDs,
                     epoch: epoch,
                     activeGPUEpoch: activeGPUEpoch
-                )
-                let promotedBindings = try statePool.describeLogicalPages(selectedLogicalIDs)
+                ).bindings
                 let totalSelectedTokens = min(maxU, promotedBindings.reduce(0) { $0 + $1.tokenFill })
                 selCountsPtr[sIdx] = UInt32(totalSelectedTokens)
 
@@ -6652,12 +6857,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         cb.label = "ttdd.v2.dsa.indexer64k"
 
-        let sparseBlocks = artifacts.trunkLayout.blocks.compactMap { bh -> (Int, V2TrunkTensorLayout.SparseBlockHandles)? in
-            if case .sparse(let spH) = bh.attention {
-                return (bh.descriptor.sparseOrdinal, spH)
-            }
-            return nil
-        }
+        let sparseBlocks = sparseBlockHandlesList
 
         for (spOrd, spH) in sparseBlocks {
             struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }
@@ -6733,15 +6933,27 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             let tokStart = pIdx * 64
             let tokEnd = min(clampedTokens, tokStart + bindings[pIdx].tokenFill)
             guard tokStart < tokEnd else { continue }
-            var sumLayerMax: Float = 0
-            for spOrd in 0..<sparseBlocks.count {
-                let lPtr = scoresBase.advanced(by: spOrd * clampedTokens)
-                var layerBest = -Float.infinity
-                for t in tokStart..<tokEnd {
-                    let s = lPtr[t]
-                    if s.isFinite && s > layerBest { layerBest = s }
+            let sumLayerMax: Float
+            if Self.v3DSAVectorMaxEnabled {
+                sumLayerMax = ttddDSASumLayerPageMax(
+                    scoresBase,
+                    Int32(sparseBlocks.count),
+                    Int32(clampedTokens),
+                    Int32(tokStart),
+                    Int32(tokEnd)
+                )
+            } else {
+                var acc: Float = 0
+                for spOrd in 0..<sparseBlocks.count {
+                    let lPtr = scoresBase.advanced(by: spOrd * clampedTokens)
+                    var layerBest = -Float.infinity
+                    for t in tokStart..<tokEnd {
+                        let s = lPtr[t]
+                        if s.isFinite && s > layerBest { layerBest = s }
+                    }
+                    if layerBest.isFinite { acc += layerBest }
                 }
-                if layerBest.isFinite { sumLayerMax += layerBest }
+                sumLayerMax = acc
             }
             candidates.append((pIdx, sumLayerMax))
         }
@@ -6772,27 +6984,32 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             // Ensure all pages touched by `[preTokenLength ..< preTokenLength + committedTreeNodes.count]` are in Tier-1!
             let startPage = item.preTokenLength / 64
             let endPage = max(startPage, (item.preTokenLength + max(1, item.committedTreeNodes.count) - 1) / 64)
-            if endPage < postView.logicalPageIDs.count {
-                let touchedIDs = Array(postView.logicalPageIDs[startPage...endPage])
-                _ = try statePool.ensurePagesInTier1IOGPU(
+            let touchedIDs: [Int]
+            if startPage <= endPage && endPage < postView.logicalPageIDs.count {
+                touchedIDs = Array(postView.logicalPageIDs[startPage...endPage])
+            } else {
+                touchedIDs = []
+            }
+            let refreshedTouched = touchedIDs.isEmpty
+                ? []
+                : (try statePool.ensureAndDescribeTier1Pages(
                     logicalPageIDs: touchedIDs,
                     epoch: epoch,
                     activeGPUEpoch: activeGPUEpoch
-                )
-            }
-            let refreshedBindings = try statePool.describeLogicalPages(postView.logicalPageIDs)
+                ).bindings)
 
             for (offset, treeNode) in item.committedTreeNodes.enumerated() {
                 guard cursor < 32 else { break }
                 let globalPos = item.preTokenLength + offset
                 let pgIdx = globalPos / 64
+                let localTouchedIdx = pgIdx - startPage
                 let offInPg = globalPos % 64
                 srcRowsPtr[cursor] = UInt32(sIdx * treeWidthV + treeNode)
 
-                if pgIdx < refreshedBindings.count,
-                   case .tier1IOGPU(let t1Slot) = refreshedBindings[pgIdx].location
+                if localTouchedIdx >= 0 && localTouchedIdx < refreshedTouched.count,
+                   case .tier1IOGPU(let t1Slot) = refreshedTouched[localTouchedIdx].location
                 {
-                    let idxSlot = refreshedBindings[pgIdx].indexerBaseSlot * 64 + offInPg
+                    let idxSlot = refreshedTouched[localTouchedIdx].indexerBaseSlot * 64 + offInPg
                     idxSlotsPtr[cursor] = UInt32(idxSlot)
                     for spOrd in 0..<V2RadixCoWStatePool.sparseLayerCount {
                         let physRow = (t1Slot * 64 + offInPg) * V2RadixCoWStatePool.sparseLayerCount + spOrd

@@ -625,6 +625,129 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
             XCTFail("q4->q8 conversion differs from native codec at byte \(difference)")
             return
         }
+
+        // Verify bit-exact parity against `packQ8PageToQ4ScalarReference` / `unpackQ4PageToQ8ScalarReference`
+        // including zero-scale and non-finite scale/bias edge groups (`V3-IDEA-22` / `V3-IDEA-51`).
+        let scalarQ4 = UnsafeMutableRawPointer.allocate(byteCount: q4Bytes, alignment: 16)
+        let scalarQ8 = UnsafeMutableRawPointer.allocate(byteCount: q8Bytes, alignment: 16)
+        defer { scalarQ4.deallocate(); scalarQ8.deallocate() }
+        // Inject zero-scale and NaN-scale edge groups at groups 0 and 1:
+        q8.storeBytes(of: UInt16(0).littleEndian, toByteOffset: 64, as: UInt16.self)
+        q8.storeBytes(of: BF16.fromFloat(-1.25).littleEndian, toByteOffset: 66, as: UInt16.self)
+        q8.storeBytes(of: UInt16(0x7FC0).littleEndian, toByteOffset: 68 + 64, as: UInt16.self)
+
+        V2RadixCoWStatePool.packQ8PageToQ4(srcQ8: q8, dstQ4: q4)
+        V2RadixCoWStatePool.packQ8PageToQ4ScalarReference(srcQ8: q8, dstQ4: scalarQ4)
+        if let diff = firstDifference(q4, scalarQ4, count: q4Bytes) {
+            XCTFail("NEON q8->q4 differs from scalar reference at byte \(diff)")
+            return
+        }
+        V2RadixCoWStatePool.unpackQ4PageToQ8(srcQ4: q4, dstQ8: roundQ8)
+        V2RadixCoWStatePool.unpackQ4PageToQ8ScalarReference(srcQ4: scalarQ4, dstQ8: scalarQ8)
+        if let diff = firstDifference(roundQ8, scalarQ8, count: q8Bytes) {
+            XCTFail("NEON q4->q8 differs from scalar reference at byte \(diff)")
+            return
+        }
+    }
+
+    func testTier1TopologyGenerationAndIncrementalSessionPrefixPin() throws {
+        let pool = V2RadixCoWStatePool(arena: nil)
+        try pool.openSession(0)
+        try pool.openSession(1)
+        try pool.appendTokens(sessionID: 0, tokens: Array(0..<10))
+        let initEnsured = try pool.ensureAndDescribeTier1Pages(
+            logicalPageIDs: pool.sessionView(0).logicalPageIDs,
+            epoch: 100,
+            activeGPUEpoch: 0
+        )
+        let gen0 = initEnsured.generation
+        guard case .tier1IOGPU(let slot0) = initEnsured.bindings[0].location else {
+            XCTFail("expected Tier-1 page")
+            return
+        }
+
+        // Appending tokens 10..<63 inside the same unshared Tier-1 partial tail page must NOT bump generation,
+        // allowing `tryPinUnchangedTier1SessionPrefix` to succeed in `O(pages)`!
+        for step in 10..<63 {
+            try pool.appendTokens(sessionID: 0, tokens: [step])
+            let pinned = pool.tryPinUnchangedTier1SessionPrefix(
+                sessionID: 0,
+                expectedGeneration: gen0,
+                expectedTokenLength: step + 1,
+                epoch: UInt64(101 + step)
+            )
+            XCTAssertEqual(pinned?.tailT1Slot, slot0)
+            XCTAssertEqual(pinned?.tailTokenFill, step + 1)
+        }
+
+        // Appending token 63 completes page 0 (64 tokens); appending token 64 allocates a new logical page -> generation bumps!
+        try pool.appendTokens(sessionID: 0, tokens: [63, 64])
+        XCTAssertNil(
+            pool.tryPinUnchangedTier1SessionPrefix(
+                sessionID: 0,
+                expectedGeneration: gen0,
+                expectedTokenLength: 65,
+                epoch: 200
+            )
+        )
+
+        // Re-sync after page boundary, then fork session 0 -> session 1 and verify CoW clone on partial tail bumps generation!
+        let gen1 = try pool.ensureAndDescribeTier1Pages(
+            logicalPageIDs: pool.sessionView(0).logicalPageIDs,
+            epoch: 201,
+            activeGPUEpoch: 0
+        ).generation
+        try pool.forkSession(from: 0, to: 1)
+        try pool.appendTokens(sessionID: 0, tokens: [65])
+        XCTAssertNil(
+            pool.tryPinUnchangedTier1SessionPrefix(
+                sessionID: 0,
+                expectedGeneration: gen1,
+                expectedTokenLength: 66,
+                epoch: 202
+            ),
+            "CoW clone of shared partial tail must invalidate cached T1 topology generation"
+        )
+        try pool.validateInvariants()
+        try pool.closeSession(0)
+        try pool.closeSession(1)
+    }
+
+    func testDSASumLayerPageMaxNEONMatchesScalarWithEdgeValues() {
+        let numLayers = 8
+        let clampedTokens = 260
+        var scores = [Float](repeating: -10.0, count: numLayers * clampedTokens)
+        for sp in 0..<numLayers {
+            for t in 0..<clampedTokens {
+                scores[sp * clampedTokens + t] = Float((sp * 19 + t * 7) % 97 - 48) * 0.25
+            }
+        }
+        // Inject NaN and +Inf values to verify finite-only filtering matches scalar loop bit-for-bit!
+        scores[0 * clampedTokens + 70] = .nan
+        scores[3 * clampedTokens + 91] = .infinity
+        scores[5 * clampedTokens + 115] = -.infinity
+
+        for (tokStart, tokEnd) in [(64, 128), (192, 256), (192, 259), (70, 71)] {
+            let neonSum = scores.withUnsafeBufferPointer { buf in
+                ttddDSASumLayerPageMax(
+                    buf.baseAddress!,
+                    Int32(numLayers),
+                    Int32(clampedTokens),
+                    Int32(tokStart),
+                    Int32(tokEnd)
+                )
+            }
+            var scalarSum: Float = 0
+            for sp in 0..<numLayers {
+                var best = -Float.infinity
+                for t in tokStart..<tokEnd {
+                    let s = scores[sp * clampedTokens + t]
+                    if s.isFinite && s > best { best = s }
+                }
+                if best.isFinite { scalarSum += best }
+            }
+            XCTAssertEqual(neonSum.bitPattern, scalarSum.bitPattern, "mismatch on range \(tokStart)..<\(tokEnd)")
+        }
     }
 
     private func firstDifference(

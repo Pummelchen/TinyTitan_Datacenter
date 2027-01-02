@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdlib.h>
+#include <float.h>
 #include <math.h>
 #include <string.h>
 #include <pthread.h>
@@ -1722,4 +1723,339 @@ void ttdd_shortcut_pool_run_sync(ttdd_shortcut_pool_t *p,
       break;
     }
   }
+}
+
+/* --- Bit-exact NEON Group-64 `q8 <-> q4` Sparse MQA KV page conversion --- */
+
+static inline uint16_t ttdd_kv_load_bf16_le(const uint8_t *p) {
+  return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static inline void ttdd_kv_store_bf16_le(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline float ttdd_kv_bf16_to_f32(uint16_t bits) {
+  uint32_t u = ((uint32_t)bits) << 16;
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline uint16_t ttdd_kv_f32_to_bf16(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  uint32_t rounding = ((bits >> 16) & 1u) + 0x7FFFu;
+  return (uint16_t)((bits + rounding) >> 16);
+}
+
+#if !defined(__aarch64__)
+static inline uint8_t ttdd_kv_affine_quant_scalar(float value, float bias, float inv_scale, float scale, int max_val) {
+  if (!isfinite(value) || !isfinite(bias) || !isfinite(scale) || !(scale > 0.0f)) return 0u;
+  float scaled = (value - bias) * inv_scale;
+  if (!isfinite(scaled)) return 0u;
+  float r = roundf(scaled);
+  if (r < 0.0f) r = 0.0f;
+  float mf = (float)max_val;
+  if (r > mf) r = mf;
+  return (uint8_t)((int)r);
+}
+#endif
+
+#if defined(__aarch64__)
+static inline float32x4_t ttdd_kv_round_bf16_vec(float32x4_t x) {
+  const uint32x4_t vround = vdupq_n_u32(0x7FFFu);
+  const uint32x4_t vone = vdupq_n_u32(1u);
+  const uint32x4_t vhi = vdupq_n_u32(0xFFFF0000u);
+  const uint32x4_t bits = vreinterpretq_u32_f32(x);
+  const uint32x4_t lsb = vandq_u32(vshrq_n_u32(bits, 16), vone);
+  const uint32x4_t rnd = vandq_u32(vaddq_u32(vaddq_u32(bits, vround), lsb), vhi);
+  return vreinterpretq_f32_u32(rnd);
+}
+
+/* Matches `roundf(scaled)` clamped to `[0, max_f]` for finite `scaled`:
+ * `vrndaf_f32` (`vrndaq_f32`) is IEEE round-half-away-from-zero, identical to C `roundf` / Swift `.rounded()`. */
+static inline uint32x4_t ttdd_kv_quant_vec4(float32x4_t val, float32x4_t vbias, float32x4_t vinv, float max_f) {
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const float32x4_t vmax = vdupq_n_f32(max_f);
+  float32x4_t scaled = vmulq_f32(vsubq_f32(val, vbias), vinv);
+  /* Guard against +/-Inf when `inv` overflows (very small positive scale): */
+  const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+  const uint32x4_t is_nonfinite = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(scaled), exp_mask), exp_mask);
+  float32x4_t r = vrndaq_f32(scaled);
+  /* `vmaxnmq_f32` / `vminnmq_f32` cleanly clamp `[0, max_f]` */
+  r = vmaxq_f32(vzero, vminq_f32(vmax, r));
+  uint32x4_t q = vcvtq_u32_f32(r);
+  return vbicq_u32(q, is_nonfinite);
+}
+#endif
+
+void ttdd_kv_pack_q8_to_q4_groups(const uint8_t *src_q8, uint8_t *dst_q4, int groups) {
+  if (src_q8 == NULL || dst_q4 == NULL || groups <= 0) return;
+  for (int g = 0; g < groups; ++g) {
+    const uint8_t *s_grp = src_q8 + (size_t)g * 68u;
+    uint8_t *d_grp = dst_q4 + (size_t)g * 36u;
+    const float scale8 = ttdd_kv_bf16_to_f32(ttdd_kv_load_bf16_le(s_grp + 64));
+    const float bias8 = ttdd_kv_bf16_to_f32(ttdd_kv_load_bf16_le(s_grp + 66));
+    if (!isfinite(scale8) || !isfinite(bias8)) {
+      memset(d_grp, 0, 36);
+      continue;
+    }
+#if defined(__aarch64__)
+    float vals[64];
+    const float32x4_t vscale8 = vdupq_n_f32(scale8);
+    const float32x4_t vbias8 = vdupq_n_f32(bias8);
+    const uint32x4_t vexp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t any_bad = vdupq_n_u32(0u);
+    float32x4_t vmin0 = vdupq_n_f32(FLT_MAX);
+    float32x4_t vmax0 = vdupq_n_f32(-FLT_MAX);
+    for (int base = 0; base < 64; base += 16) {
+      const uint8x16_t raw = vld1q_u8(s_grp + base);
+      const uint16x8_t lo16 = vmovl_u8(vget_low_u8(raw));
+      const uint16x8_t hi16 = vmovl_u8(vget_high_u8(raw));
+      const float32x4_t c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+      const float32x4_t c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+      const float32x4_t c2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+      const float32x4_t c3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+      /* Exact non-FMA `Float(code) * scale8 + bias8` + BF16 round-to-nearest-even to match Swift `dequantizeValue` bit-for-bit! */
+      const float32x4_t v0 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c0, vscale8), vbias8));
+      const float32x4_t v1 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c1, vscale8), vbias8));
+      const float32x4_t v2 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c2, vscale8), vbias8));
+      const float32x4_t v3 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c3, vscale8), vbias8));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), vexp_mask), vexp_mask));
+      vmin0 = vminq_f32(vmin0, vminq_f32(vminq_f32(v0, v1), vminq_f32(v2, v3)));
+      vmax0 = vmaxq_f32(vmax0, vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3)));
+      vst1q_f32(vals + base + 0, v0);
+      vst1q_f32(vals + base + 4, v1);
+      vst1q_f32(vals + base + 8, v2);
+      vst1q_f32(vals + base + 12, v3);
+    }
+    if (vmaxvq_u32(any_bad) != 0u) {
+      memset(d_grp, 0, 36);
+      continue;
+    }
+    const float minimum = vminvq_f32(vmin0);
+    const float maximum = vmaxvq_f32(vmax0);
+    const uint16_t bias4 = ttdd_kv_f32_to_bf16(minimum);
+    const float bias4_f = ttdd_kv_bf16_to_f32(bias4);
+    uint16_t scale4 = (maximum > bias4_f) ? ttdd_kv_f32_to_bf16((maximum - bias4_f) / 15.0f) : 0u;
+    float scale4_f = ttdd_kv_bf16_to_f32(scale4);
+    if (!isfinite(scale4_f)) {
+      scale4 = 0u;
+      scale4_f = 0.0f;
+    }
+    if (!isfinite(bias4_f) || !(scale4_f > 0.0f)) {
+      memset(d_grp, 0, 32);
+    } else {
+      const float inv4 = 1.0f / scale4_f;
+      const float32x4_t vbias4 = vdupq_n_f32(bias4_f);
+      const float32x4_t vinv4 = vdupq_n_f32(inv4);
+      for (int base = 0; base < 64; base += 16) {
+        const uint32x4_t q0 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 0), vbias4, vinv4, 15.0f);
+        const uint32x4_t q1 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 4), vbias4, vinv4, 15.0f);
+        const uint32x4_t q2 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 8), vbias4, vinv4, 15.0f);
+        const uint32x4_t q3 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 12), vbias4, vinv4, 15.0f);
+        const uint16x8_t q01 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
+        const uint16x8_t q23 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
+        const uint8x16_t qb = vcombine_u8(vmovn_u16(q01), vmovn_u16(q23));
+        const uint8x8x2_t uz = vuzp_u8(vget_low_u8(qb), vget_high_u8(qb));
+        const uint8x8_t packed = vorr_u8(uz.val[0], vshl_n_u8(uz.val[1], 4));
+        vst1_u8(d_grp + (base >> 1), packed);
+      }
+    }
+    ttdd_kv_store_bf16_le(d_grp + 32, scale4);
+    ttdd_kv_store_bf16_le(d_grp + 34, bias4);
+#else
+    float vals[64];
+    float minimum = FLT_MAX;
+    float maximum = -FLT_MAX;
+    int valid = 1;
+    for (int i = 0; i < 64; ++i) {
+      float v = ttdd_kv_bf16_to_f32(ttdd_kv_f32_to_bf16((float)s_grp[i] * scale8 + bias8));
+      if (!isfinite(v)) { valid = 0; break; }
+      vals[i] = v;
+      if (v < minimum) minimum = v;
+      if (v > maximum) maximum = v;
+    }
+    if (!valid) { memset(d_grp, 0, 36); continue; }
+    uint16_t bias4 = ttdd_kv_f32_to_bf16(minimum);
+    float bias4_f = ttdd_kv_bf16_to_f32(bias4);
+    uint16_t scale4 = (maximum > bias4_f) ? ttdd_kv_f32_to_bf16((maximum - bias4_f) / 15.0f) : 0u;
+    float scale4_f = ttdd_kv_bf16_to_f32(scale4);
+    if (!isfinite(scale4_f)) { scale4 = 0u; scale4_f = 0.0f; }
+    float inv4 = scale4_f > 0.0f ? (1.0f / scale4_f) : 0.0f;
+    for (int p = 0; p < 32; ++p) {
+      uint8_t q0 = ttdd_kv_affine_quant_scalar(vals[p * 2], bias4_f, inv4, scale4_f, 15);
+      uint8_t q1 = ttdd_kv_affine_quant_scalar(vals[p * 2 + 1], bias4_f, inv4, scale4_f, 15);
+      d_grp[p] = (uint8_t)(q0 | (q1 << 4));
+    }
+    ttdd_kv_store_bf16_le(d_grp + 32, scale4);
+    ttdd_kv_store_bf16_le(d_grp + 34, bias4);
+#endif
+  }
+}
+
+void ttdd_kv_unpack_q4_to_q8_groups(const uint8_t *src_q4, uint8_t *dst_q8, int groups) {
+  if (src_q4 == NULL || dst_q8 == NULL || groups <= 0) return;
+  for (int g = 0; g < groups; ++g) {
+    const uint8_t *s_grp = src_q4 + (size_t)g * 36u;
+    uint8_t *d_grp = dst_q8 + (size_t)g * 68u;
+    const float scale4 = ttdd_kv_bf16_to_f32(ttdd_kv_load_bf16_le(s_grp + 32));
+    const float bias4 = ttdd_kv_bf16_to_f32(ttdd_kv_load_bf16_le(s_grp + 34));
+    if (!isfinite(scale4) || !isfinite(bias4)) {
+      memset(d_grp, 0, 68);
+      continue;
+    }
+#if defined(__aarch64__)
+    float vals[64];
+    const float32x4_t vscale4 = vdupq_n_f32(scale4);
+    const float32x4_t vbias4 = vdupq_n_f32(bias4);
+    const uint8x8_t vmask0f = vdup_n_u8(0x0Fu);
+    const uint32x4_t vexp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t any_bad = vdupq_n_u32(0u);
+    float32x4_t vmin0 = vdupq_n_f32(FLT_MAX);
+    float32x4_t vmax0 = vdupq_n_f32(-FLT_MAX);
+    for (int pair_base = 0; pair_base < 32; pair_base += 8) {
+      const uint8x8_t pk = vld1_u8(s_grp + pair_base);
+      const uint8x8_t lo_nib = vand_u8(pk, vmask0f);
+      const uint8x8_t hi_nib = vshr_n_u8(pk, 4);
+      const uint8x8x2_t zp = vzip_u8(lo_nib, hi_nib);
+      const uint8x16_t nib16 = vcombine_u8(zp.val[0], zp.val[1]);
+      const uint16x8_t lo16 = vmovl_u8(vget_low_u8(nib16));
+      const uint16x8_t hi16 = vmovl_u8(vget_high_u8(nib16));
+      const float32x4_t c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+      const float32x4_t c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+      const float32x4_t c2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+      const float32x4_t c3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+      const float32x4_t v0 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c0, vscale4), vbias4));
+      const float32x4_t v1 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c1, vscale4), vbias4));
+      const float32x4_t v2 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c2, vscale4), vbias4));
+      const float32x4_t v3 = ttdd_kv_round_bf16_vec(vaddq_f32(vmulq_f32(c3, vscale4), vbias4));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), vexp_mask), vexp_mask));
+      any_bad = vorrq_u32(any_bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), vexp_mask), vexp_mask));
+      vmin0 = vminq_f32(vmin0, vminq_f32(vminq_f32(v0, v1), vminq_f32(v2, v3)));
+      vmax0 = vmaxq_f32(vmax0, vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3)));
+      const int base = pair_base * 2;
+      vst1q_f32(vals + base + 0, v0);
+      vst1q_f32(vals + base + 4, v1);
+      vst1q_f32(vals + base + 8, v2);
+      vst1q_f32(vals + base + 12, v3);
+    }
+    if (vmaxvq_u32(any_bad) != 0u) {
+      memset(d_grp, 0, 68);
+      continue;
+    }
+    const float minimum = vminvq_f32(vmin0);
+    const float maximum = vmaxvq_f32(vmax0);
+    const uint16_t bias8 = ttdd_kv_f32_to_bf16(minimum);
+    const float bias8_f = ttdd_kv_bf16_to_f32(bias8);
+    uint16_t scale8 = (maximum > bias8_f) ? ttdd_kv_f32_to_bf16((maximum - bias8_f) / 255.0f) : 0u;
+    float scale8_f = ttdd_kv_bf16_to_f32(scale8);
+    if (!isfinite(scale8_f)) {
+      scale8 = 0u;
+      scale8_f = 0.0f;
+    }
+    if (!isfinite(bias8_f) || !(scale8_f > 0.0f)) {
+      memset(d_grp, 0, 64);
+    } else {
+      const float inv8 = 1.0f / scale8_f;
+      const float32x4_t vbias8 = vdupq_n_f32(bias8_f);
+      const float32x4_t vinv8 = vdupq_n_f32(inv8);
+      for (int base = 0; base < 64; base += 16) {
+        const uint32x4_t q0 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 0), vbias8, vinv8, 255.0f);
+        const uint32x4_t q1 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 4), vbias8, vinv8, 255.0f);
+        const uint32x4_t q2 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 8), vbias8, vinv8, 255.0f);
+        const uint32x4_t q3 = ttdd_kv_quant_vec4(vld1q_f32(vals + base + 12), vbias8, vinv8, 255.0f);
+        const uint16x8_t q01 = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
+        const uint16x8_t q23 = vcombine_u16(vmovn_u32(q2), vmovn_u32(q3));
+        const uint8x16_t qb = vcombine_u8(vmovn_u16(q01), vmovn_u16(q23));
+        vst1q_u8(d_grp + base, qb);
+      }
+    }
+    ttdd_kv_store_bf16_le(d_grp + 64, scale8);
+    ttdd_kv_store_bf16_le(d_grp + 66, bias8);
+#else
+    float vals[64];
+    float minimum = FLT_MAX;
+    float maximum = -FLT_MAX;
+    int valid = 1;
+    for (int p = 0; p < 32; ++p) {
+      uint8_t pk = s_grp[p];
+      float v0 = ttdd_kv_bf16_to_f32(ttdd_kv_f32_to_bf16((float)(pk & 0x0Fu) * scale4 + bias4));
+      float v1 = ttdd_kv_bf16_to_f32(ttdd_kv_f32_to_bf16((float)(pk >> 4) * scale4 + bias4));
+      if (!isfinite(v0) || !isfinite(v1)) { valid = 0; break; }
+      vals[p * 2] = v0;
+      vals[p * 2 + 1] = v1;
+      if (v0 < minimum) minimum = v0;
+      if (v1 < minimum) minimum = v1;
+      if (v0 > maximum) maximum = v0;
+      if (v1 > maximum) maximum = v1;
+    }
+    if (!valid) { memset(d_grp, 0, 68); continue; }
+    uint16_t bias8 = ttdd_kv_f32_to_bf16(minimum);
+    float bias8_f = ttdd_kv_bf16_to_f32(bias8);
+    uint16_t scale8 = (maximum > bias8_f) ? ttdd_kv_f32_to_bf16((maximum - bias8_f) / 255.0f) : 0u;
+    float scale8_f = ttdd_kv_bf16_to_f32(scale8);
+    if (!isfinite(scale8_f)) { scale8 = 0u; scale8_f = 0.0f; }
+    float inv8 = scale8_f > 0.0f ? (1.0f / scale8_f) : 0.0f;
+    for (int i = 0; i < 64; ++i) {
+      d_grp[i] = ttdd_kv_affine_quant_scalar(vals[i], bias8_f, inv8, scale8_f, 255);
+    }
+    ttdd_kv_store_bf16_le(d_grp + 64, scale8);
+    ttdd_kv_store_bf16_le(d_grp + 66, bias8);
+#endif
+  }
+}
+
+float ttdd_dsa_sum_layer_page_max(const float *scores_base, int num_layers,
+                                  int clamped_tokens, int tok_start, int tok_end) {
+  if (scores_base == NULL || num_layers <= 0 || clamped_tokens <= 0 ||
+      tok_start < 0 || tok_end <= tok_start || tok_end > clamped_tokens) {
+    return 0.0f;
+  }
+  float sum_layer_max = 0.0f;
+  for (int sp = 0; sp < num_layers; ++sp) {
+    const float *lptr = scores_base + (size_t)sp * (size_t)clamped_tokens;
+    float best = -INFINITY;
+    int t = tok_start;
+#if defined(__aarch64__)
+    const uint32x4_t vexp_mask = vdupq_n_u32(0x7F800000u);
+    const float32x4_t vneg_inf = vdupq_n_f32(-INFINITY);
+    float32x4_t vbest = vneg_inf;
+    for (; t + 16 <= tok_end; t += 16) {
+      float32x4_t v0 = vld1q_f32(lptr + t + 0);
+      float32x4_t v1 = vld1q_f32(lptr + t + 4);
+      float32x4_t v2 = vld1q_f32(lptr + t + 8);
+      float32x4_t v3 = vld1q_f32(lptr + t + 12);
+      const uint32x4_t bad0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), vexp_mask), vexp_mask);
+      const uint32x4_t bad1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), vexp_mask), vexp_mask);
+      const uint32x4_t bad2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), vexp_mask), vexp_mask);
+      const uint32x4_t bad3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), vexp_mask), vexp_mask);
+      v0 = vbslq_f32(bad0, vneg_inf, v0);
+      v1 = vbslq_f32(bad1, vneg_inf, v1);
+      v2 = vbslq_f32(bad2, vneg_inf, v2);
+      v3 = vbslq_f32(bad3, vneg_inf, v3);
+      vbest = vmaxq_f32(vbest, vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3)));
+    }
+    for (; t + 4 <= tok_end; t += 4) {
+      float32x4_t v0 = vld1q_f32(lptr + t);
+      const uint32x4_t bad0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), vexp_mask), vexp_mask);
+      v0 = vbslq_f32(bad0, vneg_inf, v0);
+      vbest = vmaxq_f32(vbest, v0);
+    }
+    best = vmaxvq_f32(vbest);
+#endif
+    for (; t < tok_end; ++t) {
+      const float s = lptr[t];
+      if (isfinite(s) && s > best) best = s;
+    }
+    if (isfinite(best)) sum_layer_max += best;
+  }
+  return sum_layer_max;
 }

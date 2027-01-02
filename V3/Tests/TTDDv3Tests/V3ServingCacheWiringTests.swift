@@ -243,4 +243,60 @@ final class V3ServingCacheWiringTests: XCTestCase {
         XCTAssertEqual(envOptions.engine, .mistralV2)
         XCTAssertEqual(envOptions.mistralServingPath, .continuousSixteen)
     }
+
+    func testToolsChatPromptEmitsIdentical64AlignedSystemToolsMilestoneAcrossDistinctTurns() throws {
+        let tokenizer = try makeTokenizer()
+        let tools: [SendableJSON] = [
+            .object([
+                "type": .string("function"),
+                "function": .object([
+                    "name": .string("query_order_book"),
+                    "description": .string("Query live level-2 order book depth, spread, and recent trades for an equity or futures symbol."),
+                    "parameters": .object([
+                        "type": .string("object"),
+                        "properties": .object([
+                            "symbol": .object(["type": .string("string")]),
+                            "depth": .object(["type": .string("integer")]),
+                        ]),
+                        "required": .array([.string("symbol")]),
+                    ]),
+                ]),
+            ])
+        ]
+        var opts = ChatTemplateOptions(reasoningEffort: "low")
+        opts.tools = tools
+
+        let sysMsg = OpenAIChatMessage(
+            role: "system",
+            content: "You are a quantitative execution assistant with live market-data tool access."
+        )
+        let wireTurn1 = try Mistral5NanoServeCommand.encodeChatPrompt(
+            messages: [sysMsg, OpenAIChatMessage(role: "user", content: "Check AAPL top-of-book liquidity")],
+            options: opts
+        )
+        let wireTurn2 = try Mistral5NanoServeCommand.encodeChatPrompt(
+            messages: [sysMsg, OpenAIChatMessage(role: "user", content: "Compare MSFT vs NVDA spread right now")],
+            options: opts
+        )
+        let tok1 = try Mistral5NanoServeCommand.tokenizePromptDetailed(wireTurn1, tokenizer: tokenizer)
+        let tok2 = try Mistral5NanoServeCommand.tokenizePromptDetailed(wireTurn2, tokenizer: tokenizer)
+
+        XCTAssertFalse(tok1.milestones.isEmpty, "system+tools preamble must emit a static prefix milestone >= 64 tokens")
+        XCTAssertEqual(tok1.milestones, tok2.milestones)
+        let milestone = tok1.milestones[0]
+        let alignedMilestone = (milestone / 64) * 64
+        XCTAssertGreaterThanOrEqual(alignedMilestone, 64)
+        XCTAssertEqual(
+            Array(tok1.tokens.prefix(milestone)),
+            Array(tok2.tokens.prefix(milestone)),
+            "system+tools token prefix must be bit-identical across distinct user turns"
+        )
+        let job = V2OpenAIServingAdapter.GenerationJob(
+            promptTokens: tok1.tokens,
+            maxTokens: 16,
+            eosTokenID: 2,
+            prefixMilestones: tok1.milestones
+        )
+        XCTAssertEqual(job.prefixMilestones, [milestone])
+    }
 }

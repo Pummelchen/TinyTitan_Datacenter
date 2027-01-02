@@ -284,6 +284,29 @@ public func ttddShortcutPoolWaitAsync(
     _ pool: OpaquePointer?
 )
 
+@_silgen_name("ttdd_kv_pack_q8_to_q4_groups")
+public func ttddKVPackQ8ToQ4Groups(
+    _ srcQ8: UnsafePointer<UInt8>,
+    _ dstQ4: UnsafeMutablePointer<UInt8>,
+    _ groups: Int32
+)
+
+@_silgen_name("ttdd_kv_unpack_q4_to_q8_groups")
+public func ttddKVUnpackQ4ToQ8Groups(
+    _ srcQ4: UnsafePointer<UInt8>,
+    _ dstQ8: UnsafeMutablePointer<UInt8>,
+    _ groups: Int32
+)
+
+@_silgen_name("ttdd_dsa_sum_layer_page_max")
+public func ttddDSASumLayerPageMax(
+    _ scoresBase: UnsafePointer<Float>,
+    _ numLayers: Int32,
+    _ clampedTokens: Int32,
+    _ tokStart: Int32,
+    _ tokEnd: Int32
+) -> Float
+
 @_silgen_name("ttdd_cpu_init_wide_streams_bf16")
 public func ttddCPUInitWideStreamsBF16(
     _ embBF16: UnsafePointer<UInt16>,

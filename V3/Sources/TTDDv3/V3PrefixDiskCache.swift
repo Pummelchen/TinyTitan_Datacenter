@@ -42,14 +42,15 @@ public enum V2PrefixDiskCache {
     private static let digestBytes = 32
 
     public static let maxSnapshotTokens: Int = {
-        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_PREFIX_SNAPSHOT_MAX_TOKENS"] ?? "") ?? 8_192
-        let clamped = max(64, min(16_384, raw))
+        let raw = Int(ProcessInfo.processInfo.environment["TTDD_V3_PREFIX_SNAPSHOT_MAX_TOKENS"] ?? "")
+            ?? V2RadixCoWStatePool.maxWiredIndexerTokens
+        let clamped = max(64, min(V2RadixCoWStatePool.maxWiredIndexerTokens, raw))
         return (clamped / V2RadixCoWStatePool.kvPageTokens) * V2RadixCoWStatePool.kvPageTokens
     }()
 
     public static let blockCheckpointTokens: Int = {
         let raw = Int(ProcessInfo.processInfo.environment["TTDD_CACHE_BLOCK_TOKENS"] ?? "") ?? 2_048
-        let clamped = max(64, min(16_384, raw))
+        let clamped = max(64, min(V2RadixCoWStatePool.maxWiredIndexerTokens, raw))
         return (clamped / V2RadixCoWStatePool.kvPageTokens) * V2RadixCoWStatePool.kvPageTokens
     }()
 
@@ -82,17 +83,23 @@ public enum V2PrefixDiskCache {
 
     private struct Reader {
         let data: Data
+        let endOffset: Int
         var offset: Int = 0
 
+        init(data: Data, endOffset: Int? = nil) {
+            self.data = data
+            self.endOffset = min(data.count, endOffset ?? data.count)
+        }
+
         mutating func u8() -> UInt8? {
-            guard offset + 1 <= data.count else { return nil }
+            guard offset + 1 <= endOffset else { return nil }
             let v = data[data.startIndex + offset]
             offset += 1
             return v
         }
 
         mutating func u32() -> UInt32? {
-            guard offset + 4 <= data.count else { return nil }
+            guard offset + 4 <= endOffset else { return nil }
             var v: UInt32 = 0
             _ = withUnsafeMutableBytes(of: &v) { dst in
                 data.copyBytes(to: dst, from: (data.startIndex + offset)..<(data.startIndex + offset + 4))
@@ -107,11 +114,29 @@ public enum V2PrefixDiskCache {
         }
 
         mutating func slice(_ count: Int) -> Data? {
-            guard count >= 0, offset <= data.count, count <= data.count - offset else { return nil }
+            guard count >= 0, offset <= endOffset, count <= endOffset - offset else { return nil }
             let start = data.startIndex + offset
             let out = data[start..<(start + count)]
             offset += count
             return Data(out)
+        }
+    }
+
+    private static func updateSHA256Streaming(
+        _ hasher: inout SHA256,
+        data: Data,
+        byteCount: Int,
+        chunkSize: Int = 262_144
+    ) {
+        guard byteCount > 0 else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var done = 0
+            while done < byteCount {
+                let take = min(chunkSize, byteCount - done)
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base.advanced(by: done), count: take))
+                done += take
+            }
         }
     }
 
@@ -126,27 +151,40 @@ public enum V2PrefixDiskCache {
               snapshot.indexerData.allSatisfy({ $0.count == indexerPageBytes })
         else { return nil }
 
+        var hasher = SHA256()
+        var headerAndTokens = Data()
+        headerAndTokens.reserveCapacity(headerBytes + tokenCount * 4)
+        headerAndTokens.append(contentsOf: magic)
+        appendU32(version, to: &headerAndTokens)
+        headerAndTokens.append(snapshot.isPinned ? 1 : 0)
+        headerAndTokens.append(contentsOf: [0, 0, 0])
+        appendU32(UInt32(truncatingIfNeeded: tokenCount), to: &headerAndTokens)
+        appendU32(UInt32(truncatingIfNeeded: pageCount), to: &headerAndTokens)
+        appendF64(snapshot.createdAt, to: &headerAndTokens)
+        appendF64(snapshot.ttlSeconds, to: &headerAndTokens)
+        for token in snapshot.tokens {
+            appendU32(UInt32(truncatingIfNeeded: token), to: &headerAndTokens)
+        }
+        updateSHA256Streaming(&hasher, data: headerAndTokens, byteCount: headerAndTokens.count)
+
         var out = Data()
         out.reserveCapacity(
-            headerBytes + tokenCount * 4
+            headerAndTokens.count
                 + pageCount * (V2RadixCoWStatePool.q8KVPageBytes + indexerPageBytes)
                 + snapshot.gdpData.count + digestBytes
         )
-        out.append(contentsOf: magic)
-        appendU32(version, to: &out)
-        out.append(snapshot.isPinned ? 1 : 0)
-        out.append(contentsOf: [0, 0, 0])
-        appendU32(UInt32(truncatingIfNeeded: tokenCount), to: &out)
-        appendU32(UInt32(truncatingIfNeeded: pageCount), to: &out)
-        appendF64(snapshot.createdAt, to: &out)
-        appendF64(snapshot.ttlSeconds, to: &out)
-        for token in snapshot.tokens {
-            appendU32(UInt32(truncatingIfNeeded: token), to: &out)
+        out.append(headerAndTokens)
+        for page in snapshot.pageData {
+            updateSHA256Streaming(&hasher, data: page, byteCount: page.count)
+            out.append(page)
         }
-        for page in snapshot.pageData { out.append(page) }
-        for indexer in snapshot.indexerData { out.append(indexer) }
+        for indexer in snapshot.indexerData {
+            updateSHA256Streaming(&hasher, data: indexer, byteCount: indexer.count)
+            out.append(indexer)
+        }
+        updateSHA256Streaming(&hasher, data: snapshot.gdpData, byteCount: snapshot.gdpData.count)
         out.append(snapshot.gdpData)
-        let digest = SHA256.hash(data: out)
+        let digest = hasher.finalize()
         out.append(contentsOf: digest)
         return out
     }
@@ -154,11 +192,22 @@ public enum V2PrefixDiskCache {
     public static func decode(_ data: Data) -> V2PrefixSnapshot? {
         guard data.count >= headerBytes + digestBytes else { return nil }
         let payloadEnd = data.count - digestBytes
-        let payloadData = data.prefix(payloadEnd)
-        let storedDigest = Data(data.suffix(digestBytes))
-        guard Data(SHA256.hash(data: payloadData)) == storedDigest else { return nil }
+        var hasher = SHA256()
+        updateSHA256Streaming(&hasher, data: data, byteCount: payloadEnd)
+        let computedDigest = hasher.finalize()
+        let digestMatches = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let storedPtr = base.advanced(by: payloadEnd).assumingMemoryBound(to: UInt8.self)
+            var idx = 0
+            for b in computedDigest {
+                if storedPtr[idx] != b { return false }
+                idx += 1
+            }
+            return idx == digestBytes
+        }
+        guard digestMatches else { return nil }
 
-        var reader = Reader(data: Data(payloadData))
+        var reader = Reader(data: data, endOffset: payloadEnd)
         guard let magicBytes = reader.slice(magic.count), magicBytes == Data(magic),
               reader.u32() == version,
               let pinnedRaw = reader.u8(), pinnedRaw <= 1,
@@ -193,7 +242,7 @@ public enum V2PrefixDiskCache {
             guard let idx = reader.slice(indexerPageBytes) else { return nil }
             indexers.append(idx)
         }
-        guard let gdp = reader.slice(gdpBytes), reader.offset == reader.data.count else { return nil }
+        guard let gdp = reader.slice(gdpBytes), reader.offset == payloadEnd else { return nil }
         return V2PrefixSnapshot(
             tokens: tokens,
             createdAt: createdAt,
