@@ -3718,7 +3718,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         }
     }
 
-    private static func makeMulti4Params(
+    public static func makeMulti4Params(
         cols: Int,
         batchM: Int,
         slices: [FusedProjectionSlice],
@@ -3892,6 +3892,92 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             let mStep = (batchM <= 24) ? 24 : 16
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 63) / 64, height: (batchM + mStep - 1) / mStep, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return false
+        }
+    }
+
+    /// Zero-allocation fast path (`V3-IDEA-45d`) using a precomputed `Multi4LinearParams` template
+    /// (all 4 slices have `rows % 64 == 0`, e.g. GDP `[768, 2304, 1152, 384]` and Sparse MQA `[1024, 256, 256, 128]`).
+    @discardableResult
+    public func encodeFusedMultiLinearPrecomputed(
+        encoder: MTLComputeCommandEncoder,
+        weightsBuf: MTLBuffer,
+        xBuf: MTLBuffer,
+        xOffset: Int,
+        yBuf: MTLBuffer,
+        batchM: Int,
+        template: Q8G32LinearShaders.Multi4LinearParams,
+        allowBF16Tail: Bool
+    ) -> Bool {
+        precondition(!useNoFusedMulti && batchM >= 1 && batchM <= 32)
+        var mp = template
+        mp.batchM = UInt32(batchM)
+        let tailRows = Int(mp.bf16Rows0 + mp.bf16Rows1)
+        let useTail = allowBF16Tail && tailRows > 0 && batchM <= 4
+            && !(useM4FusedBK128 && batchM == 4)
+        if !useTail {
+            mp.bf16Rows0 = 0
+            mp.bf16Rows1 = 0
+        }
+        let tailTGCount = useTail ? (tailRows + 3) / 4 : 0
+        let running = Int(mp.totalRows)
+
+        encoder.setBuffer(weightsBuf, offset: 0, index: 0)
+        encoder.setBuffer(xBuf, offset: xOffset, index: 1)
+        encoder.setBuffer(yBuf, offset: 0, index: 2)
+        encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
+
+        if batchM == 1 || (batchM == 2 && useM2GemvSpec && !(useFusedM4MMA && useFusedM4MMALe4)) {
+            encoder.setComputePipelineState(batchM == 1 ? (useM1GemvFast ? multi4GemvM1FastPSO : multi4GemvM1PSO) : multi4GemvM2PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 7) / 8 + tailTGCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return useTail
+        }
+        if forceGEMVAllM && batchM > 4 {
+            encoder.setComputePipelineState(multi4GemvPSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return false
+        }
+        if useFusedM4GEMV && batchM <= 4 {
+            encoder.setComputePipelineState(multi4GemvPSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 7) / 8 + tailTGCount, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return useTail
+        } else if useM4FusedBK128 && batchM == 4 {
+            encoder.setComputePipelineState(multi4MMAM4BK128PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 31) / 32, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return false
+        } else if useFusedM4MMA && (batchM == 4 || (useFusedM4MMALe4 && batchM <= 4)) {
+            encoder.setComputePipelineState(multi4MMAM4PSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 31) / 32 + tailTGCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return useTail
+        } else if batchM <= 4 {
+            encoder.setComputePipelineState(multi4GemvPSO)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 7) / 8 + tailTGCount, height: (batchM + 3) / 4, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            return useTail
+        } else {
+            encoder.setComputePipelineState(multi4MMAPSO)
+            let mStep = (batchM <= 24) ? 24 : 16
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (running + 63) / 64, height: (batchM + mStep - 1) / mStep, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
             return false

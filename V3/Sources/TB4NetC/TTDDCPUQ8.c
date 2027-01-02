@@ -1,6 +1,10 @@
 #include <stdint.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
 #include <arm_neon.h>
 #include "TB4NetMessageChannel.h"
 
@@ -1414,4 +1418,308 @@ void ttdd_cpu_q8_gemv_exact_bf16(const int8_t *qs, const uint16_t *scales_half,
   (void)rows; (void)cols; (void)M; (void)activation_mode;
   (void)row_start; (void)row_end;
 #endif
+}
+
+struct ttdd_shortcut_pool {
+  int num_workers;
+  int p_workers;
+  int e_workers;
+  pthread_t threads[8];
+  int worker_is_ecore[8];
+  pthread_mutex_t mutex;
+  pthread_cond_t cond_work;
+  pthread_cond_t cond_done;
+
+  uint64_t generation;
+  int stop;
+  int active_workers;
+
+  const uint16_t *x_sc_bf16;
+  const float *xf_pre;
+  const int8_t *down_qs;
+  const uint16_t *down_scales_half;
+  const uint16_t *gate_bf16;
+  uint16_t *z_latent_bf16;
+  float *gate_logits;
+  int M;
+  int latent_rows;
+  int gate_rows;
+  int cols;
+  int row_end;
+  int chunk_rows;
+  int next_row;
+};
+
+struct ttdd_shortcut_worker_arg {
+  ttdd_shortcut_pool_t *pool;
+  int worker_idx;
+};
+
+static inline void ttdd_shortcut_cpu_relax(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+static void ttdd_shortcut_execute_job(ttdd_shortcut_pool_t *p) {
+  const int end = p->row_end;
+  const int chunk = p->chunk_rows > 0 ? p->chunk_rows : 32;
+  const uint16_t *x_sc = p->x_sc_bf16;
+  const float *xf = p->xf_pre;
+  const int8_t *d_qs = p->down_qs;
+  const uint16_t *d_sc = p->down_scales_half;
+  const uint16_t *gate = p->gate_bf16;
+  uint16_t *z = p->z_latent_bf16;
+  float *logits = p->gate_logits;
+  const int M = p->M;
+  const int lrows = p->latent_rows;
+  const int grows = p->gate_rows;
+  const int cols = p->cols;
+
+  for (;;) {
+    const int r0 = __atomic_fetch_add(&p->next_row, chunk, __ATOMIC_RELAXED);
+    if (r0 >= end) break;
+    const int r1 = (r0 + chunk < end) ? (r0 + chunk) : end;
+    if (xf != NULL) {
+      ttdd_cpu_shortcut_down_gate_rows_pre(
+          xf, d_qs, d_sc, gate, z, logits,
+          M, lrows, grows, cols, r0, r1);
+    } else {
+      ttdd_cpu_shortcut_down_gate_rows(
+          x_sc, d_qs, d_sc, gate, z, logits,
+          M, lrows, grows, cols, r0, r1);
+    }
+  }
+}
+
+static void *ttdd_shortcut_worker_main(void *raw_arg) {
+  struct ttdd_shortcut_worker_arg *arg = (struct ttdd_shortcut_worker_arg *)raw_arg;
+  ttdd_shortcut_pool_t *p = arg->pool;
+  const int is_ecore = p->worker_is_ecore[arg->worker_idx];
+  free(arg);
+
+  if (is_ecore) {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    char c = 'E';
+    (void)sysctlbyname("kern.sched_thread_bind_cluster_type", NULL, NULL, &c, 1);
+    (void)pthread_setname_np("ttdd.v3.sc.ecore");
+  } else {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    char c = 'P';
+    (void)sysctlbyname("kern.sched_thread_bind_cluster_type", NULL, NULL, &c, 1);
+    (void)pthread_setname_np("ttdd.v3.sc.pcore");
+  }
+
+  uint64_t seen_gen = 0;
+  for (;;) {
+    uint64_t g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE);
+    if (g == seen_gen) {
+      int spins = 0;
+      while (spins < 256) {
+        if (__atomic_load_n(&p->stop, __ATOMIC_RELAXED)) break;
+        g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE);
+        if (g != seen_gen) break;
+        ttdd_shortcut_cpu_relax();
+        spins++;
+      }
+    }
+    if (g == seen_gen) {
+      pthread_mutex_lock(&p->mutex);
+      while (!p->stop &&
+             __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE) == seen_gen) {
+        pthread_cond_wait(&p->cond_work, &p->mutex);
+      }
+      if (p->stop) {
+        pthread_mutex_unlock(&p->mutex);
+        return NULL;
+      }
+      g = __atomic_load_n(&p->generation, __ATOMIC_ACQUIRE);
+      pthread_mutex_unlock(&p->mutex);
+    }
+    seen_gen = g;
+    ttdd_shortcut_execute_job(p);
+    if (__atomic_sub_fetch(&p->active_workers, 1, __ATOMIC_RELEASE) == 0) {
+      pthread_mutex_lock(&p->mutex);
+      pthread_cond_broadcast(&p->cond_done);
+      pthread_mutex_unlock(&p->mutex);
+    }
+  }
+}
+
+ttdd_shortcut_pool_t *ttdd_shortcut_pool_create(int p_workers, int e_workers) {
+  if (p_workers < 0) p_workers = 0;
+  if (e_workers < 0) e_workers = 0;
+  if (p_workers + e_workers <= 0 || p_workers + e_workers > 8) return NULL;
+  ttdd_shortcut_pool_t *p = (ttdd_shortcut_pool_t *)calloc(1, sizeof(*p));
+  if (p == NULL) return NULL;
+  p->p_workers = p_workers;
+  p->e_workers = e_workers;
+  p->num_workers = p_workers + e_workers;
+  pthread_mutex_init(&p->mutex, NULL);
+  pthread_cond_init(&p->cond_work, NULL);
+  pthread_cond_init(&p->cond_done, NULL);
+
+  int spawned = 0;
+  for (int i = 0; i < p->num_workers; ++i) {
+    p->worker_is_ecore[i] = (i >= p_workers) ? 1 : 0;
+    struct ttdd_shortcut_worker_arg *arg =
+        (struct ttdd_shortcut_worker_arg *)malloc(sizeof(*arg));
+    if (arg == NULL) break;
+    arg->pool = p;
+    arg->worker_idx = i;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(
+        &attr,
+        p->worker_is_ecore[i] ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE,
+        0);
+    const int rc = pthread_create(&p->threads[i], &attr, ttdd_shortcut_worker_main, arg);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+      free(arg);
+      break;
+    }
+    spawned++;
+  }
+  if (spawned != p->num_workers) {
+    pthread_mutex_lock(&p->mutex);
+    __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&p->cond_work);
+    pthread_mutex_unlock(&p->mutex);
+    for (int i = 0; i < spawned; ++i) {
+      pthread_join(p->threads[i], NULL);
+    }
+    pthread_cond_destroy(&p->cond_done);
+    pthread_cond_destroy(&p->cond_work);
+    pthread_mutex_destroy(&p->mutex);
+    free(p);
+    return NULL;
+  }
+  return p;
+}
+
+void ttdd_shortcut_pool_destroy(ttdd_shortcut_pool_t *p) {
+  if (p == NULL) return;
+  ttdd_shortcut_pool_wait_async(p);
+  pthread_mutex_lock(&p->mutex);
+  __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&p->cond_work);
+  pthread_mutex_unlock(&p->mutex);
+  for (int i = 0; i < p->num_workers; ++i) {
+    pthread_join(p->threads[i], NULL);
+  }
+  pthread_cond_destroy(&p->cond_done);
+  pthread_cond_destroy(&p->cond_work);
+  pthread_mutex_destroy(&p->mutex);
+  free(p);
+}
+
+static void ttdd_shortcut_pool_publish_job(ttdd_shortcut_pool_t *p,
+                                           const uint16_t *x_sc_bf16,
+                                           const float *xf_pre,
+                                           const int8_t *down_qs,
+                                           const uint16_t *down_scales_half,
+                                           const uint16_t *gate_bf16,
+                                           uint16_t *z_latent_bf16,
+                                           float *gate_logits,
+                                           int M, int latent_rows, int gate_rows,
+                                           int cols, int row_start, int row_end,
+                                           int chunk_rows) {
+  p->x_sc_bf16 = x_sc_bf16;
+  p->xf_pre = xf_pre;
+  p->down_qs = down_qs;
+  p->down_scales_half = down_scales_half;
+  p->gate_bf16 = gate_bf16;
+  p->z_latent_bf16 = z_latent_bf16;
+  p->gate_logits = gate_logits;
+  p->M = M;
+  p->latent_rows = latent_rows;
+  p->gate_rows = gate_rows;
+  p->cols = cols;
+  p->row_end = row_end;
+  p->chunk_rows = chunk_rows > 0 ? chunk_rows : 32;
+  __atomic_store_n(&p->next_row, row_start, __ATOMIC_RELAXED);
+  __atomic_store_n(&p->active_workers, p->num_workers, __ATOMIC_RELAXED);
+
+  pthread_mutex_lock(&p->mutex);
+  const uint64_t next_gen = p->generation + 1u;
+  __atomic_store_n(&p->generation, next_gen, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&p->cond_work);
+  pthread_mutex_unlock(&p->mutex);
+}
+
+void ttdd_shortcut_pool_wait_async(ttdd_shortcut_pool_t *p) {
+  if (p == NULL) return;
+  if (__atomic_load_n(&p->active_workers, __ATOMIC_ACQUIRE) == 0) return;
+  /* Steal any remaining unstarted row chunks while waiting! */
+  ttdd_shortcut_execute_job(p);
+  int spins = 0;
+  while (__atomic_load_n(&p->active_workers, __ATOMIC_ACQUIRE) > 0) {
+    if (spins < 512) {
+      ttdd_shortcut_cpu_relax();
+      spins++;
+    } else {
+      pthread_mutex_lock(&p->mutex);
+      while (__atomic_load_n(&p->active_workers, __ATOMIC_ACQUIRE) > 0) {
+        pthread_cond_wait(&p->cond_done, &p->mutex);
+      }
+      pthread_mutex_unlock(&p->mutex);
+      break;
+    }
+  }
+}
+
+void ttdd_shortcut_pool_submit_async(ttdd_shortcut_pool_t *p,
+                                     const uint16_t *x_sc_bf16,
+                                     const float *xf_pre,
+                                     const int8_t *down_qs,
+                                     const uint16_t *down_scales_half,
+                                     const uint16_t *gate_bf16,
+                                     uint16_t *z_latent_bf16,
+                                     float *gate_logits,
+                                     int M, int latent_rows, int gate_rows,
+                                     int cols, int row_start, int row_end,
+                                     int chunk_rows) {
+  if (p == NULL || row_start >= row_end) return;
+  ttdd_shortcut_pool_wait_async(p);
+  ttdd_shortcut_pool_publish_job(
+      p, x_sc_bf16, xf_pre, down_qs, down_scales_half, gate_bf16,
+      z_latent_bf16, gate_logits, M, latent_rows, gate_rows, cols,
+      row_start, row_end, chunk_rows);
+}
+
+void ttdd_shortcut_pool_run_sync(ttdd_shortcut_pool_t *p,
+                                 const uint16_t *x_sc_bf16,
+                                 const float *xf_pre,
+                                 const int8_t *down_qs,
+                                 const uint16_t *down_scales_half,
+                                 const uint16_t *gate_bf16,
+                                 uint16_t *z_latent_bf16,
+                                 float *gate_logits,
+                                 int M, int latent_rows, int gate_rows,
+                                 int cols, int row_start, int row_end,
+                                 int chunk_rows, int caller_participates) {
+  if (p == NULL || row_start >= row_end) return;
+  ttdd_shortcut_pool_wait_async(p);
+  ttdd_shortcut_pool_publish_job(
+      p, x_sc_bf16, xf_pre, down_qs, down_scales_half, gate_bf16,
+      z_latent_bf16, gate_logits, M, latent_rows, gate_rows, cols,
+      row_start, row_end, chunk_rows);
+  if (caller_participates) {
+    ttdd_shortcut_execute_job(p);
+  }
+  int spins = 0;
+  while (__atomic_load_n(&p->active_workers, __ATOMIC_ACQUIRE) > 0) {
+    if (spins < 512) {
+      ttdd_shortcut_cpu_relax();
+      spins++;
+    } else {
+      pthread_mutex_lock(&p->mutex);
+      while (__atomic_load_n(&p->active_workers, __ATOMIC_ACQUIRE) > 0) {
+        pthread_cond_wait(&p->cond_done, &p->mutex);
+      }
+      pthread_mutex_unlock(&p->mutex);
+      break;
+    }
+  }
 }

@@ -263,6 +263,36 @@ void ttdd_cpu_q8_gemv_m4_sdot_pre3(const char *qs, const uint16_t *scales,
                                    uint16_t *out_bf16, int rows, int cols,
                                    int M, int out_stride);
 
+/* Persistent lock-free/condvar-parked P+E-core row-stealing worker pool for
+ * `CPU_SHORTCUT` (`V3-IDEA-33`: replaces 56x/step GCD `concurrentPerform` +
+ * 28x `DispatchGroup` allocations). */
+typedef struct ttdd_shortcut_pool ttdd_shortcut_pool_t;
+ttdd_shortcut_pool_t *ttdd_shortcut_pool_create(int p_workers, int e_workers);
+void ttdd_shortcut_pool_destroy(ttdd_shortcut_pool_t *pool);
+void ttdd_shortcut_pool_run_sync(ttdd_shortcut_pool_t *pool,
+                                 const uint16_t *x_sc_bf16,
+                                 const float *xf_pre,
+                                 const int8_t *down_qs,
+                                 const uint16_t *down_scales_half,
+                                 const uint16_t *gate_bf16,
+                                 uint16_t *z_latent_bf16,
+                                 float *gate_logits,
+                                 int M, int latent_rows, int gate_rows,
+                                 int cols, int row_start, int row_end,
+                                 int chunk_rows, int caller_participates);
+void ttdd_shortcut_pool_submit_async(ttdd_shortcut_pool_t *pool,
+                                     const uint16_t *x_sc_bf16,
+                                     const float *xf_pre,
+                                     const int8_t *down_qs,
+                                     const uint16_t *down_scales_half,
+                                     const uint16_t *gate_bf16,
+                                     uint16_t *z_latent_bf16,
+                                     float *gate_logits,
+                                     int M, int latent_rows, int gate_rows,
+                                     int cols, int row_start, int row_end,
+                                     int chunk_rows);
+void ttdd_shortcut_pool_wait_async(ttdd_shortcut_pool_t *pool);
+
 #ifdef __cplusplus
 }
 #endif

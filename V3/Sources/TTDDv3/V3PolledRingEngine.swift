@@ -229,6 +229,61 @@ public func ttddCPURouterTopK10(
     _ M: Int32
 )
 
+@_silgen_name("ttdd_shortcut_pool_create")
+public func ttddShortcutPoolCreate(
+    _ pWorkers: Int32,
+    _ eWorkers: Int32
+) -> OpaquePointer?
+
+@_silgen_name("ttdd_shortcut_pool_destroy")
+public func ttddShortcutPoolDestroy(
+    _ pool: OpaquePointer?
+)
+
+@_silgen_name("ttdd_shortcut_pool_run_sync")
+public func ttddShortcutPoolRunSync(
+    _ pool: OpaquePointer?,
+    _ xSc: UnsafePointer<UInt16>?,
+    _ xfPre: UnsafePointer<Float>?,
+    _ downQs: UnsafePointer<Int8>,
+    _ downScales: UnsafePointer<UInt16>,
+    _ gateBF16: UnsafePointer<UInt16>,
+    _ zLatent: UnsafeMutablePointer<UInt16>,
+    _ gateLogits: UnsafeMutablePointer<Float>,
+    _ M: Int32,
+    _ latentRows: Int32,
+    _ gateRows: Int32,
+    _ cols: Int32,
+    _ rowStart: Int32,
+    _ rowEnd: Int32,
+    _ chunkRows: Int32,
+    _ callerParticipates: Int32
+)
+
+@_silgen_name("ttdd_shortcut_pool_submit_async")
+public func ttddShortcutPoolSubmitAsync(
+    _ pool: OpaquePointer?,
+    _ xSc: UnsafePointer<UInt16>?,
+    _ xfPre: UnsafePointer<Float>?,
+    _ downQs: UnsafePointer<Int8>,
+    _ downScales: UnsafePointer<UInt16>,
+    _ gateBF16: UnsafePointer<UInt16>,
+    _ zLatent: UnsafeMutablePointer<UInt16>,
+    _ gateLogits: UnsafeMutablePointer<Float>,
+    _ M: Int32,
+    _ latentRows: Int32,
+    _ gateRows: Int32,
+    _ cols: Int32,
+    _ rowStart: Int32,
+    _ rowEnd: Int32,
+    _ chunkRows: Int32
+)
+
+@_silgen_name("ttdd_shortcut_pool_wait_async")
+public func ttddShortcutPoolWaitAsync(
+    _ pool: OpaquePointer?
+)
+
 @_silgen_name("ttdd_cpu_init_wide_streams_bf16")
 public func ttddCPUInitWideStreamsBF16(
     _ embBF16: UnsafePointer<UInt16>,

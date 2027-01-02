@@ -921,6 +921,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }()
     private let wave0Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 0)
     private let wave1Scratch = V2MacroBlockExecutor.WaveScratchOffsets(waveIndex: 1)
+    private var wave0GDPMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
+    private var wave1GDPMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
+    private var wave0SparseMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
+    private var wave1SparseMulti4Templates: [Q8G32LinearShaders.Multi4LinearParams] = []
+    private var shortcutWorkerPool: OpaquePointer? = nil
     private var profile0Streamer: V2Profile0MXFP4Streamer?
     public let sourcePackagesDirectory: URL?
 
@@ -1140,6 +1145,28 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1_FUSED_PREP"] != "0"
     private static let v3GDPBF16Tail: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_BF16_TAIL"] != "0"
+    private static let v3PrecomputeMulti4: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_PRECOMPUTE_MULTI4"] != "0"
+    /// `V3-IDEA-33` persistent lock-free/condvar-parked `CPU_SHORTCUT` worker pool (default `"2p2e"`):
+    /// `"0"` / `"off"` = legacy GCD `concurrentPerform` + `DispatchGroup`;
+    /// `"2p2e"` (default) = 2 P-core + 2 E-core helpers; `"2p"` = 2 P-core helpers; `"1p2e"` = 1 P-core + 2 E-core helpers.
+    private static let v3ShortcutPoolConfig: (pWorkers: Int32, eWorkers: Int32, chunkRows: Int32)? = {
+        let raw = ProcessInfo.processInfo.environment["TTDD_V3_SHORTCUT_POOL"] ?? "2p2e"
+        if raw.isEmpty || raw == "0" || raw.lowercased() == "off" {
+            return nil
+        }
+        let chunk = Int32(max(8, min(256, Int(ProcessInfo.processInfo.environment["TTDD_V3_SHORTCUT_CHUNK"] ?? "") ?? 32)))
+        switch raw.lowercased() {
+        case "1", "2p2e", "on": return (2, 2, chunk)
+        case "2p": return (2, 0, chunk)
+        case "3p": return (3, 0, chunk)
+        case "1p2e": return (1, 2, chunk)
+        case "1p4e": return (1, 4, chunk)
+        case "2p4e": return (2, 4, chunk)
+        case "4e": return (0, 4, chunk)
+        default: return (2, 2, chunk)
+        }
+    }()
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -1524,6 +1551,64 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         stageRouterBiasesAndGDPParams(ctx: initCtx1, scratchPtr: sPtr, trunkPtr: tPtr)
         self.staticWave0Staged = true
         self.staticWave1Staged = true
+
+        func buildMulti4Templates(for ctx: PreparedWaveContext) -> (
+            gdp: [Q8G32LinearShaders.Multi4LinearParams],
+            sparse: [Q8G32LinearShaders.Multi4LinearParams]
+        ) {
+            var gdpOut = [Q8G32LinearShaders.Multi4LinearParams](
+                repeating: Q8G32LinearPipelines.makeMulti4Params(cols: 3_072, batchM: 1, slices: []),
+                count: V2RadixCoWStatePool.gdpLayerCount
+            )
+            var spOut = [Q8G32LinearShaders.Multi4LinearParams](
+                repeating: Q8G32LinearPipelines.makeMulti4Params(cols: 3_072, batchM: 1, slices: []),
+                count: V2RadixCoWStatePool.sparseLayerCount
+            )
+            for blk in adaptiveEngine.executor.blocks {
+                let bh = loaded.trunkLayout.blocks[blk.blockIndex]
+                switch bh.attention {
+                case .gdp(let gdpH):
+                    gdpOut[blk.gdpOrdinal] = Q8G32LinearPipelines.makeMulti4Params(
+                        cols: 3_072,
+                        batchM: 1,
+                        slices: [
+                            .init(qsOffset: gdpH.wq.qsOffset, scalesOffset: gdpH.wq.scalesOffset, yOffset: ctx.qRawOffset, rows: 768),
+                            .init(qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset, yOffset: ctx.kRawOffset, rows: 2_304),
+                            .init(qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset, yOffset: ctx.vRawOffset, rows: 1_152),
+                            .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
+                        ],
+                        bf16Tail: .init(
+                            w0Offset: gdpH.wDecay.offset, rows0: 6, y0Offset: ctx.decayLogOffset,
+                            w1Offset: gdpH.wBeta.offset, rows1: 18, y1Offset: ctx.betaLogOffset
+                        )
+                    )
+                case .sparse(let spH):
+                    let spOrd = blk.sparseOrdinal
+                    let layerKOff = ctx.allSparseKOffset + spOrd * 32 * 256 * 2
+                    let layerVOff = ctx.allSparseVOffset + spOrd * 32 * 256 * 2
+                    spOut[spOrd] = Q8G32LinearPipelines.makeMulti4Params(
+                        cols: 3_072,
+                        batchM: 1,
+                        slices: [
+                            .init(qsOffset: spH.wq.qsOffset, scalesOffset: spH.wq.scalesOffset, yOffset: ctx.sparseQOffset, rows: 1_024),
+                            .init(qsOffset: spH.wk.qsOffset, scalesOffset: spH.wk.scalesOffset, yOffset: layerKOff, rows: 256),
+                            .init(qsOffset: spH.wv.qsOffset, scalesOffset: spH.wv.scalesOffset, yOffset: layerVOff, rows: 256),
+                            .init(qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset, yOffset: ctx.idxKRawOffset, rows: 128),
+                        ]
+                    )
+                }
+            }
+            return (gdpOut, spOut)
+        }
+        let t0 = buildMulti4Templates(for: initCtx0)
+        let t1 = buildMulti4Templates(for: initCtx1)
+        self.wave0GDPMulti4Templates = t0.gdp
+        self.wave0SparseMulti4Templates = t0.sparse
+        self.wave1GDPMulti4Templates = t1.gdp
+        self.wave1SparseMulti4Templates = t1.sparse
+        if let cfg = Self.v3ShortcutPoolConfig {
+            self.shortcutWorkerPool = ttddShortcutPoolCreate(cfg.pWorkers, cfg.eWorkers)
+        }
         if self.metricsWriter != nil {
             publishMetrics(activeSessions: 0, waveMode: V2AdaptiveWaveMode.singleWave.rawValue, treeWidthV: 1)
         }
@@ -1549,6 +1634,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }
 
     deinit {
+        if let pool = shortcutWorkerPool {
+            ttddShortcutPoolDestroy(pool)
+            shortcutWorkerPool = nil
+        }
         cpuShortcutXfBuffer.deinitialize(count: 4 * 3_072)
         cpuShortcutXfBuffer.deallocate()
         if hotnessPersistenceEnabled {
@@ -7914,21 +8003,32 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         if Self.v3CPUShortcutFast {
                             ttddCPUShortcutPrepX(xScPtr, self.cpuShortcutXfBuffer, Int32(batchM), 3_072)
                         }
-                        DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
-                            let r0 = 768 + 512 * part / shortcutTasks
-                            let r1 = 768 + 512 * (part + 1) / shortcutTasks
-                            if Self.v3CPUShortcutFast {
-                                ttddCPUShortcutDownGateRowsPre(
-                                    self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
-                                    Int32(batchM), 768, 512, 3_072,
-                                    Int32(r0), Int32(r1)
-                                )
-                            } else {
-                                ttddCPUShortcutDownGateRows(
-                                    xScPtr, downQs, downScales, gate, z, logits,
-                                    Int32(batchM), 768, 512, 3_072,
-                                    Int32(r0), Int32(r1)
-                                )
+                        if let pool = self.shortcutWorkerPool, let poolCfg = Self.v3ShortcutPoolConfig {
+                            ttddShortcutPoolRunSync(
+                                pool,
+                                Self.v3CPUShortcutFast ? nil : xScPtr,
+                                Self.v3CPUShortcutFast ? UnsafePointer(self.cpuShortcutXfBuffer) : nil,
+                                downQs, downScales, gate, z, logits,
+                                Int32(batchM), 768, 512, 3_072,
+                                768, 1_280, poolCfg.chunkRows, 1
+                            )
+                        } else {
+                            DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
+                                let r0 = 768 + 512 * part / shortcutTasks
+                                let r1 = 768 + 512 * (part + 1) / shortcutTasks
+                                if Self.v3CPUShortcutFast {
+                                    ttddCPUShortcutDownGateRowsPre(
+                                        self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
+                                        Int32(batchM), 768, 512, 3_072,
+                                        Int32(r0), Int32(r1)
+                                    )
+                                } else {
+                                    ttddCPUShortcutDownGateRows(
+                                        xScPtr, downQs, downScales, gate, z, logits,
+                                        Int32(batchM), 768, 512, 3_072,
+                                        Int32(r0), Int32(r1)
+                                    )
+                                }
                             }
                         }
                         ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
@@ -7936,38 +8036,51 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             let dtSC = V2Trace.continuousTimeMicroseconds() - rT0
                             slotShortcutUsA.withLock { $0 += dtSC }
                         }
-                        let downArgs = CPUShortcutDownArgs(
-                            xScPtr: xScPtr, downQs: downQs, downScales: downScales,
-                            gate: gate, z: z, logits: logits,
-                            batchM: batchM, tasks: shortcutTasks,
-                            latentRows: 768, gateRows: 512, cols: 3_072
-                        )
-                        let downDone = DispatchGroup()
-                        downDone.enter()
-                        DispatchQueue.global(qos: .userInteractive).async {
-                            DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
-                                let r0 = downArgs.latentRows * part / downArgs.tasks
-                                let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
-                                if Self.v3CPUShortcutFast {
-                                    ttddCPUShortcutDownGateRowsPre(
-                                        UnsafePointer(self.cpuShortcutXfBuffer),
-                                        downArgs.downQs, downArgs.downScales,
-                                        downArgs.gate, downArgs.z, downArgs.logits,
-                                        Int32(downArgs.batchM), Int32(downArgs.latentRows),
-                                        Int32(downArgs.gateRows), Int32(downArgs.cols),
-                                        Int32(r0), Int32(r1)
-                                    )
-                                } else {
-                                    ttddCPUShortcutDownGateRows(
-                                        downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
-                                        downArgs.gate, downArgs.z, downArgs.logits,
-                                        Int32(downArgs.batchM), Int32(downArgs.latentRows),
-                                        Int32(downArgs.gateRows), Int32(downArgs.cols),
-                                        Int32(r0), Int32(r1)
-                                    )
+                        var downDone: DispatchGroup? = nil
+                        if let pool = self.shortcutWorkerPool, let poolCfg = Self.v3ShortcutPoolConfig {
+                            ttddShortcutPoolSubmitAsync(
+                                pool,
+                                Self.v3CPUShortcutFast ? nil : xScPtr,
+                                Self.v3CPUShortcutFast ? UnsafePointer(self.cpuShortcutXfBuffer) : nil,
+                                downQs, downScales, gate, z, logits,
+                                Int32(batchM), 768, 512, 3_072,
+                                0, 768, poolCfg.chunkRows
+                            )
+                        } else {
+                            let downArgs = CPUShortcutDownArgs(
+                                xScPtr: xScPtr, downQs: downQs, downScales: downScales,
+                                gate: gate, z: z, logits: logits,
+                                batchM: batchM, tasks: shortcutTasks,
+                                latentRows: 768, gateRows: 512, cols: 3_072
+                            )
+                            let grp = DispatchGroup()
+                            grp.enter()
+                            downDone = grp
+                            DispatchQueue.global(qos: .userInteractive).async {
+                                DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
+                                    let r0 = downArgs.latentRows * part / downArgs.tasks
+                                    let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
+                                    if Self.v3CPUShortcutFast {
+                                        ttddCPUShortcutDownGateRowsPre(
+                                            UnsafePointer(self.cpuShortcutXfBuffer),
+                                            downArgs.downQs, downArgs.downScales,
+                                            downArgs.gate, downArgs.z, downArgs.logits,
+                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    } else {
+                                        ttddCPUShortcutDownGateRows(
+                                            downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
+                                            downArgs.gate, downArgs.z, downArgs.logits,
+                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    }
                                 }
+                                grp.leave()
                             }
-                            downDone.leave()
                         }
                         if waveABatchM > 1, Self.v3AwaitPrefetch, !Self.v3PrefetchRendezvous {
                             let pw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
@@ -7981,7 +8094,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                         }
                         resolveSlotA(hs)
                         let dw0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
-                        downDone.wait()
+                        if let pool = self.shortcutWorkerPool {
+                            ttddShortcutPoolWaitAsync(pool)
+                        } else {
+                            downDone?.wait()
+                        }
                         if Self.k0ProfileEnabled {
                             downWaitUsA.withLock { $0 += V2Trace.continuousTimeMicroseconds() - dw0 }
                         }
@@ -8300,21 +8417,32 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             if Self.v3CPUShortcutFast {
                                 ttddCPUShortcutPrepX(xScPtr, self.cpuShortcutXfBuffer, Int32(batchM), 3_072)
                             }
-                            DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
-                                let r0 = 768 + 512 * part / shortcutTasks
-                                let r1 = 768 + 512 * (part + 1) / shortcutTasks
-                                if Self.v3CPUShortcutFast {
-                                    ttddCPUShortcutDownGateRowsPre(
-                                        self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
-                                        Int32(batchM), 768, 512, 3_072,
-                                        Int32(r0), Int32(r1)
-                                    )
-                                } else {
-                                    ttddCPUShortcutDownGateRows(
-                                        xScPtr, downQs, downScales, gate, z, logits,
-                                        Int32(batchM), 768, 512, 3_072,
-                                        Int32(r0), Int32(r1)
-                                    )
+                            if let pool = self.shortcutWorkerPool, let poolCfg = Self.v3ShortcutPoolConfig {
+                                ttddShortcutPoolRunSync(
+                                    pool,
+                                    Self.v3CPUShortcutFast ? nil : xScPtr,
+                                    Self.v3CPUShortcutFast ? UnsafePointer(self.cpuShortcutXfBuffer) : nil,
+                                    downQs, downScales, gate, z, logits,
+                                    Int32(batchM), 768, 512, 3_072,
+                                    768, 1_280, poolCfg.chunkRows, 1
+                                )
+                            } else {
+                                DispatchQueue.concurrentPerform(iterations: shortcutTasks) { part in
+                                    let r0 = 768 + 512 * part / shortcutTasks
+                                    let r1 = 768 + 512 * (part + 1) / shortcutTasks
+                                    if Self.v3CPUShortcutFast {
+                                        ttddCPUShortcutDownGateRowsPre(
+                                            self.cpuShortcutXfBuffer, downQs, downScales, gate, z, logits,
+                                            Int32(batchM), 768, 512, 3_072,
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    } else {
+                                        ttddCPUShortcutDownGateRows(
+                                            xScPtr, downQs, downScales, gate, z, logits,
+                                            Int32(batchM), 768, 512, 3_072,
+                                            Int32(r0), Int32(r1)
+                                        )
+                                    }
                                 }
                             }
                             ttddCPURouterTopK10(logits, biases, topIDs, topWts, Int32(batchM))
@@ -8322,38 +8450,51 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 let dtSC = V2Trace.continuousTimeMicroseconds() - rT0
                                 slotShortcutUsA.withLock { $0 += dtSC }
                             }
-                            let downArgs = CPUShortcutDownArgs(
-                                xScPtr: xScPtr, downQs: downQs, downScales: downScales,
-                                gate: gate, z: z, logits: logits,
-                                batchM: batchM, tasks: shortcutTasks,
-                                latentRows: 768, gateRows: 512, cols: 3_072
-                            )
-                            let downDone = DispatchGroup()
-                            downDone.enter()
-                            DispatchQueue.global(qos: .userInteractive).async {
-                                DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
-                                    let r0 = downArgs.latentRows * part / downArgs.tasks
-                                    let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
-                                    if Self.v3CPUShortcutFast {
-                                        ttddCPUShortcutDownGateRowsPre(
-                                            UnsafePointer(self.cpuShortcutXfBuffer),
-                                            downArgs.downQs, downArgs.downScales,
-                                            downArgs.gate, downArgs.z, downArgs.logits,
-                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
-                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
-                                            Int32(r0), Int32(r1)
-                                        )
-                                    } else {
-                                        ttddCPUShortcutDownGateRows(
-                                            downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
-                                            downArgs.gate, downArgs.z, downArgs.logits,
-                                            Int32(downArgs.batchM), Int32(downArgs.latentRows),
-                                            Int32(downArgs.gateRows), Int32(downArgs.cols),
-                                            Int32(r0), Int32(r1)
-                                        )
+                            var downDone: DispatchGroup? = nil
+                            if let pool = self.shortcutWorkerPool, let poolCfg = Self.v3ShortcutPoolConfig {
+                                ttddShortcutPoolSubmitAsync(
+                                    pool,
+                                    Self.v3CPUShortcutFast ? nil : xScPtr,
+                                    Self.v3CPUShortcutFast ? UnsafePointer(self.cpuShortcutXfBuffer) : nil,
+                                    downQs, downScales, gate, z, logits,
+                                    Int32(batchM), 768, 512, 3_072,
+                                    0, 768, poolCfg.chunkRows
+                                )
+                            } else {
+                                let downArgs = CPUShortcutDownArgs(
+                                    xScPtr: xScPtr, downQs: downQs, downScales: downScales,
+                                    gate: gate, z: z, logits: logits,
+                                    batchM: batchM, tasks: shortcutTasks,
+                                    latentRows: 768, gateRows: 512, cols: 3_072
+                                )
+                                let grp = DispatchGroup()
+                                grp.enter()
+                                downDone = grp
+                                DispatchQueue.global(qos: .userInteractive).async {
+                                    DispatchQueue.concurrentPerform(iterations: downArgs.tasks) { part in
+                                        let r0 = downArgs.latentRows * part / downArgs.tasks
+                                        let r1 = downArgs.latentRows * (part + 1) / downArgs.tasks
+                                        if Self.v3CPUShortcutFast {
+                                            ttddCPUShortcutDownGateRowsPre(
+                                                UnsafePointer(self.cpuShortcutXfBuffer),
+                                                downArgs.downQs, downArgs.downScales,
+                                                downArgs.gate, downArgs.z, downArgs.logits,
+                                                Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                                Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                                Int32(r0), Int32(r1)
+                                            )
+                                        } else {
+                                            ttddCPUShortcutDownGateRows(
+                                                downArgs.xScPtr, downArgs.downQs, downArgs.downScales,
+                                                downArgs.gate, downArgs.z, downArgs.logits,
+                                                Int32(downArgs.batchM), Int32(downArgs.latentRows),
+                                                Int32(downArgs.gateRows), Int32(downArgs.cols),
+                                                Int32(r0), Int32(r1)
+                                            )
+                                        }
                                     }
+                                    grp.leave()
                                 }
-                                downDone.leave()
                             }
                             if waveABatchM > 1, Self.v3AwaitPrefetch, !Self.v3PrefetchRendezvous {
                                 // M>1 adaptive prefetch targets this exact MoE ordinal;
@@ -8368,7 +8509,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             }
                             w1 = pumpTrace ? V2Trace.continuousTimeMicroseconds() : 0
                             resolveSlotA(hs)
-                            downDone.wait()
+                            if let pool = self.shortcutWorkerPool {
+                                ttddShortcutPoolWaitAsync(pool)
+                            } else {
+                                downDone?.wait()
+                            }
                             let tPost0 = Self.k0ProfileEnabled ? V2Trace.continuousTimeMicroseconds() : 0
                             postSignalSlotA(hs)
                             if Self.k0ProfileEnabled {
@@ -9520,28 +9665,42 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                     // Fused 4-way `Q8_G32` GDP input projection (`wq [768] + wk [2304] + wv [1152] + woGate [384] = 4,608` rows in 1 dispatch!)
                     var gdpBF16TailHandled = false
                     if (Self.v3AttnMask & 0x01) != 0 {
-                    let tail: Q8G32LinearPipelines.BF16Tail? = (Self.v3GDPBF16Tail && batchM <= 4)
-                        ? .init(
-                            w0Offset: gdpH.wDecay.offset, rows0: 6, y0Offset: ctx.decayLogOffset,
-                            w1Offset: gdpH.wBeta.offset, rows1: 18, y1Offset: ctx.betaLogOffset
+                    if Self.v3PrecomputeMulti4 && !exec.linearPipelines.useNoFusedMulti {
+                        let gdpTemplates = (waveScratch.waveIndex == 1) ? self.wave1GDPMulti4Templates : self.wave0GDPMulti4Templates
+                        gdpBF16TailHandled = exec.linearPipelines.encodeFusedMultiLinearPrecomputed(
+                            encoder: encoder,
+                            weightsBuf: trunkBuf,
+                            xBuf: scratchBuf,
+                            xOffset: waveScratch.xAttnOffset,
+                            yBuf: scratchBuf,
+                            batchM: batchM,
+                            template: gdpTemplates[gOrd],
+                            allowBF16Tail: Self.v3GDPBF16Tail
                         )
-                        : nil
-                    gdpBF16TailHandled = exec.linearPipelines.encodeFusedMultiLinear(
-                        encoder: encoder,
-                        weightsBuf: trunkBuf,
-                        xBuf: scratchBuf,
-                        xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf,
-                        cols: 3_072,
-                        batchM: batchM,
-                        slices: [
-                            .init(qsOffset: gdpH.wq.qsOffset, scalesOffset: gdpH.wq.scalesOffset, yOffset: ctx.qRawOffset, rows: 768),
-                            .init(qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset, yOffset: ctx.kRawOffset, rows: 2_304),
-                            .init(qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset, yOffset: ctx.vRawOffset, rows: 1_152),
-                            .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
-                        ],
-                        bf16Tail: tail
-                    )
+                    } else {
+                        let tail: Q8G32LinearPipelines.BF16Tail? = (Self.v3GDPBF16Tail && batchM <= 4)
+                            ? .init(
+                                w0Offset: gdpH.wDecay.offset, rows0: 6, y0Offset: ctx.decayLogOffset,
+                                w1Offset: gdpH.wBeta.offset, rows1: 18, y1Offset: ctx.betaLogOffset
+                            )
+                            : nil
+                        gdpBF16TailHandled = exec.linearPipelines.encodeFusedMultiLinear(
+                            encoder: encoder,
+                            weightsBuf: trunkBuf,
+                            xBuf: scratchBuf,
+                            xOffset: waveScratch.xAttnOffset,
+                            yBuf: scratchBuf,
+                            cols: 3_072,
+                            batchM: batchM,
+                            slices: [
+                                .init(qsOffset: gdpH.wq.qsOffset, scalesOffset: gdpH.wq.scalesOffset, yOffset: ctx.qRawOffset, rows: 768),
+                                .init(qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset, yOffset: ctx.kRawOffset, rows: 2_304),
+                                .init(qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset, yOffset: ctx.vRawOffset, rows: 1_152),
+                                .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
+                            ],
+                            bf16Tail: tail
+                        )
+                    }
                     }
                     if (Self.v3AttnMask & 0x02) != 0 && !gdpBF16TailHandled {
                     if Self.v3FuseGDPPair {
@@ -9735,21 +9894,35 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
                     // Fused 4-way `Q8_G32` Sparse MQA input projection (`wq [1024] + wk [256] + wv [256] + indexerWK [128] = 1,664` rows in 1 dispatch!)
                     if (Self.v3AttnMask & 0x20) != 0 {
-                    exec.linearPipelines.encodeFusedMultiLinear(
-                        encoder: encoder,
-                        weightsBuf: trunkBuf,
-                        xBuf: scratchBuf,
-                        xOffset: waveScratch.xAttnOffset,
-                        yBuf: scratchBuf,
-                        cols: 3_072,
-                        batchM: batchM,
-                        slices: [
-                            .init(qsOffset: spH.wq.qsOffset, scalesOffset: spH.wq.scalesOffset, yOffset: ctx.sparseQOffset, rows: 1_024),
-                            .init(qsOffset: spH.wk.qsOffset, scalesOffset: spH.wk.scalesOffset, yOffset: layerKOff, rows: 256),
-                            .init(qsOffset: spH.wv.qsOffset, scalesOffset: spH.wv.scalesOffset, yOffset: layerVOff, rows: 256),
-                            .init(qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset, yOffset: ctx.idxKRawOffset, rows: 128),
-                        ]
-                    )
+                    if Self.v3PrecomputeMulti4 && !exec.linearPipelines.useNoFusedMulti {
+                        let spTemplates = (waveScratch.waveIndex == 1) ? self.wave1SparseMulti4Templates : self.wave0SparseMulti4Templates
+                        exec.linearPipelines.encodeFusedMultiLinearPrecomputed(
+                            encoder: encoder,
+                            weightsBuf: trunkBuf,
+                            xBuf: scratchBuf,
+                            xOffset: waveScratch.xAttnOffset,
+                            yBuf: scratchBuf,
+                            batchM: batchM,
+                            template: spTemplates[spOrd],
+                            allowBF16Tail: false
+                        )
+                    } else {
+                        exec.linearPipelines.encodeFusedMultiLinear(
+                            encoder: encoder,
+                            weightsBuf: trunkBuf,
+                            xBuf: scratchBuf,
+                            xOffset: waveScratch.xAttnOffset,
+                            yBuf: scratchBuf,
+                            cols: 3_072,
+                            batchM: batchM,
+                            slices: [
+                                .init(qsOffset: spH.wq.qsOffset, scalesOffset: spH.wq.scalesOffset, yOffset: ctx.sparseQOffset, rows: 1_024),
+                                .init(qsOffset: spH.wk.qsOffset, scalesOffset: spH.wk.scalesOffset, yOffset: layerKOff, rows: 256),
+                                .init(qsOffset: spH.wv.qsOffset, scalesOffset: spH.wv.scalesOffset, yOffset: layerVOff, rows: 256),
+                                .init(qsOffset: spH.indexerWK.qsOffset, scalesOffset: spH.indexerWK.scalesOffset, yOffset: ctx.idxKRawOffset, rows: 128),
+                            ]
+                        )
+                    }
                     }
                     if (Self.v3AttnMask & 0x40) != 0 {
                     struct LNP { var cols: UInt32; var batchM: UInt32; var eps: Float }

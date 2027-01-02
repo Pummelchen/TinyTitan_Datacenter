@@ -143,6 +143,35 @@ final class V3CPUShortcutParityTests: XCTestCase {
             print("V3-CPU-SHORTCUT-FAST M=\(M) zDiff=\(fastZDiff) logitDiff=\(fastLDiff)")
             XCTAssertEqual(fastZDiff, 0)
             XCTAssertEqual(fastLDiff, 0)
+
+            // Persistent P+E-core row-stealing worker pool (`V3-IDEA-33`) must also be 100% bit-exact!
+            if let pool = ttddShortcutPoolCreate(2, 2) {
+                defer { ttddShortcutPoolDestroy(pool) }
+                let zPool = device.makeBuffer(length: M * latentRows * 2, options: .storageModeShared)!
+                let logitsPool = device.makeBuffer(length: M * gateRows * 4, options: .storageModeShared)!
+                let zpP = zPool.contents().assumingMemoryBound(to: UInt16.self)
+                let lpP = logitsPool.contents().assumingMemoryBound(to: Float.self)
+                let tp0 = V2Trace.continuousTimeMicroseconds()
+                ttddShortcutPoolRunSync(
+                    pool, nil, xf, dP, sP, gP, zpP, lpP,
+                    Int32(M), Int32(latentRows), Int32(gateRows), Int32(cols),
+                    Int32(latentRows), Int32(totalRows), 32, 1
+                )
+                ttddShortcutPoolSubmitAsync(
+                    pool, nil, xf, dP, sP, gP, zpP, lpP,
+                    Int32(M), Int32(latentRows), Int32(gateRows), Int32(cols),
+                    0, Int32(latentRows), 32
+                )
+                ttddShortcutPoolWaitAsync(pool)
+                let tp1 = V2Trace.continuousTimeMicroseconds()
+                print("V3-CPU-SHORTCUT-POOL-TIME M=\(M) down_gate_us=\(tp1 - tp0)")
+                var poolZDiff = 0
+                for i in 0..<(M * latentRows) where zc[i] != zpP[i] { poolZDiff += 1 }
+                var poolLDiff = 0
+                for i in 0..<(M * gateRows) where lc[i].bitPattern != lpP[i].bitPattern { poolLDiff += 1 }
+                XCTAssertEqual(poolZDiff, 0)
+                XCTAssertEqual(poolLDiff, 0)
+            }
             xf.deinitialize(count: M * cols)
             xf.deallocate()
         }
