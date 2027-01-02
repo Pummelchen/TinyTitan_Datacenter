@@ -940,3 +940,10 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 
 - Added a test-only small-capacity/pointer initializer to `V2S3FIFOExpertCache` (public init delegates via `convenience init`; production behavior unchanged) and `V2LookaheadStreamerTests/testInFlightPrefetchDemandJoinAvoidsDuplicateDMA`: reserves a direct-T1 prefetch reservation for expert `20`, commits it from a background thread after 20 ms, and resolves the same expert through `resolveExactSlots`; asserts the demand join waits, resolves the descriptor (`format != 0`), reports `coldDMAReads == 0`, and issues **zero** fake DMA requests (no duplicate 816 KiB `pread`), with the in-flight marker cleared.
 - Bundle `efdaf1ab8717e9a7e6234f702d7b3ac2` (distributed identically to all 4 nodes): `V2LookaheadStreamerTests` 6/6 PASS (including new race test 0.031 s); 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`); `V3-IDEA-26` forced-race test item complete.
+
+## 2027-01-02 — Batch 25: 512-token exact Tree-MTP greedy parity gate (`V3-IDEA-29`)
+
+- Ran `V2TreeRejectionSamplerTests/testHardwareFourRank512TokenRealModelGreedyParityGate` across all 4 nodes on bundle `efdaf1ab8717e9a7e6234f702d7b3ac2` (`TTDD_V2_HARDWARE=1 TTDD_V2_SKIP_SHA256=1`):
+  - Default S=1 `K=1, V=2` template: **PASS 4/4** ranks (`65.2/65.0/64.9/64.7 s`), `V2-M4.3 {"greedy_parity":true,"greedy_tokens":512,"synthetic_reference":false}`.
+  - `TTDD_V3_MTP_S1_V2=0` legacy `V=6` template: **PASS 4/4** ranks (`93.0/92.9/92.8/92.7 s`), identical `greedy_parity:true, greedy_tokens:512`.
+- Both templates produce 100% bit-exact 512-token greedy sequences matching `stepDecodeK0` across all four ranks.
