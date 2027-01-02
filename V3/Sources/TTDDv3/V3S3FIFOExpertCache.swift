@@ -37,6 +37,49 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
     /// Side-effect-free residence query used by `V2LookaheadStreamer` filtering.
     /// Never promotes Tier-2 or increments hit/miss telemetry.
+    /// Head-indexed FIFO ring with tombstone compaction (`V3-IDEA-42`): avoids
+    /// O(n) array shifts on every `removeFirst()` while preserving exact
+    /// insertion/iteration order for the T2 Small/Main S3-FIFO queues.
+    private struct SlotQueue {
+        private var storage: [Int] = []
+        private var head: Int = 0
+
+        var count: Int { storage.count - head }
+        var isEmpty: Bool { head >= storage.count }
+
+        mutating func reserveCapacity(_ n: Int) { storage.reserveCapacity(n) }
+        mutating func append(_ value: Int) {
+            if head > 64 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            storage.append(value)
+        }
+        mutating func removeFirst() -> Int {
+            precondition(head < storage.count, "SlotQueue.removeFirst on empty queue")
+            let value = storage[head]
+            head += 1
+            if head > 64 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+            return value
+        }
+        mutating func remove(at liveIndex: Int) {
+            precondition(liveIndex >= 0 && head + liveIndex < storage.count)
+            storage.remove(at: head + liveIndex)
+        }
+        func firstIndex(of value: Int) -> Int? {
+            guard head < storage.count else { return nil }
+            guard let idx = storage[head...].firstIndex(of: value) else { return nil }
+            return idx - head
+        }
+        func contains(_ value: Int) -> Bool { firstIndex(of: value) != nil }
+        func liveSlots() -> [Int] {
+            head < storage.count ? Array(storage[head...]) : []
+        }
+    }
+
     public enum ExpertResidence: Equatable, Sendable {
         case tier1
         case tier2Posix
@@ -145,8 +188,8 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
 
     // Small (240 max) and Main (960 max) queues hold physical T2 slot indices (0..<1200)
     private var freeT2Slots: [Int]
-    private var smallQueue: [Int] = []
-    private var mainQueue: [Int] = []
+    private var smallQueue = SlotQueue()
+    private var mainQueue = SlotQueue()
 
     // One independent 512-entry ghost FIFO per MoE layer (28 * 512 metadata keys).
     // Arrays contain only live entries, oldest first; the bitmap is a fast membership index.
@@ -1150,7 +1193,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         }
         var allSlots: Set<Int> = []
         allSlots.reserveCapacity(tier2SlotCapacity)
-        for slot in smallQueue + mainQueue {
+        for slot in smallQueue.liveSlots() + mainQueue.liveSlots() {
             guard slot >= 0 && slot < tier2SlotCapacity, t2Key[slot] >= 0 else {
                 throw CacheError.cacheInvariant("invalid queued T2 slot \(slot)")
             }
