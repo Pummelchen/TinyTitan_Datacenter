@@ -295,7 +295,7 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     /// Snapshot of currently payload-resident experts grouped by model block index
     /// (`<= maxPerBlock`, deterministic ascending expert IDs), used by persistent
     /// prefix snapshots' `.expertWarm` metadata.
-    public func residentExpertIDsByBlock(maxPerBlock: Int = 64) -> [Int: [Int]] {
+    public func residentExpertIDsByBlock(maxPerBlock: Int = 512) -> [Int: [Int]] {
         let cap = max(1, maxPerBlock)
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }

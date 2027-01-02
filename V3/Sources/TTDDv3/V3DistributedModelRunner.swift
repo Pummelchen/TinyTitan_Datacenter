@@ -899,6 +899,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let mtpLmheadSlotBase: Int = V2MemoryArena.scratchRingBytes - 26 * 1_024 * 1_024
     private static let mtpLmheadLogitsShareOff: Int = 2_097_152
     private var stepEpoch: UInt64 = 1_024
+    private var mtpSlotDescriptorTableStaged: Bool = false
     private let baselineSwapSnapshot: V2SwapSnapshot
     private var k0ComputeBreakdownDone: Bool = false
     private var traceDumpHandle: FileHandle?
@@ -1476,12 +1477,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         let mtpSlotTable = scratchPtr
             .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: 28))
             .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
-        let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
-        for e in 0..<512 {
-            mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
-                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
-                format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
-            )
+        if !mtpSlotDescriptorTableStaged {
+            let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
+            for e in 0..<512 {
+                mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
+                    arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
+                    format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
+                )
+            }
+            mtpSlotDescriptorTableStaged = true
         }
         let mtpBiasDst = scratchPtr
             .advanced(by: wave0Scratch.gdpProjScratchOffset)
@@ -2588,7 +2592,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             tokenCount: alignedCount,
             prefixTokens: tokens
         ) else { return false }
-        let warm = artifacts.expertCache.residentExpertIDsByBlock(maxPerBlock: 64)
+        let warm = artifacts.expertCache.residentExpertIDsByBlock()
         let snapshot = V2PrefixSnapshot(
             tokens: tokens,
             createdAt: Date().timeIntervalSince1970,
@@ -3995,15 +3999,18 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         // Pre-populate MTP Block-40's permanently pinned 512/512 HOBBIT-2D32 slot descriptor table once in `wave0Scratch`!
         let scratchPtr = artifacts.arena.scratchRingBuffer.contents()
-        let mtpSlotTable = scratchPtr
-            .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: 28))
-            .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
-        let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
-        for e in 0..<512 {
-            mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
-                arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
-                format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
-            )
+        if !mtpSlotDescriptorTableStaged {
+            let mtpSlotTable = scratchPtr
+                .advanced(by: wave0Scratch.slotTableOffset(moeOrdinal: 28))
+                .assumingMemoryBound(to: BimodalLatentMoEShaders.ExpertSlotDescriptor.self)
+            let mtpArenaBase = artifacts.arena.pinnedMTPHobbitBufferOffset
+            for e in 0..<512 {
+                mtpSlotTable[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(
+                    arenaByteOffset: UInt64(mtpArenaBase + e * V2Constants.hobbitDSliceBytes),
+                    format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatHobbit2D32_544K
+                )
+            }
+            mtpSlotDescriptorTableStaged = true
         }
         let mtpBiasDst = scratchPtr
             .advanced(by: wave0Scratch.gdpProjScratchOffset)
