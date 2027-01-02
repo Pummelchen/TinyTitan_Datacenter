@@ -175,6 +175,10 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
     private var stopRequested = false
     private var coordinatorThread: V2ThreadTopology.DedicatedWorkerHandle?
     private var controlSeq: UInt32 = 9_000_000
+    // `V3-IDEA-54`: per-session last broadcast grammar-mask cache on rank 0
+    // (coordinator thread only) and last received bool mask on workers.
+    private var rank0LastBroadcastMaskWords: [Int: [UInt32]] = [:]
+    private var workerLastGrammarMaskBools: [Int: [Bool]] = [:]
 
     public init(
         runner: V2DistributedModelRunner,
@@ -292,6 +296,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                 let seedLo = UInt64(frame[2]) | (UInt64(frame[3]) << 16)
                 let seedHi = UInt64(frame[4]) | (UInt64(frame[5]) << 16)
                 let seed = seedLo | (seedHi << 32)
+                workerLastGrammarMaskBools[sessionID] = nil
                 try runner.openSession(sessionID, seed: seed)
 
             case .restorePinnedPrefix:
@@ -367,12 +372,21 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                     let tok = Int(UInt32(frame[base + 1]) | (UInt32(frame[base + 2]) << 16))
                     let tempBits = UInt32(frame[base + 3]) | (UInt32(frame[base + 4]) << 16)
                     let minPBits = UInt32(frame[base + 5]) | (UInt32(frame[base + 6]) << 16)
-                    let hasMask = frame[base + 7] != 0
+                    let maskCode = frame[base + 7]
                     var maskBools: [Bool]? = nil
-                    if hasMask {
+                    if maskCode == 1 {
                         var maskU16 = [UInt16](repeating: 0, count: Self.grammarMaskWords * 2)
                         try broadcastU16Buffer(&maskU16)
-                        maskBools = Self.unpackGrammarBitmaskU16(maskU16)
+                        let bools = Self.unpackGrammarBitmaskU16(maskU16)
+                        workerLastGrammarMaskBools[sid] = bools
+                        maskBools = bools
+                    } else if maskCode == 2 {
+                        guard let cached = workerLastGrammarMaskBools[sid] else {
+                            throw AdapterError.protocolMismatch("grammar mask reuse without baseline session \(sid)")
+                        }
+                        maskBools = cached
+                    } else if maskCode != 0 {
+                        throw AdapterError.protocolMismatch("invalid grammar mask code \(maskCode)")
                     }
                     inputs.append(
                         V2DistributedModelRunner.TreeDecodeSessionInput(
@@ -390,6 +404,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
             case .closeSession:
                 let sessionID = Int(frame[1])
+                workerLastGrammarMaskBools[sessionID] = nil
                 try runner.closeSession(sessionID)
             }
         }
@@ -447,6 +462,7 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                         lastKeepaliveNs: nowNs
                     )
                     activeSlots[sid] = slotState
+                    rank0LastBroadcastMaskWords[sid] = nil
                 } catch {
                     try? closeSlotLockstep(sid, frame: &frame)
                     freeSlots.append(sid)
@@ -615,8 +631,14 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
                         if let maskSrc = job.tokenMaskSource {
                             let words = maskSrc.nextTokenMask()
                             maskBools = Self.unpackGrammarWordsToBool(words)
-                            packedMasksToBroadcast.append(Self.packGrammarWordsToU16(words))
-                            hasMask = 1
+                            if let previous = rank0LastBroadcastMaskWords[sid], previous == words {
+                                // Reuse the workers' cached bool mask; skip 32 KiB broadcast + unpack.
+                                hasMask = 2
+                            } else {
+                                rank0LastBroadcastMaskWords[sid] = words
+                                packedMasksToBroadcast.append(Self.packGrammarWordsToU16(words))
+                                hasMask = 1
+                            }
                         }
                         let base = 4 + i * 8
                         let tokU32 = UInt32(st.nextDecodeToken)

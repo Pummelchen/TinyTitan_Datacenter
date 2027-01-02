@@ -930,3 +930,8 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 
 - Added `v2_aux_compact_tree_kv_and_indexer_rows` (grid `(9, rc)`: parts `0..<8` K/V compact + part `8` q8 indexer pack) to replace two per-sparse-layer dispatches with one; `V3SparsePackFusionTests` proved byte-exact output vs the legacy pair across 3 seeds, sparseOrdinal offset and skip rows.
 - 4-node paired A/B (`TTDD_V3_SPARSE_PACK_FUSED=1` vs off, 4 pairs): S1 deltas `−0.40/+0.07/+0.59/+0.14 ms` (excluding one 74.13 ms outlier), S4 `−0.12/−0.03/−0.05/+0.02/+0.58 ms`, S2d `−1.35/+0.37 ms` — neutral/mixed (fused 9-part grid increases per-TG/occupancy cost enough to offset one dispatch removal). **REJECTED & REVERTED** (kernel/PSO/flag/test removed).
+
+## 2027-01-02 — Batch 23: grammar-mask broadcast reuse (`V3-IDEA-54`)
+
+- `V3OpenAIServingAdapter` now caches the last broadcast grammar-mask words per session on rank 0 and the last unpacked `[Bool]` mask per session on workers. When `nextTokenMask()` is unchanged from the previous decode step for a session, rank 0 sets frame mask code `2` and skips the 32 KiB `broadcastU16Buffer` + worker `unpackGrammarBitmaskU16`; code `1` sends/stores the full mask, `0` = no mask. Caches are cleared on session admission/open/close.
+- Bundle `82804bd256165136d2fd8d60873ea482`: build clean; node1 suites `V3ServingCacheWiringTests` 3/3, `V3URLReasoningModesTests` 4/4, `V3GrammarMaskPackingTests` PASS, `V2TreeRejectionSamplerTests` 7/7 (1 skip); 4-node `testV3TreeMTPStochasticProbe` PASS 4/4 (1 test / rank, 0 failures). Served masked A/B not part of greedy probes (code path only active with `tokenMaskSource`).
