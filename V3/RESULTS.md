@@ -1041,3 +1041,10 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
   - S2-distinct: `84.04/84.71` vs `83.80/83.54 ms` (−0.24 / −1.17, mean −0.71 ms)
   - Exact greedy sequences and `seqs_head` identical across all arms/ranks.
 - Final bundle `5e02d1f96758aba20749f7ba141de79d` (identical on all 4 nodes): 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
+
+## 2027-01-02 — Batch 39: E-core placement of CPU shortcut phase-2 rejected
+
+- Tested moving the asynchronous CPU-shortcut `down_proj` phase-2 `DispatchQueue.concurrentPerform` to `.utility` QoS (`TTDD_V3_SHORTCUT_ECORE=1`, bundle `31de1b52`, 4-node paired A/B, 2 pairs each in two separate runs, exact sequences):
+  - Run 1 deltas (B−A): S1 `−0.44/−4.98` (pair 2 legacy outlier), S4 `+0.31/−1.18`, S2d `−0.90/−4.01` (drift outlier).
+  - Run 2 deltas: S1 `−1.78/+1.16`, S4 `−0.56/+0.43`, S2d `+0.80/−0.88`.
+  - Mixed sign on every workload; no consistent paired win (S4 mean only ~−0.25 ms, within 0.5 ms noise). **Rejected & reverted**; default `.userInteractive` phase-2 retained.
