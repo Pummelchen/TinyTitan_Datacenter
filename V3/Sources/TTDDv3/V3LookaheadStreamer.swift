@@ -367,23 +367,27 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
             if dma != nil {
-                let bytes = self.dmaWindowSlices * V2Constants.hobbitSliceBytes
-                var raw: UnsafeMutableRawPointer?
-                guard posix_memalign(&raw, V2Constants.pageSize, bytes) == 0, let raw else {
-                    throw V2LookaheadError.allocationFailed(bytes)
-                }
-                dmaPointer = raw
-                // Direct-T1 prefetch never uses the bounce window; skip its
-                // 25.5 MiB POSIX allocation when the direct path is active.
+                // Direct-T1 prefetch and direct cold-spine DMA never use the
+                // `25.5 MiB` bounce window; skip both POSIX windows when both
+                // direct paths are active (`V3-IDEA-43/48`: −51 MiB footprint).
                 let directPrefetchActive = cache?.supportsDirectPrefetchT1 == true
                     && (Self.prefetchT1DirectSetting == "1" || Self.prefetchT1DirectSetting == "all")
-                if !directPrefetchActive {
-                    var praw: UnsafeMutableRawPointer?
-                    guard posix_memalign(&praw, V2Constants.pageSize, bytes) == 0, let praw else {
-                        free(raw)
+                let directColdDMA = cache?.supportsDirectColdDMA == true && Self.prefillDirectT1Enabled
+                if !(directPrefetchActive && directColdDMA) {
+                    let bytes = self.dmaWindowSlices * V2Constants.hobbitSliceBytes
+                    var raw: UnsafeMutableRawPointer?
+                    guard posix_memalign(&raw, V2Constants.pageSize, bytes) == 0, let raw else {
                         throw V2LookaheadError.allocationFailed(bytes)
                     }
-                    prefetchPointer = praw
+                    dmaPointer = raw
+                    if !directPrefetchActive {
+                        var praw: UnsafeMutableRawPointer?
+                        guard posix_memalign(&praw, V2Constants.pageSize, bytes) == 0, let praw else {
+                            free(raw)
+                            throw V2LookaheadError.allocationFailed(bytes)
+                        }
+                        prefetchPointer = praw
+                    }
                 }
             }
         } catch {
@@ -875,16 +879,20 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         }
         guard !items.isEmpty else { return decisions.last ?? decisions[0] }
         guard let cache else { throw V2LookaheadError.cacheUnavailable }
-        guard let prefetchDMA, let window else {
+        guard let prefetchDMA else {
+            throw V2LookaheadError.dmaUnavailable
+        }
+        let directSetting = Self.prefetchT1DirectSetting
+        let directT1 = cache.supportsDirectPrefetchT1
+            && (directSetting == "1" || directSetting == "all"
+                || (directSetting == "multi" && spineRowCount > 1))
+        let window = prefetchWindow ?? dmaWindow
+        if !directT1 && window == nil {
             throw V2LookaheadError.dmaUnavailable
         }
         items.sort { $0.offset < $1.offset }
         ioLock.lock()
         defer { ioLock.unlock() }
-        let directSetting = Self.prefetchT1DirectSetting
-        let directT1 = cache.supportsDirectPrefetchT1
-            && (directSetting == "1" || directSetting == "all"
-                || (directSetting == "multi" && spineRowCount > 1))
         for batchStart in stride(from: 0, to: items.count, by: dmaWindowSlices) {
             let end = min(batchStart + dmaWindowSlices, items.count)
             if directT1 {
@@ -926,6 +934,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
                 continue
             }
+            guard let window else { throw V2LookaheadError.dmaUnavailable }
             var requests: [V2NVMeReader.ReadRequest] = []
             requests.reserveCapacity(end - batchStart)
             for index in batchStart..<end {
@@ -970,7 +979,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         guard let moeOrdinal = moeBlockIndices.firstIndex(of: blockIndex) else {
             throw V2LookaheadError.invalidRoute("unknown MoE block \(blockIndex)")
         }
-        guard let prefetchDMA = self.prefetchDMA, let window = prefetchWindow ?? dmaWindow else {
+        guard let prefetchDMA = self.prefetchDMA else {
             throw V2LookaheadError.dmaUnavailable
         }
         var cold: [Int] = []
@@ -981,6 +990,22 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
         }
         guard !cold.isEmpty else { return 0 }
+        let temporaryWindow: UnsafeMutableRawPointer?
+        let window: UnsafeMutableRawPointer
+        if let existing = prefetchWindow ?? dmaWindow {
+            temporaryWindow = nil
+            window = existing
+        } else {
+            let bytes = dmaWindowSlices * V2Constants.hobbitSliceBytes
+            guard let allocated = UnsafeMutableRawPointer.allocate(
+                byteCount: bytes, alignment: V2Constants.pageSize
+            ) as UnsafeMutableRawPointer? else {
+                throw V2LookaheadError.allocationFailed(bytes)
+            }
+            temporaryWindow = allocated
+            window = allocated
+        }
+        defer { temporaryWindow?.deallocate() }
         cold.sort {
             let oa = UInt64(moeOrdinal * 512 + $0)
             let ob = UInt64(moeOrdinal * 512 + $1)
@@ -1127,7 +1152,9 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             }
             if spineRequired {
                 guard cache != nil else { throw V2LookaheadError.cacheUnavailable }
-                guard dma != nil, dmaWindow != nil else {
+                let directCold = cache!.supportsDirectColdDMA
+                    && (!transientPrefillScan || Self.prefillDirectT1Enabled)
+                guard dma != nil, dmaWindow != nil || directCold else {
                     // Never convert a spine miss into a skip or zero-fill.
                     throw V2LookaheadError.dmaUnavailable
                 }
@@ -1154,7 +1181,9 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 ) {
                     putDescriptor(item.expert, Self.makeDescriptor(resolved))
                 } else if item.spine {
-                    guard dma != nil, dmaWindow != nil else {
+                    let directCold = cache.supportsDirectColdDMA
+                        && (!transientPrefillScan || Self.prefillDirectT1Enabled)
+                    guard dma != nil, dmaWindow != nil || directCold else {
                         throw V2LookaheadError.dmaUnavailable
                     }
                     pendingColdSpineExperts.append(
@@ -1178,7 +1207,12 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             exactLock.lock()
             defer { exactLock.unlock() }
             guard let cache else { throw V2LookaheadError.cacheUnavailable }
-            guard let dma, let window = dmaWindow else {
+            guard let dma else {
+                throw V2LookaheadError.dmaUnavailable
+            }
+            let useDirectT1DMA = cache.supportsDirectColdDMA
+                && (!transientPrefillScan || Self.prefillDirectT1Enabled)
+            if !useDirectT1DMA && dmaWindow == nil {
                 throw V2LookaheadError.dmaUnavailable
             }
             // Re-check residence under `ioLock` in case an in-flight background prefetch just inserted one of our targets!
@@ -1197,8 +1231,6 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                 }
             }
             stillCold.sort { $0.fileOffset < $1.fileOffset }
-            let useDirectT1DMA = cache.supportsDirectColdDMA
-                && (!transientPrefillScan || Self.prefillDirectT1Enabled)
             for batchStart in stride(from: 0, to: stillCold.count, by: dmaWindowSlices) {
                 let batchEnd = min(batchStart + dmaWindowSlices, stillCold.count)
                 if useDirectT1DMA {
@@ -1247,6 +1279,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     insertMicroseconds += V2Trace.continuousTimeMicroseconds() - insertStart
                     continue
                 }
+                guard let window = dmaWindow else { throw V2LookaheadError.dmaUnavailable }
                 var requests: [V2NVMeReader.ReadRequest] = []
                 requests.reserveCapacity(batchEnd - batchStart)
                 for idx in batchStart..<batchEnd {

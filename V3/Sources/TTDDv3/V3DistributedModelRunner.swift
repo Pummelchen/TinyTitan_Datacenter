@@ -3892,16 +3892,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 let inTok = holdoutTokens[pos]
                 let targetTok = holdoutTokens[pos + 1]
                 stepLock.lock()
-                _ = try stepDecodeK0Locked(
-                    activeSessions: [(sessionID: 0, tokenID: inTok)],
-                    useProfile0LosslessMXFP4: useProfile0,
-                    recordEaglePair: false
-                )
-                let stats = try computeDistributedLogProbAndArgmaxLocked(
-                    waveScratch: wave0Scratch,
-                    row: 0,
-                    targetTokenID: targetTok
-                )
+                let stats: (logProb: Double, greedyID: Int)
+                do {
+                    _ = try stepDecodeK0Locked(
+                        activeSessions: [(sessionID: 0, tokenID: inTok)],
+                        useProfile0LosslessMXFP4: useProfile0,
+                        recordEaglePair: false
+                    )
+                    stats = try computeDistributedLogProbAndArgmaxLocked(
+                        waveScratch: wave0Scratch,
+                        row: 0,
+                        targetTokenID: targetTok
+                    )
+                } catch {
+                    stepLock.unlock()
+                    throw error
+                }
                 stepLock.unlock()
                 if ProcessInfo.processInfo.environment["TTDD_V3_QUALITY_PROGRESS"] == "1",
                    (pos % 128) == 0 {
