@@ -300,17 +300,22 @@ final class V3PerformanceProbeTests: XCTestCase {
         }
         var steps = 0
         var measuredEmitted = 0
+        var seq: [Int] = []
+        let swapBefore = V2AdaptiveWaveEngine.swapSnapshot()
         let t0 = V2Trace.continuousTimeMicroseconds()
         while measuredEmitted < targetTokens {
             let out = try runner.stepDecodeTreeMTP(activeSessions: [
                 .init(sessionID: 0, rootTokenID: next, sampling: V2SamplingParameters(temperature: 0))
             ])
             let res = out.sessionResults[0]
+            seq.append(contentsOf: res.acceptedTokens)
             measuredEmitted += res.acceptedTokens.count
             next = res.bonusToken
             steps += 1
         }
         let elapsed = max(1.0, V2Trace.elapsedMicroseconds(since: t0))
+        let swapAfter = V2AdaptiveWaveEngine.swapSnapshot()
+        let swapDelta = Int(V2AdaptiveWaveEngine.swapoutsDelta(before: swapBefore, after: swapAfter))
         V2Trace.emit([
             "task": "V3-TREE-PROBE",
             "rank": rank,
@@ -319,6 +324,11 @@ final class V3PerformanceProbeTests: XCTestCase {
             "tok_s": Double(measuredEmitted) / (elapsed / 1_000_000.0),
             "step_ms": elapsed / 1_000.0 / Double(steps),
             "accept_per_step": Double(measuredEmitted) / Double(steps),
+            "t1_cap": runner.artifacts.expertCache.currentActiveDynamicTier1SlotCapacity,
+            "nvme_misses": runner.artifacts.expertCache.nvmeMisses,
+            "swapouts_delta": swapDelta,
+            "seq_head": Array(seq.prefix(16)),
+            "seq_tail": Array(seq.suffix(8)),
         ])
     }
 

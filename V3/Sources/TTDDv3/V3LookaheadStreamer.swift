@@ -788,7 +788,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         activeGPUEpoch: UInt64,
         hiddenIsStreams: Bool = false,
         additionalExperts: [Int] = [],
-        additionalOrdinal: Int? = nil
+        additionalOrdinal: Int? = nil,
+        kTopOverride: Int? = nil
     ) throws -> V2LookaheadDecision {
         let dual = Self.lookaheadDualEnabled
         let baseDepth = Self.adaptiveLookaheadDepth(spineRowCount: spineRowCount)
@@ -798,7 +799,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
             currentBlock: currentBlock, hiddenSpineBF16: hiddenSpineBF16,
             spineRowCount: spineRowCount,
             depth: baseDepth,
-            hiddenIsStreams: hiddenIsStreams
+            hiddenIsStreams: hiddenIsStreams,
+            kTopOverride: kTopOverride
         )
         let decision = try mergingAdditionalExperts(
             baseDecision,

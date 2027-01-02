@@ -1108,6 +1108,47 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
         return total > 0 ? Double(hits) / Double(total) : 0.0
     }
 
+    /// Current active Dynamic Tier-1 capacity (reflects MTP borrow disable/cap).
+    public var currentActiveDynamicTier1SlotCapacity: Int {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return activeDynamicTier1SlotCapacity
+    }
+
+    /// Caps Dynamic Tier-1 allocation at `newCapacity` (`baseDynamicTier1SlotCapacity <= newCapacity <= dynamicTier1SlotCapacity`),
+    /// invalidating only slots in `newCapacity..<activeDynamicTier1SlotCapacity` so the tail of `expertArenaBuffer`
+    /// can hold a compact active-MTP expert staging window (`V3-IDEA-29`, keeping `3,046` of `3,067` T1 slots wired!).
+    @discardableResult
+    public func capActiveDynamicTier1Slots(at newCapacity: Int) -> Int {
+        let clamped = max(baseDynamicTier1SlotCapacity, min(dynamicTier1SlotCapacity, newCapacity))
+        var clearedInflight = false
+        os_unfair_lock_lock(&lock)
+        if activeDynamicTier1SlotCapacity > clamped {
+            for slot in clamped..<dynamicTier1SlotCapacity {
+                let oldKey = Int(t1Key[slot])
+                if oldKey >= 0 && oldKey < keyToT1Slot.count {
+                    if keyToT1Slot[oldKey] == Int16(slot) { keyToT1Slot[oldKey] = -1 }
+                    if keyToInflightT1Slot[oldKey] == Int16(slot) {
+                        keyToInflightT1Slot[oldKey] = -1
+                        clearedInflight = true
+                    }
+                }
+                t1Key[slot] = -1
+                t1Freq[slot] = 0
+                t1PinnedEpoch[slot] = 0
+                t1Warm[slot] = false
+                t1Inflight[slot] = false
+                t1Prefetched[slot] = false
+            }
+            activeDynamicTier1SlotCapacity = clamped
+            if t1ClockHand >= activeDynamicTier1SlotCapacity { t1ClockHand = 0 }
+        }
+        let resultingCap = activeDynamicTier1SlotCapacity
+        os_unfair_lock_unlock(&lock)
+        if clearedInflight { signalInflightChanged() }
+        return resultingCap
+    }
+
     /// Invalidates any borrowed MTP-overlap Dynamic Tier-1 slots and permanently
     /// caps the allocator at the non-borrowing base capacity. Returns `true` when
     /// the borrowed region may have overwritten MTP bytes and must be reloaded.

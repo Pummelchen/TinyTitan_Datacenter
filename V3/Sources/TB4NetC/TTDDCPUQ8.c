@@ -291,6 +291,40 @@ static inline int32x4_t ttdd_quant4_s8(float32x4_t x, float32x4_t inv) {
 }
 #endif
 
+void ttdd_cpu_mtp_copy_dual_rmsnorm_bf16(const uint16_t *x_ring,
+                                         const uint16_t *w_sc,
+                                         const uint16_t *w_attn,
+                                         uint16_t *h0_out,
+                                         uint16_t *x_sc_out,
+                                         uint16_t *x_attn_out,
+                                         int M, int cols, float eps) {
+  if (x_ring == NULL || w_sc == NULL || w_attn == NULL || h0_out == NULL ||
+      x_sc_out == NULL || x_attn_out == NULL || M <= 0 || cols <= 0) {
+    return;
+  }
+  for (int m = 0; m < M; ++m) {
+    const uint16_t *xr = x_ring + (size_t)m * (size_t)cols;
+    uint16_t *hr = h0_out + (size_t)m * (size_t)cols;
+    uint16_t *sr = x_sc_out + (size_t)m * (size_t)cols;
+    uint16_t *ar = x_attn_out + (size_t)m * (size_t)cols;
+    float sumSq = 0.0f;
+    for (int c = 0; c < cols; ++c) {
+      const uint16_t b = xr[c];
+      hr[c] = b;
+      const float v = ttdd_bf16_to_f32(b);
+      sumSq = fmaf(v, v, sumSq);
+    }
+    const float inv = 1.0f / sqrtf(sumSq / (float)cols + eps);
+    for (int c = 0; c < cols; ++c) {
+      const float v = ttdd_bf16_to_f32(xr[c]);
+      const float ws = ttdd_bf16_to_f32(w_sc[c]);
+      const float wa = ttdd_bf16_to_f32(w_attn[c]);
+      sr[c] = ttdd_f32_to_bf16_rne(v * inv * ws);
+      ar[c] = ttdd_f32_to_bf16_rne(v * inv * wa);
+    }
+  }
+}
+
 void ttdd_cpu_mtp_add_rmsnorm_bf16(const uint16_t *a, const uint16_t *b,
                                    const uint16_t *w, uint16_t *normOut,
                                    int M, int cols, float eps) {

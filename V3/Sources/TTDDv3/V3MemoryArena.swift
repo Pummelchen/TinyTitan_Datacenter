@@ -264,6 +264,12 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// True once `mtp_experts_v2.bin` has been loaded into the pinned MTP arena region
     /// (lazily on first Tree-MTP/Block-40 use; exact K0 borrow mode may overwrite it).
     public private(set) var mtpExpertsLoaded: Bool = false
+    /// Read-only `mmap` view of `mtp_experts_v2.bin` (`272 MiB` unwired file-backed pages)
+    /// used by `V3-IDEA-29` active-expert MTP staging so only `32` `544 KiB` HOBBIT-D slots
+    /// (`17 MiB` = `21` MXFP4 T1 slots instead of `341`) are reserved during `Tree-MTP`.
+    public private(set) var mtpExpertsMappedBase: UnsafeRawPointer? = nil
+    public private(set) var mtpExpertsMappedBytes: Int = 0
+    private var mtpExpertsMappedFD: Int32 = -1
 
     /// Allocates, populates (when `v2NodeDirectory` is supplied), wires the 4 `MTLBuffer`s via `MTLResidencySet`,
     /// touches all POSIX pages, and permanently seals the arena.
@@ -440,6 +446,12 @@ public final class V2MemoryArena: @unchecked Sendable {
     }
 
     deinit {
+        if let mapped = mtpExpertsMappedBase, mtpExpertsMappedBytes > 0 {
+            _ = munmap(UnsafeMutableRawPointer(mutating: mapped), mtpExpertsMappedBytes)
+        }
+        if mtpExpertsMappedFD >= 0 {
+            close(mtpExpertsMappedFD)
+        }
         residencySet.endResidency()
         free(posixTier2Experts)
         free(posixTier2KV)
@@ -548,6 +560,46 @@ public final class V2MemoryArena: @unchecked Sendable {
             ptr[offset] = 0
             offset += pageSize
         }
+    }
+
+    /// Lazily `mmap`s `mtp_experts_v2.bin` (`272 MiB`) read-only without wiring `IOGPU` pages,
+    /// allowing Block-40 MTP to stage only the `<= 32` active routed experts into the tail of `expertArenaBuffer`.
+    public func ensureMappedMTPExperts(nodeDirectory: URL) throws -> UnsafeRawPointer {
+        if let mapped = mtpExpertsMappedBase {
+            return mapped
+        }
+        let expected = V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes
+        let mtpURL = nodeDirectory.appendingPathComponent("mtp_experts_v2.bin")
+        let fd = open(mtpURL.path, O_RDONLY)
+        guard fd >= 0 else {
+            throw ArenaError.artifactLoadFailed("cannot open \(mtpURL.path) errno=\(errno)")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0, Int(st.st_size) == expected else {
+            close(fd)
+            throw ArenaError.artifactLoadFailed("unexpected mtp_experts_v2.bin size \(st.st_size) (expected \(expected))")
+        }
+        let raw = mmap(nil, expected, PROT_READ, MAP_PRIVATE, fd, 0)
+        guard let raw, raw != MAP_FAILED else {
+            let err = errno
+            close(fd)
+            throw ArenaError.artifactLoadFailed("mmap mtp_experts_v2.bin failed errno=\(err)")
+        }
+        _ = posix_madvise(raw, expected, POSIX_MADV_WILLNEED)
+        // Fault every 16 KiB page once during lazy first-use setup so per-hop active-expert staging
+        // hits clean page-cache RAM (~60 us memcpy, 0 NVMe reads during decode, 0 IOGPU wired bytes!).
+        var checksum: UInt8 = 0
+        let bytes = raw.assumingMemoryBound(to: UInt8.self)
+        var off = 0
+        while off < expected {
+            checksum &+= bytes[off]
+            off += Self.pageSize
+        }
+        withExtendedLifetime(checksum) {}
+        self.mtpExpertsMappedFD = fd
+        self.mtpExpertsMappedBase = UnsafeRawPointer(raw)
+        self.mtpExpertsMappedBytes = expected
+        return UnsafeRawPointer(raw)
     }
 
     /// Reloads the 512 pinned MTP expert slices after borrowed Dynamic Tier-1

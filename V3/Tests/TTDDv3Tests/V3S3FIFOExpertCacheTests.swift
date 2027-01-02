@@ -562,4 +562,45 @@ final class V2S3FIFOExpertCacheTests: XCTestCase {
         try cache.validateInvariants()
         return (cache.combinedHitRate, samples)
     }
+
+    func testCapActiveDynamicTier1SlotsPreservesPrefixAndInvalidatesTail() throws {
+        let cache = V2S3FIFOExpertCache(
+            moeBlockIndices: Self.moeBlocks,
+            hotExpertSlots: []
+        )
+        let fullCap = cache.dynamicTier1SlotCapacity
+        let baseCap = cache.baseDynamicTier1SlotCapacity
+        guard fullCap > baseCap + 16 else { return }
+
+        // Populate `fullCap` cold inserts so the tail slots (`fullCap - 16 ..< fullCap`) hold keys.
+        var insertedKeys: [(block: Int, expert: Int)] = []
+        insertedKeys.reserveCapacity(fullCap)
+        var epoch: UInt64 = 100
+        outer: for ord in 0..<Self.moeBlocks.count {
+            for e in 0..<512 {
+                if insertedKeys.count >= fullCap { break outer }
+                _ = try cache.insertColdMiss(
+                    blockIdx: Self.moeBlocks[ord],
+                    expertID: e,
+                    sliceData: nil,
+                    epoch: epoch,
+                    activeGPUEpoch: 0
+                )
+                insertedKeys.append((Self.moeBlocks[ord], e))
+                epoch &+= 1
+            }
+        }
+        XCTAssertEqual(cache.currentActiveDynamicTier1SlotCapacity, fullCap)
+        let targetCap = fullCap - 16
+        let capped = cache.capActiveDynamicTier1Slots(at: targetCap)
+        XCTAssertEqual(capped, targetCap)
+        XCTAssertEqual(cache.currentActiveDynamicTier1SlotCapacity, targetCap)
+
+        // First slot remains resident in Dynamic Tier-1; tail slots were cleanly evicted from Tier-1.
+        let first = insertedKeys[0]
+        XCTAssertEqual(try cache.residence(forBlock: first.block, expertID: first.expert), .tier1)
+        let last = insertedKeys[fullCap - 1]
+        XCTAssertNotEqual(try cache.residence(forBlock: last.block, expertID: last.expert), .tier1)
+        try cache.validateInvariants()
+    }
 }

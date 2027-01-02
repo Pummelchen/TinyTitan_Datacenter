@@ -283,6 +283,19 @@ public func ttddV2CpuQ8GemvM4Sdot(
     _ rows: Int32, _ cols: Int32, _ M: Int32, _ outStride: Int32
 )
 
+@_silgen_name("ttdd_cpu_mtp_copy_dual_rmsnorm_bf16")
+public func ttddV2CpuCopyDualRmsNorm(
+    _ xRing: UnsafePointer<UInt16>,
+    _ wSc: UnsafePointer<UInt16>,
+    _ wAttn: UnsafePointer<UInt16>,
+    _ h0Out: UnsafeMutablePointer<UInt16>,
+    _ xScOut: UnsafeMutablePointer<UInt16>,
+    _ xAttnOut: UnsafeMutablePointer<UInt16>,
+    _ M: Int32,
+    _ cols: Int32,
+    _ eps: Float
+)
+
 @_silgen_name("ttdd_cpu_mtp_add_rmsnorm_bf16")
 public func ttddV2CpuAddRmsNorm(
     _ a: UnsafePointer<UInt16>, _ b: UnsafePointer<UInt16>,

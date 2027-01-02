@@ -238,6 +238,13 @@ void ttdd_cpu_top8_pack_multi_bf16(const uint16_t *seg0, int rows0, uint32_t bas
 void ttdd_cpu_q8_gemv_m4_sdot(const char *qs, const uint16_t *scales,
                               const uint16_t *x_bf16, uint16_t *out_bf16,
                               int rows, int cols, int M, int out_stride);
+void ttdd_cpu_mtp_copy_dual_rmsnorm_bf16(const uint16_t *x_ring,
+                                         const uint16_t *w_sc,
+                                         const uint16_t *w_attn,
+                                         uint16_t *h0_out,
+                                         uint16_t *x_sc_out,
+                                         uint16_t *x_attn_out,
+                                         int M, int cols, float eps);
 void ttdd_cpu_mtp_add_rmsnorm_bf16(const uint16_t *a, const uint16_t *b,
                                    const uint16_t *w, uint16_t *normOut,
                                    int M, int cols, float eps);
