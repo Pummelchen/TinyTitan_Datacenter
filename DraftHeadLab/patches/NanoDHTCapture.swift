@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import Package
 
 /// DHT-05 light single-point trace capture (DraftHeadLab side project; see
 /// wiki `Draft-Head-Training.md` and `DraftHeadLab/docs/design/2027-01-02-interface.md`).
