@@ -1,0 +1,28 @@
+# Ignore large/generated/secret material — code, docs, and small governance files stay tracked.
+
+# Corpora, traces, checkpoints (regenerable or backed up weekly per wiki §10/§22-D)
+data/corpora/
+data/traces/
+data/raw/
+checkpoints/
+*.safetensors
+*.bin
+*.gguf
+
+# Eval sets: small governance files tracked, large capture files ignored
+eval/sets/*.jsonl
+eval/sets/*.trace
+eval/sets/captures/
+
+# Secrets — never commit
+.env
+*.pem
+*.key
+credentials*
+
+# Local run artifacts
+reports/*.log
+reports/*.json
+__pycache__/
+*.pyc
+.build/
