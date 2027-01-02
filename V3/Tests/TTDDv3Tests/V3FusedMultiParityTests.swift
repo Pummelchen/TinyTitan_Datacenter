@@ -108,11 +108,16 @@ final class V3FusedMultiParityTests: XCTestCase {
         }
         let shaderLib = try V2ShaderLibrary(device: device, extraSources: [Q8G32LinearShaders.source])
         let old = ProcessInfo.processInfo.environment["TTDD_V3_ROUTED_UPADD_PRENORM"]
+        let oldNB = ProcessInfo.processInfo.environment["TTDD_V3_UPADD_NO_BARRIER"]
         setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "0", 1)
         let basePipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
         setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "1", 1)
+        setenv("TTDD_V3_UPADD_NO_BARRIER", "0", 1)
         let prenormPipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+        setenv("TTDD_V3_UPADD_NO_BARRIER", "1", 1)
+        let noBarPipelines = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
         if let old { setenv("TTDD_V3_ROUTED_UPADD_PRENORM", old, 1) } else { unsetenv("TTDD_V3_ROUTED_UPADD_PRENORM") }
+        if let oldNB { setenv("TTDD_V3_UPADD_NO_BARRIER", oldNB, 1) } else { unsetenv("TTDD_V3_UPADD_NO_BARRIER") }
 
         let rows = 3_072
         let cols = 192
@@ -141,7 +146,7 @@ final class V3FusedMultiParityTests: XCTestCase {
         for i in 0..<768 { normW[i] = f32ToBF16(0.5 + Float(Int(nextU32() >> 24)) / 256.0) }
         let normBuf = device.makeBuffer(bytes: normW, length: 768 * 2, options: .storageModeShared)!
 
-        for batchM in 1...3 {
+        for batchM in 1...4 {
             var latent = [UInt16](repeating: 0, count: batchM * 768)
             for i in 0..<latent.count {
                 let v = Float(Int(nextU32() >> 16) % 2001 - 1000) / 500.0
@@ -152,10 +157,19 @@ final class V3FusedMultiParityTests: XCTestCase {
             let latentBuf = device.makeBuffer(bytes: latent, length: latent.count * 2, options: .storageModeShared)!
             let outBase = device.makeBuffer(bytes: initOut, length: batchM * rows * 2, options: .storageModeShared)!
             let outPre = device.makeBuffer(bytes: initOut, length: batchM * rows * 2, options: .storageModeShared)!
+            let outU4 = device.makeBuffer(bytes: initOut, length: batchM * rows * 2, options: .storageModeShared)!
             let normShard = device.makeBuffer(length: batchM * 192 * 2, options: .storageModeShared)!
 
             for rank in 0..<4 {
+                if batchM == 4 { setenv("TTDD_V3_UPADD_GEMV", "1", 1) }
+                let bPipe = batchM == 4 ? try Q8G32LinearPipelines(shaderLibrary: shaderLib) : basePipelines
+                func resetOut(_ out: MTLBuffer) {
+                    initOut.withUnsafeBytes { raw in
+                        out.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                    }
+                }
                 func run(_ pipelines: Q8G32LinearPipelines, _ out: MTLBuffer, _ usePrenorm: Bool) {
+                    resetOut(out)
                     let cb = queue.makeCommandBuffer()!
                     let enc = cb.makeComputeCommandEncoder()!
                     pipelines.encodeRoutedNormShardedUpAdd(
@@ -171,13 +185,37 @@ final class V3FusedMultiParityTests: XCTestCase {
                     cb.commit(); cb.waitUntilCompleted()
                     XCTAssertNil(cb.error)
                 }
-                run(basePipelines, outBase, false)
-                run(prenormPipelines, outPre, true)
+                if batchM == 4 {
+                    setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "0", 1)
+                    let bp4 = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+                    setenv("TTDD_V3_ROUTED_UPADD_PRENORM", "1", 1)
+                    setenv("TTDD_V3_UPADD_NO_BARRIER", "0", 1)
+                    let pp4 = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+                    setenv("TTDD_V3_UPADD_NO_BARRIER", "1", 1)
+                    let nbp4 = try Q8G32LinearPipelines(shaderLibrary: shaderLib)
+                    unsetenv("TTDD_V3_UPADD_GEMV")
+                    unsetenv("TTDD_V3_ROUTED_UPADD_PRENORM")
+                    unsetenv("TTDD_V3_UPADD_NO_BARRIER")
+                    _ = bPipe
+                    run(bp4, outBase, false)
+                    run(pp4, outPre, true)
+                    run(nbp4, outU4, true)
+                } else {
+                    run(basePipelines, outBase, false)
+                    run(prenormPipelines, outPre, true)
+                    run(noBarPipelines, outU4, true)
+                }
                 let a = outBase.contents().assumingMemoryBound(to: UInt16.self)
                 let b = outPre.contents().assumingMemoryBound(to: UInt16.self)
+                let c = outU4.contents().assumingMemoryBound(to: UInt16.self)
                 var diffs = 0
-                for i in 0..<(batchM * rows) where a[i] != b[i] { diffs += 1 }
+                var diffsNB = 0
+                for i in 0..<(batchM * rows) {
+                    if a[i] != b[i] { diffs += 1 }
+                    if a[i] != c[i] { diffsNB += 1 }
+                }
                 XCTAssertEqual(diffs, 0, "prenorm mismatch M=\(batchM) rank=\(rank)")
+                XCTAssertEqual(diffsNB, 0, "nobarrier prenorm mismatch M=\(batchM) rank=\(rank)")
             }
         }
     }

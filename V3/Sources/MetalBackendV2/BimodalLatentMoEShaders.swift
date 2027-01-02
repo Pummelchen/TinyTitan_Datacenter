@@ -78,14 +78,16 @@ public enum BimodalLatentMoEShaders {
         public var batchM: UInt32
         public var layerCodebookIndex: UInt32 // 0..27 target MoE ordinal, 28 = MTP
         public var rowsPerTG: UInt32          // 64 default (`16` TGs W1 / `12` TGs W2); 32 when `batchM == 1` (`32` TGs W1 / `24` TGs W2)
+        public var flags: UInt32 = 0          // bit 0: restore legacy double init barrier (`TTDD_V3_MXFP4_SINGLE_INIT_BARRIER=0`)
 
-        public init(batchM: Int, layerCodebookIndex: Int, rowsPerTG: Int? = nil) {
+        public init(batchM: Int, layerCodebookIndex: Int, rowsPerTG: Int? = nil, flags: UInt32 = 0) {
             precondition(batchM >= 1 && batchM <= 32, "V2 MoE batchM must be in 1...32")
             precondition(layerCodebookIndex >= 0 && layerCodebookIndex < 29, "V2 codebook index must be in 0..<29")
             self.batchM = UInt32(batchM)
             self.layerCodebookIndex = UInt32(layerCodebookIndex)
             let effRows = rowsPerTG ?? 64
             self.rowsPerTG = UInt32(effRows)
+            self.flags = flags
         }
     }
 
@@ -111,6 +113,7 @@ public enum BimodalLatentMoEShaders {
         uint batchM;
         uint layerCodebookIndex; // 0..27 target MoE, 28 = MTP
         uint rowsPerTG;          // 32 (`batchM == 1`) or 64 (`batchM >= 2`)
+        uint flags;
     };
 
     // Keep this helper local to the MoE library.  Q8G32LinearShaders also
@@ -1768,6 +1771,7 @@ public enum BimodalLatentMoEShaders {
         (void)p;
         const V2ActiveExpertBucket bucket = activeBuckets[tgid.y];
         if (bucket.count == 0u || bucket.format != 1u) return;
+        const bool singleBarrier = ((p.flags & 1u) == 0u);
 
         // Exact `6,784 B <= 8,192 B` SRAM -> `4` TGs/core (`16` warps/core on M2 G14G!), `0` spill!
         threadgroup float4 tg_raw[432]; // 6,912 B <= 8,192 B -> 4 TGs/core!
@@ -1780,7 +1784,7 @@ public enum BimodalLatentMoEShaders {
             for (uint i = tid; i < 256u; i += 128u) {
                 tg_mxLut[i] = half2(half(v2_e2m1_nibble(i & 15u)), half(v2_e2m1_nibble(i >> 4u)));
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!singleBarrier) threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint cnt = bucket.count;
             const uint p0  = compactedPairs[bucket.startOffset];
             const uint p1  = (cnt > 1u) ? compactedPairs[bucket.startOffset + 1u] : p0;
@@ -2138,6 +2142,7 @@ public enum BimodalLatentMoEShaders {
         (void)p;
         const V2ActiveExpertBucket bucket = activeBuckets[tgid.y];
         if (bucket.count == 0u || bucket.format != 1u) return;
+        const bool singleBarrier = ((p.flags & 1u) == 0u);
 
         // Exact `8,192 B` (`512 x 16 B`) SRAM -> `4` TGs/core (`16` warps/core on M2 G14G!) across ALL `count = 1..32`!
         threadgroup float4 tg_raw[512]; // 8,192 B -> 4 TGs/core!
@@ -2161,7 +2166,7 @@ public enum BimodalLatentMoEShaders {
                 for (uint i = tid; i < 256u; i += 128u) {
                     tg_mxLut[i] = half2(half(v2_e2m1_nibble(i & 15u)), half(v2_e2m1_nibble(i >> 4u)));
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (!singleBarrier) threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = tid * 4u; i < 1024u; i += 512u) {
                     *(threadgroup float4*)(tg_h0 + i) = *(device const float4*)(intermIn + ulong(p0) * 1024ul + ulong(i));
                 }
@@ -4680,6 +4685,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     private let forceGeneralTargetPath: Bool
     private let useMxFP4FastM4: Bool
     private let useMxFP4FastM2: Bool
+    private let useMxFP4SingleInitBarrier: Bool
 
     public init(
         shaderLibrary: V2ShaderLibrary,
@@ -4734,6 +4740,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         self.forceGeneralTargetPath = forceGeneralTargetPath
         self.useMxFP4FastM4 = ProcessInfo.processInfo.environment["TTDD_V3_MOE_MXFP4_FAST_M4"] == "1"
         self.useMxFP4FastM2 = ProcessInfo.processInfo.environment["TTDD_V3_MOE_MXFP4_FAST_M2"] != "0"
+        self.useMxFP4SingleInitBarrier = ProcessInfo.processInfo.environment["TTDD_V3_MXFP4_SINGLE_INIT_BARRIER"] != "0"
         if let variant, variant.centroidCount != 1024 {
             self.mtpCodebookOffsetDelta = 28 * (variant.centroidCount * 8 - 1024 * 8)
         } else {
@@ -4807,6 +4814,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         params: BimodalLatentMoEShaders.MoEDispatchParams
     ) {
         var dp = params
+        if !useMxFP4SingleInitBarrier { dp.flags |= 1 }
         let tg = MTLSize(width: 128, height: 1, depth: 1)
         let mtp = isMTPLayer(params.layerCodebookIndex)
         let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
@@ -4864,6 +4872,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         params: BimodalLatentMoEShaders.MoEDispatchParams
     ) {
         var dp = params
+        if !useMxFP4SingleInitBarrier { dp.flags |= 1 }
         let tg = MTLSize(width: 128, height: 1, depth: 1)
         let mtp = isMTPLayer(params.layerCodebookIndex)
         let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
@@ -4904,6 +4913,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
         ownedKind: Int = -1
     ) {
         var dp = params
+        if !useMxFP4SingleInitBarrier { dp.flags |= 1 }
         let tg = MTLSize(width: 128, height: 1, depth: 1)
         let mtp = isMTPLayer(params.layerCodebookIndex)
         let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)
@@ -5011,6 +5021,7 @@ public final class BimodalLatentMoEPipelines: @unchecked Sendable {
     ) {
         guard numActive > 0 else { return }
         var dp = params
+        if !useMxFP4SingleInitBarrier { dp.flags |= 1 }
         let tg = MTLSize(width: 128, height: 1, depth: 1)
         let mtp = isMTPLayer(params.layerCodebookIndex)
         let cbOffset = effectiveCodebookOffset(layerIndex: params.layerCodebookIndex, offset: codebooksOffset)

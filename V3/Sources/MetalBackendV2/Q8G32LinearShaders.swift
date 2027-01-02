@@ -3537,6 +3537,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     public let useM2GemvSpec: Bool
     public let useM1GemvFast: Bool
     public let useRoutedNormPrenorm: Bool
+    public let useRoutedNormNoBarrier: Bool
     public let shortcutDownAndGatePSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAPSO: MTLComputePipelineState
     public let shortcutDownAndGateMMAM4PSO: MTLComputePipelineState
@@ -3594,6 +3595,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         self.useM2GemvSpec = ProcessInfo.processInfo.environment["TTDD_V3_GEMV_M2"] != "0"
         self.useM1GemvFast = ProcessInfo.processInfo.environment["TTDD_V3_GEMV_M1_FAST"] != "0"
         self.useRoutedNormPrenorm = ProcessInfo.processInfo.environment["TTDD_V3_ROUTED_UPADD_PRENORM"] != "0"
+        self.useRoutedNormNoBarrier = ProcessInfo.processInfo.environment["TTDD_V3_UPADD_NO_BARRIER"] != "0"
 
         func makePSO(_ name: String) throws -> MTLComputePipelineState {
             guard let fn = lib.makeFunction(name: name) else {
@@ -3921,7 +3923,9 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 MTLSize(width: batchM, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-            encoder.memoryBarrier(scope: .buffers)
+            if !useRoutedNormNoBarrier {
+                encoder.memoryBarrier(scope: .buffers)
+            }
             encoder.setComputePipelineState(routedNormShardedUpAddPrenormPSO)
             encoder.setBuffer(normShardBuf, offset: normShardOffset, index: 0)
             encoder.setBuffer(upWeightsBuf, offset: upQsOffset, index: 1)
