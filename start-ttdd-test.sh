@@ -23,7 +23,7 @@ elif [[ -n "${1:-}" ]]; then
 fi
 
 SSH_OPTS=(
-  -F /dev/null -T
+  ssh -F /dev/null -T
   -o BatchMode=yes
   -o ConnectTimeout=6
   -o StrictHostKeyChecking=yes
