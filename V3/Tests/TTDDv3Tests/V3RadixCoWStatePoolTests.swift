@@ -192,6 +192,20 @@ final class V2RadixCoWStatePoolTests: XCTestCase {
         XCTAssertEqual(pool.tier2Q4Compactions, 0)
         try pool.validateInvariants()
 
+        // `V3-IDEA-51`: context beyond the wired 65,536-token indexer capacity
+        // must fail closed with an explicit `outOfKVPages(65536)` error without
+        // corrupting pooled metadata.
+        XCTAssertThrowsError(
+            try pool.appendTokens(sessionID: 0, tokens: Array(0..<64).map { $0 & 65_535 })
+        ) { error in
+            guard case V2RadixCoWStatePool.StatePoolError.outOfKVPages(let allocated) = error else {
+                XCTFail("expected outOfKVPages at 65,536-token cap, got \(error)")
+                return
+            }
+            XCTAssertEqual(allocated, V2RadixCoWStatePool.maxWiredIndexerTokens)
+        }
+        try pool.validateInvariants()
+
         let view = pool.sessionView(0)
         let bindings = try pool.describeLogicalPages(view.logicalPageIDs)
         guard let diskBinding = bindings.first(where: {

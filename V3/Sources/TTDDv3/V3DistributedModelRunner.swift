@@ -865,7 +865,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
     // Per-session Tree-MTP v3 state (`0..<16`) + pinned Radix-CoW prefix checkpoints (`<= 5` slots `52..<57`)
     private var sessionMTPStates: [V2SessionTreeMTPState]
-    private var pinnedPrefixCheckpoints: [(tokens: [Int], checkpoint: V2RadixCoWStatePool.TokenPrefixCheckpoint)] = []
+    private var pinnedPrefixCheckpoints: [(tokens: [Int], checkpoint: V2RadixCoWStatePool.TokenPrefixCheckpoint, isProtected: Bool)] = []
     private let maxPinnedPrefixCheckpoints: Int = 4
 
     // Telemetry for Tree-MTP v3 (`V2-M4.4` & `ttdd-monitor`)
@@ -2697,6 +2697,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
         stepLock.lock()
         if let existing = pinnedPrefixCheckpoints.first(where: { $0.tokens == prefixSlice }) {
+            if let idx = pinnedPrefixCheckpoints.firstIndex(where: { $0.tokens == prefixSlice }) {
+                pinnedPrefixCheckpoints[idx].isProtected = true
+            }
             stepLock.unlock()
             return existing.tokens.count
         }
@@ -2709,6 +2712,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             promptTokens: prefixSlice,
             captureAlignedPrefixCheckpoint: true
         )
+        // Protect the startup system prompt checkpoint from FIFO eviction by
+        // subsequent user-prompt captures (`V3-IDEA-49`).
+        stepLock.lock()
+        if let idx = pinnedPrefixCheckpoints.firstIndex(where: { $0.tokens == prefixSlice }) {
+            pinnedPrefixCheckpoints[idx].isProtected = true
+        }
+        stepLock.unlock()
         if persistentPrefixEnabled {
             stepLock.lock()
             _ = persistPrefixSnapshotHeldLock(
@@ -2846,7 +2856,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                    promptTokens.starts(with: entry.tokens),
                    (bestMatch == nil || entry.tokens.count > bestMatch!.tokens.count)
                 {
-                    bestMatch = entry
+                    bestMatch = (tokens: entry.tokens, checkpoint: entry.checkpoint)
                 }
             }
             if let match = bestMatch {
@@ -2957,20 +2967,25 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if pinnedPrefixCheckpoints.contains(where: { $0.tokens == alignedPrefixTokens }) {
             return
         }
+        var canCapturePinned = true
         while pinnedPrefixCheckpoints.count >= maxPinnedPrefixCheckpoints {
-            let evicted = pinnedPrefixCheckpoints.removeFirst()
+            guard let evictIdx = pinnedPrefixCheckpoints.firstIndex(where: { !$0.isProtected }) else {
+                canCapturePinned = false
+                break
+            }
+            let evicted = pinnedPrefixCheckpoints.remove(at: evictIdx)
             try? statePool.releaseTokenPrefixCheckpoint(evicted.checkpoint)
         }
-        if let ckpt = try? statePool.captureTokenPrefixCheckpoint(
+        if canCapturePinned,
+           let ckpt = try? statePool.captureTokenPrefixCheckpoint(
             sessionID: sessionID,
             tokenCount: alignedPrefixTokens.count,
             prefixTokens: alignedPrefixTokens
         ) {
-            pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt))
+            pinnedPrefixCheckpoints.append((tokens: alignedPrefixTokens, checkpoint: ckpt, isProtected: false))
         }
         if persistentPrefixEnabled,
-           alignedPrefixTokens.count >= V2PrefixDiskCache.blockCheckpointTokens,
-           alignedPrefixTokens.count % V2PrefixDiskCache.blockCheckpointTokens == 0 {
+           alignedPrefixTokens.count >= V2PrefixDiskCache.blockCheckpointTokens {
             _ = persistPrefixSnapshotHeldLock(
                 sessionID: sessionID,
                 prefixTokens: alignedPrefixTokens,

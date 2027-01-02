@@ -11,6 +11,10 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     public static let sparseLayerCount: Int = 8
     public static let gdpLayerCount: Int = 32
     public static let kvPageTokens: Int = 64
+    /// Hard wired indexer/context capacity per state pool: `1,024` pages × `64`
+    /// tokens = **`65,536` tokens** (a single session or 16×4K sessions both cap
+    /// here). Appending beyond this fails closed with `outOfKVPages(65536)`;
+    /// `maxContextTokens` below is only the MTP position-ring bound (1M).
     public static let maxPagesPerSession: Int = 1_024 // 1,024 * 64 = 65,536 tokens
     public static let maxContextTokens: Int = 1_048_576
     private static let radixSeedHash: UInt64 = 0xCBF2_9CE4_8422_2325
