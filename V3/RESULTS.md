@@ -1149,3 +1149,46 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
   - Within-session round-to-round drift: `S1` `−1.3 ms`, `S4` `−0.2 ms` (cache warmth), consistent with documented methodology; the `~4 ms` gap vs the parallel session's published `S1` `58.97–59.89 ms` is a cross-session comparison (different bundle, different session) and is **not** evidence of regression.
 - **Zero-swap gate:** system `vm.swapusage` identical before/after all runs on all four nodes (node1 `65.19M`, node2 `79.50M`, node3 `83.44M`, node4 `46.31M`); per-test `swapouts_delta = 0` on every rank in every run.
 - **V3-GATE-2048 closed** — final release attestation for Batch 46 HEAD complete; the tracker has `0` open rows.
+
+## 2027-01-02 — Speculative K≥1 drafting (Tree-MTP) campaign: measured acceptance/cost curve on clean HEAD, gate sweep, and ceiling analysis vs the 25 tok/s S1 target
+
+**Request:** build speculative K≥1 drafting "top notch" to break S1 > 25 tok/s, using NEON/C99 as required.
+**Finding up front:** the machinery already ships (Batch 42, `V3-IDEA-29`) — self-drafting via the target's own Block-40 Eagle MTP head (`mtp_experts_v2.bin` + shared target lm_head rows + top-16K Q8 embedding cache), K hops × exactly 4 ring ops per hop (3 allreduces `[3072×M]/[3840×M]/[3072×M]` + 1 top-8/LSE allGather; hop latency contract ≤ 2,200 µs), one batched M_total=2 target verify on the fast M=2 kernels, confidence-gated fallback (`TTDD_V3_MTP_CONF_MARGIN`, default 1.8), single-collective S×V greedy verify gather. S1 template = `singleSessionV2` (K=1, V=2); legacy V6/K3 behind `TTDD_V3_MTP_S1_V2=0`. The campaign therefore measured, swept, and analyzed the ceiling on the **clean HEAD bundle `9818eaff…`** (all runs 4-rank, sequences identical across ranks, `swapouts_delta = 0` in every run).
+
+### Baseline (shipped default, margin 1.8) — `V3PerformanceProbeTests/testV3TreeMTPSingleSessionProbe`, `TTDD_V3_TREE_PROBE=1`, `TTDD_V3_TREE_PROBE_TOKENS=192`
+
+- **`17.26 tok/s`, `80.60 ms/step`, `accept_per_step = 1.391`** (192 tokens / 138 steps) — identical to 0.001 ms on all four ranks.
+- Debug traces (`TTDD_V2_DEBUG_TREE=1`): 142 draft proposals (incl. 4 warmup), **65 confidence-fallback steps** (margin < 1.8 → M=1 K=0 step), 77 draft-path steps of which **55 accepted / 22 rejected → gated draft acceptance p = 0.714**.
+- Cost split via `exec_profile` (`TTDD_V2_K0_PROFILE=1`; `waveA_m` discriminates step type; `resolve_*` fields are cumulative counters, diffed per step):
+  - **M=1 fallback steps (n=65):** pump 57.9 ms = slot_resolve 16.0 (lookup 5.7 + **NVMe DMA 9.7**) + ring_collective 14.0 + CPU shortcut 2.8 + down_wait 2.2; tail_wait 2.6 → ~61 ms/step.
+  - **M=2 tree-verify steps (n=77):** pump 87.6 ms = slot_resolve **34.4 (lookup 8.4 + NVMe DMA 24.6)** + ring_collective 17.0 + shortcut 4.1 + down_wait 1.4; tail_wait 3.7 → ~92 ms + draft hop ~2.2 ms + commit ≈ 95 ms/step.
+  - **The verify pass is CPU-pump-bound, not GPU-bound.** The largest single adder vs M=1 is the **draft position's cold-expert NVMe DMA (+15 ms/step)**; ring collectives add +3 ms; GPU work adds ~+8 ms (overlapped).
+
+### Configuration sweep (single runs unless noted; all ranks identical, swap 0, exact parity)
+
+| Config | accept/step | step_ms | tok/s |
+|---|---|---|---|
+| K=0 (no drafting, same bundle) | 1.000 | ~62 | ~16.1 |
+| Tree-MTP V2/K1, `CONF_MARGIN=0` (ungated) | 1.536 (p=0.536) | 92.1 | 16.68 |
+| **Tree-MTP V2/K1, `CONF_MARGIN=1.8` (shipped)** | 1.391 (gated p=0.714) | 80.6 | **17.26** |
+| `CONF_MARGIN=2.5` (single run) | 1.343 | 77.1 | 17.42 |
+| `CONF_MARGIN=3.0` | 1.297 | 75.4 | 17.22 |
+| Legacy V6/K3 (`TTDD_V3_MTP_S1_V2=0`) | 1.641 | 148.8 | 11.03 |
+
+- Margin→acceptance buckets reconstructed from debug traces: [1.8,2.5) = 0.357, [2.5,3.5) = 0.538, [3.5,5.0) = 0.733, [5.0+) = 0.914 — the margin is strongly predictive, but low-margin draft steps (accept 0.36 at ~95 ms = 14.3 tok/s) are worse than falling back (16.1 tok/s).
+- **Interleaved ABBA paired A/B, margin 1.8 vs 2.5 (4 rounds):** A(1.8) = 17.732 / 17.687 tok/s (mean **17.71**); B(2.5) = 17.378 / 17.507 (mean **17.44**) — **A wins 2/2 pairs; the shipped default 1.8 stays.** The single-run 17.42 for margin 2.5 was cache-warmth drift (same-config runs in this session ranged 17.26–17.73, ~2.7%), confirming why paired A/B is mandatory.
+- Operational note: one sweep run failed at startup with `TB4 raw-L2 AllReduce failed: status=-3` (ring timeout) when launched too soon after the previous 4-rank run; re-run after full drain succeeded. Always verify all four ranks exited before launching the next run.
+
+### Ceiling analysis vs S1 ≥ 25 tok/s (≤ 40 ms/token)
+
+- At measured accept 1.391/step, 25 tok/s needs step ≤ **55.7 ms**; the M=2 verify alone reads **1.737 GB** vs K=0's 1.496 GB (K=0 step = 62 ms on this bundle) → byte-ratio verify floor ≈ 72 ms → **≤ ~19.3 tok/s at current acceptance even at the physical floor**.
+- Even a **perfect** draft (p = 1.0, accept 2.0/step) at the current 80.6 ms step yields only **24.8 tok/s**.
+- Reaching 25 tok/s therefore requires draft top-1 acceptance **p ≳ 0.85** (or E[A] ≥ 2.1–2.4 with deeper trees at proportionally higher verify cost) — a **trained-weights property of the Eagle draft head**, not a code property — or owner-approved re-quantization to lower the verify byte floor.
+- **NEON/C99 assessment:** all scalar CPU math in the decode path is already native (router topk, shortcut down/gate via the 2p2e pool, KV Q4 codec, DSA page-max — `TTDDCPUQ8.c`). The remaining verify cost is NVMe DMA latency (24.6 ms/step on M=2), ring collectives (17 ms), and GPU kernels — none of which a new NEON kernel removes. No code change measured or analyzed in this campaign moves the needle toward 25 tok/s; the levers are draft weights or quantization.
+
+### Open ideas recorded in the tracker
+
+- `V3-IDEA-61`: trained higher-acceptance Eagle draft weights (E[A] ≥ 2.1–2.4) — the only known lossless path to S1 ≥ 25 tok/s; blocked on draft-model training/weights, not code.
+- `V3-IDEA-62`: draft-position expert-cache warming / DMA hiding during the draft hop (measured 24.6 ms/step NVMe DMA on M=2 verify) — uncertain gain; speculative-prefetch variants were historically rejected (see Closed-Decisions do-not-re-propose list); routing dependency limits how early draft-position experts can be known.
+
+*System note: per-test `swapouts_delta = 0` in every run of this campaign; system `vm.swapusage` grew on node1–node3 across the ~10 model-load cycles (idle-page swapping from repeated loads, not decode swapouts); node4 unchanged.*
