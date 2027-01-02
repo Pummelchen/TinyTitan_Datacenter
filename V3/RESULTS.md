@@ -988,3 +988,13 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 - 4-node paired A/B (`flag=0` vs fused, same bundle `2de9fca0`, 2 pairs): S4 `−1.48/−0.40 ms` (both faster, exact `V3-PROBE-SEQ` `e67c282821`), S2d `−0.17/−1.97 ms` (both faster, exact `seqs_head`), S1 `−1.52/+0.75 ms` mixed; exact greedy sequence hashes identical all 4 ranks.
 - Final bundle `93db272fb6542814fefd69252f5a84b0` (identical on all 4 nodes): `V3GDPBF16TailTests` PASS, `V3GDPFusedPrepTests` PASS; 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
 - **Full 2,048-token holdout quality gate on final bundle `93db272fb6542814fefd69252f5a84b0` (Batch 32 mixed Q8/BF16 multi5): PASS 4/4** (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`; `358.8/358.6/358.6/358.5 s`).
+
+## 2027-01-02 — Batch 33: fused GPU ring-publish epilogue rejected (V3-IDEA-32 stage 1)
+
+- Implemented `V3-IDEA-32` stage 1: extended the final barrier-producing kernels (`q8_g32_gemv_{m1_fast,m2,m1,m1_to_4}`, `v2_routed_norm_sharded_upproj_add_prenorm`, new `v2_moe_combine_top10_pub`) to optionally write `(seq<<16)|bf16` tagged publish words alongside their raw BF16 output, driven by a per-barrier `RingPublishState` (`TTDD_V3_FUSED_PUBLISH`), skipping the 72 `memoryBarrier` + 1-TG `v2_aux_publish_ring` dispatches per step when fused. Bit-exact unit test (`V3FusedPublishTests`, M=1..3/1..4) verified raw outputs and tagged words equal legacy publish.
+- 4-node paired A/B (bundle `7166edd2`, 2 pairs, arm A `TTDD_V3_FUSED_PUBLISH=0`, arm B fused default):
+  - S1: A `64.48 / 62.57` vs B `64.41 / 64.53 ms` (mean +0.94 ms worse, noise-dominated)
+  - S4: A `84.48 / 84.28` vs B `84.40 / 84.27 ms` (−0.08 / −0.01 ms, buried in 0.5 ms timer/noise floor)
+  - S2d: A `82.15 / 83.31` vs B `90.55 (outlier) / 82.55 ms`
+  - Exact greedy sequence hashes / `seqs_head` identical across all arms and ranks.
+- The legacy 1-TG publish kernel is only ~1–3 µs/barrier and largely overlaps the compute-kernel tail, so removing 72 publish dispatches yields ≈0 ms step-time gain (well below the 0.5 ms noise floor) while adding scatter-atomic stores inside the hot kernels. **Rejected & reverted** per keep-only-measured-wins policy; stage 2 (2-half cut-through Hop-0 TX) deferred as low expected ROI given stage 1's measured ~0 ms and high ring-protocol risk.
