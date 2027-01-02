@@ -267,10 +267,13 @@ public enum V2ServeCommand {
                 }
 
                 var tokenMaskSource: XGrammarTokenMaskSource? = nil
-                if let activeConstraint = V2ServeConstraintTLS.current(),
+                var preparedConstraintSHA: String? = nil
+                let activeConstraint = V2ServeConstraintTLS.current()
+                if let activeConstraint,
                    let grammarEngine = resolveGrammarEngineIfNeeded()
                 {
                     let prepared = try grammarEngine.prepare(activeConstraint)
+                    preparedConstraintSHA = prepared.constraintSHA256
                     tokenMaskSource = try prepared.makeSource()
                 }
                 let sampling = V2ServeSamplingTLS.current()
@@ -343,10 +346,11 @@ public enum V2ServeCommand {
                     "TTDD_RESPONSE_CACHE_STOCHASTIC"] == "1"
                 let responseCacheEnabled = ProcessInfo.processInfo.environment[
                     "TTDD_RESPONSE_CACHE"] != "0"
+                let constraintKeyClean = (activeConstraint == nil)
+                    || (tokenMaskSource != nil && !(preparedConstraintSHA ?? "").isEmpty)
                 let responseCacheEligible = responseCacheEnabled
                     && attachments.isEmpty
-                    && tokenMaskSource == nil
-                    && V2ServeConstraintTLS.current() == nil
+                    && constraintKeyClean
                     && !sampling.captureLogprobs
                     && (effectiveTemp == 0 || responseCacheStochastic)
                 let responseCacheKey: String? = responseCacheEligible
@@ -355,7 +359,8 @@ public enum V2ServeCommand {
                         maxTokens: limit,
                         effectiveTemperature: effectiveTemp,
                         effectiveMinP: effectiveMinP,
-                        sampling: sampling)
+                        sampling: sampling,
+                        constraintSHA256: preparedConstraintSHA)
                     : nil
                 var ownsResponseCacheFlight = false
                 defer {

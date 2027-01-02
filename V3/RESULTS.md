@@ -1192,3 +1192,18 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 - `V3-IDEA-62`: draft-position expert-cache warming / DMA hiding during the draft hop (measured 24.6 ms/step NVMe DMA on M=2 verify) — uncertain gain; speculative-prefetch variants were historically rejected (see Closed-Decisions do-not-re-propose list); routing dependency limits how early draft-position experts can be known.
 
 *System note: per-test `swapouts_delta = 0` in every run of this campaign; system `vm.swapusage` grew on node1–node3 across the ~10 model-load cycles (idle-page swapping from repeated loads, not decode swapouts); node4 unchanged.*
+
+## 2027-01-02 — Tracker execution campaign (`V3-IDEA-77`, `V3-IDEA-70`)
+
+### `V3-IDEA-77` — Build-tooling hygiene (`fe2f2e63`)
+- Updated `.swiftlint.yml` (`included` now covers `V3/Sources`, `V3/Tests`, `V3/Package.swift`), updated `tools/build_m2_release.py` (`--package-dir`, `--product`, `/TTDDV3.build/` compiler-log verification, `ttdd-test` fail-closed protection, `--skip-swiftlint`, `--allow-non-git`), fixed Python 3.9 compatibility in `tools/tests/ttdd_checks.py` (`12/12` unit tests PASS on `node1` under Python 3.9.6 & 3.15.3), and retired stale Dec-31 `TTDDv3` targets in `node1:~/Downloads/TTDD/tune-build/Package.swift`.
+- Audited end-to-end `node1` attested release builds for both `V3` (`bin/ttdd-v3`, SHA-256 `0f33da1a97f7dc357b596cd943d49eed7443032a0ea85d775d7cb0ab6441e45a`, `72` Swift `-warnings-as-errors` + `29` C `-O2 -mcpu=apple-m2` invocations) and full-package `tune-build` (`84` Swift + `35` C `-O2` invocations); `bin/ttdd` and `bin/ttdd-test` untouched (`a06d19b1…`).
+
+### `V3-IDEA-70` — Frontend grammar RAM LRU, constrained exact-response cache, & flat binary Int32 chat-wire tokenization
+- Added 64-entry (`<= 8 MiB`) `compiledGrammars` LRU bucket to `MistralPromptRAMCache` keyed by `SHA-256(canonicalSchema + vocabFingerprint)`, avoiding per-request SQLite `.grammar` binary plist reads + `Grammar.Compiled(jsonData:tokenizerInfo:)` deserialization on Rank 0.
+- Appended `|g=<constraintSHA256>` (`none` when unconstrained) to both `Mistral5NanoServeCommand.exactResponseCacheKey` and `V2ServeCaches.exactResponseKey`, and relaxed `responseCacheEligible` in both `Mistral5NanoServeCommand` and `V2ServeCommand` so deterministic constrained (`temperature == 0`) JSON-schema and tool-call retries hit `.exactResponse` cleanly without cross-contaminating unconstrained or different-schema responses.
+- Replaced `PropertyListEncoder`/`PropertyListDecoder` in `.tokenization` (`tok` + `tokseg`) with compact flat binary little-endian `Int32` arrays (`TOK1` / `SEG1`, `12 + 4*(tokens + milestones)` bytes, backward-compatible fallback to plist) and enabled SQLite `.tokenization` persistence for full `MISTRAL_CHAT_WIRE_V1:` prompts (`<= 65,536` tokens).
+- **Measured 4-round interleaved paired A/B on `node1` (`V3ServingCacheWiringTests`, real Mistral 5 Nano `262,144`-token Tekken vocabulary, `execute_trade` tool-call grammar):**
+  - Baseline SQLite binary-plist + `Grammar.Compiled(jsonData:)` prepare: **`2,055,428.03 µs` (`2.055 s`/request)**!
+  - `MistralPromptRAMCache.compiledGrammars` 64-entry RAM LRU hit: **`105.72 µs` (`0.106 ms`/request — `19,442×` faster, saving `-2,055.3 ms` Rank-0 TTFT on every repeated structured/tool turn!)**.
+  - Flat binary `Int32` chat-wire SQLite restore: **`102.2 µs`** (`1,632 B` flat payload); `V3ServingCacheWiringTests` `5/5` PASS, `V3URLServiceConcurrencyTests` PASS, `V3URLReasoningModesTests` `4/4` PASS.

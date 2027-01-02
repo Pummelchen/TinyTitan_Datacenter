@@ -101,9 +101,18 @@ internal final class MistralPromptRAMCache: @unchecked Sendable {
         let expiresAt: Date
     }
 
+    private struct GrammarEntry {
+        let constraint: PreparedTokenConstraint
+        let byteCount: Int
+        let expiresAt: Date
+    }
+
     static let shared = MistralPromptRAMCache()
     static let defaultTTLSeconds: TimeInterval = 7 * 24 * 3600
     static let defaultMaxStringBytes = 32 * 1024 * 1024
+    static let defaultMaxGrammarEntries = 64
+    static let defaultMaxGrammarBytes = 8 * 1024 * 1024
+    static let estimatedHandleBytes = 4_096
 
     private let lock = NSLock()
     private var strings: [String: StringEntry] = [:]
@@ -115,18 +124,39 @@ internal final class MistralPromptRAMCache: @unchecked Sendable {
     private var promptResults: [String: PromptEntry] = [:]
     private var promptOrder: [String] = []
     private var promptTokenCount = 0
+    private var compiledGrammars: [String: GrammarEntry] = [:]
+    private var grammarOrder: [String] = []
+    private var grammarByteCount = 0
     private let maxEntries: Int
     private let maxStringBytes: Int
     private let maxTokenBudget: Int
+    private let maxGrammarEntries: Int
+    private let maxGrammarBytes: Int
 
     init(
         maxEntries: Int = 512,
         maxStringBytes: Int = MistralPromptRAMCache.defaultMaxStringBytes,
-        maxTokenBudget: Int = 2_000_000
+        maxTokenBudget: Int = 2_000_000,
+        maxGrammarEntries: Int = MistralPromptRAMCache.defaultMaxGrammarEntries,
+        maxGrammarBytes: Int = MistralPromptRAMCache.defaultMaxGrammarBytes
     ) {
         self.maxEntries = max(1, maxEntries)
         self.maxStringBytes = max(1, maxStringBytes)
         self.maxTokenBudget = max(1, maxTokenBudget)
+        self.maxGrammarEntries = max(1, maxGrammarEntries)
+        self.maxGrammarBytes = max(1, maxGrammarBytes)
+    }
+
+    var currentGrammarByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return grammarByteCount
+    }
+
+    var currentGrammarEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return compiledGrammars.count
     }
 
     var currentStringByteCount: Int {
@@ -294,6 +324,55 @@ internal final class MistralPromptRAMCache: @unchecked Sendable {
         removeOrder(key, from: &promptOrder)
     }
 
+    func compiledGrammar(forKey key: String, now: Date = Date()) -> PreparedTokenConstraint? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = compiledGrammars[key] else { return nil }
+        if entry.expiresAt <= now {
+            compiledGrammars.removeValue(forKey: key)
+            grammarByteCount = max(0, grammarByteCount - entry.byteCount)
+            removeOrder(key, from: &grammarOrder)
+            return nil
+        }
+        touchOrder(key, in: &grammarOrder)
+        return entry.constraint
+    }
+
+    func setCompiledGrammar(
+        _ constraint: PreparedTokenConstraint,
+        estimatedBytes: Int = MistralPromptRAMCache.estimatedHandleBytes,
+        forKey key: String,
+        ttlSeconds: TimeInterval = 30 * 24 * 3600,
+        now: Date = Date()
+    ) {
+        // `Grammar.Compiled` is an opaque live C++ handle (not a copied JSON Data buffer);
+        // cap per-entry accounting at the in-memory Swift/handle wrapper cost unless an explicit
+        // small test byte size is passed, so real 262K-vocab compiled grammars (whose serialized
+        // SQLite wire JSON is ~20 MiB) fit cleanly inside the 64-entry / <=8 MiB Rank-0 RAM cache!
+        let bytes = max(256, min(estimatedBytes, 64 * 1024))
+        lock.lock()
+        defer { lock.unlock() }
+        if let old = compiledGrammars.removeValue(forKey: key) {
+            grammarByteCount = max(0, grammarByteCount - old.byteCount)
+            removeOrder(key, from: &grammarOrder)
+        }
+        guard bytes <= maxGrammarBytes, ttlSeconds > 0 else { return }
+        compiledGrammars[key] = GrammarEntry(
+            constraint: constraint,
+            byteCount: bytes,
+            expiresAt: now.addingTimeInterval(ttlSeconds))
+        grammarByteCount += bytes
+        grammarOrder.append(key)
+        while (grammarByteCount > maxGrammarBytes || grammarOrder.count > maxGrammarEntries),
+            !grammarOrder.isEmpty
+        {
+            let evicted = grammarOrder.removeFirst()
+            if let removed = compiledGrammars.removeValue(forKey: evicted) {
+                grammarByteCount = max(0, grammarByteCount - removed.byteCount)
+            }
+        }
+    }
+
     func removeAll() {
         lock.lock()
         defer { lock.unlock() }
@@ -306,6 +385,9 @@ internal final class MistralPromptRAMCache: @unchecked Sendable {
         promptResults.removeAll()
         promptOrder.removeAll()
         promptTokenCount = 0
+        compiledGrammars.removeAll()
+        grammarOrder.removeAll()
+        grammarByteCount = 0
     }
 }
 
@@ -1687,13 +1769,15 @@ public enum Mistral5NanoServeCommand {
         promptIDs: [Int],
         maxTokens: Int,
         serviceSampling: Mistral5NanoServeSampling,
-        requestedSampling: SamplingConfiguration
+        requestedSampling: SamplingConfiguration,
+        constraintSHA256: String? = nil
     ) -> String {
         let seed: UInt64 = serviceSampling.temperature == 0 ? 0 : serviceSampling.seed
         let sortedBias = requestedSampling.logitBias
             .sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value.bitPattern)" }
             .joined(separator: ",")
+        let grammarTag = (constraintSHA256 ?? "").isEmpty ? "none" : (constraintSHA256 ?? "none")
         return TTDDCacheKey.sha256Hex(
             "resp-v2|\(TTDDCacheKey.fingerprint())|"
                 + "\(promptIDs.map(String.init).joined(separator: ","))|"
@@ -1703,7 +1787,7 @@ public enum Mistral5NanoServeCommand {
                 + "pp=\(requestedSampling.presencePenalty.bitPattern)|"
                 + "fp=\(requestedSampling.frequencyPenalty.bitPattern)|"
                 + "rp=\(requestedSampling.repetitionPenalty.bitPattern)|"
-                + "lb=[\(sortedBias)]")
+                + "lb=[\(sortedBias)]|g=\(grammarTag)")
     }
 
     public static func run(options: ServeOptions) async throws {
@@ -2142,16 +2226,19 @@ public enum Mistral5NanoServeCommand {
                     "TTDD_RESPONSE_CACHE_STOCHASTIC"] == "1"
                 let responseCacheEnabled = ProcessInfo.processInfo.environment[
                     "TTDD_RESPONSE_CACHE"] != "0"
+                let constraintKeyClean = (activeConstraint == nil)
+                    || (preparedConstraint != nil && !(preparedConstraint?.constraintSHA256 ?? "").isEmpty)
                 let responseCacheEligible = responseCacheEnabled
                     && attachments.isEmpty
-                    && preparedConstraint == nil && !serviceSampling.captureLogprobs
+                    && constraintKeyClean && !serviceSampling.captureLogprobs
                     && (serviceSampling.temperature == 0 || responseCacheStochastic)
                 let responseCacheKey: String? = responseCacheEligible
                     ? Self.exactResponseCacheKey(
                         promptIDs: promptIDs,
                         maxTokens: limit,
                         serviceSampling: serviceSampling,
-                        requestedSampling: sampling)
+                        requestedSampling: sampling,
+                        constraintSHA256: preparedConstraint?.constraintSHA256)
                     : nil
                 var ownsResponseCacheFlight = false
                 defer {
@@ -3001,29 +3088,112 @@ public enum Mistral5NanoServeCommand {
         return (expansions, rows)
     }
 
-    private struct CachedPromptTokenization: Codable {
+    internal struct CachedPromptTokenization: Codable {
         let tokens: [Int]
         let milestones: [Int]
     }
 
+    private static let flatTokMagic: UInt32 = 0x544F_4B31 // "TOK1"
+    private static let flatSegMagic: UInt32 = 0x5345_4731 // "SEG1"
+
+    internal static func encodeFlatTokenIDs(_ ids: [Int]) -> Data? {
+        guard ids.count <= Int(Int32.max) / 4 else { return nil }
+        var data = Data(capacity: 8 + ids.count * 4)
+        var magic = flatSegMagic.littleEndian
+        var count = UInt32(ids.count).littleEndian
+        withUnsafeBytes(of: &magic) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &count) { data.append(contentsOf: $0) }
+        for id in ids {
+            var v = Int32(truncatingIfNeeded: id).littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    internal static func decodeFlatTokenIDs(_ data: Data) -> [Int]? {
+        guard data.count >= 8, (data.count - 8) % 4 == 0 else { return nil }
+        return data.withUnsafeBytes { raw -> [Int]? in
+            let magic = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+            guard magic == flatSegMagic else { return nil }
+            let count = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+            guard 8 + count * 4 == data.count else { return nil }
+            var out: [Int] = []
+            out.reserveCapacity(count)
+            for idx in 0..<count {
+                let val = Int32(littleEndian: raw.loadUnaligned(fromByteOffset: 8 + idx * 4, as: Int32.self))
+                out.append(Int(val))
+            }
+            return out
+        }
+    }
+
+    internal static func encodeFlatPromptTokenization(tokens: [Int], milestones: [Int]) -> Data? {
+        guard tokens.count <= Int(Int32.max) / 4, milestones.count <= 1_024 else { return nil }
+        var data = Data(capacity: 12 + (tokens.count + milestones.count) * 4)
+        var magic = flatTokMagic.littleEndian
+        var tCount = UInt32(tokens.count).littleEndian
+        var mCount = UInt32(milestones.count).littleEndian
+        withUnsafeBytes(of: &magic) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &tCount) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &mCount) { data.append(contentsOf: $0) }
+        for id in tokens {
+            var v = Int32(truncatingIfNeeded: id).littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        for ms in milestones {
+            var v = Int32(truncatingIfNeeded: ms).littleEndian
+            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    internal static func decodeFlatPromptTokenization(_ data: Data) -> CachedPromptTokenization? {
+        guard data.count >= 12, (data.count - 12) % 4 == 0 else { return nil }
+        return data.withUnsafeBytes { raw -> CachedPromptTokenization? in
+            let magic = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+            guard magic == flatTokMagic else { return nil }
+            let tCount = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+            let mCount = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)))
+            guard tCount >= 0, mCount >= 0, mCount <= 1_024,
+                12 + (tCount + mCount) * 4 == data.count
+            else { return nil }
+            var tokens: [Int] = []
+            tokens.reserveCapacity(tCount)
+            for idx in 0..<tCount {
+                let val = Int32(littleEndian: raw.loadUnaligned(fromByteOffset: 12 + idx * 4, as: Int32.self))
+                tokens.append(Int(val))
+            }
+            var milestones: [Int] = []
+            milestones.reserveCapacity(mCount)
+            let mBase = 12 + tCount * 4
+            for idx in 0..<mCount {
+                let val = Int32(littleEndian: raw.loadUnaligned(fromByteOffset: mBase + idx * 4, as: Int32.self))
+                milestones.append(Int(val))
+            }
+            return CachedPromptTokenization(tokens: tokens, milestones: milestones)
+        }
+    }
+
     private static func encodeCacheTokenIDs(_ ids: [Int]) -> Data? {
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        return try? encoder.encode(ids)
+        encodeFlatTokenIDs(ids)
     }
 
     private static func decodeCacheTokenIDs(_ data: Data) -> [Int]? {
-        try? PropertyListDecoder().decode([Int].self, from: data)
+        if let flat = decodeFlatTokenIDs(data) {
+            return flat
+        }
+        return try? PropertyListDecoder().decode([Int].self, from: data)
     }
 
     private static func encodeCacheTokenization(_ value: CachedPromptTokenization) -> Data? {
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        return try? encoder.encode(value)
+        encodeFlatPromptTokenization(tokens: value.tokens, milestones: value.milestones)
     }
 
     private static func decodeCacheTokenization(_ data: Data) -> CachedPromptTokenization? {
-        try? PropertyListDecoder().decode(CachedPromptTokenization.self, from: data)
+        if let flat = decodeFlatPromptTokenization(data) {
+            return flat
+        }
+        return try? PropertyListDecoder().decode(CachedPromptTokenization.self, from: data)
     }
 
     /// Piecewise tokenization cache: each chat message/tool/system segment is tokenized
@@ -3087,15 +3257,11 @@ public enum Mistral5NanoServeCommand {
         let key = TTDDCacheKey.sha256Hex(
             "tok-v3|\(TTDDCacheKey.frontendFingerprint())|\(mediaKey)|\(prompt)")
         let ram = MistralPromptRAMCache.shared
-        let isChatWire = prompt.hasPrefix(chatPrefix)
         if let cached = ram.prompt(forKey: key) {
             recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
             return (tokens: cached.tokens, milestones: cached.milestones)
         }
-        // Full chat prompts grow every turn (zero SSD hit rate, large plist rows); keep only
-        // the bounded RAM cache for them and use SQLite tokseg segments for cross-turn reuse.
-        // Deliberately skipping SQLite on chat-wire turns must not record a false SQLite miss.
-        if !isChatWire {
+        if cache.enabled {
             if let data = cache.fetchData(.tokenization, key: key) {
                 if let cached = decodeCacheTokenization(data) {
                     recordSub(cache, kind: .tokenization, sub: "tok", hit: true)
@@ -3119,9 +3285,13 @@ public enum Mistral5NanoServeCommand {
             MistralPromptRAMCache.PromptResult(
                 tokens: result.tokens, milestones: result.milestones),
             forKey: key)
-        if !isChatWire, let encoded = encodeCacheTokenization(
-            CachedPromptTokenization(
-                tokens: result.tokens, milestones: result.milestones))
+        // Persist flat binary Int32 arrays (`4 B/token`, bounded `<= 65,536` tokens = `<= 256 KiB` inline/blob)
+        // for both raw prompts and full chat-wire (`MISTRAL_CHAT_WIRE_V1:`) prompts so cross-restart and
+        // evicted-RAM retries bypass base64+JSON+piecewise re-tokenization without plist bloat.
+        if cache.enabled, result.tokens.count <= 65_536,
+            let encoded = encodeCacheTokenization(
+                CachedPromptTokenization(
+                    tokens: result.tokens, milestones: result.milestones))
         {
             cache.putData(
                 .tokenization, key: key, data: encoded, ttlSeconds: 7 * 24 * 3600,

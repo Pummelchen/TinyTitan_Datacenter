@@ -13,13 +13,15 @@ internal enum V2ServeCaches {
         maxTokens: Int,
         effectiveTemperature: Float,
         effectiveMinP: Float,
-        sampling: SamplingConfiguration
+        sampling: SamplingConfiguration,
+        constraintSHA256: String? = nil
     ) -> String {
         let seed: UInt64 = effectiveTemperature == 0 ? 0 : sampling.seed
         let sortedBias = sampling.logitBias
             .sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value.bitPattern)" }
             .joined(separator: ",")
+        let grammarTag = (constraintSHA256 ?? "").isEmpty ? "none" : (constraintSHA256 ?? "none")
         return TTDDCacheKey.sha256Hex(
             "resp-v3|\(TTDDCacheKey.fingerprint())|"
                 + "\(promptIDs.map(String.init).joined(separator: ","))|"
@@ -29,6 +31,6 @@ internal enum V2ServeCaches {
                 + "pp=\(sampling.presencePenalty.bitPattern)|"
                 + "fp=\(sampling.frequencyPenalty.bitPattern)|"
                 + "rp=\(sampling.repetitionPenalty.bitPattern)|"
-                + "lb=[\(sortedBias)]")
+                + "lb=[\(sortedBias)]|g=\(grammarTag)")
     }
 }

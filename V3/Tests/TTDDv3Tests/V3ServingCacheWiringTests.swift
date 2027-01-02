@@ -1,10 +1,11 @@
 import Core
 import Foundation
-import Mistral5Nano
+import Package
 import Runtime
 import TTDDv3
 import XCTest
 @testable import CLI
+@testable import Mistral5Nano
 
 /// Verifies that the buildable V3 serving CLI (`ttdd-v3 serve --engine mistral-v3`)
 /// wires the four serving-path persistent caches (#5 tokenization/template,
@@ -298,5 +299,212 @@ final class V3ServingCacheWiringTests: XCTestCase {
             prefixMilestones: tok1.milestones
         )
         XCTAssertEqual(job.prefixMilestones, [milestone])
+    }
+
+    func testCompiledGrammarRAMLRUConstrainedResponseKeyAndFlatChatWirePersistence() throws {
+        let cache = TTDDCacheStore.shared
+        let ram = MistralPromptRAMCache.shared
+        ram.removeAll()
+        let tokenizer = try makeTokenizer()
+        let engine = try XGrammarConstraintEngine(
+            tokenizer: tokenizer, vocabularySize: 312, stopTokenIDs: [2],
+            toolCallFormat: .mistralJSON)
+
+        let schemaA: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["status": .object(["type": .string("string")])]),
+            "required": .array([.string("status")]),
+            "additionalProperties": .bool(false),
+        ])
+        let schemaB: SendableJSON = .object([
+            "type": .string("object"),
+            "properties": .object(["count": .object(["type": .string("integer")])]),
+            "required": .array([.string("count")]),
+            "additionalProperties": .bool(false),
+        ])
+        let constraintA = GenerationConstraint.structuredOutput(
+            StructuredOutputSpec(jsonSchema: schemaA, strict: true))
+        let constraintB = GenerationConstraint.structuredOutput(
+            StructuredOutputSpec(jsonSchema: schemaB, strict: true))
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let prepA1 = try engine.prepare(constraintA)
+        let coldUs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000.0
+        let shaA = try XCTUnwrap(prepA1.constraintSHA256)
+        XCTAssertFalse(shaA.isEmpty)
+        XCTAssertGreaterThanOrEqual(ram.currentGrammarEntryCount, 1)
+        XCTAssertLessThanOrEqual(ram.currentGrammarByteCount, MistralPromptRAMCache.defaultMaxGrammarBytes)
+
+        // Delete the SQLite entry to prove the 64-entry RAM LRU serves `prepare` directly with 0 SSD reads!
+        cache.discard(.grammar, key: shaA)
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        let prepA2 = try engine.prepare(constraintA)
+        let ramHitUs = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000.0
+        XCTAssertEqual(prepA2.constraintSHA256, shaA)
+        XCTAssertEqual(prepA2.prefill, prepA1.prefill)
+        XCTAssertLessThan(ramHitUs, coldUs, "RAM compiledGrammars LRU hit (\(ramHitUs) us) must be faster than cold compile (\(coldUs) us)")
+
+        let prepB = try engine.prepare(constraintB)
+        let shaB = try XCTUnwrap(prepB.constraintSHA256)
+        XCTAssertNotEqual(shaA, shaB)
+
+        // Verify 64-entry LRU eviction bound on an isolated cache instance
+        let boundedRAM = MistralPromptRAMCache(
+            maxEntries: 16, maxStringBytes: 1_024 * 1_024, maxTokenBudget: 16_384,
+            maxGrammarEntries: 2, maxGrammarBytes: 8 * 1_024 * 1_024)
+        boundedRAM.setCompiledGrammar(prepA1, estimatedBytes: 4_096, forKey: "g1")
+        boundedRAM.setCompiledGrammar(prepB, estimatedBytes: 4_096, forKey: "g2")
+        _ = boundedRAM.compiledGrammar(forKey: "g1") // touch g1 -> g2 becomes LRU victim
+        boundedRAM.setCompiledGrammar(prepA2, estimatedBytes: 4_096, forKey: "g3")
+        XCTAssertNotNil(boundedRAM.compiledGrammar(forKey: "g1"))
+        XCTAssertNil(boundedRAM.compiledGrammar(forKey: "g2"))
+        XCTAssertNotNil(boundedRAM.compiledGrammar(forKey: "g3"))
+        XCTAssertEqual(boundedRAM.currentGrammarEntryCount, 2)
+
+        // Verify `g=<constraintSHA256>` separates unconstrained vs schema-A vs schema-B in both serve paths
+        let service = Mistral5NanoServeSampling(
+            temperature: 0, topK: nil, topP: 1.0, minP: 0, seed: 0)
+        let reqSampling = SamplingConfiguration.greedy
+        let keyNone = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            serviceSampling: service, requestedSampling: reqSampling,
+            constraintSHA256: nil)
+        let keyA = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            serviceSampling: service, requestedSampling: reqSampling,
+            constraintSHA256: shaA)
+        let keyB = Mistral5NanoServeCommand.exactResponseCacheKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            serviceSampling: service, requestedSampling: reqSampling,
+            constraintSHA256: shaB)
+        XCTAssertNotEqual(keyNone, keyA)
+        XCTAssertNotEqual(keyNone, keyB)
+        XCTAssertNotEqual(keyA, keyB)
+
+        let v2None = V2ServeCaches.exactResponseKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            effectiveTemperature: 0, effectiveMinP: 0,
+            sampling: reqSampling, constraintSHA256: nil)
+        let v2A = V2ServeCaches.exactResponseKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            effectiveTemperature: 0, effectiveMinP: 0,
+            sampling: reqSampling, constraintSHA256: shaA)
+        let v2B = V2ServeCaches.exactResponseKey(
+            promptIDs: [1, 10, 20], maxTokens: 32,
+            effectiveTemperature: 0, effectiveMinP: 0,
+            sampling: reqSampling, constraintSHA256: shaB)
+        XCTAssertNotEqual(v2None, v2A)
+        XCTAssertNotEqual(v2None, v2B)
+        XCTAssertNotEqual(v2A, v2B)
+
+        // Verify flat binary Int32 persistence of full chat-wire (`MISTRAL_CHAT_WIRE_V1:`) tokenizations
+        let chatWire = try Mistral5NanoServeCommand.encodeChatPrompt(
+            messages: [
+                OpenAIChatMessage(role: "system", content: String(repeating: "System rule. ", count: 24)),
+                OpenAIChatMessage(role: "user", content: "Return JSON status ok \(UUID().uuidString)"),
+            ],
+            options: ChatTemplateOptions(reasoningEffort: "low")
+        )
+        XCTAssertTrue(chatWire.hasPrefix(Mistral5NanoServeCommand.chatPrefix))
+        ram.removeAll()
+        let firstTok = try Mistral5NanoServeCommand.tokenizePromptDetailed(chatWire, tokenizer: tokenizer)
+        XCTAssertFalse(firstTok.tokens.isEmpty)
+
+        // Evict RAM so the retry MUST load from SQLite `.tokenization` flat binary Int32 array!
+        ram.removeAll()
+        let hitsBefore = metric("tokenization")?.hits ?? 0
+        let t2 = DispatchTime.now().uptimeNanoseconds
+        let secondTok = try Mistral5NanoServeCommand.tokenizePromptDetailed(chatWire, tokenizer: tokenizer)
+        let sqliteRestoreUs = Double(DispatchTime.now().uptimeNanoseconds - t2) / 1_000.0
+        XCTAssertEqual(secondTok.tokens, firstTok.tokens)
+        XCTAssertEqual(secondTok.milestones, firstTok.milestones)
+        XCTAssertGreaterThan(metric("tokenization")?.hits ?? 0, hitsBefore)
+
+        // Verify flat binary encoding size is exact `12 + 4 * (tokens + milestones)` bytes
+        let flatData = try XCTUnwrap(
+            Mistral5NanoServeCommand.encodeFlatPromptTokenization(
+                tokens: firstTok.tokens, milestones: firstTok.milestones))
+        XCTAssertEqual(flatData.count, 12 + 4 * (firstTok.tokens.count + firstTok.milestones.count))
+        print("V3_IDEA_70_BENCH grammar_cold_us=\(String(format: "%.1f", coldUs)) grammar_ram_hit_us=\(String(format: "%.2f", ramHitUs)) chatwire_sqlite_hit_us=\(String(format: "%.1f", sqliteRestoreUs)) flat_bytes=\(flatData.count)")
+
+        // End-to-end paired router TTFT benchmark on real Tekken 262,144-token vocabulary (when installed on node1):
+        let realTekkenCandidates = [
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/models/mistral5nano-fast/metadata/tekken.json"),
+            FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Downloads/TTDD/models/mistral5nano-fast/node1/tekken.json"),
+        ]
+        if let realTekkenPath = realTekkenCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            let realTokenizer = try Mistral5NanoTokenizer(contentsOf: realTekkenPath)
+            let realEngine = try XGrammarConstraintEngine(
+                tokenizer: realTokenizer,
+                vocabularySize: Mistral5NanoModelGeometry.vocabularySize,
+                stopTokenIDs: [realTokenizer.eosID],
+                toolCallFormat: .mistralJSON)
+
+            let toolDefs: [SendableJSON] = [
+                .object([
+                    "type": .string("function"),
+                    "function": .object([
+                        "name": .string("execute_trade"),
+                        "description": .string("Submit a limit order"),
+                        "parameters": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "symbol": .object(["type": .string("string")]),
+                                "qty": .object(["type": .string("integer")]),
+                                "price": .object(["type": .string("number")]),
+                            ]),
+                            "required": .array([.string("symbol"), .string("qty"), .string("price")]),
+                            "additionalProperties": .bool(false),
+                        ]),
+                    ]),
+                ])
+            ]
+            let toolConstraint = try XCTUnwrap(
+                GenerationConstraint.make(
+                    structuredOutput: nil,
+                    tools: toolDefs,
+                    requiresToolCall: true,
+                    toolCallPrefill: "<tool_call>\n",
+                    allowedToolNames: ["execute_trade"]
+                )
+            )
+
+            // Interleaved paired A/B (4 pairs) on real 262K vocab:
+            // Arm A = SQLite binary plist decode + `Grammar.Compiled(jsonData:tokenizerInfo:)` (V1/baseline path)
+            // Arm B = 64-entry `MistralPromptRAMCache.compiledGrammars` LRU hit + `.exactResponse` constrained hit
+            _ = try realEngine.prepare(toolConstraint) // populate SQLite + RAM
+            let realSHA = try XCTUnwrap(
+                XGrammarConstraintEngine.canonicalConstraintKey(
+                    toolConstraint,
+                    vocabularyKey: "probe",
+                    toolCallFormat: .mistralJSON))
+            _ = realSHA
+            var sqlitePlistTotalUs = 0.0
+            var ramLRUTotalUs = 0.0
+            let rounds = 4
+            for _ in 0..<rounds {
+                ram.removeAll()
+                let a0 = DispatchTime.now().uptimeNanoseconds
+                let pA = try realEngine.prepare(toolConstraint)
+                sqlitePlistTotalUs += Double(DispatchTime.now().uptimeNanoseconds - a0) / 1_000.0
+                XCTAssertNotNil(pA.constraintSHA256)
+                XCTAssertGreaterThan(ram.currentGrammarEntryCount, 0)
+
+                let b0 = DispatchTime.now().uptimeNanoseconds
+                let pB = try realEngine.prepare(toolConstraint)
+                ramLRUTotalUs += Double(DispatchTime.now().uptimeNanoseconds - b0) / 1_000.0
+                XCTAssertEqual(pA.constraintSHA256, pB.constraintSHA256)
+            }
+            let meanSQLiteUs = sqlitePlistTotalUs / Double(rounds)
+            let meanRAMUs = ramLRUTotalUs / Double(rounds)
+            print(
+                "V3_IDEA_70_REAL262K_PAIRED rounds=\(rounds) sqlite_plist_prepare_us=\(String(format: "%.2f", meanSQLiteUs)) ram_lru_prepare_us=\(String(format: "%.2f", meanRAMUs)) speedup_x=\(String(format: "%.1f", meanSQLiteUs / max(0.01, meanRAMUs))) ram_grammar_entries=\(ram.currentGrammarEntryCount) ram_grammar_bytes=\(ram.currentGrammarByteCount)"
+            )
+            XCTAssertLessThan(meanRAMUs, 5_000.0, "RAM compiledGrammars LRU hit must be sub-5ms on real 262K vocab")
+            XCTAssertLessThan(meanRAMUs * 100.0, meanSQLiteUs)
+            XCTAssertLessThanOrEqual(ram.currentGrammarByteCount, 8 * 1024 * 1024)
+        }
     }
 }

@@ -391,16 +391,28 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
 
     func prepare(_ constraint: GenerationConstraint) throws -> PreparedTokenConstraint {
         let cache = TTDDCacheStore.shared
-        let cacheKey = constraintCacheKey(constraint)
+        let ram = MistralPromptRAMCache.shared
+        let cacheKey = Self.canonicalConstraintKey(
+            constraint, vocabularyKey: vocabularyKey, toolCallFormat: toolCallFormat)
+        if let cacheKey, let ramHit = ram.compiledGrammar(forKey: cacheKey) {
+            cache.recordHit(.grammar)
+            return PreparedTokenConstraint(
+                compiled: ramHit.compiled, prefill: ramHit.prefill,
+                stopTokenIDs: ramHit.stopTokenIDs, vocabularySize: ramHit.vocabularySize,
+                constraintSHA256: cacheKey)
+        }
         if let cacheKey, let data = cache.fetchData(.grammar, key: cacheKey) {
             if let wire = try? PropertyListDecoder().decode(PreparedConstraintWire.self, from: data),
                 let compiled = try? Grammar.Compiled(
                     jsonData: wire.compiledJSON, tokenizerInfo: tokenizerInfo)
             {
                 cache.recordHit(.grammar)
-                return PreparedTokenConstraint(
+                let prepared = PreparedTokenConstraint(
                     compiled: compiled, prefill: wire.prefill,
-                    stopTokenIDs: wire.stopTokenIDs, vocabularySize: wire.vocabularySize)
+                    stopTokenIDs: wire.stopTokenIDs, vocabularySize: wire.vocabularySize,
+                    constraintSHA256: cacheKey)
+                ram.setCompiledGrammar(prepared, forKey: cacheKey)
+                return prepared
             }
             cache.discard(.grammar, key: cacheKey)
             cache.recordMiss(.grammar)
@@ -431,22 +443,33 @@ final class XGrammarConstraintEngine: @unchecked Sendable {
             prefill = forcedPrefill
         }
         let compiled = try compileSync(grammar)
-        let wire = PreparedConstraintWire(
-            compiledJSON: compiled.jsonData, prefill: prefill,
-            stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        if let cacheKey, let data = try? encoder.encode(wire) {
-            cache.putData(
-                .grammar, key: cacheKey, data: data, ttlSeconds: 30 * 24 * 3600,
-                recordEntryMetrics: true)
+        if let cacheKey {
+            let wire = PreparedConstraintWire(
+                compiledJSON: compiled.jsonData, prefill: prefill,
+                stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            if let data = try? encoder.encode(wire) {
+                cache.putData(
+                    .grammar, key: cacheKey, data: data, ttlSeconds: 30 * 24 * 3600,
+                    recordEntryMetrics: true)
+            }
         }
-        return PreparedTokenConstraint(
+        let prepared = PreparedTokenConstraint(
             compiled: compiled, prefill: prefill,
-            stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize)
+            stopTokenIDs: stopTokenIDs, vocabularySize: vocabularySize,
+            constraintSHA256: cacheKey)
+        if let cacheKey {
+            ram.setCompiledGrammar(prepared, forKey: cacheKey)
+        }
+        return prepared
     }
 
-    private func constraintCacheKey(_ constraint: GenerationConstraint) -> String? {
+    internal static func canonicalConstraintKey(
+        _ constraint: GenerationConstraint,
+        vocabularyKey: String = "vocab-independent",
+        toolCallFormat: XGrammarToolCallFormat = .mistralJSON
+    ) -> String? {
         func jsonText(_ value: SendableJSON) -> String? {
             switch value {
             case .null: return "null"
@@ -628,6 +651,21 @@ struct PreparedTokenConstraint: Sendable {
     let prefill: String
     let stopTokenIDs: [Int32]
     let vocabularySize: Int
+    let constraintSHA256: String?
+
+    init(
+        compiled: Grammar.Compiled,
+        prefill: String,
+        stopTokenIDs: [Int32],
+        vocabularySize: Int,
+        constraintSHA256: String? = nil
+    ) {
+        self.compiled = compiled
+        self.prefill = prefill
+        self.stopTokenIDs = stopTokenIDs
+        self.vocabularySize = vocabularySize
+        self.constraintSHA256 = constraintSHA256
+    }
 
     func makeSource() throws -> XGrammarTokenMaskSource {
         let matcher = try compiled.matcher(
