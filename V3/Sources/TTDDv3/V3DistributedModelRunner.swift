@@ -1096,7 +1096,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3PrefetchRendezvous: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_PREFETCH_RENDEZVOUS"] != "0"
     private static let v3GreedyGatherBatched: Bool =
-        ProcessInfo.processInfo.environment["TTDD_V3_GREEDY_GATHER_BATCHED"] == "1"
+        ProcessInfo.processInfo.environment["TTDD_V3_GREEDY_GATHER_BATCHED"] != "0"
     private static let v3GDPK0V1: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1"] != "0"
     private static let v3GDPK0V1FusedPrep: Bool =

@@ -1031,3 +1031,13 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 - New unit tests (`V2TreeRejectionSamplerTests` **10/10 PASS, 1 hardware skip** on bundle `9df7d2cc`): `testMinPPruneMatchesUnprunedDistributionBitExact`, `testPrepareReusesScratchAcrossNodesBitExact`, `testStreamingLastChildResidualSamplingMatchesReferenceBitExact`.
 - 4-node stochastic Tree-MTP probe A/B (bundle `9df7d2cc`, prune off vs default-on, identical emitted 14/27 tokens and exact `seq` hashes every arm/rank): short 6-step pairs `108.75/112.28` vs `109.79/109.23 ms` (mean `110.52 → 109.51`, −1.01 ms); longer 12-step pairs `103.48/108.40` vs `105.66/101.43 ms` (mean `105.94 → 103.55`, −2.39 ms). Mixed per-pair noise (one worse, one faster per set) but mean faster in both sets with bit-exact arithmetic → **kept default-on**.
 - Bundle `9df7d2ccb8ab1bfe855251e156e30abf` (identical on all 4 nodes): `V2TreeRejectionSamplerTests` 10/10 PASS; 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
+
+## 2027-01-02 — Batch 38: batched greedy gather default-on (`V3-IDEA-45(h)`)
+
+- `TTDD_V3_GREEDY_GATHER_BATCHED` promoted to default-on (`!= "0"` opt-out): one 2-hop `allGatherBF16` of `4*S` UInt16 per rank replaces `S` serial `greedyArgmax` ring collectives with identical max-logit/lowest-ID tie-breaking. K0 profile (`bundle 9df7d2cc`) confirmed S4 `collect_us` mean `610.9 → 135.4 µs` (median `584.3 → 133.9 µs`, −475 µs); S1 `146.9 → 145.1 µs`.
+- 4-node paired A/B (bundle `5e02d1f9`, 2 interleaved pairs, arms `TTDD_V3_GREEDY_GATHER_BATCHED=0` vs default):
+  - S1: `63.87/62.58` vs `62.55/62.15 ms` (−1.32 / −0.43, mean −0.88 ms)
+  - S4: `83.61/83.24` vs `82.89/83.15 ms` (−0.72 / −0.09, mean −0.41 ms)
+  - S2-distinct: `84.04/84.71` vs `83.80/83.54 ms` (−0.24 / −1.17, mean −0.71 ms)
+  - Exact greedy sequences and `seqs_head` identical across all arms/ranks.
+- Final bundle `5e02d1f96758aba20749f7ba141de79d` (identical on all 4 nodes): 4-rank 128-token holdout diagnostic PASS 4/4 (`ppl_delta_pct=0`, `greedy_agreement_pct=100`, `swapouts_delta=0`).
