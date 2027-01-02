@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 import MetalBackendV2
-import TTDDv3
+@testable import TTDDv3
 import XCTest
 
 private final class FakeLookaheadDMA: V2LookaheadDMA, @unchecked Sendable {
@@ -406,5 +406,63 @@ final class V2LookaheadStreamerTests: XCTestCase {
         XCTAssertLessThanOrEqual(amxUsPerLayer, 50.0)
         XCTAssertGreaterThanOrEqual(nvmeGiBs, 1.15)
         XCTAssertEqual(hwStreamer.spineColdSkipsValue, 0)
+    }
+
+    func testInFlightPrefetchDemandJoinAvoidsDuplicateDMA() throws {
+        try withGateLayer { gate in
+            let sliceBytes = V2Constants.hobbitSliceBytes
+            let t1 = UnsafeMutableRawPointer.allocate(byteCount: 4 * sliceBytes, alignment: V2Constants.pageSize)
+            let t2 = UnsafeMutableRawPointer.allocate(byteCount: 8 * sliceBytes, alignment: V2Constants.pageSize)
+            defer {
+                t1.deallocate()
+                t2.deallocate()
+            }
+            let cache = V2S3FIFOExpertCache(
+                moeBlockIndices: [3],
+                hotExpertSlots: [],
+                arena: nil,
+                profile: nil,
+                testingDynamicTier1Base: t1,
+                testingPosixTier2Base: t2,
+                testingDynamicTier1Capacity: 4,
+                testingTier2Capacity: 8
+            )
+            let reservation = try XCTUnwrap(
+                cache.reservePrefetchT1(blockIdx: 3, expertID: 20, pinEpoch: 3, activeGPUEpoch: 3)
+            )
+            XCTAssertTrue(cache.isPrefetchInflight(blockIdx: 3, expertID: 20))
+            let committed = DispatchSemaphore(value: 0)
+            let reservationRef = reservation
+            let cacheRef = cache
+            DispatchQueue.global(qos: .userInitiated).async {
+                usleep(20_000)
+                cacheRef.commitPrefetchT1(reservationRef)
+                committed.signal()
+            }
+            let dma = FakeLookaheadDMA()
+            let streamer = try V2LookaheadStreamer(
+                moeBlockIndices: [3], gateLayers: [gate], cache: cache,
+                dma: dma, dmaWindowSlices: 2, project: Self.projectDescending
+            )
+            let ids = [UInt16](repeating: 20, count: 10)
+            let spine: [UInt8] = [1]
+            let resolved = try ids.withUnsafeBufferPointer { idBuffer in
+                try spine.withUnsafeBufferPointer { spineBuffer in
+                    try streamer.resolveExactSlots(
+                        blockIndex: 3,
+                        top10IDs: idBuffer.baseAddress!,
+                        isPrimarySpine: spineBuffer.baseAddress!,
+                        rowCount: 1,
+                        epoch: 3,
+                        activeGPUEpoch: 3
+                    )
+                }
+            }
+            XCTAssertEqual(committed.wait(timeout: .now() + 1), .success)
+            XCTAssertNotEqual(resolved.descriptors[20].format, 0)
+            XCTAssertEqual(resolved.coldDMAReads, 0)
+            XCTAssertTrue(dma.requests.isEmpty, "demand join must not duplicate an in-flight prefetch read")
+            XCTAssertFalse(cache.isPrefetchInflight(blockIdx: 3, expertID: 20))
+        }
     }
 }

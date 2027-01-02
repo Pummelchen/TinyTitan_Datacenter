@@ -935,3 +935,8 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
 
 - `V3OpenAIServingAdapter` now caches the last broadcast grammar-mask words per session on rank 0 and the last unpacked `[Bool]` mask per session on workers. When `nextTokenMask()` is unchanged from the previous decode step for a session, rank 0 sets frame mask code `2` and skips the 32 KiB `broadcastU16Buffer` + worker `unpackGrammarBitmaskU16`; code `1` sends/stores the full mask, `0` = no mask. Caches are cleared on session admission/open/close.
 - Bundle `82804bd256165136d2fd8d60873ea482`: build clean; node1 suites `V3ServingCacheWiringTests` 3/3, `V3URLReasoningModesTests` 4/4, `V3GrammarMaskPackingTests` PASS, `V2TreeRejectionSamplerTests` 7/7 (1 skip); 4-node `testV3TreeMTPStochasticProbe` PASS 4/4 (1 test / rank, 0 failures). Served masked A/B not part of greedy probes (code path only active with `tokenMaskSource`).
+
+## 2027-01-02 — Batch 24: forced prefetch-race unit test (`V3-IDEA-26`)
+
+- Added a test-only small-capacity/pointer initializer to `V2S3FIFOExpertCache` (public init delegates via `convenience init`; production behavior unchanged) and `V2LookaheadStreamerTests/testInFlightPrefetchDemandJoinAvoidsDuplicateDMA`: reserves a direct-T1 prefetch reservation for expert `20`, commits it from a background thread after 20 ms, and resolves the same expert through `resolveExactSlots`; asserts the demand join waits, resolves the descriptor (`format != 0`), reports `coldDMAReads == 0`, and issues **zero** fake DMA requests (no duplicate 816 KiB `pread`), with the in-flight marker cleared.
+- Bundle `efdaf1ab8717e9a7e6234f702d7b3ac2`: `V2LookaheadStreamerTests` 6/6 PASS (including new race test 0.031 s); `V3-IDEA-26` forced-race test item complete.

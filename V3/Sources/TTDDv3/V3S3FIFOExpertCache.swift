@@ -174,16 +174,39 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
     public private(set) var prefetchT1Hits: UInt64 = 0
     public private(set) var prefetchT1Discards: UInt64 = 0
 
-    public init(
+    public convenience init(
         moeBlockIndices: [Int],
         hotExpertSlots: [V2NodeManifest.HotExpertSlotEntry],
         arena: V2MemoryArena? = nil,
         profile: V2MemoryArena.ArenaProfile? = nil
     ) {
+        self.init(
+            moeBlockIndices: moeBlockIndices,
+            hotExpertSlots: hotExpertSlots,
+            arena: arena,
+            profile: profile,
+            testingDynamicTier1Base: nil,
+            testingPosixTier2Base: nil,
+            testingDynamicTier1Capacity: nil,
+            testingTier2Capacity: nil
+        )
+    }
+
+    /// Test-only small-capacity/pointer initializer used by the forced prefetch race unit test.
+    init(
+        moeBlockIndices: [Int],
+        hotExpertSlots: [V2NodeManifest.HotExpertSlotEntry],
+        arena: V2MemoryArena?,
+        profile: V2MemoryArena.ArenaProfile?,
+        testingDynamicTier1Base: UnsafeMutableRawPointer?,
+        testingPosixTier2Base: UnsafeMutableRawPointer?,
+        testingDynamicTier1Capacity: Int?,
+        testingTier2Capacity: Int?
+    ) {
         let effectiveProfile = arena?.profile ?? profile ?? .baseline4032
-        let dynCap = effectiveProfile.adaptiveTier1HobbitSlots
-        let baseCap = effectiveProfile.baseAdaptiveTier1HobbitSlots
-        let t2Cap = effectiveProfile.tier2PosixExpertSlots
+        let dynCap = testingDynamicTier1Capacity ?? effectiveProfile.adaptiveTier1HobbitSlots
+        let baseCap = testingDynamicTier1Capacity ?? effectiveProfile.baseAdaptiveTier1HobbitSlots
+        let t2Cap = testingTier2Capacity ?? effectiveProfile.tier2PosixExpertSlots
         let sCap = max(1, t2Cap / 5) // exact 20% Small FIFO (`240` at `1,200`, `191` at `959`)
         let mCap = t2Cap - sCap      // exact 80% Main FIFO  (`960` at `1,200`, `768` at `959`)
         self.dynamicTier1SlotCapacity = dynCap
@@ -285,6 +308,10 @@ public final class V2S3FIFOExpertCache: @unchecked Sendable {
             self.retainedArena = arena
             self.dynamicTier1Base = arena.expertArenaBuffer.contents().advanced(by: V2MemoryArena.adaptiveTier1Offset)
             self.posixTier2Base = arena.posixTier2Experts
+        } else if let testingDynamicTier1Base, let testingPosixTier2Base {
+            self.retainedArena = nil
+            self.dynamicTier1Base = testingDynamicTier1Base
+            self.posixTier2Base = testingPosixTier2Base
         } else {
             self.retainedArena = nil
             self.dynamicTier1Base = nil
