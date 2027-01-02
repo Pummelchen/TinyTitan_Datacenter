@@ -1,0 +1,47 @@
+[
+  {
+    "step": 10,
+    "loss": 7.301390171051025,
+    "tokens": 320,
+    "elapsed_s": 1.8,
+    "train_tok_s": 178.0,
+    "gpu_active_gib": 1.539,
+    "gpu_cache_gib": 0.595
+  },
+  {
+    "step": 20,
+    "loss": 6.223259449005127,
+    "tokens": 640,
+    "elapsed_s": 3.16,
+    "train_tok_s": 202.6,
+    "gpu_active_gib": 1.282,
+    "gpu_cache_gib": 0.851
+  },
+  {
+    "step": 30,
+    "loss": 8.442352294921875,
+    "tokens": 960,
+    "elapsed_s": 4.52,
+    "train_tok_s": 212.3,
+    "gpu_active_gib": 1.539,
+    "gpu_cache_gib": 0.595
+  },
+  {
+    "step": 40,
+    "loss": 3.3465023040771484,
+    "tokens": 1280,
+    "elapsed_s": 5.9,
+    "train_tok_s": 216.9,
+    "gpu_active_gib": 1.539,
+    "gpu_cache_gib": 0.595
+  },
+  {
+    "step": 50,
+    "loss": 7.00689697265625,
+    "tokens": 1600,
+    "elapsed_s": 7.25,
+    "train_tok_s": 220.7,
+    "gpu_active_gib": 1.539,
+    "gpu_cache_gib": 0.595
+  }
+]

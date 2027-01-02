@@ -1,0 +1,17 @@
+{
+  "data": [
+    "reports/dht05/run5/training.jsonl"
+  ],
+  "synthetic": false,
+  "synthetic_records": 2048,
+  "steps": 50,
+  "batch": 32,
+  "lr": 0.0001,
+  "lam": 0.1,
+  "vocab": 16384,
+  "bf16": false,
+  "grad_accum": 1,
+  "out": "reports/dht05/run5/train",
+  "resume": null,
+  "checkpoint_every_min": 1.0
+}

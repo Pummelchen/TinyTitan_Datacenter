@@ -27,3 +27,5 @@ __pycache__/
 *.pyc
 .build/
 .venv/
+reports/dht05/run*/capture.jsonl
+reports/dht05/run*/training.jsonl
