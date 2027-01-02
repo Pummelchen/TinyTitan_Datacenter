@@ -8745,9 +8745,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 chunkOffset += chunk
                             }
                             let baseG = owner * V2Constants.vocabShardRows
-                            for i in 0..<V2Constants.vocabShardRows {
-                                mtpStochasticVerifyRows[v][baseG + i] =
-                                    Float(bitPattern: UInt32(mtpStochasticVerifyShard[i]) << 16)
+                            mtpStochasticVerifyRows[v].withUnsafeMutableBufferPointer { dst in
+                                mtpStochasticVerifyShard.withUnsafeBufferPointer { src in
+                                    let d = dst.baseAddress!.advanced(by: baseG)
+                                    for i in 0..<V2Constants.vocabShardRows {
+                                        d[i] = Float(bitPattern: UInt32(src[i]) << 16)
+                                    }
+                                }
                             }
                         }
                     } else {

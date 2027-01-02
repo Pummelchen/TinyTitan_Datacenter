@@ -380,13 +380,17 @@ public struct V2TreeRejectionSampler: Sendable {
 
         var targetProbabilities: [[Float]] = []
         targetProbabilities.reserveCapacity(treeWidth)
+        var distWeights = [Double](repeating: 0, count: vocabSize)
+        var distTouched: [Int] = []
         for node in 0..<treeWidth {
             targetProbabilities.append(
                 try makeDistribution(
                     logits: targetLogits[node],
                     temperature: parameters.temperature,
                     minP: parameters.minP,
-                    mask: parameters.grammarMask
+                    mask: parameters.grammarMask,
+                    weights: &distWeights,
+                    touched: &distTouched
                 )
             )
         }
@@ -433,7 +437,9 @@ public struct V2TreeRejectionSampler: Sendable {
                     logits: draftLogits[parent],
                     temperature: parameters.temperature,
                     minP: parameters.minP,
-                    mask: parameters.grammarMask
+                    mask: parameters.grammarMask,
+                    weights: &distWeights,
+                    touched: &distTouched
                 )
                 draftBaseByParent[parent] = computed
                 base = computed
@@ -574,6 +580,19 @@ public struct V2TreeRejectionSampler: Sendable {
                     acceptedChild = child
                     break
                 }
+                if child == children.last {
+                    // Streaming residual sampling is bit-identical to
+                    // `residualDistribution` + `sampleToken` but skips the 1 MiB
+                    // dense residual allocation and validation passes.
+                    let correction = try sampleResidualToken(target: pCurrent, proposal: q, childNode: child)
+                    return makeResult(
+                        prepared: prepared,
+                        acceptedNodes: acceptedNodes,
+                        acceptedDraftTokens: acceptedDraftTokens,
+                        bonusToken: correction,
+                        isCorrection: true
+                    )
+                }
                 residual = try Self.residualDistribution(
                     target: pCurrent,
                     proposal: q,
@@ -595,6 +614,59 @@ public struct V2TreeRejectionSampler: Sendable {
                 isCorrection: true
             )
         }
+    }
+
+    /// Bit-identical equivalent of `residualDistribution(target:proposal:)`
+    /// followed by `sampleToken(from:)`, computed without allocating or
+    /// normalizing a dense `[Float]` residual vector (`V3-IDEA-53`).
+    private mutating func sampleResidualToken(
+        target: [Float],
+        proposal: [Float],
+        childNode: Int
+    ) throws -> Int {
+        guard target.count == proposal.count else {
+            throw V2TreeSamplingError.invalidProposalDistribution(
+                node: childNode, expected: target.count, actual: proposal.count
+            )
+        }
+        var total = 0.0
+        for i in target.indices {
+            let diff = Double(target[i]) - Double(proposal[i])
+            if diff > 0 { total += diff }
+        }
+        guard total > 0, total.isFinite else {
+            throw V2TreeSamplingError.zeroResidualMass
+        }
+        let inv = 1.0 / total
+        var total2 = 0.0
+        for i in target.indices {
+            let diff = Double(target[i]) - Double(proposal[i])
+            if diff > 0 {
+                let w = Float(Double(Float(diff)) * inv)
+                if w > 0 { total2 += Double(w) }
+            }
+        }
+        guard total2 > 0, total2.isFinite else {
+            throw V2TreeSamplingError.zeroResidualMass
+        }
+        let draw = Double(rng.nextFloat01()) * total2
+        var cumulative = 0.0
+        var lastPositive = -1
+        for i in target.indices {
+            let diff = Double(target[i]) - Double(proposal[i])
+            if diff > 0 {
+                let w = Float(Double(Float(diff)) * inv)
+                if w > 0 {
+                    lastPositive = i
+                    cumulative += Double(w)
+                    if draw < cumulative { return i }
+                }
+            }
+        }
+        guard lastPositive >= 0 else {
+            throw V2TreeSamplingError.zeroResidualMass
+        }
+        return lastPositive
     }
 
     private func makeResult(
@@ -659,7 +731,32 @@ public struct V2TreeRejectionSampler: Sendable {
         minP: Float,
         mask: [Bool]?
     ) throws -> [Float] {
+        var weights = [Double](repeating: 0, count: logits.count)
+        var touched: [Int] = []
+        return try makeDistribution(
+            logits: logits,
+            temperature: temperature,
+            minP: minP,
+            mask: mask,
+            weights: &weights,
+            touched: &touched
+        )
+    }
+
+    private static let minPPruneEnabled: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_SAMPLER_PRUNE"] != "0"
+
+    private static func makeDistribution(
+        logits: [Float],
+        temperature: Float,
+        minP: Float,
+        mask: [Bool]?,
+        weights: inout [Double],
+        touched: inout [Int]
+    ) throws -> [Float] {
         precondition(temperature > 0 && temperature.isFinite)
+        for idx in touched { weights[idx] = 0 }
+        touched.removeAll(keepingCapacity: true)
         var out = [Float](repeating: 0, count: logits.count)
         var infiniteIndices: [Int] = []
         var maximum = -Float.infinity
@@ -683,16 +780,28 @@ public struct V2TreeRejectionSampler: Sendable {
             throw V2TreeSamplingError.noAllowedToken(node: -1)
         }
 
-        var weights = [Double](repeating: 0, count: logits.count)
         var maxWeight = 0.0
         let invTemperature = 1.0 / Double(temperature)
+        // `min_p` pruning equivalence: for `maximum` (weight `exp(0)=1`) every
+        // token with `v < maximum + T*log(minP)` has `weight < minP` and is
+        // zeroed by the `minP` threshold below, so skip its expensive `exp()`.
+        // A `1e-4` logit safety margin keeps borderline values on the exact path.
+        let pruneLogit: Double
+        if Self.minPPruneEnabled && minP > 0 {
+            pruneLogit = Double(maximum) + Double(temperature) * log(Double(minP)) - 1e-4
+        } else {
+            pruneLogit = -Double.infinity
+        }
         for i in logits.indices {
             if let mask, !mask[i] { continue }
             let value = logits[i]
             guard value.isFinite else { continue }
-            let weight = exp((Double(value) - Double(maximum)) * invTemperature)
+            let dv = Double(value)
+            if dv < pruneLogit { continue }
+            let weight = exp((dv - Double(maximum)) * invTemperature)
             guard weight.isFinite, weight > 0 else { continue }
             weights[i] = weight
+            touched.append(i)
             if weight > maxWeight { maxWeight = weight }
         }
         guard maxWeight > 0 else {
@@ -701,7 +810,7 @@ public struct V2TreeRejectionSampler: Sendable {
 
         let threshold = maxWeight * Double(minP)
         var keptTotal = 0.0
-        for i in weights.indices {
+        for i in touched {
             if weights[i] < threshold {
                 weights[i] = 0
             } else {
@@ -713,7 +822,7 @@ public struct V2TreeRejectionSampler: Sendable {
         }
 
         let invTotal = 1.0 / keptTotal
-        for i in out.indices where weights[i] > 0 {
+        for i in touched where weights[i] > 0 {
             out[i] = Float(weights[i] * invTotal)
         }
         return out
@@ -726,9 +835,11 @@ public struct V2TreeRejectionSampler: Sendable {
     }
 
     private static func normalizeProposal(_ proposal: [Float], node: Int) throws -> [Float] {
-        try validateProbabilityVector(proposal, node: node)
         var total = 0.0
         for value in proposal {
+            guard value.isFinite, value >= 0 else {
+                throw V2TreeSamplingError.invalidProbabilityVector(node: node)
+            }
             total += Double(value)
         }
         guard total > 0, total.isFinite else {

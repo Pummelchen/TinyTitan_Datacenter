@@ -506,4 +506,136 @@ final class V2TreeRejectionSamplerTests: XCTestCase {
         ])
         XCTAssertEqual(cand512, ref512, "Real-model 512-token Tree-MTP v3 greedy sequence diverged from K=0!")
     }
+
+    func testMinPPruneMatchesUnprunedDistributionBitExact() throws {
+        var rng: UInt32 = 0x1234_9876
+        func nextF() -> Float {
+            rng = rng &* 1_664_525 &+ 1_013_904_223
+            return Float(Int(rng >> 16) % 4001 - 2000) / 200.0
+        }
+        let vocab = 2_048
+        var logits = [Float](repeating: 0, count: vocab)
+        for i in logits.indices { logits[i] = nextF() }
+        logits[17] = 9.5
+        logits[900] = 9.0
+        for minP: Float in [0.0, 0.005, 0.1, 0.5] {
+            let got = try V2TreeRejectionSampler.normalizedDistribution(
+                logits: logits,
+                parameters: V2SamplingParameters(temperature: 1.0, minP: minP)
+            )
+            // Reference: full unpruned double math.
+            let invT = 1.0
+            let maximum = logits.max()!
+            var weights = [Double](repeating: 0, count: vocab)
+            var maxWeight = 0.0
+            for i in logits.indices {
+                let w = exp((Double(logits[i]) - Double(maximum)) * invT)
+                if w.isFinite, w > 0 {
+                    weights[i] = w
+                    if w > maxWeight { maxWeight = w }
+                }
+            }
+            let threshold = maxWeight * Double(minP)
+            var total = 0.0
+            for i in weights.indices {
+                if weights[i] < threshold { weights[i] = 0 } else { total += weights[i] }
+            }
+            var expected = [Float](repeating: 0, count: vocab)
+            for i in expected.indices where weights[i] > 0 {
+                expected[i] = Float(weights[i] * (1.0 / total))
+            }
+            XCTAssertEqual(got, expected, "min_p prune mismatch at minP=\(minP)")
+        }
+    }
+
+    func testPrepareReusesScratchAcrossNodesBitExact() throws {
+        let tree = twoLeafTree()
+        let vocab = 96
+        var rng: UInt32 = 0x55AA_1234
+        func nextF() -> Float {
+            rng = rng &* 1_664_525 &+ 1_013_904_223
+            return Float(Int(rng >> 16) % 4001 - 2000) / 200.0
+        }
+        var targetLogits: [[Float]] = []
+        for node in 0..<3 {
+            var row = [Float](repeating: 0, count: vocab)
+            for i in row.indices { row[i] = nextF() - Float(node * 2) }
+            row[node * 7 + 3] = Float(10 - node * 3)
+            targetLogits.append(row)
+        }
+        var proposalLogits: [[Float]] = []
+        for node in 0..<3 {
+            var row = [Float](repeating: 0, count: vocab)
+            for i in row.indices { row[i] = nextF() }
+            row[11 + node] = 8
+            proposalLogits.append(row)
+        }
+        let params = V2SamplingParameters(temperature: 1.0, minP: 0.005)
+        let proposal0 = try V2TreeRejectionSampler.normalizedDistribution(
+            logits: proposalLogits[0], parameters: params
+        )
+        let proposal1 = try V2TreeRejectionSampler.normalizedDistribution(
+            logits: proposalLogits[1], parameters: params
+        )
+        let draftTokens = [0, 11, 12]
+        let prepared = try V2TreeRejectionSampler.prepare(
+            tree: tree,
+            draftTokens: draftTokens,
+            targetLogits: targetLogits,
+            proposalDistributions: [1: proposal0, 2: proposal1],
+            parameters: params
+        )
+        for node in 0..<3 {
+            let expected = try V2TreeRejectionSampler.normalizedDistribution(
+                logits: targetLogits[node], parameters: params
+            )
+            XCTAssertEqual(prepared.targetProbabilities[node], expected, "node \(node) distribution mismatch")
+        }
+    }
+
+    func testStreamingLastChildResidualSamplingMatchesReferenceBitExact() throws {
+        let tree = twoLeafTree()
+        let vocab = 48
+        var target: [[Float]] = []
+        for rowIdx in 0..<3 {
+            var row = [Float](repeating: -100, count: vocab)
+            row[7 + rowIdx] = 10
+            target.append(row)
+        }
+        var p1 = [Float](repeating: 0, count: vocab)
+        p1[5] = 1
+        var p2 = [Float](repeating: 0, count: vocab)
+        p2[6] = 1
+        let params = V2SamplingParameters(temperature: 1.0, minP: 0.005)
+        let seed: UInt64 = 0xCAFE_5300
+        var sampler = V2TreeRejectionSampler(seed: seed)
+        let result = try sampler.verify(
+            tree: tree,
+            draftTokens: [0, 5, 6],
+            targetLogits: target,
+            proposalDistributions: [1: p1, 2: p2],
+            parameters: params
+        )
+        // Reference: explicit residualDistribution + sampleToken path.
+        let prepared = try V2TreeRejectionSampler.prepare(
+            tree: tree,
+            draftTokens: [0, 5, 6],
+            targetLogits: target,
+            proposalDistributions: [1: p1, 2: p2],
+            parameters: params
+        )
+        var ref = V2TreeRejectionSampler(seed: seed)
+        let q1 = prepared.proposalProbabilities[1]!
+        let q2 = prepared.proposalProbabilities[2]!
+        let p0 = prepared.targetProbabilities[0]
+        _ = ref.rng.nextFloat01() // child 1 reject draw
+        let r1 = try V2TreeRejectionSampler.residualDistribution(target: p0, proposal: q1, childNode: 1)
+        _ = ref.rng.nextFloat01() // child 2 reject draw
+        let r2 = try V2TreeRejectionSampler.residualDistribution(target: r1, proposal: q2, childNode: 2)
+        let bonus = try ref.sampleToken(from: r2)
+        XCTAssertTrue(result.isCorrection)
+        XCTAssertEqual(result.acceptedDraftTokens, [])
+        XCTAssertEqual(result.bonusToken, bonus)
+        XCTAssertEqual(result.rngStateAfter, ref.rng.state)
+    }
 }
