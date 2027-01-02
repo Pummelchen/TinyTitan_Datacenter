@@ -1037,7 +1037,8 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         rowCount: Int,
         epoch: UInt64,
         activeGPUEpoch: UInt64,
-        transientPrefillScan: Bool = false
+        transientPrefillScan: Bool = false,
+        destination: UnsafeMutablePointer<BimodalLatentMoEShaders.ExpertSlotDescriptor>? = nil
     ) throws -> V2ResolvedMoESlots {
         guard (1...32).contains(rowCount),
               let moeOrdinal = moeBlockIndices.firstIndex(of: blockIndex)
@@ -1073,12 +1074,33 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         }
 
         recordHotness?(blockIndex, uniqueExperts)
-        var descriptors = [BimodalLatentMoEShaders.ExpertSlotDescriptor](
-            repeating: BimodalLatentMoEShaders.ExpertSlotDescriptor(
-                arenaByteOffset: 0,
-                format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
-            ), count: 512
+        let skipDescriptor = BimodalLatentMoEShaders.ExpertSlotDescriptor(
+            arenaByteOffset: 0,
+            format: BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
         )
+        // `V3-IDEA-21`: hot decode callers pass the GPU scratch slot table so we
+        // write only the resolved/skipped top-10 entries in place instead of
+        // allocating + initializing + memcpying all 512 entries (8 KiB) per layer.
+        var descriptors: [BimodalLatentMoEShaders.ExpertSlotDescriptor] =
+            destination == nil
+            ? [BimodalLatentMoEShaders.ExpertSlotDescriptor](
+                repeating: skipDescriptor, count: 512)
+            : []
+        @inline(__always) func putDescriptor(
+            _ expert: Int, _ descriptor: BimodalLatentMoEShaders.ExpertSlotDescriptor
+        ) {
+            if let destination {
+                destination[expert] = descriptor
+            } else {
+                descriptors[expert] = descriptor
+            }
+        }
+        @inline(__always) func descriptorFormat(_ expert: Int) -> UInt16 {
+            if let destination {
+                return destination[expert].format
+            }
+            return descriptors[expert].format
+        }
         var localColdReads: UInt64 = 0
         var localOffSpineSkips: UInt64 = 0
         var pendingColdSpineExperts: [V2LookaheadColdExpert] = []
@@ -1100,7 +1122,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     blockIdx: blockIndex, expertID: expert,
                     epoch: epoch, activeGPUEpoch: activeGPUEpoch
                ) {
-                descriptors[expert] = Self.makeDescriptor(resolved)
+                putDescriptor(expert, Self.makeDescriptor(resolved))
                 continue
             }
             if spineRequired {
@@ -1117,6 +1139,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     )
                 )
             } else {
+                putDescriptor(expert, skipDescriptor)
                 localOffSpineSkips += 1
             }
         }
@@ -1129,7 +1152,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     blockIdx: blockIndex, expertID: item.expert,
                     epoch: epoch, activeGPUEpoch: activeGPUEpoch
                 ) {
-                    descriptors[item.expert] = Self.makeDescriptor(resolved)
+                    putDescriptor(item.expert, Self.makeDescriptor(resolved))
                 } else if item.spine {
                     guard dma != nil, dmaWindow != nil else {
                         throw V2LookaheadError.dmaUnavailable
@@ -1140,6 +1163,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                         )
                     )
                 } else {
+                    putDescriptor(item.expert, skipDescriptor)
                     localOffSpineSkips += 1
                 }
             }
@@ -1167,7 +1191,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                        epoch: epoch, activeGPUEpoch: activeGPUEpoch
                    )
                 {
-                    descriptors[cold.expertID] = Self.makeDescriptor(resolvedAfterPrefetch)
+                    putDescriptor(cold.expertID, Self.makeDescriptor(resolvedAfterPrefetch))
                 } else {
                     stillCold.append(cold)
                 }
@@ -1217,7 +1241,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                     }
                     let insertStart = V2Trace.continuousTimeMicroseconds()
                     for item in reservations {
-                        descriptors[item.cold.expertID] = Self.makeDescriptor(item.res.resolved)
+                        putDescriptor(item.cold.expertID, Self.makeDescriptor(item.res.resolved))
                         localColdReads += 1
                     }
                     insertMicroseconds += V2Trace.continuousTimeMicroseconds() - insertStart
@@ -1257,7 +1281,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
                             intoMain: Self.t2MainNew
                         )
                     }
-                    descriptors[cold.expertID] = Self.makeDescriptor(resolved)
+                    putDescriptor(cold.expertID, Self.makeDescriptor(resolved))
                     localColdReads += 1
                 }
                 insertMicroseconds += V2Trace.continuousTimeMicroseconds() - dmaEnd
@@ -1265,7 +1289,7 @@ public final class V2LookaheadStreamer: @unchecked Sendable {
         }
         for uIdx in 0..<uniqueExperts.count where expertSpineReq[uIdx] {
             let expert = uniqueExperts[uIdx]
-            guard descriptors[expert].format !=
+            guard descriptorFormat(expert) !=
                     BimodalLatentMoEShaders.ExpertSlotDescriptor.formatSkipOffSpineCold
             else {
                 projectionLock.lock()

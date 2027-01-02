@@ -999,6 +999,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     }()
     private static let v3SplitMoESync = ProcessInfo.processInfo.environment["TTDD_V3_SPLIT_MOE"] != "0"
     private static let v3RingPipeMoE = ProcessInfo.processInfo.environment["TTDD_V3_RING_PIPE_MOE"] != "0"
+    private static let v3ResolveSlotsInPlace: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_RESOLVE_INPLACE"] != "0"
     private static let v3FuseGDPPair = ProcessInfo.processInfo.environment["TTDD_V3_FUSE_GDP_PAIR"] == "1"
     private static let v3FuseGDPHistV1 = ProcessInfo.processInfo.environment["TTDD_V3_FUSE_GDP_HIST_V1"] != "0"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
@@ -6909,6 +6911,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             _ = descriptors.withUnsafeBufferPointer { buf in
                                 memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
                             }
+                        } else if Self.v3ResolveSlotsInPlace {
+                            _ = try lookaheadLocal.resolveExactSlots(
+                                blockIndex: handshake.blockIndex,
+                                top10IDs: topIDs,
+                                isPrimarySpine: spine,
+                                rowCount: waveABatchM,
+                                epoch: layerEpoch,
+                                activeGPUEpoch: layerActiveGPU,
+                                destination: dstTable
+                            )
                         } else {
                             let resolved = try lookaheadLocal.resolveExactSlots(
                                 blockIndex: handshake.blockIndex,
@@ -7105,6 +7117,16 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 _ = descriptors.withUnsafeBufferPointer { buf in
                                     memcpy(dstTable, buf.baseAddress!, 512 * MemoryLayout<BimodalLatentMoEShaders.ExpertSlotDescriptor>.stride)
                                 }
+                            } else if Self.v3ResolveSlotsInPlace {
+                                _ = try lookaheadStreamer.resolveExactSlots(
+                                    blockIndex: handshake.blockIndex,
+                                    top10IDs: topIDs,
+                                    isPrimarySpine: spine,
+                                    rowCount: waveBBatchM,
+                                    epoch: layerEpoch,
+                                    activeGPUEpoch: layerActiveGPU,
+                                    destination: dstTable
+                                )
                             } else {
                                 let resolved = try lookaheadStreamer.resolveExactSlots(
                                     blockIndex: handshake.blockIndex,

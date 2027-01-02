@@ -139,6 +139,28 @@ final class V2LookaheadStreamerTests: XCTestCase {
                     [20, 21].map { UInt64($0) * UInt64(V2Constants.hobbitSliceBytes) }
                 )
             }
+            // V3-IDEA-21: in-place destination must be byte-identical to the full-array path for all top-10 experts.
+            let dst = UnsafeMutablePointer<BimodalLatentMoEShaders.ExpertSlotDescriptor>.allocate(capacity: 512)
+            defer { dst.deallocate() }
+            for e in 0..<512 {
+                dst[e] = BimodalLatentMoEShaders.ExpertSlotDescriptor(arenaByteOffset: 0xDEAD, format: 0xFFFF)
+            }
+            let inPlaceResult = try ids.withUnsafeBufferPointer { idBuffer in
+                try spine.withUnsafeBufferPointer { spineBuffer in
+                    try streamer.resolveExactSlots(
+                        blockIndex: 3, top10IDs: idBuffer.baseAddress!,
+                        isPrimarySpine: spineBuffer.baseAddress!, rowCount: 2,
+                        epoch: 3, activeGPUEpoch: 3, destination: dst
+                    )
+                }
+            }
+            XCTAssertEqual(inPlaceResult.spineColdSkips, result.spineColdSkips)
+            XCTAssertEqual(inPlaceResult.offSpineColdSkips, result.offSpineColdSkips)
+            XCTAssertEqual(inPlaceResult.coldDMAReads, result.coldDMAReads)
+            for e in Set(ids.map { Int($0) }) {
+                XCTAssertEqual(dst[e], result.descriptors[e], "descriptor mismatch for expert \(e)")
+            }
+            XCTAssertEqual(dst[300].format, 0xFFFF, "non-top-10 slot must not be touched")
         }
     }
 
