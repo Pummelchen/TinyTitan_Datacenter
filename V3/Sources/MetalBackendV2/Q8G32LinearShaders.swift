@@ -61,6 +61,8 @@ public enum Q8G32LinearShaders {
         public var rowEnd1: UInt32
         public var rowEnd2: UInt32
         public var rowEnd3: UInt32
+        public var bf16Rows0: UInt32
+        public var bf16Rows1: UInt32
         public var qsOff0: UInt64
         public var qsOff1: UInt64
         public var qsOff2: UInt64
@@ -73,6 +75,10 @@ public enum Q8G32LinearShaders {
         public var outOff1: UInt64
         public var outOff2: UInt64
         public var outOff3: UInt64
+        public var bf16WOff0: UInt64
+        public var bf16WOff1: UInt64
+        public var bf16Out0: UInt64
+        public var bf16Out1: UInt64
     }
 
     public static let source: String = """
@@ -96,6 +102,8 @@ public enum Q8G32LinearShaders {
         uint  rowEnd1;
         uint  rowEnd2;
         uint  rowEnd3;
+        uint  bf16Rows0;
+        uint  bf16Rows1;
         ulong qsOff0;
         ulong qsOff1;
         ulong qsOff2;
@@ -108,6 +116,10 @@ public enum Q8G32LinearShaders {
         ulong outOff1;
         ulong outOff2;
         ulong outOff3;
+        ulong bf16WOff0;
+        ulong bf16WOff1;
+        ulong bf16Out0;
+        ulong bf16Out1;
     };
 
     struct V2ShortcutEntryParams {
@@ -2396,6 +2408,56 @@ public enum Q8G32LinearShaders {
         }
     }
 
+    inline void v2_multi4_bf16_tail(
+        device const uchar* weightsBase,
+        device const ushort* xBF16,
+        device uchar* outBase,
+        constant V2Q8Multi4Params& p,
+        uint q8TgCount,
+        uint tgidX,
+        uint simdId,
+        uint laneId
+    ) {
+        const uint tailRowIndex = (tgidX - q8TgCount) * 4u + simdId;
+        const uint tailRows = p.bf16Rows0 + p.bf16Rows1;
+        if (tailRowIndex >= tailRows) return;
+        uint localRow = 0u;
+        uint rows = 0u;
+        ulong wOff = 0ul;
+        ulong outOff = 0ul;
+        if (tailRowIndex < p.bf16Rows0) {
+            localRow = tailRowIndex;
+            rows = p.bf16Rows0;
+            wOff = p.bf16WOff0;
+            outOff = p.bf16Out0;
+        } else {
+            localRow = tailRowIndex - p.bf16Rows0;
+            rows = p.bf16Rows1;
+            wOff = p.bf16WOff1;
+            outOff = p.bf16Out1;
+        }
+        device const ushort* wRow = (device const ushort*)(weightsBase + wOff)
+            + ulong(localRow) * ulong(p.cols);
+        device ushort* yPtr = (device ushort*)(outBase + outOff);
+        const uint M = min(4u, p.batchM);
+        for (uint m = 0u; m < M; ++m) {
+            device const ushort* xRow = xBF16 + ulong(m) * ulong(p.cols);
+            float acc = 0.0f;
+            for (uint c = laneId * 4u; c + 4u <= p.cols; c += 128u) {
+                const float4 w4 = v2_bf16x4_to_f32(*(device const ulong*)(wRow + c));
+                const float4 x4 = v2_bf16x4_to_f32(*(device const ulong*)(xRow + c));
+                acc = fma(w4.x, x4.x, acc);
+                acc = fma(w4.y, x4.y, acc);
+                acc = fma(w4.z, x4.z, acc);
+                acc = fma(w4.w, x4.w, acc);
+            }
+            acc = simd_sum(acc);
+            if (laneId == 0u) {
+                yPtr[ulong(m) * ulong(rows) + ulong(localRow)] = v2_f32_to_bf16_rne(acc);
+            }
+        }
+    }
+
     kernel void q8_g32_multi4_gemv_m1_to_4(
         device const uchar*          weightsBase [[buffer(0)]],
         device const ushort*         xBF16       [[buffer(1)]],
@@ -2411,6 +2473,10 @@ public enum Q8G32LinearShaders {
         const uint groups = cols >> 5u;
         const uint t0 = tgid.y * 4u;
         if (t0 >= p.batchM) return;
+        if (p.bf16Rows0 + p.bf16Rows1 > 0u && tgid.x >= (p.totalRows + 7u) / 8u) {
+            v2_multi4_bf16_tail(weightsBase, xBF16, outBase, p, (p.totalRows + 7u) / 8u, tgid.x, simdId, laneId);
+            return;
+        }
         const uint M = min(4u, p.batchM - t0);
         const uint vRow = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
         const uint lane16 = laneId & 15u;
@@ -2484,6 +2550,10 @@ public enum Q8G32LinearShaders {
         const uint cols = p.cols;
         const uint groups = cols >> 5u;
         if (tgid.y != 0u) return;
+        if (p.bf16Rows0 + p.bf16Rows1 > 0u && tgid.x >= (p.totalRows + 7u) / 8u) {
+            v2_multi4_bf16_tail(weightsBase, xBF16, outBase, p, (p.totalRows + 7u) / 8u, tgid.x, simdId, laneId);
+            return;
+        }
         const uint vRow = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
         const uint lane16 = laneId & 15u;
         uint localRow = 0u, matRows = 0u;
@@ -2538,6 +2608,10 @@ public enum Q8G32LinearShaders {
         const uint cols = p.cols;
         const uint groups = cols >> 5u;
         if (tgid.y != 0u) return;
+        if (p.bf16Rows0 + p.bf16Rows1 > 0u && tgid.x >= (p.totalRows + 7u) / 8u) {
+            v2_multi4_bf16_tail(weightsBase, xBF16, outBase, p, (p.totalRows + 7u) / 8u, tgid.x, simdId, laneId);
+            return;
+        }
         const uint vRow = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
         const uint lane16 = laneId & 15u;
         uint localRow = 0u, matRows = 0u;
@@ -2614,6 +2688,10 @@ public enum Q8G32LinearShaders {
         const uint cols = p.cols;
         const uint groups = cols >> 5u;
         if (tgid.y != 0u) return;
+        if (p.bf16Rows0 + p.bf16Rows1 > 0u && tgid.x >= (p.totalRows + 7u) / 8u) {
+            v2_multi4_bf16_tail(weightsBase, xBF16, outBase, p, (p.totalRows + 7u) / 8u, tgid.x, simdId, laneId);
+            return;
+        }
         const uint vRow = tgid.x * 8u + simdId * 2u + (laneId >> 4u);
         const uint lane16 = laneId & 15u;
         uint localRow = 0u, matRows = 0u;
@@ -2678,6 +2756,10 @@ public enum Q8G32LinearShaders {
         threadgroup float4 tg_a_storage[34];
         threadgroup half* tg_a = (threadgroup half*)tg_a_storage;
 
+        if (p.bf16Rows0 + p.bf16Rows1 > 0u && tgid.x >= (p.totalRows + 31u) / 32u) {
+            v2_multi4_bf16_tail(weightsBase, xBF16, outBase, p, (p.totalRows + 31u) / 32u, tgid.x, simdId, laneId);
+            return;
+        }
         const uint rowBase = tgid.x * 32u;
         if (rowBase >= p.totalRows) return;
         const uint M = min(4u, p.batchM);
@@ -3478,6 +3560,29 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         }
     }
 
+    /// Optional BF16 tail rows (`w_decay [6,3072]` + `w_beta [18,3072]`) fused
+    /// into the same multi4 GEMV dispatch (`V3-IDEA-34` multi5 fusion).
+    public struct BF16Tail: Sendable {
+        public let w0Offset: Int
+        public let rows0: Int
+        public let y0Offset: Int
+        public let w1Offset: Int
+        public let rows1: Int
+        public let y1Offset: Int
+
+        public init(
+            w0Offset: Int, rows0: Int, y0Offset: Int,
+            w1Offset: Int, rows1: Int, y1Offset: Int
+        ) {
+            self.w0Offset = w0Offset
+            self.rows0 = rows0
+            self.y0Offset = y0Offset
+            self.w1Offset = w1Offset
+            self.rows1 = rows1
+            self.y1Offset = y1Offset
+        }
+    }
+
     public init(shaderLibrary: V2ShaderLibrary, forceGEMVAllM: Bool = false) throws {
         let dev = shaderLibrary.device
         let lib = shaderLibrary.library
@@ -3614,7 +3719,8 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
     private static func makeMulti4Params(
         cols: Int,
         batchM: Int,
-        slices: [FusedProjectionSlice]
+        slices: [FusedProjectionSlice],
+        bf16Tail: BF16Tail? = nil
     ) -> Q8G32LinearShaders.Multi4LinearParams {
         var e0: UInt32 = 0, e1: UInt32 = 0, e2: UInt32 = 0, e3: UInt32 = 0
         var q0: UInt64 = 0, q1: UInt64 = 0, q2: UInt64 = 0, q3: UInt64 = 0
@@ -3645,17 +3751,28 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         if n < 2 { e1 = running }
         if n < 3 { e2 = running }
         if n < 4 { e3 = running }
+        var br0: UInt32 = 0, br1: UInt32 = 0
+        var bw0: UInt64 = 0, bw1: UInt64 = 0, bo0: UInt64 = 0, bo1: UInt64 = 0
+        if let tail = bf16Tail {
+            br0 = UInt32(max(0, tail.rows0)); br1 = UInt32(max(0, tail.rows1))
+            bw0 = UInt64(max(0, tail.w0Offset)); bw1 = UInt64(max(0, tail.w1Offset))
+            bo0 = UInt64(max(0, tail.y0Offset)); bo1 = UInt64(max(0, tail.y1Offset))
+        }
         return Q8G32LinearShaders.Multi4LinearParams(
             cols: UInt32(cols), batchM: UInt32(batchM), totalRows: running,
             count: UInt32(n),
             rowEnd0: e0, rowEnd1: e1, rowEnd2: e2, rowEnd3: e3,
+            bf16Rows0: br0, bf16Rows1: br1,
             qsOff0: q0, qsOff1: q1, qsOff2: q2, qsOff3: q3,
             scOff0: s0, scOff1: s1, scOff2: s2, scOff3: s3,
-            outOff0: o0, outOff1: o1, outOff2: o2, outOff3: o3
+            outOff0: o0, outOff1: o1, outOff2: o2, outOff3: o3,
+            bf16WOff0: bw0, bf16WOff1: bw1, bf16Out0: bo0, bf16Out1: bo1
         )
     }
 
-    /// Encodes up to 4 `Q8_G32` projections sharing the exact same `xBuf` in ONE kernel dispatch!
+    /// Encodes up to 4 `Q8_G32` projections sharing the exact same `xBuf` in ONE kernel dispatch.
+    /// Returns `true` when an optional BF16 tail was fused into the same dispatch.
+    @discardableResult
     public func encodeFusedMultiLinear(
         encoder: MTLComputeCommandEncoder,
         weightsBuf: MTLBuffer,
@@ -3664,10 +3781,16 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         yBuf: MTLBuffer,
         cols: Int,
         batchM: Int,
-        slices: [FusedProjectionSlice]
-    ) {
+        slices: [FusedProjectionSlice],
+        bf16Tail: BF16Tail? = nil
+    ) -> Bool {
         precondition(!slices.isEmpty && slices.count <= 4)
         precondition(batchM >= 1 && batchM <= 32 && cols > 0 && cols % 32 == 0)
+        let tailRows = (bf16Tail?.rows0 ?? 0) + (bf16Tail?.rows1 ?? 0)
+        let useTail = tailRows > 0 && batchM <= 4 && !useNoFusedMulti
+            && !(useM4FusedBK128 && batchM == 4)
+        let tailForParams = useTail ? bf16Tail : nil
+        let tailTGCount = useTail ? (tailRows + 3) / 4 : 0
         if slices.count == 1 {
             let s = slices[0]
             encodeLinear(
@@ -3675,7 +3798,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 xBuf: xBuf, xOffset: xOffset, yBuf: yBuf, yOffset: s.yOffset,
                 rows: s.rows, cols: cols, batchM: batchM
             )
-            return
+            return false
         }
         if useNoFusedMulti {
             for s in slices {
@@ -3685,10 +3808,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                     rows: s.rows, cols: cols, batchM: batchM
                 )
             }
-            return
+            return false
         }
         if batchM == 1 || (batchM == 2 && useM2GemvSpec && !(useFusedM4MMA && useFusedM4MMALe4)) {
-            var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
+            var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices, bf16Tail: tailForParams)
             let running = mp.totalRows
             encoder.setBuffer(weightsBuf, offset: 0, index: 0)
             encoder.setBuffer(xBuf, offset: xOffset, index: 1)
@@ -3696,10 +3819,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
             encoder.setBytes(&mp, length: MemoryLayout<Q8G32LinearShaders.Multi4LinearParams>.stride, index: 3)
             encoder.setComputePipelineState(batchM == 1 ? (useM1GemvFast ? multi4GemvM1FastPSO : multi4GemvM1PSO) : multi4GemvM2PSO)
             encoder.dispatchThreadgroups(
-                MTLSize(width: (Int(running) + 7) / 8, height: 1, depth: 1),
+                MTLSize(width: (Int(running) + 7) / 8 + tailTGCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-            return
+            return useTail
         }
         if forceGEMVAllM && batchM > 4 {
             var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
@@ -3713,7 +3836,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 MTLSize(width: (Int(running) + 7) / 8, height: (batchM + 3) / 4, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-            return
+            return false
         }
 
         // `q8_g32_multi4_mma` (`BN=64`) requires each slice's rows to be a multiple of 64 when `batchM > 4` (`768, 2304, 1152, 384, 1024, 256, 128` ALL are!)
@@ -3725,10 +3848,10 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                     rows: s.rows, cols: cols, batchM: batchM
                 )
             }
-            return
+            return false
         }
 
-        var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices)
+        var mp = Self.makeMulti4Params(cols: cols, batchM: batchM, slices: slices, bf16Tail: tailForParams)
         let running = mp.totalRows
         encoder.setBuffer(weightsBuf, offset: 0, index: 0)
         encoder.setBuffer(xBuf, offset: xOffset, index: 1)
@@ -3737,27 +3860,31 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
         if useFusedM4GEMV && batchM <= 4 {
             encoder.setComputePipelineState(multi4GemvPSO)
             encoder.dispatchThreadgroups(
-                MTLSize(width: (Int(running) + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                MTLSize(width: (Int(running) + 7) / 8 + tailTGCount, height: (batchM + 3) / 4, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+            return useTail
         } else if useM4FusedBK128 && batchM == 4 && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4BK128PSO)
             encoder.dispatchThreadgroups(
                 MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+            return false
         } else if useFusedM4MMA && (batchM == 4 || (useFusedM4MMALe4 && batchM <= 4)) && slices.allSatisfy({ $0.rows % 32 == 0 }) {
             encoder.setComputePipelineState(multi4MMAM4PSO)
             encoder.dispatchThreadgroups(
-                MTLSize(width: (Int(running) + 31) / 32, height: 1, depth: 1),
+                MTLSize(width: (Int(running) + 31) / 32 + tailTGCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+            return useTail
         } else if batchM <= 4 {
             encoder.setComputePipelineState(multi4GemvPSO)
             encoder.dispatchThreadgroups(
-                MTLSize(width: (Int(running) + 7) / 8, height: (batchM + 3) / 4, depth: 1),
+                MTLSize(width: (Int(running) + 7) / 8 + tailTGCount, height: (batchM + 3) / 4, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+            return useTail
         } else {
             encoder.setComputePipelineState(multi4MMAPSO)
             let mStep = (batchM <= 24) ? 24 : 16
@@ -3765,6 +3892,7 @@ public final class Q8G32LinearPipelines: @unchecked Sendable {
                 MTLSize(width: (Int(running) + 63) / 64, height: (batchM + mStep - 1) / mStep, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
+            return false
         }
     }
 

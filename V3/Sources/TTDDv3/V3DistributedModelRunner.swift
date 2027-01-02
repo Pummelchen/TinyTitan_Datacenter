@@ -1098,6 +1098,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1"] != "0"
     private static let v3GDPK0V1FusedPrep: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1_FUSED_PREP"] != "0"
+    private static let v3GDPBF16Tail: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_GDP_BF16_TAIL"] != "0"
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -9089,8 +9091,15 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 case .gdp(let gdpH):
                     let gOrd = blk.gdpOrdinal
                     // Fused 4-way `Q8_G32` GDP input projection (`wq [768] + wk [2304] + wv [1152] + woGate [384] = 4,608` rows in 1 dispatch!)
+                    var gdpBF16TailHandled = false
                     if (Self.v3AttnMask & 0x01) != 0 {
-                    exec.linearPipelines.encodeFusedMultiLinear(
+                    let tail: Q8G32LinearPipelines.BF16Tail? = (Self.v3GDPBF16Tail && batchM <= 4)
+                        ? .init(
+                            w0Offset: gdpH.wDecay.offset, rows0: 6, y0Offset: ctx.decayLogOffset,
+                            w1Offset: gdpH.wBeta.offset, rows1: 18, y1Offset: ctx.betaLogOffset
+                        )
+                        : nil
+                    gdpBF16TailHandled = exec.linearPipelines.encodeFusedMultiLinear(
                         encoder: encoder,
                         weightsBuf: trunkBuf,
                         xBuf: scratchBuf,
@@ -9103,10 +9112,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             .init(qsOffset: gdpH.wk.qsOffset, scalesOffset: gdpH.wk.scalesOffset, yOffset: ctx.kRawOffset, rows: 2_304),
                             .init(qsOffset: gdpH.wv.qsOffset, scalesOffset: gdpH.wv.scalesOffset, yOffset: ctx.vRawOffset, rows: 1_152),
                             .init(qsOffset: gdpH.woGate.qsOffset, scalesOffset: gdpH.woGate.scalesOffset, yOffset: ctx.woGateOffset, rows: 384),
-                        ]
+                        ],
+                        bf16Tail: tail
                     )
                     }
-                    if (Self.v3AttnMask & 0x02) != 0 {
+                    if (Self.v3AttnMask & 0x02) != 0 && !gdpBF16TailHandled {
                     if Self.v3FuseGDPPair {
                         struct PairP { var rows0: UInt32; var rows1: UInt32; var cols: UInt32; var batchM: UInt32 }
                         var pp = PairP(rows0: 6, rows1: 18, cols: 3_072, batchM: UInt32(batchM))
