@@ -657,7 +657,18 @@ final class XGrammarTokenMaskSource: DistributedTokenMaskSource, @unchecked Send
         var words = [UInt32](repeating: 0, count: wordCount)
         guard !failed else { return words }
         bitmask.reset()
-        _ = matcher.fillNextTokenBitmask(&bitmask)
+        // `fillNextTokenBitmask` returns `false` when the grammar allows every
+        // token at this step; skip the 262,144-token `isTokenAllowed` scan then.
+        if !matcher.fillNextTokenBitmask(&bitmask) {
+            if wordCount > 0 {
+                for i in 0..<wordCount { words[i] = ~UInt32(0) }
+                let rem = vocabularySize & 31
+                if rem != 0 {
+                    words[wordCount - 1] = (UInt32(1) << UInt32(rem)) &- 1
+                }
+            }
+            return words
+        }
         for token in 0..<vocabularySize where bitmask.isTokenAllowed(token) {
             words[token >> 5] |= UInt32(1) << UInt32(token & 31)
         }

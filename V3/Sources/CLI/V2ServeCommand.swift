@@ -393,8 +393,57 @@ public enum V2ServeCommand {
                     }
                 }
 
+                // `V3-IDEA-55`: anchored tail emitter keeps per-token detokenization
+                // `O(1)` (`<= 16` trailing tokens) instead of re-decoding the whole
+                // generated prefix on every token (`O(n²)`).
+                final class LockedStreamEmitter: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private let emitter: MistralServeStreamEmitter
+                    private let sendFn: (String) throws -> Void
+                    private var emittedText = ""
+
+                    init(tokenizer: Mistral5NanoTokenizer, sendFn: @escaping (String) throws -> Void) {
+                        self.emitter = MistralServeStreamEmitter(tokenizer: tokenizer)
+                        self.sendFn = sendFn
+                    }
+
+                    private func emitDelta(_ delta: OpenAIGeneratedDelta) throws {
+                        if !delta.text.isEmpty {
+                            try sendFn(delta.text)
+                            emittedText += delta.text
+                        }
+                    }
+
+                    func append(_ token: Int) throws {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        let emit: (OpenAIGeneratedDelta) throws -> Void = { [self] delta in
+                            try self.emitDelta(delta)
+                        }
+                        try emitter.appendToken(token, logprob: nil, topLogprobs: [], emit: emit)
+                    }
+
+                    func finish() throws {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        let emit: (OpenAIGeneratedDelta) throws -> Void = { [self] delta in
+                            try self.emitDelta(delta)
+                        }
+                        try emitter.finish(emit: emit)
+                    }
+
+                    func emittedSnapshot() -> String {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        return emittedText
+                    }
+                }
+
                 let safeEmitter = LockedDeltaEmitter(emit)
-                let streamState = Mutex<(ids: [Int], emittedText: String)>(([], ""))
+                let streamEmitter = LockedStreamEmitter(
+                    tokenizer: tokenizer,
+                    sendFn: { try safeEmitter.send($0) }
+                )
                 let job = V2OpenAIServingAdapter.GenerationJob(
                     promptTokens: promptIDs,
                     maxTokens: limit,
@@ -409,23 +458,7 @@ public enum V2ServeCommand {
                         try safeEmitter.send("")
                     },
                     onToken: { tok in
-                        let deltaText: String = try streamState.withLock { state in
-                            state.ids.append(tok)
-                            let decoded = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
-                                ids: state.ids,
-                                tokenizer: tokenizer,
-                                final: false
-                            )
-                            if decoded.hasPrefix(state.emittedText) {
-                                let delta = String(decoded.dropFirst(state.emittedText.count))
-                                state.emittedText = decoded
-                                return delta
-                            }
-                            return ""
-                        }
-                        if !deltaText.isEmpty {
-                            try safeEmitter.send(deltaText)
-                        }
+                        try streamEmitter.append(tok)
                     },
                     shouldCancel: {
                         cancellation?.isCancelled == true
@@ -442,12 +475,13 @@ public enum V2ServeCommand {
                     throw OpenAIServerError.cancelled
                 }
 
+                try streamEmitter.finish()
                 let finalText = try Mistral5NanoServeCommand.decodeGeneratedForRouter(
                     ids: out.tokens,
                     tokenizer: tokenizer,
                     final: true
                 )
-                let alreadyEmitted = streamState.withLock { $0.emittedText }
+                let alreadyEmitted = streamEmitter.emittedSnapshot()
                 if finalText.hasPrefix(alreadyEmitted) {
                     let tailDelta = String(finalText.dropFirst(alreadyEmitted.count))
                     if !tailDelta.isEmpty {

@@ -457,7 +457,8 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
             if activeSlots.isEmpty { continue }
 
             // 2. Check cooperative per-slot cancellations in lockstep BEFORE running GPU/ring collectives
-            for sid in activeSlots.keys.sorted() {
+            let sortedSlotIDs = activeSlots.keys.sorted()
+            for sid in sortedSlotIDs {
                 guard let st = activeSlots[sid] else { continue }
                 if st.streamFailed || (st.submission.job.shouldCancel?() == true) {
                     activeSlots.removeValue(forKey: sid)
@@ -472,11 +473,12 @@ public final class V2OpenAIServingAdapter: @unchecked Sendable {
 
             // 3. Advance one batched prefill chunk (`B <= 32` tokens when no decode sessions are waiting,
             //    or `B <= 16` tokens interleaved between decode steps so active decode p99 ITL stays `<= 180 ms`!)
-            let decodeReadyIDs = activeSlots.keys.sorted().filter { sid in
+            let readySortedIDs = activeSlots.keys.sorted()
+            let decodeReadyIDs = readySortedIDs.filter { sid in
                 guard let s = activeSlots[sid] else { return false }
                 return s.prefillCursor >= s.submission.job.promptTokens.count
             }
-            let prefillingIDs = activeSlots.keys.sorted().filter { sid in
+            let prefillingIDs = readySortedIDs.filter { sid in
                 guard let s = activeSlots[sid] else { return false }
                 return s.prefillCursor < s.submission.job.promptTokens.count
             }

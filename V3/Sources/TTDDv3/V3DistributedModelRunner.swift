@@ -876,6 +876,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
     private let stepLock = NSLock()
     private var lastStepTopIDs: [UInt16] = [UInt16](repeating: 0, count: 40 * 4 * 10)
+    // Reused stochastic Tree-MTP verification staging (`V3-IDEA-53`):
+    // `stepLock` serializes all users, so cross-session/step reuse avoids
+    // allocating `V` × 1 MiB Float rows + 128 KiB shard buffer per session/step.
+    private var mtpStochasticVerifyShard: [UInt16] = []
+    private var mtpStochasticVerifyRows: [[Float]] = []
     private var ringSeqA: UInt64 = 1
     private var slotSeqA: UInt64 = 1
     private var ringSeqB: UInt64 = 1
@@ -8614,16 +8619,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                 // Gather full `262,144` BF16 target logits across the 4 ranks for the `V` nodes (`<= 6 * 512 KiB`)
                 // or local `65,536` in single-rank mock tests, then run `sessionMTPStates[sid].sampler.verify(...)`
                 // identically on all 4 ranks with zero RNG ring traffic!
-                var targetLogitsRows: [[Float]] = []
-                targetLogitsRows.reserveCapacity(V)
-                var shardU16 = [UInt16](repeating: 0, count: V2Constants.vocabShardRows)
+                if mtpStochasticVerifyShard.count != V2Constants.vocabShardRows {
+                    mtpStochasticVerifyShard = [UInt16](repeating: 0, count: V2Constants.vocabShardRows)
+                }
+                while mtpStochasticVerifyRows.count < V {
+                    mtpStochasticVerifyRows.append(
+                        [Float](repeating: -.infinity, count: V2TekkenDraftHead.vocabularySize)
+                    )
+                }
                 for v in 0..<V {
                     let localBF16Ptr = logitsBF16.advanced(by: (sIdx * V + v) * V2Constants.vocabShardRows)
                     if liveRing {
-                        var fullF32 = [Float](repeating: -.infinity, count: V2TekkenDraftHead.vocabularySize)
                         for owner in 0..<4 {
                             if owner == rank {
-                                memcpy(&shardU16, localBF16Ptr, V2Constants.vocabShardRows * 2)
+                                mtpStochasticVerifyShard.withUnsafeMutableBytes { raw in
+                                    _ = memcpy(raw.baseAddress!, localBF16Ptr, V2Constants.vocabShardRows * 2)
+                                }
                             }
                             // Raw-L2 single-frame max is 32,704 UInt16; 65,536 rows need 3 chunks.
                             var chunkOffset = 0
@@ -8631,7 +8642,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                                 let chunk = min(32_704, V2Constants.vocabShardRows - chunkOffset)
                                 collectiveSeq &+= 1
                                 let seq = collectiveSeq
-                                try shardU16.withUnsafeMutableBufferPointer { buf in
+                                try mtpStochasticVerifyShard.withUnsafeMutableBufferPointer { buf in
                                     try ringEngine.broadcastBF16(
                                         ptr: buf.baseAddress!.advanced(by: chunkOffset),
                                         count: chunk,
@@ -8643,22 +8654,24 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             }
                             let baseG = owner * V2Constants.vocabShardRows
                             for i in 0..<V2Constants.vocabShardRows {
-                                fullF32[baseG + i] = Float(bitPattern: UInt32(shardU16[i]) << 16)
+                                mtpStochasticVerifyRows[v][baseG + i] =
+                                    Float(bitPattern: UInt32(mtpStochasticVerifyShard[i]) << 16)
                             }
                         }
-                        targetLogitsRows.append(fullF32)
                     } else {
-                        var fullF32 = [Float](repeating: -1e9, count: V2TekkenDraftHead.vocabularySize)
-                        for i in 0..<V2Constants.vocabShardRows {
-                            fullF32[localStart + i] = Float(bitPattern: UInt32(localBF16Ptr[i]) << 16)
+                        mtpStochasticVerifyRows[v].withUnsafeMutableBufferPointer { buf in
+                            buf.baseAddress!.update(repeating: -1e9, count: buf.count)
                         }
-                        targetLogitsRows.append(fullF32)
+                        for i in 0..<V2Constants.vocabShardRows {
+                            mtpStochasticVerifyRows[v][localStart + i] =
+                                Float(bitPattern: UInt32(localBF16Ptr[i]) << 16)
+                        }
                     }
                 }
                 result = try sessionMTPStates[item.sessionID].sampler.verify(
                     tree: template,
                     draftTokens: draftRow,
-                    targetLogits: targetLogitsRows,
+                    targetLogits: Array(mtpStochasticVerifyRows[0..<V]),
                     proposalDistributions: proposalBySession[sIdx],
                     parameters: samp
                 )
