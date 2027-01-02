@@ -1096,6 +1096,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         ProcessInfo.processInfo.environment["TTDD_V3_GREEDY_GATHER_BATCHED"] == "1"
     private static let v3GDPK0V1: Bool =
         ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1"] != "0"
+    private static let v3GDPK0V1FusedPrep: Bool =
+        ProcessInfo.processInfo.environment["TTDD_V3_GDP_K0_V1_FUSED_PREP"] != "0"
     private static let v3Profile0 = ProcessInfo.processInfo.environment["TTDD_V3_PROFILE0"] == "1"
     private static let v3AttnMask: UInt32 = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ATTN_MASK"], let v = UInt32(raw) { return v }
@@ -9185,41 +9187,65 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
 
                     }
                     if (Self.v3AttnMask & 0x08) != 0 {
-                    var totalM = UInt32(batchM)
-                    encoder.setComputePipelineState(exec.attnPipelines.gdpPrepQKVAndGatesPSO)
-                    encoder.setBuffer(scratchBuf, offset: ctx.qConvOffset, index: 0)
-                    encoder.setBuffer(scratchBuf, offset: ctx.kConvOffset, index: 1)
-                    encoder.setBuffer(scratchBuf, offset: ctx.decayLogOffset, index: 2)
-                    encoder.setBuffer(scratchBuf, offset: ctx.betaLogOffset, index: 3)
-                    encoder.setBuffer(scratchBuf, offset: ctx.aLogBF16StagingOffset + gOrd * 6 * 2, index: 4)
-                    encoder.setBuffer(scratchBuf, offset: ctx.dtBiasBF16StagingOffset + gOrd * 6 * 2, index: 5)
-                    encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 6)
-                    encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 7)
-                    encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 8)
-                    encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 9)
-                    encoder.setBytes(&totalM, length: 4, index: 10)
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: 6, height: batchM, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-                    )
-
+                    let useK0V1 = Self.v3GDPK0V1 && treeV == 1
+                    // Fused prep wins cleanly for S=1..2 (`S2-distinct ~-0.77 ms`);
+                    // for S=4 the 2x duplicated norm work in 48 rollout TGs is neutral/slightly slower.
+                    let useFusedK0V1Prep = useK0V1 && Self.v3GDPK0V1FusedPrep && sessS <= 2
                     var rp = TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams(
                         sessionsS: sessS, treeWidthV: treeV, gdpBlockOrdinal: gOrd, secondCheckpointNode: ctx.secondCheckpointNode
                     )
-                    if Self.v3GDPK0V1 && treeV == 1 {
-                        encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1ColHalfPSO)
-                        encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
-                        encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
-                        encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 2)
-                        encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 3)
-                        encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 4)
-                        encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 5)
-                        encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 6)
-                        encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 7)
-                        encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 8)
-                        encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 9)
-                        encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 10)
-                        encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 11)
+                    if !useFusedK0V1Prep {
+                        var totalM = UInt32(batchM)
+                        encoder.setComputePipelineState(exec.attnPipelines.gdpPrepQKVAndGatesPSO)
+                        encoder.setBuffer(scratchBuf, offset: ctx.qConvOffset, index: 0)
+                        encoder.setBuffer(scratchBuf, offset: ctx.kConvOffset, index: 1)
+                        encoder.setBuffer(scratchBuf, offset: ctx.decayLogOffset, index: 2)
+                        encoder.setBuffer(scratchBuf, offset: ctx.betaLogOffset, index: 3)
+                        encoder.setBuffer(scratchBuf, offset: ctx.aLogBF16StagingOffset + gOrd * 6 * 2, index: 4)
+                        encoder.setBuffer(scratchBuf, offset: ctx.dtBiasBF16StagingOffset + gOrd * 6 * 2, index: 5)
+                        encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 6)
+                        encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 7)
+                        encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 8)
+                        encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 9)
+                        encoder.setBytes(&totalM, length: 4, index: 10)
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: 6, height: batchM, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                        )
+                    }
+
+                    if useK0V1 {
+                        if useFusedK0V1Prep {
+                            encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1FusedPrepPSO)
+                            encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
+                            encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
+                            encoder.setBuffer(scratchBuf, offset: ctx.qConvOffset, index: 2)
+                            encoder.setBuffer(scratchBuf, offset: ctx.kConvOffset, index: 3)
+                            encoder.setBuffer(scratchBuf, offset: ctx.decayLogOffset, index: 4)
+                            encoder.setBuffer(scratchBuf, offset: ctx.betaLogOffset, index: 5)
+                            encoder.setBuffer(scratchBuf, offset: ctx.aLogBF16StagingOffset + gOrd * 6 * 2, index: 6)
+                            encoder.setBuffer(scratchBuf, offset: ctx.dtBiasBF16StagingOffset + gOrd * 6 * 2, index: 7)
+                            encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 8)
+                            encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 9)
+                            encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 10)
+                            encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 11)
+                            encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 12)
+                            encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 13)
+                        } else {
+                            encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1ColHalfPSO)
+                            encoder.setBuffer(stateKVBuf, offset: V2RadixCoWStatePool.gdpPoolOffset, index: 0)
+                            encoder.setBuffer(scratchBuf, offset: ctx.treeSpecsOffset, index: 1)
+                            encoder.setBuffer(scratchBuf, offset: ctx.qNormF32Offset, index: 2)
+                            encoder.setBuffer(scratchBuf, offset: ctx.kNormF32Offset, index: 3)
+                            encoder.setBuffer(scratchBuf, offset: ctx.vConvOffset, index: 4)
+                            encoder.setBuffer(scratchBuf, offset: ctx.decayF32Offset, index: 5)
+                            encoder.setBuffer(scratchBuf, offset: ctx.betaF32Offset, index: 6)
+                            encoder.setBuffer(scratchBuf, offset: ctx.woGateOffset, index: 7)
+                            encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 8)
+                            encoder.setBuffer(scratchBuf, offset: ctx.gatedOutOffset, index: 9)
+                            encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 10)
+                            encoder.setBytes(&rp, length: MemoryLayout<TreeGDPAndSparseMQAShaders.GDPTreeRolloutParams>.stride, index: 11)
+                        }
                         encoder.dispatchThreadgroups(
                             MTLSize(width: 12, height: sessS, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)

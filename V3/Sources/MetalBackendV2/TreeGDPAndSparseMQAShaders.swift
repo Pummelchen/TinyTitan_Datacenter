@@ -1047,6 +1047,150 @@ public enum TreeGDPAndSparseMQAShaders {
         }
     }
 
+    // `V3-IDEA-34` fused `gdp_prep_qkv_gates_v2` + `gdp_k0_v1_colhalf_bf16`
+    // (`treeWidthV == 1`, `sessionsS == batchM`): computes the exact 4-simdgroup
+    // q/k RMS normalization and gate activations locally from raw conv outputs,
+    // removing the 32 per-step prep dispatches + F32 norm/decay scratch traffic.
+    kernel void gdp_k0_v1_colhalf_fused_prep_bf16(
+        device ushort*                       gdpPoolBF16 [[buffer(0)]],
+        device const V2TreeNodeSpec*         treeSpecs   [[buffer(1)]],
+        device const ushort*                 qConvBF16   [[buffer(2)]],
+        device const ushort*                 kConvBF16   [[buffer(3)]],
+        device const ushort*                 decayLogBF16[[buffer(4)]],
+        device const ushort*                 betaLogBF16 [[buffer(5)]],
+        device const ushort*                 aLogBF16    [[buffer(6)]],
+        device const ushort*                 dtBiasBF16  [[buffer(7)]],
+        device const ushort*                 vConvBF16   [[buffer(8)]],
+        device const ushort*                 woGateBF16  [[buffer(9)]],
+        device const ushort*                 oNormBF16   [[buffer(10)]],
+        device ushort*                       gatedOutBF16[[buffer(11)]],
+        device float*                        gateFloatOut[[buffer(12)]],
+        constant V2GDPTreeRolloutParams&     p           [[buffer(13)]],
+        uint3 tgid   [[threadgroup_position_in_grid]],
+        uint  tid    [[thread_index_in_threadgroup]],
+        uint  simdId [[simdgroup_index_in_threadgroup]],
+        uint  lane   [[thread_index_in_simdgroup]]
+    ) {
+        const uint h = tgid.x >> 1u;
+        const uint colHalf = tgid.x & 1u;
+        const uint s = tgid.y;
+        if (h >= 6u || s >= p.sessionsS) return;
+
+        const uint rowBlock = lane >> 3u;
+        const uint colInGroup = lane & 7u;
+        const uint col = colHalf * 32u + simdId * 8u + colInGroup;
+        const uint rowBase = rowBlock * 32u;
+        const uint m = s;
+
+        threadgroup float tg_k[3][128];
+        threadgroup float tg_q[128];
+        threadgroup float tg_sum[4][4];
+        threadgroup float tg_decay[3];
+        threadgroup float tg_beta[3];
+
+        // Exact `gdp_prep_qkv_gates_v2` reductions: 4 simdgroups of 32 channels,
+        // sum order `(s0+s2)+(s1+s3)` for q/k norm and same `precise::exp/log`.
+        // Reduce q + all 3 k heads in parallel into `tg_sum[0..3]` with only 2 barriers.
+        const float qv = v2_bf16_to_f32(qConvBF16[ulong(m) * 768ul + ulong(h) * 128ul + ulong(tid)]);
+        const float k0 = v2_bf16_to_f32(kConvBF16[ulong(m) * 2304ul + (ulong(h) * 3ul + 0ul) * 128ul + ulong(tid)]);
+        const float k1 = v2_bf16_to_f32(kConvBF16[ulong(m) * 2304ul + (ulong(h) * 3ul + 1ul) * 128ul + ulong(tid)]);
+        const float k2 = v2_bf16_to_f32(kConvBF16[ulong(m) * 2304ul + (ulong(h) * 3ul + 2ul) * 128ul + ulong(tid)]);
+        const float qPartial = simd_sum(qv * qv);
+        const float kP0 = simd_sum(k0 * k0);
+        const float kP1 = simd_sum(k1 * k1);
+        const float kP2 = simd_sum(k2 * k2);
+        if (lane == 0u) {
+            tg_sum[0][simdId] = qPartial;
+            tg_sum[1][simdId] = kP0;
+            tg_sum[2][simdId] = kP1;
+            tg_sum[3][simdId] = kP2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float qSum = (tg_sum[0][0] + tg_sum[0][2]) + (tg_sum[0][1] + tg_sum[0][3]);
+        const float qScale = rsqrt(qSum + 1e-6f) * rsqrt(128.0f);
+        tg_q[tid] = qv * qScale;
+        const float kSum0 = (tg_sum[1][0] + tg_sum[1][2]) + (tg_sum[1][1] + tg_sum[1][3]);
+        const float kSum1 = (tg_sum[2][0] + tg_sum[2][2]) + (tg_sum[2][1] + tg_sum[2][3]);
+        const float kSum2 = (tg_sum[3][0] + tg_sum[3][2]) + (tg_sum[3][1] + tg_sum[3][3]);
+        tg_k[0][tid] = k0 * rsqrt(kSum0 + 1e-6f);
+        tg_k[1][tid] = k1 * rsqrt(kSum1 + 1e-6f);
+        tg_k[2][tid] = k2 * rsqrt(kSum2 + 1e-6f);
+
+        if (tid == 0u) {
+            const float dLog = v2_bf16_to_f32(decayLogBF16[ulong(m) * 6ul + ulong(h)]);
+            const float dtB = v2_bf16_to_f32(dtBiasBF16[h]);
+            const float aL = v2_bf16_to_f32(aLogBF16[h]);
+            const float x = dLog + dtB;
+            const float sp = (x > 20.0f) ? x : precise::log(1.0f + precise::exp(x));
+            tg_decay[0] = precise::exp(-precise::exp(aL) * sp);
+            tg_decay[1] = 1.0f;
+            tg_decay[2] = 1.0f;
+            for (uint hh = 0u; hh < 3u; ++hh) {
+                const float bLog = v2_bf16_to_f32(betaLogBF16[
+                    ulong(m) * 18ul + ulong(h) * 3ul + ulong(hh)]);
+                tg_beta[hh] = 1.0f / (1.0f + precise::exp(-bLog));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const V2TreeNodeSpec spec = treeSpecs[m];
+        device const ushort* rootHead = gdpPoolBF16
+            + ulong(uint(spec.srcGDPSlot)) * V2_GDP_SLOT_USHORTS
+            + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
+            + ulong(h) * 8192ul;
+        float sReg[32];
+        for (uint r = 0u; r < 32u; ++r) {
+            sReg[r] = v2_bf16_to_f32(rootHead[(rowBase + r) * 64u + col]);
+        }
+
+        for (uint hh = 0u; hh < 3u; ++hh) {
+            const float dec = tg_decay[hh];
+            const float beta = tg_beta[hh];
+            float part = 0.0f;
+            for (uint r = 0u; r < 32u; ++r) {
+                float sg = sReg[r];
+                if (hh == 0u) {
+                    sg *= dec;
+                    sReg[r] = sg;
+                }
+                part = fma(sg, tg_k[hh][rowBase + r], part);
+            }
+            part += simd_shuffle_xor(part, 8u);
+            part += simd_shuffle_xor(part, 16u);
+            const float vv = v2_bf16_to_f32(vConvBF16[
+                ulong(m) * 1152ul + (ulong(h) * 3ul + ulong(hh)) * 64ul + ulong(col)]);
+            const float delta = (vv - part) * beta;
+            for (uint r = 0u; r < 32u; ++r) {
+                sReg[r] = fma(tg_k[hh][rowBase + r], delta, sReg[r]);
+            }
+        }
+
+        device ushort* dstHead = gdpPoolBF16
+            + ulong(uint(spec.dstGDPSlot)) * V2_GDP_SLOT_USHORTS
+            + ulong(p.gdpBlockOrdinal) * V2_GDP_BLOCK_USHORTS
+            + ulong(h) * 8192ul;
+        float outPart = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            const uint row = rowBase + r;
+            const ushort b = v2_f32_to_bf16_rne(sReg[r]);
+            dstHead[row * 64u + col] = b;
+            sReg[r] = v2_bf16_to_f32(b);
+            if (row < 112u) outPart = fma(sReg[r], tg_q[row], outPart);
+        }
+        for (uint r = 16u; r < 32u; ++r) {
+            const uint row = rowBase + r;
+            if (rowBlock == 3u) outPart = fma(sReg[r], tg_q[row], outPart);
+        }
+        outPart += simd_shuffle_xor(outPart, 8u);
+        outPart += simd_shuffle_xor(outPart, 16u);
+
+        if (rowBlock == 0u) {
+            const float gl = v2_bf16_to_f32(woGateBF16[ulong(m) * 384ul + ulong(h) * 64ul + ulong(col)]);
+            const float g = outPart * (gl / (1.0f + precise::exp(-gl)));
+            gateFloatOut[ulong(m) * 384ul + ulong(h) * 64ul + ulong(col)] = g;
+        }
+    }
+
     kernel void gdp_k0_v1_norm_epilogue_bf16(
         device const float*                  gateFloatIn [[buffer(0)]],
         device const ushort*                 oNormBF16   [[buffer(1)]],
@@ -1091,6 +1235,7 @@ public final class TreeGDPAndSparseMQAPipelines: @unchecked Sendable {
     public let gdpPrepQKVAndGatesPSO: MTLComputePipelineState
     public let gdpTreeInSRAMPSO: MTLComputePipelineState
     public let gdpK0V1ColHalfPSO: MTLComputePipelineState
+    public let gdpK0V1FusedPrepPSO: MTLComputePipelineState
     public let gdpK0V1NormEpiloguePSO: MTLComputePipelineState
     public let sparseMQANoPESplitKPartPSO: MTLComputePipelineState
     public let sparseMQANoPEUnionedQ8PSO: MTLComputePipelineState
@@ -1115,6 +1260,7 @@ public final class TreeGDPAndSparseMQAPipelines: @unchecked Sendable {
         self.gdpPrepQKVAndGatesPSO = try makePSO("gdp_prep_qkv_gates_v2")
         self.gdpTreeInSRAMPSO = try makePSO("gdp_tree_in_sram_bf16_v2")
         self.gdpK0V1ColHalfPSO = try makePSO("gdp_k0_v1_colhalf_bf16")
+        self.gdpK0V1FusedPrepPSO = try makePSO("gdp_k0_v1_colhalf_fused_prep_bf16")
         self.gdpK0V1NormEpiloguePSO = try makePSO("gdp_k0_v1_norm_epilogue_bf16")
         self.sparseMQANoPESplitKPartPSO = try makePSO("v2_sparse_mqa_nope_splitk_part")
         self.sparseMQANoPEUnionedQ8PSO = try makePSO("v2_sparse_mqa_nope_unioned_q8")
