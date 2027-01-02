@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Metal
 import MetalBackendV2
@@ -177,6 +178,16 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
         }
         return 1
     }()
+
+    /// Zero-allocation runtime flag check for `V3-IDEA-64` Lever 1 (`TTDD_V3_BW_LEVER1 != "0"`, default ON; `=0` opts out).
+    /// Eliminates `132` redundant explicit intra-encoder `encoder.memoryBarrier(scope: .buffers)` calls/step (`100` before
+    /// `v2_aux_publish_ring` in `encodeRingStage` + `32` between `gdp_k0_v1` rollout and norm epilogue).
+    /// Uses `Darwin.getenv` directly so per-step / per-layer checks incur zero heap allocation.
+    @inline(__always)
+    public static func isBandwidthLever1Enabled() -> Bool {
+        guard let raw = Darwin.getenv("TTDD_V3_BW_LEVER1") else { return true }
+        return !(raw[0] == 48 && raw[1] == 0) // != "0"
+    }
 
     /// Builds the canonical `40`-block topology from `Mistral5NanoModelGeometry` (or verified default Nano block table when unit-testing without model files).
     public static func canonical40BlockTopology(geometry: Mistral5NanoModelGeometry? = nil) -> [BlockKindDescriptor] {
@@ -431,6 +442,8 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
             encoder.endEncoding()
         }
 
+        let skipIntraEncoderPublishBarrier = Self.isBandwidthLever1Enabled()
+
         @discardableResult
         func encodeRingStage(
             _ cb: MTLCommandBuffer,
@@ -446,7 +459,9 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                 if let publish = callbacks.encodeRingReadyPublish {
                     try withEncoder(cb) { encoder in
                         body(encoder)
-                        encoder.memoryBarrier(scope: .buffers)
+                        if !skipIntraEncoderPublishBarrier {
+                            encoder.memoryBarrier(scope: .buffers)
+                        }
                         publish(encoder, srcByteOffset, elementCount, rSeq)
                     }
                     waitValue = rSeq &+ 1
@@ -543,7 +558,9 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                             if let encodeFlag = callbacks.encodeSlotReadyFlag {
                                 try withEncoder(cb) { encoder in
                                     callbacks.encodeMoEShortcutAndGate(blk, encoder, batchM)
-                                    encoder.memoryBarrier(scope: .buffers)
+                                    if !skipIntraEncoderPublishBarrier {
+                                        encoder.memoryBarrier(scope: .buffers)
+                                    }
                                     encodeFlag(encoder, blk, sSeq, batchM)
                                 }
                             } else {
@@ -629,7 +646,9 @@ public final class V2MacroBlockExecutor: @unchecked Sendable {
                         if slotSync, let encodeFlag = callbacks.encodeSlotReadyFlag {
                             try withEncoder(cb) { encoder in
                                 callbacks.encodeMoEShortcutAndGate(blk, encoder, batchM)
-                                encoder.memoryBarrier(scope: .buffers)
+                                if !skipIntraEncoderPublishBarrier {
+                                    encoder.memoryBarrier(scope: .buffers)
+                                }
                                 encodeFlag(encoder, blk, sSeq, batchM)
                             }
                         } else {

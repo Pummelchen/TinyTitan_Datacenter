@@ -1061,6 +1061,28 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let mtpPrefetchExactMask: UInt32 = UInt32(ProcessInfo.processInfo.environment["TTDD_V2_MTP_PREFETCH_EXACT"] ?? "0") ?? 0
     private static let debugTreeMTPEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_TREE"] == "1"
     private static let debugPrefillEnabled = ProcessInfo.processInfo.environment["TTDD_V2_DEBUG_PREFILL"] == "1"
+    /// `V3-IDEA-78` (`V3-BUG-GPU-PROF`): Returns `true` ONLY when `device` natively supports
+    /// mid-encoder `.atDispatchBoundary` counter sampling (`sampleCountersInBuffer:atSampleIndex:withBarrier:`).
+    /// Apple M2 (`AGXG14G`) supports only `.atStageBoundary` (`false` here); calling `sampleCountersInBuffer`
+    /// mid-encoder on M2 triggers a fatal Objective-C assertion (`Abort trap: 6`).
+    @inline(__always)
+    public static func canUseDispatchBoundaryGPUCounterSampling(device: MTLDevice) -> Bool {
+        device.supportsCounterSampling(.atDispatchBoundary)
+    }
+
+    /// Computes hardware GPU execution span in microseconds from completed `MTLCommandBuffer` timestamps (`gpuEndTime - gpuStartTime`).
+    public static func cbGPUExecutionSpanMicroseconds(_ commandBuffers: [MTLCommandBuffer]) -> Double {
+        var totalSeconds: Double = 0
+        for cb in commandBuffers {
+            let start = cb.gpuStartTime
+            let end = cb.gpuEndTime
+            if end > start && start > 0 {
+                totalSeconds += (end - start)
+            }
+        }
+        return totalSeconds * 1_000_000.0
+    }
+
     private static let k0ProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V2_K0_PROFILE"] == "1"
     private static let k0GpuProfileEnabled = ProcessInfo.processInfo.environment["TTDD_V3_GPU_PROFILE"] == "1"
     private static let k0ComputeOnly = ProcessInfo.processInfo.environment["TTDD_V3_COMPUTE_ONLY"] == "1"
@@ -7389,9 +7411,10 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             if names.isEmpty || device.counterSets?.first(where: { $0.name.lowercased().contains("timestamp") }) == nil {
                 V2Trace.emit(["debug": "counter_sets", "rank": rank, "names": names])
             }
-            let dispatchOK = device.supportsCounterSampling(.atDispatchBoundary)
+            let dispatchOK = Self.canUseDispatchBoundaryGPUCounterSampling(device: device)
             let stageOK = device.supportsCounterSampling(.atStageBoundary)
-            guard let ts = device.counterSets?.first(where: { $0.name == "timestamp" || $0.name.lowercased().contains("timestamp") }),
+            guard dispatchOK,
+                  let ts = device.counterSets?.first(where: { $0.name == "timestamp" || $0.name.lowercased().contains("timestamp") }),
                   let sb = try? makeFineProfileSampleBuffer(device: device, counterSet: ts, maxSamples: 1024)
             else {
                 if Self.k0ProfileEnabled {
@@ -9213,6 +9236,22 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             for (k, v) in sums { payload[k] = v }
             payload["TOTAL_GPU_SPAN"] = deltas.first(where: { $0.0 == "TOTAL_GPU_SPAN" })?.1 ?? 0
             V2Trace.emit(payload)
+        } else if Self.k0GpuProfileEnabled {
+            let cbsA: [MTLCommandBuffer] = splitA?.committedCommandBuffers ?? planA?.macroCommandBuffers ?? []
+            let gpuSpanUs = Self.cbGPUExecutionSpanMicroseconds(cbsA)
+            let dramFloorGB = waveABatchM >= 2 ? 1.737 : (cpuShortcutActivePass ? 1.338 : 1.496)
+            let effGBs = gpuSpanUs > 0 ? (dramFloorGB / (gpuSpanUs / 1_000_000.0)) : 0.0
+            V2Trace.emit([
+                "debug": "k0_gpu_profile",
+                "mode": "cb_gpu_timestamps",
+                "rank": rank,
+                "waveA_m": waveABatchM,
+                "dispatch_boundary_supported": false,
+                "stage_boundary_supported": device.supportsCounterSampling(.atStageBoundary),
+                "TOTAL_GPU_SPAN": gpuSpanUs,
+                "dram_floor_gb": dramFloorGB,
+                "effective_dram_floor_gb_s": effGBs
+            ])
         }
         if Self.k0ProfileEnabled {
             let epEnd = V2Trace.continuousTimeMicroseconds()
@@ -9842,6 +9881,8 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             k0Profiler?.mark(encoder, "shared.\(blk.blockIndex).end")
         }
 
+        let bwLever1 = V2MacroBlockExecutor.isBandwidthLever1Enabled()
+
         return V2MacroBlockExecutor.BlockComputeCallbacks(
             encodeAttention: { blk, encoder, batchM in
                 k0Profiler?.mark(encoder, "attn.\(blk.blockIndex).start")
@@ -10063,7 +10104,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
                             MTLSize(width: 12, height: sessS, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
                         )
-                        encoder.memoryBarrier(scope: .buffers)
+                        if !bwLever1 {
+                            encoder.memoryBarrier(scope: .buffers)
+                        }
                         encoder.setComputePipelineState(exec.attnPipelines.gdpK0V1NormEpiloguePSO)
                         encoder.setBuffer(scratchBuf, offset: ctx.gdpGateFloatOffset, index: 0)
                         encoder.setBuffer(trunkBuf, offset: gdpH.oNorm.offset, index: 1)
