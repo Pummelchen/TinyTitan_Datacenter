@@ -22,9 +22,10 @@ public final class V2MemoryArena: @unchecked Sendable {
         || V3VariantRuntime.isVariant || V3ExactMXFP4Runtime.enabled
     /// Fixed target Tier-1 byte budget inside `expertArenaBytes` after reserving `512` Variant-D MTP slots.
     /// Total wired bytes stay invariant; at the exact all-MXFP4 `816 KiB` slice size this
-    /// yields `2,726` base slots (`3,067` with `341` borrowed MTP slots) and the
+    /// yields `2,749` base slots (`3,090` with `341` borrowed MTP slots, `+23` from the single-slot
+    /// MTP lm-head `scratchRingBuffer` compaction in `V3-IDEA-47b`/`36`) and the
     /// `ArenaProfile.shifted4160` shift adds its equivalent-slice count.
-    public static let v3AllHobbitTier1BudgetBytes: Int = 2_278_080_512
+    public static let v3AllHobbitTier1BudgetBytes: Int = 2_297_298_944
     /// Adaptive Tier-1 target slots at the active variant slice size (`3,794` D / `3,486` G / `3,224` E).
     public static var v3AllHobbitAdaptiveTier1Slots: Int {
         v3AllHobbitTier1BudgetBytes / V2Constants.hobbitSliceBytes
@@ -44,10 +45,10 @@ public final class V2MemoryArena: @unchecked Sendable {
     public static let v3MTPBorrowSlotCount: Int = {
         (V2Constants.pinnedMTPHobbitSlots * V2Constants.hobbitDSliceBytes) / V2Constants.hobbitSliceBytes
     }()
-    /// Fixed `24 MiB` offset inside the `56.688 MiB` `scratchRingBuffer` holding
-    /// ring-ready tagged publish words, split-MoE reduce scratch, and the
-    /// single-wave CPU allreduce regions (`+1 MiB` latent / `+2 MiB` attn).
-    public static let v3RingPublishOffset: Int = 24 * 1_024 * 1_024
+    /// Fixed `22.5 MiB` offset (`23,592,960 B`, cleanly above `wave1Scratch.endOffset = 23,298,048 B`)
+    /// inside the `38.359 MiB` `scratchRingBuffer` holding ring-ready tagged publish words,
+    /// split-MoE reduce scratch, and the single-wave CPU allreduce regions (`+1 MiB` latent / `+2 MiB` attn).
+    public static let v3RingPublishOffset: Int = 23_592_960
     public static let v3AllHobbitSeedMode = ProcessInfo.processInfo.environment["TTDD_V3_ALL_HOBBIT_SEEDS"] ?? "warm"
     /// Optional extra exact-mode POSIX Tier-2 expert slots (default 0) for
     /// headroom experiments under the 5,040 MiB footprint gate.
@@ -88,9 +89,9 @@ public final class V2MemoryArena: @unchecked Sendable {
 
     // Exact 4 IOGPU MTLBuffers (sum = 4,227,891,200 B = 4,032.03125 MiB)
     public static let trunkBytes: Int       = 1_297_760_256 // 1,237.734 MiB (aligned trunk+codebooks; reclaimed 36.36 MiB tail)
-    public static let expertArenaBytes: Int = 2_563_948_544 // 2,445.188 MiB (reclaimed wired bytes -> +197 exact T1 slots)
+    public static let expertArenaBytes: Int = 2_583_166_976 // 2,463.516 MiB (reclaimed wired bytes -> +220 exact T1 slots)
     public static let stateAndKVBytes: Int  =   306_741_248 //   292.531 MiB (37 GDP slots + 82 T1 KV + 66 FP8 Indexer + 2.8 MTP KV + meta)
-    public static let scratchRingBytes: Int =    59_441_152 //    56.688 MiB (3,628 * 16,384 B; compact 2-wave + publish + MTP lm-head)
+    public static let scratchRingBytes: Int =    40_222_720 //    38.359 MiB (2,455 * 16,384 B; compact 2-wave + publish + single-slot MTP lm-head)
 
     // Exact 3 Unwired Symmetric POSIX Buffers (sum = 822,083,584 B = 784.000 MiB)
     public static let posixTier2ExpertBytes: Int = 668_467_200 // 637.500 MiB (1,200 * 557,056 B)
@@ -104,13 +105,38 @@ public final class V2MemoryArena: @unchecked Sendable {
     /// Keeps total RAM (`wired + POSIX`) strictly invariant at `5,049,974,784 B` (`4,816.03125 MiB` arena / `<= 5,040 MiB` footprint)
     /// while staying `63.97 MiB` below the live `iogpu.wired_lwm_mb = 4,224` collector watermark.
     public enum ArenaProfile: String, Equatable, Sendable {
-        case baseline4032 = "baseline-4032"
-        case shifted4160  = "shifted-4160"
+        case baseline4032  = "baseline-4032"
+        case shifted4160   = "shifted-4160"
+        case sessions44032 = "sessions4-4032"
+
+        /// Extra `816 KiB` (`V2Constants.hobbitSliceBytes`) T1 slots transferred from
+        /// unused `S=5..16` GDP spine/spec slots (`37 -> 15` GDP slots = `89,407,488 B` = `107 * 835,584 B`)
+        /// inside `stateAndKVBuffer` to `expertArenaBuffer` at invariant `totalWiredBytes`.
+        public static var sessions4ExtraBytes: Int {
+            let saved = V2MemoryArena.stateAndKVBytes - (157_827_072 + 15 * 3_956_736) // 89,563,136 B
+            let slots = saved / V2Constants.hobbitSliceBytes
+            return slots * V2Constants.hobbitSliceBytes
+        }
+
+        public var sessions4ExtraSlots: Int {
+            self == .sessions44032 ? (Self.sessions4ExtraBytes / V2Constants.hobbitSliceBytes) : 0
+        }
+
+        public var stateAndKVBytes: Int {
+            self == .sessions44032
+                ? (V2MemoryArena.stateAndKVBytes - Self.sessions4ExtraBytes)
+                : V2MemoryArena.stateAndKVBytes
+        }
+
+        public var maxSessions: Int {
+            self == .sessions44032 ? 4 : 16
+        }
 
         public var dynamicTier1HobbitSlots: Int {
             switch self {
-            case .baseline4032: return V2Constants.dynamicTier1HobbitSlots // 370
-            case .shifted4160:  return V2Constants.dynamicTier1HobbitSlots + 241 // 611
+            case .baseline4032:  return V2Constants.dynamicTier1HobbitSlots // 370
+            case .shifted4160:   return V2Constants.dynamicTier1HobbitSlots + 241 // 611
+            case .sessions44032: return V2Constants.dynamicTier1HobbitSlots + sessions4ExtraSlots
             }
         }
 
@@ -121,8 +147,8 @@ public final class V2MemoryArena: @unchecked Sendable {
                 return self == .shifted4160 ? base - V2MemoryArena.v3AllHobbitShiftExtraSlots : base
             }
             switch self {
-            case .baseline4032: return V2Constants.tier2PosixExpertSlots // 1,200
-            case .shifted4160:  return V2Constants.tier2PosixExpertSlots - 241 // 959
+            case .baseline4032, .sessions44032: return V2Constants.tier2PosixExpertSlots // 1,200
+            case .shifted4160:                  return V2Constants.tier2PosixExpertSlots - 241 // 959
             }
         }
 
@@ -130,13 +156,15 @@ public final class V2MemoryArena: @unchecked Sendable {
             if V2MemoryArena.v3AllHobbit {
                 return V2MemoryArena.v3AllHobbitAdaptiveTier1Slots
                     + (self == .shifted4160 ? V2MemoryArena.v3AllHobbitShiftExtraSlots : 0)
+                    + sessions4ExtraSlots
             }
             return V2Constants.pinnedWarmHobbitSlots + dynamicTier1HobbitSlots
         }
 
         public var adaptiveTier1HobbitSlots: Int {
             let base = baseAdaptiveTier1HobbitSlots
-            if V2MemoryArena.v3AllHobbit && V2MemoryArena.v3ExactBorrowMTPSlots && self == .baseline4032 {
+            if V2MemoryArena.v3AllHobbit && V2MemoryArena.v3ExactBorrowMTPSlots
+                && (self == .baseline4032 || self == .sessions44032) {
                 return base + V2MemoryArena.v3MTPBorrowSlotCount
             }
             return base
@@ -159,7 +187,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         }
 
         public var totalWiredBytes: Int {
-            V2MemoryArena.trunkBytes + expertArenaBytes + V2MemoryArena.stateAndKVBytes + V2MemoryArena.scratchRingBytes
+            V2MemoryArena.trunkBytes + expertArenaBytes + stateAndKVBytes + V2MemoryArena.scratchRingBytes
         }
 
         public var totalPOSIXBytes: Int {
@@ -168,8 +196,8 @@ public final class V2MemoryArena: @unchecked Sendable {
 
         public var maxAllowedIOGPUMiB: Double {
             switch self {
-            case .baseline4032: return 4_036.0
-            case .shifted4160:  return 4_164.0
+            case .baseline4032, .sessions44032: return 4_036.0
+            case .shifted4160:                  return 4_164.0
             }
         }
     }
@@ -297,6 +325,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         self.device = device
         self.profile = profile
         let expBytes = profile.expertArenaBytes
+        let stateBytes = profile.stateAndKVBytes
         let t2ExpBytes = profile.posixTier2ExpertBytes
 
         guard let trunk = device.makeBuffer(length: Self.trunkBytes, options: .storageModeShared) else {
@@ -305,8 +334,8 @@ public final class V2MemoryArena: @unchecked Sendable {
         guard let experts = device.makeBuffer(length: expBytes, options: .storageModeShared) else {
             throw ArenaError.allocationFailed("expertArenaBuffer (\(expBytes) B)")
         }
-        guard let stateKV = device.makeBuffer(length: Self.stateAndKVBytes, options: .storageModeShared) else {
-            throw ArenaError.allocationFailed("stateAndKVBuffer (\(Self.stateAndKVBytes) B)")
+        guard let stateKV = device.makeBuffer(length: stateBytes, options: .storageModeShared) else {
+            throw ArenaError.allocationFailed("stateAndKVBuffer (\(stateBytes) B)")
         }
         guard let scratch = device.makeBuffer(length: Self.scratchRingBytes, options: .storageModeShared) else {
             throw ArenaError.allocationFailed("scratchRingBuffer (\(Self.scratchRingBytes) B)")
@@ -343,7 +372,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         // Fault every 16 KiB page deterministically before sealing so runtime inference takes 0 minor VM faults.
         Self.touchPages(trunk.contents(), byteCount: Self.trunkBytes)
         Self.touchPages(experts.contents(), byteCount: expBytes)
-        Self.touchPages(stateKV.contents(), byteCount: Self.stateAndKVBytes)
+        Self.touchPages(stateKV.contents(), byteCount: stateBytes)
         Self.touchPages(scratch.contents(), byteCount: Self.scratchRingBytes)
         Self.touchPages(pT2E, byteCount: t2ExpBytes)
         Self.touchPages(pT2K, byteCount: Self.posixTier2KVBytes)
@@ -383,7 +412,7 @@ public final class V2MemoryArena: @unchecked Sendable {
 
         // Attach ONLY the 4 MTLBuffers to a single MTLResidencySet and wire them
         let desc = MTLResidencySetDescriptor()
-        desc.label = profile == .baseline4032 ? "ttdd.v2.iogpu4032" : "ttdd.v2.iogpu4160"
+        desc.label = profile == .shifted4160 ? "ttdd.v2.iogpu4160" : "ttdd.v2.iogpu4032"
         desc.initialCapacity = 4
         let rSet: MTLResidencySet
         do {
@@ -410,7 +439,7 @@ public final class V2MemoryArena: @unchecked Sendable {
             0,
             freeTier1Bytes
         )
-        memset(stateKV.contents(), 0, Self.stateAndKVBytes)
+        memset(stateKV.contents(), 0, stateBytes)
         memset(scratch.contents(), 0, Self.scratchRingBytes)
         memset(pT2E, 0, t2ExpBytes)
 
@@ -419,7 +448,7 @@ public final class V2MemoryArena: @unchecked Sendable {
         if let commandQueue, let warmCB = commandQueue.makeCommandBuffer() {
             if let blit = warmCB.makeBlitCommandEncoder() {
                 blit.fill(buffer: scratch, range: 0..<Self.scratchRingBytes, value: 0)
-                blit.fill(buffer: stateKV, range: 0..<Self.stateAndKVBytes, value: 0)
+                blit.fill(buffer: stateKV, range: 0..<stateBytes, value: 0)
                 if freeTier1Bytes > 0 {
                     blit.fill(buffer: experts, range: freeTier1Start..<(freeTier1Start + freeTier1Bytes), value: 0)
                 }

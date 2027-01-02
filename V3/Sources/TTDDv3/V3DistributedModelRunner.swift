@@ -962,17 +962,13 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let mtpLmheadShareStarts: [Int] = [6_592, 8_512, 10_400]
     private static let mtpLmheadShareRows: [Int] = [1_920, 1_888, 1_888]
     private static let mtpLmheadSlotStride: Int = 6_291_456
-    private static let mtpLmheadSingleSlotEnabled: Bool =
-        ProcessInfo.processInfo.environment["TTDD_V3_MTP_SINGLE_LMHEAD_SLOT"] != "0"
-    private static let mtpLmheadSlotBase: Int = mtpLmheadSingleSlotEnabled
-        ? (V2MemoryArena.scratchRingBytes - 8 * 1_024 * 1_024)
-        : (V2MemoryArena.scratchRingBytes - 26 * 1_024 * 1_024)
-    /// `3 MiB` gap (`2 MiB` gdp + `1 MiB` sparse) between ring-publish scratch (ends ≈27.2 MiB)
-    /// and MTP lm-head share slots: used by Block-40 MTP hop scratch so it
+    /// Always single-slot `6 MiB` peer `mtpLmhead` (`V3-IDEA-47b` / `V3-IDEA-36` `scratchRingBuffer` compaction).
+    private static let mtpLmheadSingleSlotEnabled: Bool = true
+    private static let mtpLmheadSlotBase: Int = V2MemoryArena.scratchRingBytes - 8 * 1_024 * 1_024
+    /// `3 MiB` gap (`2 MiB` gdp + `1 MiB` sparse) between ring-publish scratch (ends `26.5 MiB`)
+    /// and MTP lm-head share slot (`30.36 MiB`): used by Block-40 MTP hop scratch so it
     /// no longer clobbers target wave-0 router-bias/GDP staging (`V3-IDEA-21b`).
-    private static let mtpHopScratchBase: Int = mtpLmheadSingleSlotEnabled
-        ? (V2MemoryArena.scratchRingBytes - 11 * 1_024 * 1_024)
-        : (V2MemoryArena.scratchRingBytes - 29 * 1_024 * 1_024)
+    private static let mtpHopScratchBase: Int = V2MemoryArena.scratchRingBytes - 11 * 1_024 * 1_024
     @inline(__always)
     private static func mtpLmheadPeerSlotOffset(rank: Int) -> Int {
         mtpLmheadSingleSlotEnabled
@@ -1285,6 +1281,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
            let parsedProfile = V2MemoryArena.ArenaProfile(rawValue: rawProfile)
         {
             effectiveLoaderOptions.arenaProfile = parsedProfile
+        } else if let rawMax = ProcessInfo.processInfo.environment["TTDD_V3_MAX_SESSIONS"],
+                  let maxS = Int(rawMax), (1...4).contains(maxS),
+                  effectiveLoaderOptions.arenaProfile == .baseline4032
+        {
+            effectiveLoaderOptions.arenaProfile = .sessions44032
         }
         let loaded = try V2ArtifactLoader.loadNode(
             device: dev,
@@ -2844,7 +2845,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     /// into one of the `5` wired `GDP` checkpoint slots (`52..<57`) so every matching user session restores
     /// up to `2,048+` system tokens in `< 0.5 ms` (`0` KV bytes copied!).
     @discardableResult
-    public func pinSystemPrefix(promptTokens: [Int], temporarySessionID: Int = 15) throws -> Int {
+    public func pinSystemPrefix(promptTokens: [Int], temporarySessionID: Int? = nil) throws -> Int {
         let alignedCount = (promptTokens.count / V2SequentialPrefill.radixPageTokens) * V2SequentialPrefill.radixPageTokens
         guard alignedCount >= V2SequentialPrefill.radixPageTokens else { return 0 }
         let prefixSlice = Array(promptTokens.prefix(alignedCount))
@@ -2859,10 +2860,11 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         }
         stepLock.unlock()
 
-        try openSession(temporarySessionID)
-        defer { try? closeSession(temporarySessionID) }
+        let tempSession = temporarySessionID ?? (statePool.configuredMaxSessions - 1)
+        try openSession(tempSession)
+        defer { try? closeSession(tempSession) }
         _ = try prefillSession(
-            sessionID: temporarySessionID,
+            sessionID: tempSession,
             promptTokens: prefixSlice,
             captureAlignedPrefixCheckpoint: true
         )
@@ -2876,7 +2878,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         if persistentPrefixEnabled {
             stepLock.lock()
             _ = persistPrefixSnapshotHeldLock(
-                sessionID: temporarySessionID,
+                sessionID: tempSession,
                 prefixTokens: prefixSlice,
                 isPinned: true
             )

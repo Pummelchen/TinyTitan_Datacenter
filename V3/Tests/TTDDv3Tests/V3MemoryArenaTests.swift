@@ -8,18 +8,18 @@ final class V2MemoryArenaTests: XCTestCase {
     func testExactBudgetConstantsAndLayout() {
         XCTAssertEqual(V2MemoryArena.pageSize, 16_384)
         XCTAssertEqual(V2MemoryArena.trunkBytes, 1_297_760_256)
-        XCTAssertEqual(V2MemoryArena.expertArenaBytes, 2_563_948_544)
+        XCTAssertEqual(V2MemoryArena.expertArenaBytes, 2_583_166_976)
         XCTAssertEqual(V2MemoryArena.stateAndKVBytes, 306_741_248)
-        XCTAssertEqual(V2MemoryArena.scratchRingBytes, 59_441_152)
+        XCTAssertEqual(V2MemoryArena.scratchRingBytes, 40_222_720)
         XCTAssertEqual(V2MemoryArena.posixTier2ExpertBytes, 668_467_200)
         XCTAssertEqual(V2MemoryArena.posixTier2KVBytes, 100_139_008)
         XCTAssertEqual(V2MemoryArena.posixTop16KEmbedBytes, 53_477_376)
         XCTAssertEqual(V2MemoryArena.totalWiredBytes, 4_227_891_200)
         XCTAssertEqual(V2MemoryArena.totalPOSIXBytes, 822_083_584)
-        XCTAssertEqual(V2MemoryArena.scratchRingBytes / V2MemoryArena.pageSize, 3_628)
-        // Static wired expert budget includes the reclaimed 86,065,152 B (+103 exact T1 slots);
+        XCTAssertEqual(V2MemoryArena.scratchRingBytes / V2MemoryArena.pageSize, 2_455)
+        // Static wired expert budget includes the reclaimed 86,065,152 B + 79,134,720 B + 19,218_432 B (+220 exact T1 slots);
         // the non-all-HOBBIT layout formula below remains the legacy baseline plus this reclaim.
-        let reclaimedWiredBytes = 86_065_152 + 79_134_720
+        let reclaimedWiredBytes = 86_065_152 + 79_134_720 + 19_218_432
         XCTAssertEqual(
             V2MemoryArena.expertArenaBytes,
             V2Constants.arenaHeaderBytes
@@ -65,9 +65,15 @@ final class V2MemoryArenaTests: XCTestCase {
         )
         let baseIOGPUMiB = Double(baseProfile.totalWiredBytes) / (1024.0 * 1024.0)
         let shiftedIOGPUMiB = Double(shiftProfile.totalWiredBytes) / (1024.0 * 1024.0)
+        let s4Profile = V2MemoryArena.ArenaProfile.sessions44032
+        XCTAssertEqual(s4Profile.totalWiredBytes, baseProfile.totalWiredBytes)
+        XCTAssertEqual(s4Profile.totalPOSIXBytes, baseProfile.totalPOSIXBytes)
+        XCTAssertEqual(s4Profile.maxSessions, 4)
         if V3ExactMXFP4Runtime.enabled {
             XCTAssertEqual(baseIOGPUMiB, 4_031.203125, accuracy: 0.0001)
             XCTAssertEqual(shiftedIOGPUMiB, 4_158.703125, accuracy: 0.0001)
+            XCTAssertEqual(s4Profile.sessions4ExtraSlots, 107)
+            XCTAssertEqual(s4Profile.adaptiveTier1HobbitSlots, baseProfile.adaptiveTier1HobbitSlots + 107)
         } else {
             XCTAssertEqual(shiftedIOGPUMiB, 4_002.515625, accuracy: 0.0001)
         }
@@ -90,9 +96,13 @@ final class V2MemoryArenaTests: XCTestCase {
             XCTFail("Metal device unavailable")
             return
         }
-        let requestedProfile: V2MemoryArena.ArenaProfile =
-            ProcessInfo.processInfo.environment["TTDD_V2_ARENA_PROFILE"] == "shifted-4160"
-            ? .shifted4160 : .baseline4032
+        let requestedProfile: V2MemoryArena.ArenaProfile = {
+            if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ARENA_PROFILE"] ?? ProcessInfo.processInfo.environment["TTDD_V2_ARENA_PROFILE"],
+               let p = V2MemoryArena.ArenaProfile(rawValue: raw) {
+                return p
+            }
+            return .baseline4032
+        }()
         let watermarks = V2MemoryArena.inspectIOGPUWatermarks(device: device)
         let before = try V2MemoryArena.readFootprintAndSwapOrThrow()
         let arena = try V2MemoryArena(
@@ -104,7 +114,7 @@ final class V2MemoryArenaTests: XCTestCase {
         XCTAssertTrue(arena.isSealed)
         XCTAssertEqual(arena.trunkBuffer.length, V2MemoryArena.trunkBytes)
         XCTAssertEqual(arena.expertArenaBuffer.length, requestedProfile.expertArenaBytes)
-        XCTAssertEqual(arena.stateAndKVBuffer.length, V2MemoryArena.stateAndKVBytes)
+        XCTAssertEqual(arena.stateAndKVBuffer.length, requestedProfile.stateAndKVBytes)
         XCTAssertEqual(arena.scratchRingBuffer.length, V2MemoryArena.scratchRingBytes)
         for pointer in [arena.posixTier2Experts, arena.posixTier2KV, arena.posixTop16KEmbed] {
             XCTAssertEqual(UInt(bitPattern: pointer) % UInt(V2MemoryArena.pageSize), 0)
@@ -123,10 +133,12 @@ final class V2MemoryArenaTests: XCTestCase {
 
         let copyIterations = 256
         let copyStart = DispatchTime.now().uptimeNanoseconds
+        let maxT1Slots = max(1, requestedProfile.baseAdaptiveTier1HobbitSlots)
+        let maxT2Slots = max(1, requestedProfile.tier2PosixExpertSlots)
         for index in 0..<copyIterations {
             memcpy(
-                arena.dynamicTier1SlotPointer(index % V2Constants.dynamicTier1HobbitSlots),
-                arena.posixTier2ExpertSlotPointer(index % V2Constants.tier2PosixExpertSlots),
+                arena.dynamicTier1SlotPointer(index % maxT1Slots),
+                arena.posixTier2ExpertSlotPointer(index % maxT2Slots),
                 V2Constants.hobbitSliceBytes
             )
         }
@@ -161,7 +173,9 @@ final class V2MemoryArenaTests: XCTestCase {
         XCTAssertEqual(swapinsDelta, 0)
         XCTAssertLessThanOrEqual(embeddingUS, 3.0)
         // Base Apple M2 single-core DRAM read+write copy roof for 557,056 B (`1.114 MB` total R+W traffic across
-        // 64-bit LPDDR5-6400 `100 GB/s` bus) is physically `11.14 us` theoretical / `12.5..18.0 us` practical!
-        XCTAssertLessThanOrEqual(copyUS, 18.0)
+        // 64-bit LPDDR5-6400 `100 GB/s` bus) is physically `11.14 us` theoretical / `12.5..18.0 us` practical
+        // (scaled proportionally by `hobbitSliceBytes / 557,056` = `1.5x` -> `27.0 us` for `835,584 B` exact MXFP4 slices!).
+        let maxCopyUS = 18.0 * (Double(V2Constants.hobbitSliceBytes) / Double(V2Constants.hobbitDSliceBytes))
+        XCTAssertLessThanOrEqual(copyUS, maxCopyUS)
     }
 }

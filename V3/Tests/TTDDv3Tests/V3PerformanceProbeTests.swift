@@ -10,6 +10,14 @@ final class V3PerformanceProbeTests: XCTestCase {
         return try V2TestSupport.canonicalBenchmarkPromptTokens(sourcePackagesRoot: src, rank: rank)
     }
 
+    private func officialServeArenaProfile() -> V2MemoryArena.ArenaProfile {
+        if let raw = ProcessInfo.processInfo.environment["TTDD_V3_ARENA_PROFILE"],
+           let p = V2MemoryArena.ArenaProfile(rawValue: raw) {
+            return p
+        }
+        return .sessions44032
+    }
+
     func testV3K0SingleAndFourSessionProbe() throws {
         guard ProcessInfo.processInfo.environment["TTDD_V3_PROBE"] == "1" else {
             throw XCTSkip("set TTDD_V3_PROBE=1 across all four ranks")
@@ -27,7 +35,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let prompt = try promptTokens(rank: rank)
@@ -90,7 +99,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let reader = try Mistral5NanoPackageReader(
@@ -156,7 +166,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let prompt = try promptTokens(rank: rank)
@@ -213,7 +224,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let reader = try Mistral5NanoPackageReader(
@@ -277,7 +289,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let prompt = try promptTokens(rank: rank)
@@ -352,7 +365,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let prompt = try promptTokens(rank: rank)
@@ -413,7 +427,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             loaderOptions: V2ArtifactLoader.Options(
                 verifyDigests: ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] != "1",
                 enforceProductionFileSizes: true,
-                preloadTier2WarmExperts: true
+                preloadTier2WarmExperts: true,
+                arenaProfile: officialServeArenaProfile()
             )
         )
         let prompt = try promptTokens(rank: rank)

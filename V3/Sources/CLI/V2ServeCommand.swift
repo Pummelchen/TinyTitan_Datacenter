@@ -123,12 +123,22 @@ public enum V2ServeCommand {
         }
 
         let skipDigests = ProcessInfo.processInfo.environment["TTDD_V2_SKIP_SHA256"] == "1"
-        let useShifted4160 = ProcessInfo.processInfo.environment["TTDD_V2_ARENA_PROFILE"] == "shifted-4160"
+        let requestedProfile: V2MemoryArena.ArenaProfile = {
+            let env = ProcessInfo.processInfo.environment
+            if let raw = env["TTDD_V3_ARENA_PROFILE"] ?? env["TTDD_V2_ARENA_PROFILE"],
+               let p = V2MemoryArena.ArenaProfile(rawValue: raw) {
+                return p
+            }
+            if let rawMax = env["TTDD_V3_MAX_SESSIONS"], let maxS = Int(rawMax) {
+                return (1...4).contains(maxS) ? .sessions44032 : .baseline4032
+            }
+            return .sessions44032
+        }()
         let loaderOptions = V2ArtifactLoader.Options(
             verifyDigests: !skipDigests,
             enforceProductionFileSizes: true,
             preloadTier2WarmExperts: ProcessInfo.processInfo.environment["TTDD_V2_PRELOAD_TIER2"] != "0",
-            arenaProfile: useShifted4160 ? .shifted4160 : .baseline4032
+            arenaProfile: requestedProfile
         )
 
         let runner = try V2DistributedModelRunner(

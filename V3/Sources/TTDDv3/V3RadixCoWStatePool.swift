@@ -219,7 +219,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         sessionID: Int,
         speculativeSlot: Int
     ) throws -> Int {
-        guard (0..<Self.maxSessions).contains(sessionID) else {
+        guard (0..<configuredMaxSessions).contains(sessionID) else {
             throw StatePoolError.invalidSession(sessionID)
         }
         os_unfair_lock_lock(&lock)
@@ -227,7 +227,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         guard sessionActive[sessionID] else {
             throw StatePoolError.sessionNotOpen(sessionID)
         }
-        guard (0..<Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots).contains(speculativeSlot),
+        guard (0..<configuredGDPSpineAndSpecCount).contains(speculativeSlot),
               specGDPInUse.contains(speculativeSlot)
         else {
             throw StatePoolError.invalidGDPSlot(speculativeSlot)
@@ -333,9 +333,12 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     // Exact tokens for the current partial tail. Storing them lets fragmented
     // appends use the same one-shot XXH64 as an aligned 64-token append.
     private var sessionPartialTokens: [[Int]]
-    // Dynamic mapping from sessionID (0..<16) -> active full-model GDP spine slot (0..<52).
+    // Dynamic mapping from sessionID (0..<configuredMaxSessions) -> active full-model GDP spine slot.
     // Allows `O(1)` zero-copy Tree-GDP state commits by swapping with a speculative scratch slot!
     private var sessionSpineSlots: [Int]
+    public let configuredMaxSessions: Int
+    private let configuredGDPSpineAndSpecCount: Int
+    private let configuredGDPTotalSlots: Int
 
     // GDP slots
     private var freeSpecGDPSlots: [Int]
@@ -364,14 +367,24 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     }
 
     public init(arena: V2MemoryArena? = nil, kvDiskDirectory: URL? = nil) {
+        let profile = arena?.profile ?? .baseline4032
+        let isS4Profile = (profile == .sessions44032)
+        let maxSess = isS4Profile ? 4 : Self.maxSessions
+        let specCount = isS4Profile ? 8 : Self.gdpSpecScratchSlots
+        let ckptCount = isS4Profile ? 3 : Self.gdpPrefixCheckpointSlots
+        let totalGDP = maxSess + specCount + ckptCount
+        let stateLimit = arena?.stateAndKVBuffer.length ?? profile.stateAndKVBytes
         precondition(
-            Self.gdpPoolOffset + Self.gdpPoolBytes <= V2MemoryArena.stateAndKVBytes,
-            "stateAndKVBuffer sub-allocations exceed 368.00 MiB"
+            Self.gdpPoolOffset + totalGDP * Self.gdpFullModelSlotBytes <= stateLimit,
+            "stateAndKVBuffer sub-allocations exceed profile stateAndKVBytes (\(stateLimit) B)"
         )
         precondition(
             Self.mtpKVPoolBytes <= 2_936_012,
             "MTP Block-40 KV exceeds 2.80 MiB ceiling"
         )
+        self.configuredMaxSessions = maxSess
+        self.configuredGDPSpineAndSpecCount = maxSess + specCount
+        self.configuredGDPTotalSlots = totalGDP
 
         self.stateAndKVBase = arena?.stateAndKVBuffer.contents()
         self.posixTier2KVBase = arena?.posixTier2KV
@@ -414,13 +427,13 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         self.tier2Q4PageCount = 0
         self.freeIndexerBlocks = Array((0..<Self.maxPagesPerSession).reversed())
 
-        self.sessionActive = [Bool](repeating: false, count: Self.maxSessions)
-        self.sessionTokenCount = [Int](repeating: 0, count: Self.maxSessions)
-        self.sessionPages = [[Int]](repeating: [], count: Self.maxSessions)
-        self.sessionChainHashes = [[UInt64]](repeating: [], count: Self.maxSessions)
-        self.sessionPartialTokens = [[Int]](repeating: [], count: Self.maxSessions)
-        self.sessionSpineSlots = Array(0..<Self.maxSessions)
-        self.freeSpecGDPSlots = Array((Self.gdpSessionSpineSlots..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).reversed())
+        self.sessionActive = [Bool](repeating: false, count: maxSess)
+        self.sessionTokenCount = [Int](repeating: 0, count: maxSess)
+        self.sessionPages = [[Int]](repeating: [], count: maxSess)
+        self.sessionChainHashes = [[UInt64]](repeating: [], count: maxSess)
+        self.sessionPartialTokens = [[Int]](repeating: [], count: maxSess)
+        self.sessionSpineSlots = Array(0..<maxSess)
+        self.freeSpecGDPSlots = Array((maxSess..<(maxSess + specCount)).reversed())
     }
 
     deinit {
@@ -464,7 +477,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     // MARK: - Session Allocation, Radix-CoW Append & O(1) Prefix Fork
 
     public func openSession(_ sessionID: Int) throws {
-        guard (0..<Self.maxSessions).contains(sessionID) else {
+        guard (0..<configuredMaxSessions).contains(sessionID) else {
             throw StatePoolError.invalidSession(sessionID)
         }
         os_unfair_lock_lock(&lock)
@@ -475,7 +488,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     }
 
     public func closeSession(_ sessionID: Int) throws {
-        guard (0..<Self.maxSessions).contains(sessionID) else {
+        guard (0..<configuredMaxSessions).contains(sessionID) else {
             throw StatePoolError.invalidSession(sessionID)
         }
         os_unfair_lock_lock(&lock)
@@ -488,7 +501,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     /// Appends `tokens` to `sessionID`, automatically reusing full `64`-token Radix-CoW prefix chunks (`0` KV bytes copied!)
     /// and Copy-on-Write cloning any shared partial tail page (`refCount > 1`) before mutation.
     public func appendTokens(sessionID: Int, tokens: [Int]) throws {
-        guard (0..<Self.maxSessions).contains(sessionID) else {
+        guard (0..<configuredMaxSessions).contains(sessionID) else {
             throw StatePoolError.invalidSession(sessionID)
         }
         guard !tokens.isEmpty else { return }
@@ -631,8 +644,8 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     /// Forks `sourceSession` into `targetSession` in `O(pages)` metadata operations (`0` KV page copies;
     /// copies only the `3.77 MiB` `GDP` recurrent spine state in `~55 us`!).
     public func forkSession(from sourceSession: Int, to targetSession: Int) throws {
-        guard (0..<Self.maxSessions).contains(sourceSession),
-              (0..<Self.maxSessions).contains(targetSession),
+        guard (0..<configuredMaxSessions).contains(sourceSession),
+              (0..<configuredMaxSessions).contains(targetSession),
               sourceSession != targetSession
         else {
             throw StatePoolError.invalidSession(targetSession)
@@ -684,13 +697,13 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     /// Batch-forks `sourceSession` into multiple `targetSessions` (`e.g. 1..<16` = 15 forks) in ONE parallel memory sweep,
     /// reading `sourceSession`'s `3.77 MiB` `GDP` spine state into L2 cache ONCE and writing all target slots across P/E cores (`< 0.90 ms` for 15 forks!).
     public func forkSessionBatch(from sourceSession: Int, to targetSessions: [Int]) throws {
-        guard (0..<Self.maxSessions).contains(sourceSession) else {
+        guard (0..<configuredMaxSessions).contains(sourceSession) else {
             throw StatePoolError.invalidSession(sourceSession)
         }
         var uniqueTargets: [Int] = []
         uniqueTargets.reserveCapacity(targetSessions.count)
         for t in targetSessions {
-            guard (0..<Self.maxSessions).contains(t), t != sourceSession, !uniqueTargets.contains(t) else {
+            guard (0..<configuredMaxSessions).contains(t), t != sourceSession, !uniqueTargets.contains(t) else {
                 throw StatePoolError.invalidSession(t)
             }
             uniqueTargets.append(t)
@@ -784,7 +797,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             guard isCurrentPrefix else {
                 throw StatePoolError.missingGDSPrefixCheckpoint(plan.prefixHash)
             }
-            let checkpointRange = (Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)..<Self.gdpTotalSlots
+            let checkpointRange = configuredGDPSpineAndSpecCount..<configuredGDPTotalSlots
             guard checkpointRange.contains(where: { !checkpointGDPInUse.contains($0) }) else {
                 throw StatePoolError.outOfGDPSlots
             }
@@ -849,7 +862,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     ) throws {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        guard (0..<Self.maxSessions).contains(targetSession) else {
+        guard (0..<configuredMaxSessions).contains(targetSession) else {
             throw StatePoolError.invalidSession(targetSession)
         }
         guard sessionActive[targetSession] else { throw StatePoolError.sessionNotOpen(targetSession) }
@@ -875,7 +888,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 throw StatePoolError.invalidCheckpointRestore("refCount overflow for page \(pid)")
             }
         }
-        guard ((Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)..<Self.gdpTotalSlots).contains(checkpoint.gdpCheckpointSlot),
+        guard (configuredGDPSpineAndSpecCount..<configuredGDPTotalSlots).contains(checkpoint.gdpCheckpointSlot),
               checkpointGDPInUse.contains(checkpoint.gdpCheckpointSlot),
               radixGDPCheckpoints[checkpoint.prefixHash] == checkpoint.gdpCheckpointSlot else {
             throw StatePoolError.invalidCheckpointRestore("GDP checkpoint slot is no longer owned")
@@ -1061,7 +1074,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         into sessionID: Int,
         payload: PrefixSnapshotPayload
     ) throws {
-        guard (0..<Self.maxSessions).contains(sessionID) else {
+        guard (0..<configuredMaxSessions).contains(sessionID) else {
             throw StatePoolError.invalidSession(sessionID)
         }
         let tokenCount = payload.tokens.count
@@ -1296,7 +1309,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
         defer { os_unfair_lock_unlock(&lock) }
         precondition(Set(slots).count == slots.count, "duplicate GDP slot release")
         precondition(slots.allSatisfy {
-            (0..<(Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)).contains($0)
+            (0..<configuredGDPSpineAndSpecCount).contains($0)
                 && specGDPInUse.contains($0)
                 && !sessionSpineSlots.contains($0)
         }, "release of an unowned GDP slot")
@@ -1316,7 +1329,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
             externalGDSCheckpointSlots.insert(existing)
             return existing
         }
-        let checkpointRange = (Self.gdpSessionSpineSlots + Self.gdpSpecScratchSlots)..<Self.gdpTotalSlots
+        let checkpointRange = configuredGDPSpineAndSpecCount..<configuredGDPTotalSlots
         guard let slot = checkpointRange.first(where: { !checkpointGDPInUse.contains($0) }) else {
             throw StatePoolError.outOfGDPSlots
         }
@@ -1336,7 +1349,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     /// the same prefix return the existing O(1) checkpoint instead of copying again.
     @discardableResult
     public func saveGDSPrefixCheckpoint(prefixHash: UInt64, sourceSession: Int) throws -> Int {
-        guard (0..<Self.maxSessions).contains(sourceSession) else {
+        guard (0..<configuredMaxSessions).contains(sourceSession) else {
             throw StatePoolError.invalidSession(sourceSession)
         }
         os_unfair_lock_lock(&lock)
@@ -1515,7 +1528,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
                 throw StatePoolError.stateInvariant("stale Radix index entry")
             }
         }
-        for session in 0..<Self.maxSessions {
+        for session in 0..<configuredMaxSessions {
             let ids = sessionPages[session]
             guard ids.count == sessionChainHashes[session].count else {
                 throw StatePoolError.stateInvariant("session page/hash count mismatch")
@@ -1547,7 +1560,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
     }
 
     public func sessionView(_ sessionID: Int) -> SessionKVView {
-        precondition((0..<Self.maxSessions).contains(sessionID), "invalid session slot \(sessionID)")
+        precondition((0..<configuredMaxSessions).contains(sessionID), "invalid session slot \(sessionID)")
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         return SessionKVView(
@@ -2196,7 +2209,7 @@ public final class V2RadixCoWStatePool: @unchecked Sendable {
 
     private func activeKVPageIDsLocked() -> Set<Int> {
         var active: Set<Int> = []
-        for session in 0..<Self.maxSessions where sessionActive[session] {
+        for session in 0..<configuredMaxSessions where sessionActive[session] {
             let ids = sessionPages[session]
             for pid in ids.suffix(32) { active.insert(pid) } // top-2,048 tokens
             if let tail = ids.last, let meta = pages[tail], meta.tokenFill < Self.kvPageTokens {
