@@ -1,0 +1,29 @@
+[
+  {
+    "step": 10,
+    "loss": 9.582864761352539,
+    "tokens": 160,
+    "elapsed_s": 1.33,
+    "train_tok_s": 120.4,
+    "gpu_active_gib": 1.538,
+    "gpu_cache_gib": 0.588
+  },
+  {
+    "step": 20,
+    "loss": 9.382794380187988,
+    "tokens": 320,
+    "elapsed_s": 2.41,
+    "train_tok_s": 132.8,
+    "gpu_active_gib": 1.538,
+    "gpu_cache_gib": 0.588
+  },
+  {
+    "step": 30,
+    "loss": 13.779552459716797,
+    "tokens": 480,
+    "elapsed_s": 3.46,
+    "train_tok_s": 138.6,
+    "gpu_active_gib": 1.538,
+    "gpu_cache_gib": 0.588
+  }
+]
