@@ -1,0 +1,12 @@
+--- a/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift
++++ b/V3/Sources/Mistral5Nano/NanoDistributedBackend.swift
+@@ -2402,6 +2402,9 @@
+         }
+         try flushDeferredFinalTailIfNeeded()
+         let hidden = Mistral5NanoModelGeometry.hiddenSize
++        NanoDHTCapture.shared?.record(
++            rank: rank, position: processedTokens, token: token,
++            hiddenBuf: state.finalHiddenBuf)
+         if let mtp = mtpDraftEngine, mediaEmbedding == nil {
+             if mtpPendingEagleHiddens.count == hidden && mtpPendingEagleTokens.isEmpty {
+                 mtpPendingEagleTokens.append(token)
