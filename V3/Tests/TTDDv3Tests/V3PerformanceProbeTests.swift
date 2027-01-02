@@ -356,17 +356,22 @@ final class V3PerformanceProbeTests: XCTestCase {
             sessionID: 0, promptTokens: prompt, captureAlignedPrefixCheckpoint: false
         )
         var measured: [Int] = []
+        var stepUs: [Double] = []
         for step in 0..<(warmup + steps) {
+            let t0 = V2Trace.continuousTimeMicroseconds()
             let out = try runner.stepDecodeTreeMTP(activeSessions: [
                 .init(sessionID: 0, rootTokenID: next, sampling: sampling)
             ])
+            let dt = V2Trace.continuousTimeMicroseconds() - t0
             let res = out.sessionResults[0]
             if step >= warmup {
                 measured.append(contentsOf: res.acceptedTokens)
                 measured.append(res.bonusToken)
+                stepUs.append(dt)
             }
             next = res.bonusToken
         }
+        let totalUs = max(1.0, stepUs.reduce(0, +))
         V2Trace.emit([
             "task": "V3-TREE-STOCHASTIC-PROBE",
             "rank": rank,
@@ -374,6 +379,8 @@ final class V3PerformanceProbeTests: XCTestCase {
             "emitted": measured.count,
             "seq_head": Array(measured.prefix(8)),
             "seq_tail": Array(measured.suffix(4)),
+            "step_ms": totalUs / 1_000.0 / Double(max(1, steps)),
+            "tok_s": Double(measured.count) / (totalUs / 1_000_000.0),
         ])
     }
 

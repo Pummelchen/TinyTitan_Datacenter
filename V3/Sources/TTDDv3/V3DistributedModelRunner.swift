@@ -1077,6 +1077,9 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     private static let v3FuseGDPHistV1 = ProcessInfo.processInfo.environment["TTDD_V3_FUSE_GDP_HIST_V1"] != "0"
     private static let v3SharedBeforeSlot = ProcessInfo.processInfo.environment["TTDD_V3_SHARED_BEFORE_SLOT"] == "1"
     private static let v3AsyncPump = ProcessInfo.processInfo.environment["TTDD_V3_ASYNC_PUMP"] != "0"
+    private static let v3HelperKeepParked = ProcessInfo.processInfo.environment["TTDD_V3_HELPER_KEEP_PARKED"] != "0"
+    private static let v3PrefixAsyncStore = ProcessInfo.processInfo.environment["TTDD_V3_PREFIX_ASYNC_STORE"] != "0"
+    private static let prefixStoreQueue = DispatchQueue(label: "ttdd.v3.prefix-store", qos: .utility)
     private static let v3ExecWorker = ProcessInfo.processInfo.environment["TTDD_V3_EXEC_WORKER"] == "1"
     private static let v3ForceSplitK: Int? = {
         if let raw = ProcessInfo.processInfo.environment["TTDD_V3_FORCE_SPLITK"], let v = Int(raw), v >= 1, v <= 16 {
@@ -1540,6 +1543,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws -> (hopMicroseconds: Double, p50Microseconds: Double, p99Microseconds: Double, nvmeReadsDelta: Int) {
         stepLock.lock()
         defer { stepLock.unlock() }
+        if Self.v3HelperKeepParked { ringEngine.setHelperPause(false) }
         let pauseRingHelper = ProcessInfo.processInfo.environment["TTDD_V2_RING_HELPER_PAUSE"] == "1"
         if pauseRingHelper {
             ringEngine.setHelperPause(true)
@@ -2680,6 +2684,12 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
             indexerData: payload.indexerPages,
             gdpData: payload.gdpState
         )
+        if Self.v3PrefixAsyncStore {
+            Self.prefixStoreQueue.async {
+                _ = V2PrefixDiskCache.store(snapshot, warmExperts: warm, cache: cache)
+            }
+            return true
+        }
         return V2PrefixDiskCache.store(snapshot, warmExperts: warm, cache: cache)
     }
 
@@ -3077,6 +3087,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws -> Int {
         stepLock.lock()
         defer { stepLock.unlock() }
+        if Self.v3HelperKeepParked { ringEngine.setHelperPause(false) }
 
         let B = tokens.count
         precondition((1...32).contains(B))
@@ -3416,7 +3427,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
         // contention unless the parallel single-frame allreduce path is enabled.
         let helperParallel = Self.v3RingParallel
         if !helperParallel { ringEngine.setHelperPause(true) }
-        defer { if !helperParallel { ringEngine.setHelperPause(false) } }
+        defer { if !helperParallel && !Self.v3HelperKeepParked { ringEngine.setHelperPause(false) } }
         return try stepDecodeK0Locked(
             activeSessions: activeSessions,
             useProfile0LosslessMXFP4: Self.v3Profile0,
@@ -3621,6 +3632,7 @@ public final class V2DistributedModelRunner: @unchecked Sendable, V2Qualificatio
     ) throws -> V2TreeMTPStepOutput {
         stepLock.lock()
         defer { stepLock.unlock() }
+        if Self.v3HelperKeepParked { ringEngine.setHelperPause(false) }
 
         let S = activeSessions.count
         let partition = try V2AdaptiveWaveEngine.partition(activeSessions: S)
