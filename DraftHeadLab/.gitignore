@@ -26,3 +26,4 @@ reports/*.json
 __pycache__/
 *.pyc
 .build/
+.venv/
