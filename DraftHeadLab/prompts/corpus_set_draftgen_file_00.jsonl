@@ -1,0 +1,200 @@
+{"domain": 1, "prompt": "In Swift 6 strict concurrency mode, the compiler rejects passing a task-isolated class instance into an @Sendable closure. Walk through why @isolated(any) does not fully solve this and what the recommended migration path is.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the difference between an actor and a @MainActor class when protecting a shared mutable cache, and when does each add unnecessary suspension?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use NEON vfmaq_f32 for fused multiply-add in a BF16 matrix multiplication kernel on Apple M2.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Compare MTLBuffer storage modes (shared, managed, private) for unified memory on Apple Silicon.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Why does the C99 aliasing model matter when a copy kernel reads through a restrict pointer, and what breaks if you drop the qualifier?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Suppose a four-node ring network loses one node during peak traffic. Which recovery strategy — ring repair, re-sharding, or graceful degradation — minimizes p99 latency?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Design a zero-copy JSON parser in C99 that memory-maps the input and avoids intermediate buffers.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "My Swift Package Manager project needs platform-specific products for macOS and iOS. How do I structure the targets and conditional dependencies?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "I only have a crash log with a symbolicated stack trace and raw register dump. What's the fastest way to reconstruct the faulting instruction?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How would you set up profile-guided optimization for a Swift application that spends most of its time in JSON decoding?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What alignment guarantees does C99 give for structs containing long long members, and why does it matter for NEON load/store efficiency?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "In a distributed system with quorum-based consensus, how does node count affect write latency and fault tolerance?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Swift 6: what's the right way to aggregate errors from concurrent async let calls instead of failing on the first one?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Is volatile sufficient to implement a spinlock in strict C99, or do you need atomics?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Pointer authentication on Apple Silicon: what does it protect against, and how does it interact with JIT'd code?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "When should a Metal compute pass share state with a render pass, and what are the synchronization pitfalls?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Two threads writing adjacent counters on the same cache line. What's the fix, and how do you measure false sharing impact?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "kqueue vs epoll: which event loop design scales better for thousands of short-lived connections on macOS?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What are the real-world pitfalls of setjmp/longjmp in a C99 codebase, and when is it still justified?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "The linker is stripping symbols I need from a static Swift library. How do I diagnose and fix dead-strip behavior?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do default argument promotions in C99 variadic functions affect passing float and short values?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "RDMA vs TCP for node-to-node inference serving on a small cluster: what's the actual tradeoff in latency and operational complexity?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "In Swift 6, how do you make a generic collection type Sendable without losing flexibility?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Metal shader threadgroup memory vs device memory: when does each give better performance for a reduction kernel?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How should allocation strategy change on a NUMA-aware multi-node cluster versus a single-socket machine?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What does a minimal fuzzing harness for a C99 JSON parser look like, and which bug classes does it catch first?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Backpressure in a streaming pipeline: what are the tradeoffs between bounded queues, credit-based flow control, and dropping?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Why does dlopen resolve symbols in the order it does, and how does that surprise people with Swift static libraries?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Task cancellation in Swift: how does structured concurrency propagate cancellation through nested tasks and what can go wrong?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Bit fields and endianness: what portable techniques exist in C99 for writing a wire-format struct?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Metal indirect draw commands: how do you drive a particle system without CPU round-trips?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Zero-copy gRPC streaming in Swift: what does true zero-copy require end to end?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Compile-time vs runtime dispatch for NEON code paths: how do you decide, and what does the cost look like?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "A crash log shows a faulting address near zero. What are the most common causes and how do you confirm each?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Strict aliasing and memcpy of overlapping regions: what does the standard actually say, and what do compilers do?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Actor mailbox overflow: what strategies exist to keep a hot actor from dropping messages?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Profile-guided optimization for the Swift runtime itself: what do you profile and what do you expect to gain?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Design a memory pool allocator for fixed-size records in C99. What are the failure modes?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Swift 6 data race warnings appear when bridging UIKit callbacks. What's the idiomatic fix?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Tensor tiling for GPU cache locality: how do you choose tile size on Apple M2?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Why do ring buffers use power-of-two sizes, and what does that buy you in C99?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Distributed tracing overhead: what budget is reasonable for a latency-sensitive inference service?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Metal pipeline state compilation caching: how do you avoid shader compile stalls at app launch?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "aligned_alloc in C99: what are the common pitfalls with size and alignment arguments?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Swift concurrency meets CoreBluetooth: how do you safely bridge callback-based APIs into async/await?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Write-ahead logging on flash storage: what ordering guarantees matter and where do they come from?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Branch prediction in a hot decode loop: what patterns hurt, and how do you restructure?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Swift @resultBuilder for a shader DSL: what are the limits and how do you test the result?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Cross-node clock synchronization: what minimum guarantee do you need for causal ordering, and what protocol gives it?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "The concurrency checker flags a false positive in a pattern I know is safe. How do you reason about and document that?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Design a Swift plugin interface for loading Yahoo Finance time-series data with automatic retry and caching.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Python function to compute exponential moving average from a pandas DataFrame with missing value handling.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How would you validate a JSON schema for corporate financial statements before ingestion?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "TimescaleDB vs InfluxDB vs DuckDB for a tick archive: what decides it?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Candlestick resampling with irregular gaps: what's the correct way to handle missing bars?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Swift plugin architecture: how do you support hot-reload without restarting the host app?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Computing a correlation matrix on noisy financial data: what numerical stability tricks matter?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Rate-limit backoff for a market data API: what policy balances throughput against fairness?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Generating PDF financial reports from JSON: what template engine approach scales?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Cross-checking ticker metadata across two vendors: what validation rules catch the most errors?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Streaming CSV ingestion at millions of rows: where does a Python pipeline bottleneck first?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Historical FX rates for currency conversion: how do you handle rate vintage and restatements?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Sandboxing Swift plugins: what capability model do financial integrations actually need?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Outlier detection in OHLCV data: what methods survive bad prints from thin markets?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Schema evolution for a vendor feed that changes quarterly: what migration strategy hurts least?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Dividend adjustment in price series: back-adjusted vs forward-adjusted, and when does each mislead?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Idempotent ETL jobs: what design makes a failed run safe to replay?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "A rule DSL for a financial calculation engine: how much expressiveness before it becomes unmaintainable?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "SQLite vs Parquet for storing tick archives: what query patterns decide it?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "WebSocket feed reconnection with snapshot recovery: what's the minimal correct protocol?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Dependency injection for Swift plugins: what pattern keeps the host and plugin boundaries clean?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Backtest harness data leakage: what are the subtle ways future information creeps in?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "JSON schema for corporate actions: how do you model splits, dividends, and spin-offs in one structure?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Batch vs incremental indicator computation: when does incremental correctness become harder than it's worth?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Multi-source price reconciliation: what tolerance and tie-break rules do you need?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Swift async plugin lifecycle hooks: how do you guarantee cleanup on host shutdown?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "YAML config vs code config for data pipelines: what's the right split?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Data contract testing between services: what's the cheapest test that catches breaking changes?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Timezone handling for market hours: what are the classic bugs in session boundary logic?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Parquet row-group pruning: how do you lay out data so time-range queries skip the most?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Plugin observability: what metrics from a financial plugin earn the right to page someone?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Ticker symbol normalization across exchanges: what rules prevent silent collisions?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Cache invalidation for fundamentals data: what TTL and event-driven mix works?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Type hints for financial DataFrames: what annotations actually help tooling?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Report templating with placeholders: how do you keep templates data-driven without becoming opaque?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Graceful degradation when a vendor API is down: what fallbacks preserve trust in the output?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Secret management for API keys in a plugin host: what pattern avoids keys in config files?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Unit test fixtures for financial functions: what fixture strategy catches rounding regressions?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Data lineage tracking: what minimum metadata makes a pipeline auditable?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Semantic versioning for Swift plugins: what breaks when a plugin depends on host types?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Rolling window joins in pandas: what's the efficient way to compute trailing statistics?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Schema registry for event streams: what compatibility checks prevent downstream breakage?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "FX hedge PnL attribution: how do you decompose returns into spot and forward moves?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "JSON Pointer for partial updates: when is it the right tool and when does it get ugly?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Hot-swapping a plugin without downtime: what state must survive the swap?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Data quality SLAs: what monitors catch silent drift in a financial feed?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Decimal vs float for money in Python: what are the exact failure modes of each?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Benchmarking plugin load time: what should you measure beyond wall clock?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Audit logs for regulatory compliance: what events must be immutable and why?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Migrating from REST polling to an event bus: what sequencing avoids double-processing?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Derive the quantization error bounds for symmetric INT8 quantization with group size 64.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the difference between grouped-query attention and multi-query attention in terms of KV cache memory.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Implement a radix-select top-K algorithm in C99 for float32 scores.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What exactly is the MXFP4 format, and where does its dynamic range break down?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Speculative decoding: how does draft acceptance rate translate into end-to-end speedup?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "KV cache compression: which eviction policies degrade long-context quality least?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Fusing LSTM cell operations with NEON: what's the optimal reduction order?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Softmax numerical stability: why does the max-subtraction trick work and what does it cost?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Tensor parallelism vs pipeline parallelism: when does each win on a 4-node cluster?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "FP16 vs BF16: what range and precision tradeoff matters for inference?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "INT4 weight packing: how do you design dequantization for SIMD throughput?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "RoPE in floating point: what precision issues appear at long context lengths?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Flash attention: what's the memory complexity argument, and where does it stop holding?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Training a speculative draft head: what objective maximizes acceptance without hurting quality?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Quantization-aware training vs post-training quantization: what's the cost-benefit for LLMs?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Temperature and top-p sampling kernels: what makes them branch-free?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Batched matmul tiling on Apple M2: how does cache hierarchy shape the kernel?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Layer norm fusion with residual addition: what does the fused kernel look like in C99?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Kahan summation: when does naive accumulation actually matter in a reduction?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Tree attention for speculative decoding: how does the mask structure work?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Per-channel vs per-tensor quantization scales: what accuracy and speed do you trade?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Positional encoding alternatives to RoPE: what's the long-context evidence?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Cache-aware attention for long context: what patterns beat naive O(n squared) in practice?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Integer overflow in quantized operations: where do intermediate results need wider types?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "LoRA merge vs runtime adapters: what's the latency and flexibility tradeoff?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Mixture-of-experts inference: how does routing sparsity change the memory access pattern?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Decoding latency vs throughput: what batching heuristic serves interactive users best?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Quantizing the KV cache to 8 bits: what quality loss appears at what context lengths?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Beam search vs top-p for draft generation: which pairs better with speculative decoding?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Prefill vs decode phases: why does each need a different optimization strategy?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Quantizing embeddings: what makes token embeddings more sensitive than weight matrices?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Auto-vectorization limits: what loop patterns defeat the compiler and how do you fix them?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Numerical reproducibility across GPUs: what causes bit-level divergence?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Gradient-free pruning criteria: what signal predicts minimal accuracy loss?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Tokenizer batching padding waste: what packing strategies reduce it?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Speculative draft head architecture: what capacity and context does the draft actually need?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Mixed-precision accumulation in matmul: when does fp32 accumulation matter?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Attention pattern sparsity: what structures can be exploited without quality loss?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Chunked prefill scheduling: how do you balance time-to-first-token against throughput?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "INT8 GEMM micro-kernel design: what register blocking maximizes NEON utilization?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Entropy-based early exit: what threshold policy balances speed and confidence?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Weight-only vs activation quantization: what breaks when activations go out of range?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Pipeline bubbles in multi-node inference: what causes them and how do you measure?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Deterministic sampling from float logits: what makes tie-breaking reproducible?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Distilled draft model capacity: what's the point of diminishing returns?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Ring attention for long documents: how does it interact with KV cache eviction?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Quantization zero-point selection: what does a non-zero zero-point cost?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "SIMD width vs memory bandwidth: what does the roofline say about your kernel?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Inference server batching: what heuristics adapt batch size to load?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Perplexity vs task metrics: when does lower perplexity not mean better outputs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Analyze the liquidity risk factors disclosed in a typical mid-cap company's 10-K.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you compute the Sharpe ratio from a daily return time series, and what assumptions break it?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Compare DCF and comparable-company valuation methods for a mid-cap tech stock.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Mean-variance optimization: what are the classic failure modes with real inputs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Momentum vs value: what does factor timing research actually support?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Reading interest rate risk disclosures: what tells you more than the sensitivity table?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Kelly criterion position sizing: why do practitioners use fractional Kelly?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Earnings surprises and post-earnings drift: what drives the drift?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Drawdown analysis: how do recovery times and depth interact in portfolio risk?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Computing weighted average cost of capital: what are the most contested inputs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "RSI divergence: when is it a real signal and when is it noise?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Portfolio rebalancing frequency: what do transaction costs and drift say?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Credit spread analysis: what does a widening spread tell you that default rates don't?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "MiFID II and similar regulations: what operational changes did they force on trading desks?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Working capital cycle: what does inventory turnover reveal about business quality?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Options-based hedging for an equity portfolio: what's the cost-benefit vs selling?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Quality factors: how do ROIC and accruals separate durable winners?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Time-series momentum in commodity futures: what makes it different from equities?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "EV/EBITDA for cyclicals: what cycle position adjustments matter?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Risk parity allocation: what are the criticisms that actually hold water?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Earnings call transcript sentiment: what signals survive scrutiny?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Dividend sustainability: what coverage ratios and trends matter most?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Correlation regime shifts: how do you detect and respond to them?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Stop-losses vs volatility targeting: what does each protect against?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Custody and segregated accounts: what legal protections matter to an investor?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Same-store sales analysis: what does it reveal that revenue growth hides?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Convertible bond valuation: what are the embedded options worth?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Macro scenario analysis: how do you build stress scenarios that aren't just tail events?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Tax-loss harvesting: what rules and wash-sale windows constrain it?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Factor crowding: how do you measure it and what does it imply?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Peer group selection for comparables: what makes or breaks the analysis?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Cash flow statement red flags: what patterns precede restatements?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Buybacks vs dividends: what does each signal about management confidence?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Carry trade unwinding: what conditions precede a rapid unwind?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Analyst target anchoring: what behavioral biases distort price targets?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Margin of safety in DCF: what makes a defensible discount?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Yield curve and sector rotation: what does the evidence actually show?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Liquidity-adjusted VaR: what does the adjustment add?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "ESG screening: what's the return impact and who benefits?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Merger arbitrage spreads: what does the spread distribution tell you?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Pension liability discounting: what rate assumptions drive the liability?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Slippage modeling in algorithmic trading: what market microstructure inputs matter?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Concentration risk limits: how do you set position caps that survive scrutiny?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Earnings quality: what does the accruals ratio predict?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Inflation-linked bonds: how do breakevens embed inflation expectations?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Investment committee memos: what structure forces honest analysis?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Option skew reading: what does the skew surface tell you about risk pricing?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Supply chain working capital: what does cash conversion cycle reveal?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "AUM flows and small caps: how do passive flows move prices?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "The disposition effect: what does the evidence say about selling winners?", "source": "set_draftgen"}

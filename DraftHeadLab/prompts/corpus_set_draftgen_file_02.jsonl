@@ -1,0 +1,200 @@
+{"domain": 1, "prompt": "What does @TaskLocal give you in Swift concurrency that plain task storage cannot, and where do people misuse it?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a custom async sequence in Swift 6 that yields results from a C callback without data races.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What are the signal-safety rules in C99, and why can most library calls not be made from a signal handler?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Write a NEON kernel that computes the dot product of two float32 vectors with 4-way unrolling on Apple M2.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Metal subgroup operations: how do you use them for a fast parallel reduction, and what are the portability limits?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How does Raft handle leader election under network partitions, and what does that mean for your consistency guarantees?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the difference between a CRDT and a consensus-based replication strategy for a distributed cache?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Ring networks: how do you implement fair scheduling so that one heavy node cannot starve the others?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use guard pages to detect stack overflow and heap corruption in a C99 application.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What does AddressSanitizer actually detect, and what class of bugs does it miss that Valgrind catches?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you build a Swift Package Manager plugin that generates code at build time?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain the difference between a binary target and a source target in SPM, and when each is appropriate.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to profile a Swift app with Instruments to find allocation hotspots?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you read a core dump from a crashed Swift process and map addresses back to source?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What are the memory ordering requirements for a lock-free stack in C11, and how do you test it?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement zero-copy file reading with mmap and what the failure modes are on Apple Silicon.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the cost of a software TLB miss on ARM64, and how do you reduce TLB pressure in a large-array kernel?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you design a distributed rate limiter that works across nodes without a central coordinator?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use Swift's CheckedContinuation to bridge a one-shot C callback into async code safely.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the difference between a bounded and unbounded channel in a concurrent pipeline, and how does each fail?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a ring buffer that supports both single-reader and multi-reader modes in C99?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What does the Metal memoryless depth attachment buy you, and when is it not worth the complexity?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to debug a Metal shader that produces subtly wrong results only on certain GPUs.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to handle graceful shutdown in a multi-node distributed service?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use pointer authentication codes to harden a C99 application against ROP?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a thread pool with work stealing in C11 and why it beats a fixed pool.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the performance impact of Swift's dynamic dispatch versus protocol witness tables in a hot loop?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a distributed hash table with consistent hashing and rebalancing?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use NEON transpose instructions for a 4x4 matrix and when they beat scalar code.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to structure a Swift concurrency codebase so that actors and tasks don't fight each other?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a lock-free ring buffer for inter-thread communication with correct fencing?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to profile and optimize a Metal compute pipeline that is memory-bandwidth bound.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the difference between a soft and hard heap limit in a distributed system, and how do you enforce each?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift's @inlinable and @usableFromInline to control ABI stability without hurting performance?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a causal message ordering protocol over an unreliable transport.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to benchmark NEON versus scalar code paths so the comparison is fair?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you detect and recover from silent data corruption in a distributed storage system?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use Swift's TaskPriority to influence scheduling on a saturated system.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the cost of a context switch in a real-time system, and how do you minimize it?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a distributed lock with fencing tokens to prevent split-brain?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to optimize a C99 string parser for throughput using SIMD-friendly patterns.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to handle backpressure in a reactive Swift pipeline with async sequences?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Metal barriers to synchronize between a compute pass and a subsequent render pass?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a quorum-based read in a distributed database to avoid stale reads.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the impact of cache-oblivious algorithms versus cache-aware ones on a multi-core system?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you implement a safe drop strategy for a Swift actor that holds external resources?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to use C99's flexible array members correctly and what the pitfalls are.", "source": "set_draftgen"}
+{"domain": 1, "prompt": "What's the right way to structure a distributed tracing system for a microservices architecture?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "How do you use Swift's structured concurrency to implement a timeout that cancels work cleanly?", "source": "set_draftgen"}
+{"domain": 1, "prompt": "Explain how to implement a lock-free queue with a bounded size and blocking semantics for consumers.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you normalize tick data from multiple exchanges into a single canonical format?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Python function that converts a tick series into OHLCV bars with correct gap handling.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to ingest SEC EDGAR filings into a structured financial database?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a plugin manifest that declares its data sources and permissions clearly?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to use Swift Concurrency inside a plugin to fetch multiple data sources in parallel.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to handle earnings calendar data with uncertain announcement times?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you compute fundamental ratios (P/E, P/B, ROE) from raw statement data reliably?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a pandas groupby that computes rolling statistics without exploding memory.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to use DuckDB for ad-hoc analytics over a parquet financial archive?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you choose compression and encoding for a parquet file of daily OHLCV data?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to build a data catalog that tracks the lineage of every financial field.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to implement a feature store for trading signals?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design an alerting system for financial data quality issues that doesn't cry wolf?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a backtest simulator that accounts for slippage and market impact.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to handle order book data (L1/L2) in a time-series pipeline?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you compute corporate finance metrics like net debt and EBITDA from raw filings?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to manage FX exposure in a multi-currency financial data pipeline.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to generate compliance reports from financial transaction data?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement an immutable audit trail for changes to financial reference data?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Swift plugin that caches fundamentals data with TTL and stale-while-revalidate.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to test a plugin that transforms financial data with property-based tests?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you handle partial-day and incomplete bars in a time-series financial database?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to design a data mesh for financial services with clear ownership boundaries.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to version financial calculation logic so results are reproducible over time?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you build a plugin that streams real-time updates to a dashboard via WebSocket?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Python pipeline that detects and corrects stale prices in a financial feed.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to model analyst estimates and revisions in a structured schema?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement a dead man's switch for a financial data pipeline that alerts when it goes silent?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to use JSON schema to enforce type safety in a financial configuration system.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to handle corporate action adjustments in a price history database?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a plugin interface that supports both batch and streaming data modes?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a function that computes the yield curve from government bond prices.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to store and query intraday financial data at scale?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement a data reconciliation job that compares two independent sources?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to build a financial report that auto-generates narrative from the data.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to handle missing earnings data for a company with a short history?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a caching layer for a financial API that respects rate limits?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Swift module that validates financial data against business rules before storage.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to monitor the freshness and completeness of a financial data feed?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement a plugin that can be hot-reloaded without losing in-memory state?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to build a financial data pipeline that is both testable and production-ready.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to handle currency conversion for historical financial statements?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you design a schema for storing both point-in-time and as-reported financial data?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Python function that computes portfolio attribution across multiple factors.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the best way to implement a data quality dashboard for a financial team?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you handle regulatory reporting requirements that change the data model over time?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Explain how to build a plugin ecosystem where third parties can extend without breaking core.", "source": "set_draftgen"}
+{"domain": 2, "prompt": "What's the right way to version and deprecate fields in a financial API?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "How do you implement a financial data pipeline that can replay history from any point in time?", "source": "set_draftgen"}
+{"domain": 2, "prompt": "Write a Swift plugin that normalizes and deduplicates market data from multiple feeds.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How does Byte Pair Encoding build its vocabulary, and what are the implications for tokenization quality?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the quadratic complexity of attention and the main approaches to reducing it.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What does FlashAttention-2 change over the original FlashAttention, and why does it matter?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do Medusa and EAGLE differ from standard speculative decoding in their draft generation?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain how GPTQ chooses which weights to quantize and how it handles quantization error.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is AWQ's core insight about activation-aware weight quantization?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How does SmoothQuant move quantization difficulty from activations to weights?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain PagedAttention and how it manages the KV cache like an operating system manages memory.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What's the role of the router in a mixture-of-experts model, and how does it affect inference cost?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you perform structured pruning of a transformer while minimizing accuracy loss?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain knowledge distillation for language models and what the student-teacher gap represents.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is continuous batching, and how does it improve inference server utilization?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you apply the roofline model to decide whether a kernel is compute or memory bound?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the blocked GEMM algorithm and how register tiling improves cache reuse.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the condition number of a matrix, and how does it affect numerical stability in inference?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do floating-point rounding modes affect the reproducibility of neural network computations?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the differences between LSTM, GRU, and transformer architectures in terms of long-range dependency.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What's the difference between layer norm and RMS norm, and why do modern models prefer RMS?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do activation functions like GELU and SiLU affect training dynamics and inference cost?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain early exiting in transformers and what confidence threshold works best in practice.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is token merging, and how does it reduce inference cost without retraining?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How does prefix caching work in an inference server, and what are its limitations?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the tradeoff between batch size and latency in transformer inference.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of the softmax temperature in controlling output diversity?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement a KV cache that supports both appending and random access?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the difference between per-channel and per-token quantization for attention weights.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the impact of quantizing the first and last transformer layers differently?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you measure the perplexity-speed tradeoff of a quantized model versus the original?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain how to implement a speculative decoding loop with dynamic draft length.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of the acceptance criterion in speculative decoding?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you design a quantization scheme that is robust to activation outliers?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the difference between weight sharing and weight tying in transformer models.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the impact of low-rank adaptation on the inference memory footprint?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement a cache-aware attention pattern for documents longer than the context window?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of positional bias in attention and how it affects long-range reasoning.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between static and dynamic sparse attention in terms of hardware efficiency?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you evaluate whether a draft model is a good fit for a target model in speculative decoding?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the numerical stability concerns when accumulating gradients in fp16.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of learning rate warmup in transformer training, and does it matter for inference?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement a multi-token prediction head and what does it buy you at inference?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the difference between top-k and top-p sampling and when each is preferred.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the impact of KV cache quantization on generation quality for long documents?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you design a quantization-aware training loop that preserves accuracy?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the role of residual scaling in deep transformer models and its effect on quantization.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the difference between post-training and quantization-aware compression for edge deployment?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you benchmark the end-to-end latency of a speculative decoding system fairly?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the memory-compute tradeoff of different attention sparsity patterns.", "source": "set_draftgen"}
+{"domain": 3, "prompt": "What is the role of the vocabulary size in determining inference memory and latency?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "How do you implement a KV cache eviction policy that preserves important context?", "source": "set_draftgen"}
+{"domain": 3, "prompt": "Explain the difference between model parallelism and data parallelism for inference serving.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you value a bond with embedded call and put options?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the credit rating process and what drives a downgrade.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the difference between nominal and real interest rates, and why does it matter for bonds?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you interpret a yield curve inversion and what does it historically predict?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Write an analysis of MACD crossovers and their reliability as a trading signal.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of Bollinger Bands, and when do they give false signals?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you construct a portfolio that maximizes diversification across factors?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain factor investing and what the evidence says about value, momentum, and quality.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What are the most common behavioral biases in retail investing, and how do they affect returns?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How does Dodd-Frank affect the operations of a large financial institution?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the Basel III capital requirements and their impact on bank lending.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you hedge a portfolio against interest rate risk using duration management?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the difference between a swap and a futures contract in terms of counterparty risk?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you analyze a fixed income portfolio for credit and duration risk together?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the role of alternatives (private equity, real estate) in a diversified portfolio.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the impact of ESG criteria on portfolio construction and expected returns?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you evaluate a fintech company's business model and competitive moat?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the risk model behind a Value at Risk calculation and its limitations.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you perform performance attribution to explain where a portfolio's returns came from?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What does GIPS compliance mean for an investment manager, and why does it matter?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain asset allocation and how it differs from security selection.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you manage currency risk in a globally diversified equity portfolio?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of commodities in an inflationary environment?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you analyze a real estate investment trust's financial health?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the venture capital funding stages and what each implies about risk and return.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the difference between a primary and secondary market in private equity?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you compute and interpret the major financial ratios (liquidity, leverage, profitability)?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain DuPont analysis and how it decomposes return on equity.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you build a three-statement financial model for a company?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of sensitivity analysis in valuation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you analyze an IPO and determine whether it's fairly priced?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain the difference between a spin-off, split-off, and tracking stock.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you assess the risk of a company with high fixed costs and low variable costs?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the impact of a change in tax law on corporate valuation?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to read and interpret a cash flow statement for a manufacturing company.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you evaluate a merger's accretion and dilution to earnings?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of dividend policy in a company's capital allocation strategy?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to compute a company's weighted average cost of capital and its components.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you analyze the impact of inflation on a company's margins?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the difference between operating and financial leverage, and how do they combine?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to evaluate a company's management quality from qualitative disclosures.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you assess the risk of a company dependent on a single product or customer?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of technical analysis in fundamental investing?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to compute and interpret a company's interest coverage ratio.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you analyze the competitive landscape using Porter's Five Forces?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the impact of a change in interest rates on growth versus value stocks?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to build a dashboard of key metrics for a portfolio manager.", "source": "set_draftgen"}
+{"domain": 4, "prompt": "How do you evaluate the quality of a company's earnings call guidance?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "What's the role of liquidity in determining a stock's bid-ask spread?", "source": "set_draftgen"}
+{"domain": 4, "prompt": "Explain how to compute a portfolio's tracking error against a benchmark.", "source": "set_draftgen"}
