@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "normalize": "collapse-whitespace+strip+lower",
+ "count": 0,
+ "hashes": [],
+ "sources": [],
+ "note": "empty until first eval set is frozen (DHT-14 open); canary-tested mechanism"
+}
