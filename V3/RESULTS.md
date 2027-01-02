@@ -998,3 +998,9 @@ Bundle `7884896811540c5aa2f141cc0cb3c7b0` (restructured coalesced GEMV with one 
   - S2d: A `82.15 / 83.31` vs B `90.55 (outlier) / 82.55 ms`
   - Exact greedy sequence hashes / `seqs_head` identical across all arms and ranks.
 - The legacy 1-TG publish kernel is only ~1–3 µs/barrier and largely overlaps the compute-kernel tail, so removing 72 publish dispatches yields ≈0 ms step-time gain (well below the 0.5 ms noise floor) while adding scatter-atomic stores inside the hot kernels. **Rejected & reverted** per keep-only-measured-wins policy; stage 2 (2-half cut-through Hop-0 TX) deferred as low expected ROI given stage 1's measured ~0 ms and high ring-protocol risk.
+
+## 2027-01-02 — Batch 34: lookahead stride-2 projection rejected (V3-IDEA-44 remaining)
+
+- Implemented `TTDD_V3_LOOKAHEAD_STRIDE=2` (skip projection for odd target ordinals, predict from persisted hotness seeds) and a `TTDD_V3_LOOKAHEAD_HOTNESS_ONLY` toggle in `V2LookaheadStreamer.planLookahead` to assess the value of per-layer Q8 gate projection traffic (`~40.5 MiB/step`, `~1–2 ms` worker CPU).
+- 4-node paired A/B (2 pairs, bundle `7b0e133d`, exact sequences): stride-2 **worse in every pair**: S1 `64.98/63.81` vs `66.71/67.35 ms` (+2.64 ms mean), S4 `84.23/84.44` vs `85.59/86.25 ms` (+1.59 ms mean), S2d `83.21/81.97` vs `87.36/86.17 ms` (+4.18 ms mean). Hotness-seed predictions lose enough recall that additional demand misses dominate the saved projection work.
+- **Rejected & reverted** (default projection retained). Remaining `V3-IDEA-44` traffic reductions (4-bit gate table) must preserve >~99% top-K recall to avoid this miss cliff.
