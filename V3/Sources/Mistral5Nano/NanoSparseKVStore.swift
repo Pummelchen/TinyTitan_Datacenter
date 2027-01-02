@@ -1,3 +1,4 @@
+import Core
 import Darwin
 import Foundation
 import Metal
@@ -932,49 +933,131 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         }
 
         // Populate `[hotTailStart ..< ownedRows]` directly into this slot's RAM hot ring!
-        var tmpK = [UInt16](repeating: 0, count: Self.headDim)
-        var tmpV = [UInt16](repeating: 0, count: Self.headDim)
-        for row in hotTailStart..<ownedRows {
-            let dSlot = row & dstMask
-            let sSlot = row & srcMask
-            if source.hotTags[sSlot] == row {
-                tmpK.withUnsafeMutableBufferPointer { kb in
-                    tmpV.withUnsafeMutableBufferPointer { vb in
-                        if let kp = kb.baseAddress, let vp = vb.baseAddress {
-                            source.loadHotSlot(sSlot, keyDst: kp, valueDst: vp)
-                            storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+        if source.compressionMode == compressionMode {
+            let halfStride = encodedHalfRowBytes
+            let fullStride = encodedFullRowBytes
+            for row in hotTailStart..<ownedRows {
+                let dSlot = row & dstMask
+                let sSlot = row & srcMask
+                if source.hotTags[sSlot] == row {
+                    if compressionMode == .bf16 {
+                        source.hotKeys.withUnsafeBufferPointer { sk in
+                            hotKeys.withUnsafeMutableBufferPointer { dk in
+                                if let sp = sk.baseAddress, let dp = dk.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * Self.headDim), sp.advanced(by: sSlot * Self.headDim), Self.halfRowBytes)
+                                }
+                            }
+                        }
+                        source.hotValues.withUnsafeBufferPointer { sv in
+                            hotValues.withUnsafeMutableBufferPointer { dv in
+                                if let sp = sv.baseAddress, let dp = dv.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * Self.headDim), sp.advanced(by: sSlot * Self.headDim), Self.halfRowBytes)
+                                }
+                            }
+                        }
+                    } else {
+                        source.hotCompKeys.withUnsafeBytes { sk in
+                            hotCompKeys.withUnsafeMutableBytes { dk in
+                                if let sp = sk.baseAddress, let dp = dk.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * halfStride), sp.advanced(by: sSlot * halfStride), halfStride)
+                                }
+                            }
+                        }
+                        source.hotCompValues.withUnsafeBytes { sv in
+                            hotCompValues.withUnsafeMutableBytes { dv in
+                                if let sp = sv.baseAddress, let dp = dv.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * halfStride), sp.advanced(by: sSlot * halfStride), halfStride)
+                                }
+                            }
                         }
                     }
-                }
-            } else {
-                // Row had slipped out of a smaller `source` hot ring: read straight from `source.fd`!
-                try source.flushAllDirty()
-                let srcRowBytes = source.encodedFullRowBytes
-                let srcHalf = source.encodedHalfRowBytes
-                if writeStaging.count < srcRowBytes {
-                    writeStaging = [UInt8](repeating: 0, count: srcRowBytes)
-                }
-                try writeStaging.withUnsafeMutableBytes { raw in
-                    guard let stage = raw.baseAddress else { return }
-                    try Self.preadExactStatic(
-                        fd: source.fd,
-                        destination: stage,
-                        byteCount: srcRowBytes,
-                        fileOffset: UInt64(row) * UInt64(srcRowBytes)
-                    )
-                    tmpK.withUnsafeMutableBufferPointer { kb in
-                        tmpV.withUnsafeMutableBufferPointer { vb in
-                            if let kp = kb.baseAddress, let vp = vb.baseAddress {
-                                source.compressionMode.unpackHalfRow(from: stage, intoBF16: kp)
-                                source.compressionMode.unpackHalfRow(from: stage.advanced(by: srcHalf), intoBF16: vp)
-                                storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+                } else {
+                    // Row had slipped out of a smaller `source` hot ring: copy raw encoded bytes straight from `source.fd`!
+                    try source.flushAllDirty()
+                    if writeStaging.count < fullStride {
+                        writeStaging = [UInt8](repeating: 0, count: fullStride)
+                    }
+                    try writeStaging.withUnsafeMutableBytes { raw in
+                        guard let stage = raw.baseAddress else { return }
+                        try Self.preadExactStatic(
+                            fd: source.fd,
+                            destination: stage,
+                            byteCount: fullStride,
+                            fileOffset: UInt64(row) * UInt64(fullStride)
+                        )
+                        if compressionMode == .bf16 {
+                            hotKeys.withUnsafeMutableBufferPointer { dk in
+                                if let dp = dk.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * Self.headDim), stage, Self.halfRowBytes)
+                                }
+                            }
+                            hotValues.withUnsafeMutableBufferPointer { dv in
+                                if let dp = dv.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * Self.headDim), stage.advanced(by: Self.halfRowBytes), Self.halfRowBytes)
+                                }
+                            }
+                        } else {
+                            hotCompKeys.withUnsafeMutableBytes { dk in
+                                if let dp = dk.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * halfStride), stage, halfStride)
+                                }
+                            }
+                            hotCompValues.withUnsafeMutableBytes { dv in
+                                if let dp = dv.baseAddress {
+                                    memcpy(dp.advanced(by: dSlot * halfStride), stage.advanced(by: halfStride), halfStride)
+                                }
                             }
                         }
                     }
                 }
+                hotTags[dSlot] = row
+                hotDirty[dSlot] = true
             }
-            hotTags[dSlot] = row
-            hotDirty[dSlot] = true
+        } else {
+            var tmpK = [UInt16](repeating: 0, count: Self.headDim)
+            var tmpV = [UInt16](repeating: 0, count: Self.headDim)
+            for row in hotTailStart..<ownedRows {
+                let dSlot = row & dstMask
+                let sSlot = row & srcMask
+                if source.hotTags[sSlot] == row {
+                    tmpK.withUnsafeMutableBufferPointer { kb in
+                        tmpV.withUnsafeMutableBufferPointer { vb in
+                            if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                                source.loadHotSlot(sSlot, keyDst: kp, valueDst: vp)
+                                storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+                            }
+                        }
+                    }
+                } else {
+                    // Row had slipped out of a smaller `source` hot ring: read straight from `source.fd`!
+                    try source.flushAllDirty()
+                    let srcRowBytes = source.encodedFullRowBytes
+                    let srcHalf = source.encodedHalfRowBytes
+                    if writeStaging.count < srcRowBytes {
+                        writeStaging = [UInt8](repeating: 0, count: srcRowBytes)
+                    }
+                    try writeStaging.withUnsafeMutableBytes { raw in
+                        guard let stage = raw.baseAddress else { return }
+                        try Self.preadExactStatic(
+                            fd: source.fd,
+                            destination: stage,
+                            byteCount: srcRowBytes,
+                            fileOffset: UInt64(row) * UInt64(srcRowBytes)
+                        )
+                        tmpK.withUnsafeMutableBufferPointer { kb in
+                            tmpV.withUnsafeMutableBufferPointer { vb in
+                                if let kp = kb.baseAddress, let vp = vb.baseAddress {
+                                    source.compressionMode.unpackHalfRow(from: stage, intoBF16: kp)
+                                    source.compressionMode.unpackHalfRow(from: stage.advanced(by: srcHalf), intoBF16: vp)
+                                    storeHotSlot(dSlot, keyBF16: kp, valueBF16: vp)
+                                }
+                            }
+                        }
+                    }
+                }
+                hotTags[dSlot] = row
+                hotDirty[dSlot] = true
+            }
         }
         ownedRowCount = ownedRows
     }
@@ -1326,7 +1409,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         defer { errCodes.deallocate() }
         for w in 0..<workerChunks { errCodes[w] = 0 }
 
-        DispatchQueue.concurrentPerform(iterations: workerChunks) { w in
+        Self.runColdPreadChunks(count: workerChunks) { w in
             let lo = (w * frozenSpans.count) / workerChunks
             let hi = ((w + 1) * frozenSpans.count) / workerChunks
             guard lo < hi else { return }
@@ -1654,7 +1737,7 @@ public final class NanoSparseKVStore: @unchecked Sendable {
         defer { errCodes.deallocate() }
         for w in 0..<workerChunks { errCodes[w] = 0 }
 
-        DispatchQueue.concurrentPerform(iterations: workerChunks) { w in
+        Self.runColdPreadChunks(count: workerChunks) { w in
             let lo = (w * frozenSpans.count) / workerChunks
             let hi = ((w + 1) * frozenSpans.count) / workerChunks
             guard lo < hi else { return }
@@ -1699,6 +1782,17 @@ public final class NanoSparseKVStore: @unchecked Sendable {
                     valueRawSrc: src.advanced(by: halfStride))
             }
         }
+    }
+
+    /// Uses GCD `DispatchQueue.concurrentPerform` for parallel `F_NOCACHE` cold-KV `pread` spans.
+    /// Note (`V3-IDEA-69` 4-node M2 `ABBA`): a pinned 4-worker `QOS_CLASS_USER_INTERACTIVE` `pthread` pool
+    /// (`affinityTags = 2, 3`) measured `+4.33 ms/step` slower across `node1`–`node4` (`217.14 -> 221.47 ms/step`)
+    /// because waking 4 `USER_INTERACTIVE` pthreads on P-cores `2` and `3` `8` times/step preempted M2's
+    /// TB4 raw-L2 BPF spin and expert prefetch workers, whereas `concurrentPerform` dispatches blocking
+    /// `pread` syscalls cleanly across warm GCD workers (including M2's 4 E-cores) with zero P-core preemption.
+    @inline(__always)
+    private static func runColdPreadChunks(count: Int, _ body: @Sendable (Int) -> Void) {
+        DispatchQueue.concurrentPerform(iterations: count, execute: body)
     }
 
     private static func preadExactStatic(

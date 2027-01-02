@@ -1473,6 +1473,11 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                         )
                         st.restoredTokens = restored
                         st.prefillCursor = restored
+                        if st.job.mediaRows != nil, restored > 0 {
+                            st.mediaCursor = st.job.prompt.prefix(restored).reduce(0) {
+                                $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
+                            }
+                        }
                         if ProcessInfo.processInfo.environment["MISTRAL_SERVE_TRACE_LOCKSTEP"] == "1" {
                             FileHandle.standardError.write(Data(
                                 "MISTRAL_LOCKSTEP role=rank0 rank=0 action=restore slot=\(pfSID) proposed=\(proposed) all=\(allAvailable ? 1 : 0) restored=\(restored)\n".utf8))
@@ -1567,7 +1572,7 @@ private final class MistralContinuousFourScheduler: @unchecked Sendable {
                     }
                     if st.job.mediaRows != nil {
                         st.mediaCursor += chunk.reduce(0) {
-                            $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                            $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
                         }
                     }
                     st.prefillCursor = nextBoundary
@@ -2207,15 +2212,17 @@ public enum Mistral5NanoServeCommand {
                 }
                 var mediaExpansions: [[Int]] = []
                 var mediaRows: [Float] = []
+                var allMediaEmbeddingsHitCache = true
                 if !attachments.isEmpty {
                     do {
-                        let encoded: (expansions: [[Int]], rows: [Float]) = try autoreleasepool {
+                        let encoded = try autoreleasepool {
                             try encodeMediaAttachments(
                                 attachments, packagesRoot: options.packagesDirectory,
                                 tokenizer: tokenizer)
                         }
                         mediaExpansions = encoded.expansions
                         mediaRows = encoded.rows
+                        allMediaEmbeddingsHitCache = encoded.allCached
                     } catch {
                         FileHandle.standardError.write(Data(
                             "MISTRAL_SERVE_MEDIA_ERROR \(error)\n".utf8))
@@ -2238,7 +2245,7 @@ public enum Mistral5NanoServeCommand {
                         "invalid Mistral prompt")
                 }
                 let mediaTokenCount = promptIDs.reduce(0) {
-                    $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                    $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
                 }
                 let mediaRowsOrNil: [Float]? = attachments.isEmpty ? nil : mediaRows
                 if let mediaRowsOrNil,
@@ -2320,7 +2327,7 @@ public enum Mistral5NanoServeCommand {
                 let allowPrefixCache = MistralServePromptCacheTLS.current()
                     && !PromptCacheInMemoryTLS.current()
                 var promptMilestoneSpecs: [MistralServePrefixMilestone] = []
-                if allowPrefixCache, mediaRowsOrNil == nil {
+                if allowPrefixCache {
                     var specs: [MistralServePrefixMilestone] = []
                     var seenPositions = Set<Int>()
                     let defaultTTL = MistralServePromptCacheTTLTLS.current()
@@ -2373,8 +2380,11 @@ public enum Mistral5NanoServeCommand {
                     "TTDD_RESPONSE_CACHE"] != "0"
                 let constraintKeyClean = (activeConstraint == nil)
                     || (preparedConstraint != nil && !(preparedConstraint?.constraintSHA256 ?? "").isEmpty)
+                // Re-enable `.exactResponse` on multimodal requests when all media embeddings hit `.visionEmbedding`
+                // (`allMediaEmbeddingsHitCache`, `V3-IDEA-71`), since `promptIDs` now carries synthetic media-digest
+                // placeholder tokens that uniquely identify the exact attachment content!
                 let responseCacheEligible = responseCacheEnabled
-                    && attachments.isEmpty
+                    && (attachments.isEmpty || allMediaEmbeddingsHitCache)
                     && constraintKeyClean && !serviceSampling.captureLogprobs
                     && (serviceSampling.temperature == 0 || responseCacheStochastic)
                 let responseCacheKey: String? = responseCacheEligible
@@ -2435,7 +2445,7 @@ public enum Mistral5NanoServeCommand {
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID,
-                        allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
+                        allowPrefixCache: allowPrefixCache,
                         constraintActive: preparedConstraint != nil)
                     capturePromptIfRequested(promptIDs: promptIDs, request: captureRequest)
                     let asyncEmitter = MistralAsyncSSEEmitter(tokenizer: tokenizer, emit: emit)
@@ -2446,7 +2456,7 @@ public enum Mistral5NanoServeCommand {
                             maxTokens: limit,
                             sampling: serviceSampling,
                             eosID: tokenizer.eosID,
-                            allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
+                            allowPrefixCache: allowPrefixCache,
                             preparedConstraint: preparedConstraint,
                             prefixMilestones: promptMilestoneSpecs,
                             asyncEmitter: asyncEmitter,
@@ -2472,7 +2482,7 @@ public enum Mistral5NanoServeCommand {
                         requestID: 1, prompts: [promptIDs], maxTokens: [limit],
                         samplings: [serviceSampling],
                         eosID: tokenizer.eosID,
-                        allowPrefixCache: allowPrefixCache && mediaRowsOrNil == nil,
+                        allowPrefixCache: allowPrefixCache,
                         constraintActive: preparedConstraint != nil,
                         prefixMilestones: promptMilestoneSpecs.isEmpty
                             ? [] : [promptMilestoneSpecs])
@@ -3184,27 +3194,42 @@ public enum Mistral5NanoServeCommand {
     internal static func encodeMediaAttachments(
         _ attachments: [OpenAIMediaAttachment], packagesRoot: URL,
         tokenizer: Mistral5NanoTokenizer
-    ) throws -> (expansions: [[Int]], rows: [Float]) {
+    ) throws -> (expansions: [[Int]], rows: [Float], allCached: Bool) {
         var expansions: [[Int]] = []
         var rows: [Float] = []
+        var allCached = Mistral5NanoVisionEncoder.isEmbeddingCacheEnabled && !attachments.isEmpty
+        let embCache = Mistral5NanoVisionEmbeddingCache.shared
         for attachment in attachments {
             var expansion: [Int] = []
             switch attachment {
             case .image(let data):
+                let digest = Mistral5NanoVisionEncoder.imageCacheDigest(
+                    data: data, packagesRoot: packagesRoot)
+                let missesBefore = embCache.misses
                 let output = try Mistral5NanoVisionEncoder.encode(
                     image: data, packagesRoot: packagesRoot)
+                if embCache.misses != missesBefore { allCached = false }
                 expansion += Mistral5NanoVisionEncoder.placeholderTokens(
-                    gridWidth: output.gridWidth, gridHeight: output.gridHeight)
+                    gridWidth: output.gridWidth, gridHeight: output.gridHeight,
+                    mediaDigestHex: digest)
                 rows += output.rows
             case .pdf(let data):
+                let digest = Mistral5NanoVisionEncoder.pdfCacheDigest(
+                    data: data, packagesRoot: packagesRoot)
+                let missesBefore = embCache.misses
                 let pages = try Mistral5NanoVisionEncoder.encode(
                     pdf: data, packagesRoot: packagesRoot)
-                for page in pages {
+                if embCache.misses != missesBefore { allCached = false }
+                for (pageIdx, page) in pages.enumerated() {
                     expansion += Mistral5NanoVisionEncoder.placeholderTokens(
-                        gridWidth: page.gridWidth, gridHeight: page.gridHeight)
+                        gridWidth: page.gridWidth, gridHeight: page.gridHeight,
+                        mediaDigestHex: "\(digest):p\(pageIdx)")
                     rows += page.rows
                 }
             case .video(let data):
+                let digest = Mistral5NanoVisionEncoder.videoCacheDigest(
+                    data: data, packagesRoot: packagesRoot, maxFrames: 8)
+                let missesBefore = embCache.misses
                 let box = MistralServeMediaBox()
                 let semaphore = DispatchSemaphore(value: 0)
                 Task.detached {
@@ -3218,19 +3243,22 @@ public enum Mistral5NanoServeCommand {
                     semaphore.signal()
                 }
                 semaphore.wait()
-                for frame in try box.get() {
+                let encodedFrames = try box.get()
+                if embCache.misses != missesBefore { allCached = false }
+                for (frameIdx, frame) in encodedFrames.enumerated() {
                     if let timestamp = frame.timestamp {
                         expansion += tokenizer.encode(
                             String(format: "<%.1f seconds> ", timestamp))
                     }
                     expansion += Mistral5NanoVisionEncoder.placeholderTokens(
-                        gridWidth: frame.gridWidth, gridHeight: frame.gridHeight)
+                        gridWidth: frame.gridWidth, gridHeight: frame.gridHeight,
+                        mediaDigestHex: "\(digest):f\(frameIdx)")
                     rows += frame.rows
                 }
             }
             expansions.append(expansion)
         }
-        return (expansions, rows)
+        return (expansions, rows, allCached)
     }
 
     internal struct CachedPromptTokenization: Codable {
@@ -3652,7 +3680,6 @@ public enum Mistral5NanoServeCommand {
         }
         let allowPrefixCache = request.allowPrefixCache
             && ProcessInfo.processInfo.environment["TTDD_PREFIX_CACHE"] != "0"
-            && mediaRows == nil
         var agreedRestoreTokenCount: Int? = nil
         var lockstepProposedTokenCount = -1
         var lockstepAllAvailableFlag = 0
@@ -3753,7 +3780,7 @@ public enum Mistral5NanoServeCommand {
                     ?? backend.qualityProfile.mtpMaxDrafts
             )
         )
-        let promptHasMedia = prompt.contains(Mistral5NanoVisionEncoder.imageTokenID)
+        let promptHasMedia = prompt.contains(where: { Mistral5NanoVisionEncoder.isImagePlaceholderToken($0) })
         let useSpeculativeMTP =
             (backend.mtpDraftEngine != nil)
             && !request.constraintActive

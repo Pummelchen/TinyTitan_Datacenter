@@ -80,7 +80,7 @@ let package = Package(
         .target(name: "Package", dependencies: ["Core"], swiftSettings: swiftSettings),
         .target(
             name: "Mistral5Nano",
-            dependencies: ["Package", "MetalBackend", "Core", "Transport", "Runtime"],
+            dependencies: ["Package", "MetalBackend", "Core", "Transport", "Runtime", "TB4NetC"],
             swiftSettings: swiftSettings
         ),
         .target(name: "Transport", dependencies: ["Core"], swiftSettings: swiftSettings),

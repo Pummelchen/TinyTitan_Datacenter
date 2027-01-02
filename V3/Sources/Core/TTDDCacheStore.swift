@@ -4,7 +4,7 @@ import Foundation
 import SQLite3
 import Synchronization
 
-/// The nine persistent cache layers tracked by TTDD and shown on the monitor cache page.
+/// The ten persistent cache layers tracked by TTDD and shown on the monitor cache page.
 public enum TTDDCacheKind: Int, CaseIterable, Codable, Sendable {
     case prefixSnapshot = 0
     case prefixTrie = 1
@@ -15,6 +15,7 @@ public enum TTDDCacheKind: Int, CaseIterable, Codable, Sendable {
     case quantizedWeights = 6
     case exactResponse = 7
     case toolCatalog = 8
+    case visionEmbedding = 9
 
     public var id: String {
         switch self {
@@ -27,6 +28,7 @@ public enum TTDDCacheKind: Int, CaseIterable, Codable, Sendable {
         case .quantizedWeights: return "quantized_weights"
         case .exactResponse: return "exact_response"
         case .toolCatalog: return "tool_catalog"
+        case .visionEmbedding: return "vision_embedding"
         }
     }
 
@@ -41,6 +43,16 @@ public enum TTDDCacheKind: Int, CaseIterable, Codable, Sendable {
         case .quantizedWeights: return "7 Quantized weights"
         case .exactResponse: return "8 Exact response"
         case .toolCatalog: return "9 Tool catalog"
+        case .visionEmbedding: return "10 Vision embedding"
+        }
+    }
+
+    public var defaultTTLSeconds: Double {
+        switch self {
+        case .prefixSnapshot, .quantizedWeights, .visionEmbedding:
+            return 30 * 24 * 3600
+        case .prefixTrie, .expertWarm, .expertHotness, .tokenization, .grammar, .exactResponse, .toolCatalog:
+            return 7 * 24 * 3600
         }
     }
 }
@@ -1850,11 +1862,11 @@ public final class TTDDCacheStore: @unchecked Sendable {
         var total = logicalTotal + countedOverhead
         guard total > quotaBytes else { return }
         // Evict unpinned bulk blobs (`#2 prefix_trie` = 1, `#8 exact_response` = 7) first; protect
-        // compact high-hit metadata (`#3..#6`, `#9` = kinds 2,3,4,5,8, <5 MiB combined) second; and
-        // protect pinned snapshots (`#1` = 0) and quantized trunk slabs (`#7` = 6) until last.
+        // compact high-hit metadata & post-projector vision embeddings (`#3..#6`, `#9..#10` = kinds 2,3,4,5,8,9)
+        // second; and protect pinned snapshots (`#1` = 0) and quantized trunk slabs (`#7` = 6) until last.
         var victims: [(TTDDCacheKind, String)] = []
         if let stmt = prepareLocked(
-            "SELECT kind, key, bytes + COALESCE(length(token_ids), 0) FROM cache_entries ORDER BY CASE WHEN kind IN (0, 6) THEN 2 WHEN kind IN (2, 3, 4, 5, 8) THEN 1 ELSE 0 END ASC, last_used ASC")
+            "SELECT kind, key, bytes + COALESCE(length(token_ids), 0) FROM cache_entries ORDER BY CASE WHEN kind IN (0, 6) THEN 2 WHEN kind IN (2, 3, 4, 5, 8, 9) THEN 1 ELSE 0 END ASC, last_used ASC")
         {
             defer { sqlite3_finalize(stmt) }
             while sqlite3_step(stmt) == SQLITE_ROW, total > quotaBytes {

@@ -252,7 +252,7 @@ public enum V2ServeCommand {
                         )
                     }
                     do {
-                        let encoded: (expansions: [[Int]], rows: [Float]) = try autoreleasepool {
+                        let encoded = try autoreleasepool {
                             try Mistral5NanoServeCommand.encodeMediaAttachments(
                                 attachments,
                                 packagesRoot: options.packagesDirectory,
@@ -315,9 +315,9 @@ public enum V2ServeCommand {
                 var visionEmbeddingsBF16: [Int: [UInt16]] = [:]
                 if !mediaRowsF32.isEmpty {
                     let hidden = Mistral5NanoVisionEncoder.textHiddenSize
-                    let imgTokID = Mistral5NanoVisionEncoder.imageTokenID
                     var mediaCursor = 0
-                    for (tokPos, tokID) in promptIDs.enumerated() where tokID == imgTokID {
+                    for (tokPos, tokID) in promptIDs.enumerated()
+                    where Mistral5NanoVisionEncoder.isImagePlaceholderToken(tokID) {
                         let rowStart = mediaCursor * hidden
                         guard rowStart + hidden <= mediaRowsF32.count else {
                             throw OpenAIServerError.invalidRequest("media placeholder count exceeds encoded vision rows")

@@ -111,6 +111,12 @@ public final class NanoSessionSlot: @unchecked Sendable {
         self.wideStreamsBuf = wideStreamsBuf
     }
 
+    /// Minimum baseline capacity (`4,096` owned rows/rank = `16,384` global tokens = `16K`) retained by
+    /// `Mistral5NanoIndexerKeyStorage` across `resetAndTrimStates()` so `<= 16K` cross-slot prefix clones
+    /// (`V3-IDEA-66`) and multi-turn agent sessions reuse preallocated `MTLBuffer`s with **zero** post-init
+    /// `MTLBuffer` churn, while ultra-long `> 16K .. 1M` sessions still trim back down to `<= 8 MiB/slot` on release!
+    public static let baselineIndexerRowsPerRank = 4_096
+
     public static func makeFourSlots(
         slot0State: NanoSessionState,
         device: MTLDevice,
@@ -210,7 +216,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
                     idxStores[block.block] = try Mistral5NanoIndexerKeyStorage(
                         device: device,
                         maximumRows: maxOwnedRows,
-                        initialCapacity: 1_024,
+                        initialCapacity: min(maxOwnedRows, baselineIndexerRowsPerRank),
                         context: context
                     )
                 }
@@ -239,7 +245,7 @@ public final class NanoSessionSlot: @unchecked Sendable {
         for buf in gdpRecurrentStates.values { memset(buf.contents(), 0, buf.length) }
         for store in sparseKVStores.values { store.reset() }
         for idxStore in sparseIndexerKeys.values {
-            try idxStore.resetAndTrim(baselineRows: 1_024)
+            try idxStore.resetAndTrim(baselineRows: Self.baselineIndexerRowsPerRank)
         }
         memset(wideStreamsBuf.contents(), 0, wideStreamsBuf.length)
         processedTokens = 0
@@ -289,44 +295,44 @@ extension NanoDistributedBackend {
         return slot
     }
 
-    /// Prefix-affinity sticky slot picker (`Milestone M1.2`):
-    /// Selects the free slot `s` in `freeSlotIDs` that maximizes warm in-place KV rewind for `prompt`:
+    /// Prefix-affinity sticky slot picker (`Milestone M1.2` + `V3-IDEA-66`):
+    /// Selects the free slot `s` in `freeSlotIDs` that maximizes warm in-place KV rewind (or avoids overwriting
+    /// a `> 2,048`-token source slot so `clonePrefixFromSlot` can clone its prefix into an empty slot in `< 2 ms`!):
     /// 1) Longest matching `slot.processedTokenHistory` prefix strictly exceeding `pinnedSystemPrefixMilestone` (`> 896` tokens,
     ///    preserving multi-turn agent histories up to `16K+` tokens in place with `0` extra RAM!).
-    /// 2) An empty slot (`processedTokens == 0`, preferring `slot 0` for the zero-overhead `D = 1` fast path) so we don't evict
-    ///    another active conversation's warm `> 2,048`-token KV history unnecessarily.
+    /// 2) An empty slot (`processedTokens == 0`, preferring `slot 0` for the zero-overhead `D = 1` fast path, or a free
+    ///    non-source slot when an active/preserved peer slot holds a `> 2,048`-token shared prefix that `clonePrefixFromSlot`
+    ///    can copy directly in unified RAM without re-prefill!).
     /// 3) Otherwise, the free slot with the shortest retained history (preferring `slot 0` on ties).
     public func selectBestFreeSlot(among freeSlotIDs: [Int], forPrompt prompt: [Int]) -> Int {
         guard !freeSlotIDs.isEmpty else { return 0 }
         guard let slots = sessionSlotsStorage else { return freeSlotIDs[0] }
         let maxMatch = max(0, prompt.count - 1)
-        // Configured baseline (NOT ephemeral RAM snapshot list, which is empty when the SSD
-        // store owns self-contained blobs). Use the smallest configured milestone so multi-turn
-        // continuations sharing the base system prefix still prefer their warm slot, while
-        // unrelated prompts shorter than the pinned baseline prefer an empty slot.
-        let pinnedBaseline = NanoDistributedBackend.pinnedPrefixMilestones.min()
-            ?? NanoDistributedBackend.pinnedSystemPrefixMilestone
-        // Require a prefix match strictly longer than any shared pinned system prompt (`> 15` tokens for
-        // shorter custom system prompts) so multi-turn continuations and new sessions sharing the pinned
-        // system prefix reuse the warm slot0 (4096-row hot ring + solo MTP fast path); distinct conversations
-        // whose prefix diverges earlier pick empty slots `1..3`.
-        var bestPrefixSlot: Int?
-        var bestPrefixLen = pinnedBaseline > 0 ? (pinnedBaseline + 44) : 15
+        // Align baseline directly with `pinnedSystemPrefixMilestone` (`V3-IDEA-66`):
+        // require a prefix match strictly longer than `pinnedSystemPrefixMilestone` (or `> 15` when unpinned)
+        // so multi-turn continuations reuse their warm slot in place, while requests diverging right after the
+        // shared system prompt pick a separate empty slot instead of evicting an active conversation's history!
+        let pinnedBaseline = min(
+            NanoDistributedBackend.pinnedSystemPrefixMilestone,
+            NanoDistributedBackend.pinnedPrefixMilestones.min() ?? NanoDistributedBackend.pinnedSystemPrefixMilestone
+        )
+        var bestInPlaceSlot: Int?
+        var bestInPlaceLen = pinnedBaseline > 0 ? pinnedBaseline : 15
         for sid in freeSlotIDs where sid >= 0 && sid < slots.count {
             let hist = slots[sid].processedTokenHistory
-            guard hist.count > bestPrefixLen else { continue }
+            guard hist.count > bestInPlaceLen else { continue }
             let limit = min(maxMatch, hist.count)
             var common = 0
             while common < limit && hist[common] == prompt[common] {
                 common += 1
             }
-            if common > bestPrefixLen {
-                bestPrefixLen = common
-                bestPrefixSlot = sid
+            if common > bestInPlaceLen {
+                bestInPlaceLen = common
+                bestInPlaceSlot = sid
             }
         }
-        if let bestPrefixSlot {
-            return bestPrefixSlot
+        if let bestInPlaceSlot {
+            return bestInPlaceSlot
         }
         for sid in freeSlotIDs where sid >= 0 && sid < slots.count && slots[sid].processedTokens == 0 {
             return sid
@@ -407,12 +413,197 @@ extension NanoDistributedBackend {
         }
     }
 
-    /// Cross-slot prefix-cache restore (`Milestone M1.2`):
-    /// Any slot `0..<4` can restore either:
-    /// 1) its own in-place KV/indexer history via `O(1)` cursor `rewind`, OR
-    /// 2) any self-contained short-context (`<= 2,048` tokens) snapshot in `prefixSnapshots` (including the
-    ///    pinned universal Three-Role Agent Architecture `2,048`-token system-prefix snapshot captured by any slot!)
-    ///    in `< 2 ms` from unified RAM!
+    /// Finds another active or preserved peer slot `sourceSlotID != targetSlotID` whose `processedTokenHistory`
+    /// still monotonically extends `snap.tokenIDs` (`prefixLen == snap.tokenIDs.count`) with all `sparseOwnedCounts`
+    /// and `sparseReplicatedCounts` intact in `sourceSlot`'s preallocated KV & indexer rings (`V3-IDEA-66`).
+    private func findCrossSlotCloneSource(
+        for snap: NanoPrefixCacheSnapshot,
+        excluding targetSlotID: Int
+    ) -> NanoSessionSlot? {
+        guard let slots = sessionSlotsStorage else { return nil }
+        let len = snap.tokenIDs.count
+        guard len > 0 else { return nil }
+        for peer in slots where peer.slotID != targetSlotID {
+            guard peer.processedTokenHistory.count >= len,
+                peer.processedTokenHistory.starts(with: snap.tokenIDs)
+            else { continue }
+            var cursorOK = true
+            var sIdx = 0
+            for block in geometry.blocks where block.mixer == .sparseMQA {
+                guard sIdx < snap.sparseOwnedCounts.count,
+                    sIdx < snap.sparseReplicatedCounts.count,
+                    let kv = peer.sparseKVStores[block.block],
+                    let idxStore = peer.sparseIndexerKeys[block.block],
+                    kv.localCount >= snap.sparseOwnedCounts[sIdx],
+                    kv.allVisibleCount >= snap.sparseReplicatedCounts[sIdx],
+                    idxStore.count >= snap.sparseOwnedCounts[sIdx]
+                else {
+                    cursorOK = false
+                    break
+                }
+                sIdx += 1
+            }
+            if cursorOK && sIdx == snap.sparseOwnedCounts.count {
+                return peer
+            }
+        }
+        return nil
+    }
+
+    /// Clones an exact `prefixLen`-token prefix (`> 2,048 .. 16,384+` tokens) directly from `sourceSlot`'s
+    /// preallocated unified-RAM KV/indexer rings (plus exact `prefixLen` GDP/wide state from an in-RAM metadata
+    /// snapshot or `sourceSlot`'s live buffers when `sourceSlot.processedTokens == prefixLen`) into `targetSlot`
+    /// on the single scheduler owner thread (`V3-IDEA-66`, `0` new `MTLBuffer` allocations, `< 2 ms` RAM `memcpy`!).
+    @discardableResult
+    public func clonePrefixFromSlot(
+        sourceSlot sourceSlotID: Int,
+        targetSlot targetSlotID: Int,
+        prefixLen: Int
+    ) throws -> Int {
+        try ensureMultiSessionSlotsEnabled()
+        let src = try sessionSlot(sourceSlotID)
+        let dst = try sessionSlot(targetSlotID)
+        guard prefixLen > 0, prefixLen <= src.processedTokenHistory.count else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "clonePrefixFromSlot invalid prefixLen=\(prefixLen) (source slot \(sourceSlotID) has \(src.processedTokenHistory.count) tokens)"
+            )
+        }
+        if sourceSlotID == 0 || targetSlotID == 0 {
+            try flushDeferredFinalTailIfNeeded()
+        }
+        if sourceSlotID == targetSlotID {
+            let promptPrefix = Array(src.processedTokenHistory.prefix(prefixLen)) + [0]
+            return try restoreSlotPrefixIfAvailable(
+                slotID: targetSlotID,
+                fullPromptTokens: promptPrefix,
+                agreedTokenCount: prefixLen
+            )
+        }
+
+        let targetPrefixTokens = Array(src.processedTokenHistory.prefix(prefixLen))
+        let matchedSnap = prefixSnapshots.first {
+            $0.tokenIDs.count == prefixLen
+                && $0.tokenIDs == targetPrefixTokens
+                && validateSnapshotShape($0, includeSelfContained: false)
+        }
+        let exactSourceCursor = (src.processedTokens == prefixLen && src.processedTokenHistory.count == prefixLen)
+        guard matchedSnap != nil || exactSourceCursor else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "clonePrefixFromSlot requires either an in-RAM milestone snapshot at \(prefixLen) tokens or sourceSlot.processedTokens == \(prefixLen)"
+            )
+        }
+
+        var gdpCursor = 0
+        var sparseCursor = 0
+        for block in geometry.blocks {
+            switch block.mixer {
+            case .gdp:
+                guard let dstQ = dst.gdpQConvStates[block.block],
+                    let dstK = dst.gdpKConvStates[block.block],
+                    let dstV = dst.gdpVConvStates[block.block],
+                    let dstR = dst.gdpRecurrentStates[block.block]
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer("missing target GDP buffers on slot \(targetSlotID)")
+                }
+                if let snap = matchedSnap {
+                    let g = snap.gdpSnapshots[gdpCursor]
+                    gdpCursor += 1
+                    guard g.qConv.count * 4 == dstQ.length,
+                        g.kConv.count * 4 == dstK.length,
+                        g.vConv.count * 4 == dstV.length,
+                        g.recurrent.count * 4 == dstR.length
+                    else {
+                        throw Mistral5NanoMetalError.invalidBuffer("GDP snapshot shape mismatch in clonePrefixFromSlot")
+                    }
+                    g.qConv.withUnsafeBytes { raw in if let b = raw.baseAddress { memcpy(dstQ.contents(), b, dstQ.length) } }
+                    g.kConv.withUnsafeBytes { raw in if let b = raw.baseAddress { memcpy(dstK.contents(), b, dstK.length) } }
+                    g.vConv.withUnsafeBytes { raw in if let b = raw.baseAddress { memcpy(dstV.contents(), b, dstV.length) } }
+                    g.recurrent.withUnsafeBytes { raw in if let b = raw.baseAddress { memcpy(dstR.contents(), b, dstR.length) } }
+                } else {
+                    guard let srcQ = src.gdpQConvStates[block.block],
+                        let srcK = src.gdpKConvStates[block.block],
+                        let srcV = src.gdpVConvStates[block.block],
+                        let srcR = src.gdpRecurrentStates[block.block]
+                    else {
+                        throw Mistral5NanoMetalError.invalidBuffer("missing source GDP buffers on slot \(sourceSlotID)")
+                    }
+                    memcpy(dstQ.contents(), srcQ.contents(), dstQ.length)
+                    memcpy(dstK.contents(), srcK.contents(), dstK.length)
+                    memcpy(dstV.contents(), srcV.contents(), dstV.length)
+                    memcpy(dstR.contents(), srcR.contents(), dstR.length)
+                }
+            case .sparseMQA:
+                guard let srcKV = src.sparseKVStores[block.block],
+                    let dstKV = dst.sparseKVStores[block.block],
+                    let srcIdx = src.sparseIndexerKeys[block.block],
+                    let dstIdx = dst.sparseIndexerKeys[block.block]
+                else {
+                    throw Mistral5NanoMetalError.invalidBuffer("missing sparse KV/indexer stores in clonePrefixFromSlot")
+                }
+                let owned: Int
+                let rep: Int
+                if let snap = matchedSnap {
+                    owned = snap.sparseOwnedCounts[sparseCursor]
+                    rep = snap.sparseReplicatedCounts[sparseCursor]
+                    sparseCursor += 1
+                } else {
+                    owned = srcKV.localCount
+                    rep = srcKV.allVisibleCount
+                }
+                try dstKV.clonePrefix(from: srcKV, ownedRows: owned, replicatedRows: rep)
+                try dstIdx.clonePrefix(from: srcIdx, rowCount: owned)
+            }
+        }
+
+        if let snap = matchedSnap {
+            guard snap.finalWideStreamsBF16.count * 2 == dst.wideStreamsBuf.length else {
+                throw Mistral5NanoMetalError.invalidBuffer("wide residual snapshot mismatch in clonePrefixFromSlot")
+            }
+            snap.finalWideStreamsBF16.withUnsafeBytes { raw in
+                if let b = raw.baseAddress {
+                    memcpy(dst.wideStreamsBuf.contents(), b, dst.wideStreamsBuf.length)
+                }
+            }
+        } else {
+            memcpy(dst.wideStreamsBuf.contents(), src.wideStreamsBuf.contents(), dst.wideStreamsBuf.length)
+        }
+
+        dst.processedTokens = prefixLen
+        dst.processedTokenHistory = targetPrefixTokens
+        dst.needsFreshResetIfNoRestore = false
+        if targetSlotID == 0 {
+            memcpy(state.wideStreamsBuf.contents(), dst.wideStreamsBuf.contents(), dst.wideStreamsBuf.length)
+            deferredFinalTail = nil
+            processedTokens = dst.processedTokens
+            processedTokenHistory = dst.processedTokenHistory
+            mtpPendingEagleTokens.removeAll(keepingCapacity: true)
+            mtpPendingEagleHiddens.removeAll(keepingCapacity: true)
+            if let mtp = mtpDraftEngine {
+                if let snap = matchedSnap, let scMTP = snap.selfContainedMTP {
+                    try mtp.restoreShortContextSnapshot(
+                        cursor: scMTP.cursor,
+                        replicatedK: scMTP.sparse.replicatedK,
+                        replicatedV: scMTP.sparse.replicatedV,
+                        ownedK: scMTP.sparse.ownedK,
+                        ownedV: scMTP.sparse.ownedV,
+                        indexerKeysData: scMTP.sparse.indexerKeys
+                    )
+                    mtpPendingEagleHiddens = scMTP.finalTargetHidden
+                } else {
+                    mtp.reset()
+                    mtpDesyncFallbackCount &+= 1
+                }
+            }
+        }
+        return prefixLen
+    }
+
+    /// Cross-slot prefix-cache restore (`Milestone M1.2` + `V3-IDEA-66`):
+    /// Any slot `0..<4` can restore:
+    /// 1) its own in-place KV/indexer history via `O(1)` cursor `rewind`,
+    /// 2) any ordinary `> 2,048..16,384`-token metadata-only snapshot whose KV/indexer prefix is still live in
+    ///    another active or preserved peer slot via `clonePrefixFromSlot` (`< 2 ms` unified-RAM `memcpy`, `0` new `MTLBuffer`), OR
+    /// 3) any self-contained snapshot in `prefixSnapshots` / SQLite `.prefixSnapshot` / `.prefixTrie`!
     private func isRestorableSlotPrefixSnapshot(
         _ snap: NanoPrefixCacheSnapshot, slot: NanoSessionSlot, slotID: Int,
         fullPromptTokens: [Int], maxRestorable: Int
@@ -425,8 +616,9 @@ extension NanoDistributedBackend {
         let canRewindSlot =
             len <= slot.processedTokenHistory.count
             && Array(slot.processedTokenHistory.prefix(len)) == snap.tokenIDs
+        let canClonePeerSlot = findCrossSlotCloneSource(for: snap, excluding: slotID) != nil
         let canSelfContained = snap.selfContainedSparse != nil
-        return canRewindSlot || canSelfContained
+        return canRewindSlot || canClonePeerSlot || canSelfContained
     }
 
     /// Local proposal for a fail-closed cross-rank prefix restore agreement.
@@ -468,6 +660,18 @@ extension NanoDistributedBackend {
                 best = max(best, loaded.snapshot.tokenIDs.count)
             }
         }
+        // Also consider direct peer-slot exact-cursor matches (`sourceSlot.processedTokens <= maxRestorable`)
+        // when no snapshot entry exists yet for `sourceSlot`'s current cursor (`V3-IDEA-66`):
+        if let slots = sessionSlotsStorage {
+            for peer in slots where peer.slotID != slotID {
+                let len = peer.processedTokens
+                guard len > best, len >= 15, len <= maxRestorable,
+                    peer.processedTokenHistory.count == len,
+                    Array(fullPromptTokens.prefix(len)) == peer.processedTokenHistory
+                else { continue }
+                best = len
+            }
+        }
         return best
     }
 
@@ -486,6 +690,17 @@ extension NanoDistributedBackend {
                 fullPromptTokens: fullPromptTokens, maxRestorable: maxRestorable)
             {
                 return true
+            }
+        }
+        if let slots = sessionSlotsStorage {
+            let prefixSlice = Array(fullPromptTokens.prefix(tokenCount))
+            for peer in slots where peer.slotID != slotID {
+                if peer.processedTokens == tokenCount,
+                    peer.processedTokenHistory.count == tokenCount,
+                    peer.processedTokenHistory == prefixSlice
+                {
+                    return true
+                }
             }
         }
         guard let persistent = stagedOrLoadExactPrefixSnapshot(
@@ -613,10 +828,38 @@ extension NanoDistributedBackend {
             let canRewindSlot =
                 len <= slot.processedTokenHistory.count
                 && Array(slot.processedTokenHistory.prefix(len)) == snap.tokenIDs
+            let canClonePeerSlot = findCrossSlotCloneSource(for: snap, excluding: slotID) != nil
             let canSelfContained = snap.selfContainedSparse != nil
-            guard canRewindSlot || canSelfContained else { continue }
+            guard canRewindSlot || canClonePeerSlot || canSelfContained else { continue }
             bestLen = len
             bestIdx = idx
+        }
+        if bestIdx == nil, let slots = sessionSlotsStorage {
+            // Check direct peer-slot exact-cursor clone (`sourceSlot.processedTokens == len`, `V3-IDEA-66`):
+            var bestPeerID: Int?
+            var bestPeerLen = 0
+            for peer in slots where peer.slotID != slotID {
+                let len = peer.processedTokens
+                if let agreedTokenCount, len != agreedTokenCount { continue }
+                guard len > bestPeerLen, len >= 15, len <= maxRestorable,
+                    peer.processedTokenHistory.count == len,
+                    Array(fullPromptTokens.prefix(len)) == peer.processedTokenHistory
+                else { continue }
+                bestPeerLen = len
+                bestPeerID = peer.slotID
+            }
+            if let srcID = bestPeerID {
+                do {
+                    return try clonePrefixFromSlot(
+                        sourceSlot: srcID,
+                        targetSlot: slotID,
+                        prefixLen: bestPeerLen
+                    )
+                } catch {
+                    resetSlotAfterFailedRestore(slot, slotID: slotID)
+                    return 0
+                }
+            }
         }
         guard let matchIdx = bestIdx else {
             if let key = loadedKey, let kind = loadedKind {
@@ -633,6 +876,24 @@ extension NanoDistributedBackend {
         let useInPlaceRewind =
             snap.tokenIDs.count <= slot.processedTokenHistory.count
             && Array(slot.processedTokenHistory.prefix(snap.tokenIDs.count)) == snap.tokenIDs
+
+        if !useInPlaceRewind, let peerSource = findCrossSlotCloneSource(for: snap, excluding: slotID) {
+            // Fast `< 2 ms` unified-RAM `clonePrefixFromSlot` directly from `peerSource`'s preallocated KV & indexer rings,
+            // preferring zero-SSD RAM `memcpy` even when `snap` also has a self-contained blob!
+            do {
+                let cloned = try clonePrefixFromSlot(
+                    sourceSlot: peerSource.slotID,
+                    targetSlot: slotID,
+                    prefixLen: snap.tokenIDs.count
+                )
+                NanoPrefixCachePersistence.recordRestoreMetric(for: snap, kind: snapKind)
+                NanoPrefixCachePersistence.restoreWarmExperts(for: snap, experts: experts)
+                return cloned
+            } catch {
+                resetSlotAfterFailedRestore(slot, slotID: slotID)
+                return 0
+            }
+        }
 
         do {
             var gdpCursor = 0
@@ -1067,7 +1328,7 @@ extension NanoDistributedBackend {
         var mediaIndex = mediaStartIndex
         for i in 0..<N {
             let dst = embPtr.advanced(by: i * hidden)
-            if tokens[i] == Mistral5NanoVisionEncoder.imageTokenID {
+            if Mistral5NanoVisionEncoder.isImagePlaceholderToken(tokens[i]) {
                 if rank == 0 {
                     guard let mediaRows else {
                         throw Mistral5NanoMetalError.invalidBuffer("missing mediaRows for image token on rank 0")
@@ -1170,8 +1431,6 @@ extension NanoDistributedBackend {
                 }
                 routings.reserveCapacity(N)
                 var freqByExpert = [Int](repeating: 0, count: 512)
-                var uniqueSet = Set<Int>()
-                uniqueSet.reserveCapacity(min(512, N * 10))
                 for t in 0..<N {
                     let r = try Mistral5NanoRouterCPU.routeFromPointer(
                         logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
@@ -1181,7 +1440,6 @@ extension NanoDistributedBackend {
                     )
                     routings.append(r)
                     for eid in r.expertIDs {
-                        uniqueSet.insert(eid)
                         freqByExpert[eid] += 1
                     }
                 }
@@ -1198,7 +1456,7 @@ extension NanoDistributedBackend {
                 if promoteToDecodeLRU, let lastRouting = routings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
-                let uniqueSorted = uniqueSet.sorted()
+                let uniqueSorted = Mistral5NanoRouterCPU.unionSorted512(routings)
                 let shieldedIDs: [Int]?
                 if promoteToDecodeLRU {
                     let totalMoEBlocks = 28 + (experts.mtpCache == nil && mtpDraftEngine != nil ? 1 : 0)
@@ -1536,6 +1794,21 @@ extension NanoDistributedBackend {
             var snapToks = slot.processedTokenHistory
             snapToks.append(contentsOf: tokens.prefix(sc))
             let persistExtended = TTDDCacheStore.shared.enabled && TTDDCacheStore.shared.operational
+            // Always capture a bounded (`~7.56 MiB`) metadata-only snapshot in `prefixSnapshots` as well when
+            // `snapToks.count > 2,048` so `clonePrefixFromSlot` (`V3-IDEA-66`) can clone ordinary `>2K..16K`
+            // shared prefixes directly from this slot's live unified-RAM KV/indexer rings in `< 2 ms` (`0` SSD I/O)!
+            if persistExtended && snapToks.count > 2_048 {
+                captureSlotPrefixSnapshot(
+                    slot: slot,
+                    wideOverride: wCopy,
+                    gdpOverride: capturedGDP,
+                    sparseOwnedOverride: capturedOwned,
+                    sparseRepOverride: capturedRep,
+                    mtpCursorOverride: (sc == N - 1) ? inPlaceSlotMTPCursor : nil,
+                    tokensOverride: snapToks,
+                    allowExtendedSelfContained: false
+                )
+            }
             captureSlotPrefixSnapshot(
                 slot: slot,
                 wideOverride: wCopy,
@@ -1580,11 +1853,18 @@ extension NanoDistributedBackend {
         where slot.processedTokens == milestone && milestone <= limit {
             captureSlotPrefixSnapshot(slot: slot, isPinned: true)
         }
-        if TTDDCacheStore.shared.enabled, TTDDCacheStore.shared.operational,
-            NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens),
+        if NanoPrefixCachePersistence.isBlockCheckpointTokenCount(slot.processedTokens),
             slot.processedTokens <= limit
         {
-            captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
+            // Keep a bounded metadata-only block checkpoint (`~7.56 MiB`, capped by `maxPrefixSnapshots = 4`)
+            // in `prefixSnapshots` for `> 2,048` ordinary prefixes so `clonePrefixFromSlot` (`V3-IDEA-66`)
+            // works in `< 2 ms` from unified RAM even when `TTDDCacheStore` is disabled or on SSD!
+            if slot.processedTokens > 2_048 {
+                captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: false)
+            }
+            if TTDDCacheStore.shared.enabled, TTDDCacheStore.shared.operational {
+                captureSlotPrefixSnapshot(slot: slot, allowExtendedSelfContained: true)
+            }
         }
     }
 
@@ -1642,7 +1922,7 @@ extension NanoDistributedBackend {
             for i in 0..<N {
                 let tok = tokens[initOffset + i]
                 let dst = embPtr.advanced(by: i * hidden)
-                if tok == Mistral5NanoVisionEncoder.imageTokenID {
+                if Mistral5NanoVisionEncoder.isImagePlaceholderToken(tok) {
                     if rank == 0 {
                         guard let mediaRows else {
                             throw Mistral5NanoMetalError.invalidBuffer("missing mediaRows for image token on rank 0")
@@ -2608,8 +2888,6 @@ extension NanoDistributedBackend {
                             }
                         }
                         routings.reserveCapacity(D)
-                        var uniqueSet = Set<Int>()
-                        uniqueSet.reserveCapacity(D * 10)
                         for lane in 0..<D {
                             let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                 logitsPtr: downGateBase.advanced(by: lane * 1_280 + 768),
@@ -2618,7 +2896,6 @@ extension NanoDistributedBackend {
                                 cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                             )
                             routings.append(r)
-                            for eid in r.expertIDs { uniqueSet.insert(eid) }
                         }
                         if let traceRec = v2TraceRecorder {
                             traceRec.recordBatch(
@@ -2632,7 +2909,7 @@ extension NanoDistributedBackend {
                         }
                         let prepared = try experts.beginDecodeUnionLoad(
                             block: block.block,
-                            uniqueSortedExperts: uniqueSet.sorted()
+                            uniqueSortedExperts: Mistral5NanoRouterCPU.unionSorted512(routings)
                         )
                         unionOffsets = prepared.offsets
                         unionHandle = prepared.handle
@@ -2737,8 +3014,6 @@ extension NanoDistributedBackend {
                         }
                     }
                     routings.reserveCapacity(D)
-                    var uniqueSet = Set<Int>()
-                    uniqueSet.reserveCapacity(D * 10)
                     for lane in 0..<D {
                         let r = try Mistral5NanoRouterCPU.routeFromPointer(
                             logitsPtr: downGateBase.advanced(by: lane * 1_280 + 768),
@@ -2747,7 +3022,6 @@ extension NanoDistributedBackend {
                             cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                         )
                         routings.append(r)
-                        for eid in r.expertIDs { uniqueSet.insert(eid) }
                     }
                     if let traceRec = v2TraceRecorder {
                         traceRec.recordBatch(
@@ -2761,7 +3035,7 @@ extension NanoDistributedBackend {
                     }
                     let prepared = try experts.beginDecodeUnionLoad(
                         block: block.block,
-                        uniqueSortedExperts: uniqueSet.sorted()
+                        uniqueSortedExperts: Mistral5NanoRouterCPU.unionSorted512(routings)
                     )
                     unionOffsets = prepared.offsets
                     unionHandle = prepared.handle

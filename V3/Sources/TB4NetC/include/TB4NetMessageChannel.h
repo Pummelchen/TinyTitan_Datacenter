@@ -300,6 +300,29 @@ void ttdd_kv_unpack_q4_to_q8_groups(const uint8_t *src_q4, uint8_t *dst_q8, int 
 float ttdd_dsa_sum_layer_page_max(const float *scores_base, int num_layers,
                                   int clamped_tokens, int tok_start, int tok_end);
 
+/* Zero-allocation C99 `-O2` Nano router, 512-bit LBA-sorted union bitset, and
+ * NEON wide-mix/RMSNorm + `[512 x 3072]` BF16 router gate (`V3-IDEA-69`). */
+int32_t ttdd_router_union_bitset512(const int32_t *expert_ids, int32_t count,
+                                    int32_t *unique_sorted_out);
+int32_t ttdd_nano_router_route512(const float *logits, const float *biases,
+                                  int32_t top_k_limit, float cumulative_mass_cap,
+                                  int32_t *out_ids, float *out_weights);
+int32_t ttdd_nano_router_top_candidates512(const float *logits, const float *biases,
+                                           int32_t count, int32_t *out_ids);
+void ttdd_nano_wide_mix_f32(const uint16_t *wide_bf16,
+                            const uint16_t *read_logit_bf16,
+                            float *out_f32);
+void ttdd_nano_rmsnorm_scale_bf16_inplace(float *inout_f32,
+                                          const uint16_t *norm_weight_bf16,
+                                          float inv_rms);
+void ttdd_nano_wide_read_norm_f32(const uint16_t *wide_bf16,
+                                  const uint16_t *read_logit_bf16,
+                                  const uint16_t *norm_weight_bf16,
+                                  float eps, float *out_f32);
+void ttdd_nano_bf16_gate512_f32(const uint16_t *gate_bf16,
+                                const float *x_f32,
+                                float *out_logits);
+
 #ifdef __cplusplus
 }
 #endif

@@ -268,7 +268,7 @@ public final class NanoSessionState: @unchecked Sendable {
                 idxStores[block.block] = try Mistral5NanoIndexerKeyStorage(
                     device: device,
                     maximumRows: maxOwnedRows,
-                    initialCapacity: 1_024,
+                    initialCapacity: min(maxOwnedRows, NanoSessionSlot.baselineIndexerRowsPerRank),
                     context: context
                 )
                 spOwnedCkpt[block.block] = [Int](repeating: 0, count: V)
@@ -2124,13 +2124,16 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         mtpDraftEngine?.recordActiveCandidateTokens(tokens)
         let hidden = Mistral5NanoModelGeometry.hiddenSize
         let mediaTokenCount = tokens.reduce(0) {
-            $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+            $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
         }
         if let mediaRows, mediaRows.count != mediaTokenCount * hidden {
             throw Mistral5NanoMetalError.invalidBuffer(
                 "media rows \(mediaRows.count) do not match \(mediaTokenCount) image placeholders")
         }
-        let prefixCacheAllowed = allowPrefixCache && mediaTokenCount == 0
+        // Synthetic media-digest-stamped `[IMG]` tokens (`isImagePlaceholderToken`, `V3-IDEA-71`) make
+        // pre-media pinned system snapshots (`0..<2,048`) and post-media turn snapshots collision-free,
+        // so `allowPrefixCache` stays active for multimodal requests!
+        let prefixCacheAllowed = allowPrefixCache
         let restored: Int
         if prefixCacheAllowed {
             restored = try restoreLongestPrefixIfAvailable(
@@ -2162,7 +2165,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
 
         var mediaCursor = 0
         if restored > 0 {
-            for index in 0..<restored where tokens[index] == Mistral5NanoVisionEncoder.imageTokenID {
+            for index in 0..<restored where Mistral5NanoVisionEncoder.isImagePlaceholderToken(tokens[index]) {
                 mediaCursor += 1
             }
         }
@@ -2245,7 +2248,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     allowMTP: mediaTokenCount == 0
                 )
                 mediaCursor += superTokens.reduce(0) {
-                    $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                    $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
                 }
                 cursor += superCount
             } else {
@@ -2256,7 +2259,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         capturePrefixSnapshot()
                     }
                     var mediaEmbedding: [Float]?
-                    if tokens[cursor] == Mistral5NanoVisionEncoder.imageTokenID {
+                    if Mistral5NanoVisionEncoder.isImagePlaceholderToken(tokens[cursor]) {
                         mediaEmbedding = try mediaEmbeddingRow(
                             mediaRows, index: mediaCursor, hidden: hidden)
                         mediaCursor += 1
@@ -2275,7 +2278,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                         allowMTP: mediaTokenCount == 0
                     )
                     mediaCursor += chunk.reduce(0) {
-                        $0 + ($1 == Mistral5NanoVisionEncoder.imageTokenID ? 1 : 0)
+                        $0 + (Mistral5NanoVisionEncoder.isImagePlaceholderToken($1) ? 1 : 0)
                     }
                 }
                 cursor = limitForChunk
@@ -5301,7 +5304,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
         var mediaIndex = mediaStartIndex
         for i in 0..<N {
             let destination = embPtr.advanced(by: i * hidden)
-            if tokens[i] == Mistral5NanoVisionEncoder.imageTokenID {
+            if Mistral5NanoVisionEncoder.isImagePlaceholderToken(tokens[i]) {
                 if rank == 0 {
                     guard let mediaRows else {
                         throw Mistral5NanoMetalError.invalidBuffer(
@@ -5417,8 +5420,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 }
                 prefillMoERoutings.reserveCapacity(N)
                 var freqByExpert = [Int](repeating: 0, count: 512)
-                var uniqueSet = Set<Int>()
-                uniqueSet.reserveCapacity(min(512, N * 10))
                 for t in 0..<N {
                     let gBase = downGateBase.advanced(by: t * 1_280 + 768)
                     let r = try Mistral5NanoRouterCPU.routeFromPointer(
@@ -5429,7 +5430,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                     )
                     prefillMoERoutings.append(r)
                     for eid in r.expertIDs {
-                        uniqueSet.insert(eid)
                         freqByExpert[eid] += 1
                     }
                 }
@@ -5446,7 +5446,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                 if let lastRouting = prefillMoERoutings.last {
                     experts.seedLastRouted(block: block.block, expertIDs: lastRouting.expertIDs)
                 }
-                let uniqueSorted = uniqueSet.sorted()
+                let uniqueSorted = Mistral5NanoRouterCPU.unionSorted512(prefillMoERoutings)
                 let totalMoEBlocks = 28 + (experts.mtpCache == nil && mtpDraftEngine != nil ? 1 : 0)
                 let perBlockShieldCap = max(16, min(96, (experts.l1Capacity - 64) / max(1, totalMoEBlocks)))
                 let rankedByFreq = uniqueSorted.sorted {
@@ -5837,7 +5837,7 @@ public final class NanoDistributedBackend: @unchecked Sendable {
             for i in 0..<N {
                 let tok = tokens[initOffset + i]
                 let destination = embPtr.advanced(by: i * hidden)
-                if tok == Mistral5NanoVisionEncoder.imageTokenID {
+                if Mistral5NanoVisionEncoder.isImagePlaceholderToken(tok) {
                     if rank == 0 {
                         guard let mediaRows else {
                             throw Mistral5NanoMetalError.invalidBuffer(
@@ -9272,8 +9272,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                             }
                         }
                         routings.reserveCapacity(V)
-                        var guaranteedSet = Set<Int>()
-                        var specOnlySet = Set<Int>()
                         for t in 0..<V {
                             let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                 logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
@@ -9282,19 +9280,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                             )
                             routings.append(r)
-                            if t == 0 {
-                                for eid in r.expertIDs { guaranteedSet.insert(eid) }
-                            } else {
-                                for eid in r.expertIDs where !guaranteedSet.contains(eid) {
-                                    specOnlySet.insert(eid)
-                                }
-                            }
                         }
                         state.verifyBlockRoutings[block.block] = routings
+                        let split = Mistral5NanoRouterCPU.splitSpeculativeVerifySorted512(routings)
                         let prepared = try experts.beginSpeculativeVerifyLoad(
                             block: block.block,
-                            guaranteedSortedExperts: guaranteedSet.sorted(),
-                            speculativeOnlySortedExperts: specOnlySet.sorted()
+                            guaranteedSortedExperts: split.guaranteed,
+                            speculativeOnlySortedExperts: split.specOnly
                         )
                         unionOffsets = prepared.offsets
                         unionHandle = prepared.handle
@@ -9618,8 +9610,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 }
                             }
                             routings.reserveCapacity(V)
-                            var guaranteedSet = Set<Int>()
-                            var specOnlySet = Set<Int>()
                             for t in 0..<V {
                                 let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                     logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
@@ -9628,19 +9618,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                     cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                                 )
                                 routings.append(r)
-                                if t == 0 {
-                                    for eid in r.expertIDs { guaranteedSet.insert(eid) }
-                                } else {
-                                    for eid in r.expertIDs where !guaranteedSet.contains(eid) {
-                                        specOnlySet.insert(eid)
-                                    }
-                                }
                             }
                             state.verifyBlockRoutings[block.block] = routings
+                            let split = Mistral5NanoRouterCPU.splitSpeculativeVerifySorted512(routings)
                             let prepared = try experts.beginSpeculativeVerifyLoad(
                                 block: block.block,
-                                guaranteedSortedExperts: guaranteedSet.sorted(),
-                                speculativeOnlySortedExperts: specOnlySet.sorted()
+                                guaranteedSortedExperts: split.guaranteed,
+                                speculativeOnlySortedExperts: split.specOnly
                             )
                             unionOffsets = prepared.offsets
                             unionHandle = prepared.handle
@@ -10050,8 +10034,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                     }
                                 }
                                 routings.reserveCapacity(V)
-                                var guaranteedSet = Set<Int>()
-                                var specOnlySet = Set<Int>()
                                 for t in 0..<V {
                                     let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                         logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
@@ -10060,19 +10042,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                         cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                                     )
                                     routings.append(r)
-                                    if t == 0 {
-                                        for eid in r.expertIDs { guaranteedSet.insert(eid) }
-                                    } else {
-                                        for eid in r.expertIDs where !guaranteedSet.contains(eid) {
-                                            specOnlySet.insert(eid)
-                                        }
-                                    }
                                 }
                                 state.verifyBlockRoutings[block.block] = routings
+                                let split = Mistral5NanoRouterCPU.splitSpeculativeVerifySorted512(routings)
                                 let prepared = try experts.beginSpeculativeVerifyLoad(
                                     block: block.block,
-                                    guaranteedSortedExperts: guaranteedSet.sorted(),
-                                    speculativeOnlySortedExperts: specOnlySet.sorted()
+                                    guaranteedSortedExperts: split.guaranteed,
+                                    speculativeOnlySortedExperts: split.specOnly
                                 )
                                 unionOffsets = prepared.offsets
                                 unionHandle = prepared.handle
@@ -10162,8 +10138,6 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                 }
                             }
                             routings.reserveCapacity(V)
-                            var guaranteedSet = Set<Int>()
-                            var specOnlySet = Set<Int>()
                             for t in 0..<V {
                                 let r = try Mistral5NanoRouterCPU.routeFromPointer(
                                     logitsPtr: downGateBase.advanced(by: t * 1_280 + 768),
@@ -10172,19 +10146,13 @@ public final class NanoDistributedBackend: @unchecked Sendable {
                                     cumulativeMassCap: qualityProfile.routerCumulativeMassCap
                                 )
                                 routings.append(r)
-                                if t == 0 {
-                                    for eid in r.expertIDs { guaranteedSet.insert(eid) }
-                                } else {
-                                    for eid in r.expertIDs where !guaranteedSet.contains(eid) {
-                                        specOnlySet.insert(eid)
-                                    }
-                                }
                             }
                             state.verifyBlockRoutings[block.block] = routings
+                            let split = Mistral5NanoRouterCPU.splitSpeculativeVerifySorted512(routings)
                             let prepared = try experts.beginSpeculativeVerifyLoad(
                                 block: block.block,
-                                guaranteedSortedExperts: guaranteedSet.sorted(),
-                                speculativeOnlySortedExperts: specOnlySet.sorted()
+                                guaranteedSortedExperts: split.guaranteed,
+                                speculativeOnlySortedExperts: split.specOnly
                             )
                             unionOffsets = prepared.offsets
                             unionHandle = prepared.handle

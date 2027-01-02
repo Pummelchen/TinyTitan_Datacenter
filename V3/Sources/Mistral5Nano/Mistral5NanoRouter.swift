@@ -1,7 +1,9 @@
+import Darwin
 import Foundation
 import Metal
 import MetalBackend
 import Package
+import TB4NetC
 
 public struct Mistral5NanoRouterResult: Equatable, Sendable {
     public let expertIDs: [Int]
@@ -14,7 +16,173 @@ public struct Mistral5NanoRouterResult: Equatable, Sendable {
 }
 
 public enum Mistral5NanoRouterCPU {
+    /// Zero-allocation C99 `-O2` 512-bit (`8 x UInt64`) stack bitset union (`V3-IDEA-69`),
+    /// writing unique ascending LBA-sorted expert IDs in `0..<512` directly into `uniqueSortedOut`
+    /// and returning the unique count (`0..512`).
+    @inline(__always)
+    public static func unionSorted512FromPointer(
+        expertIDsPtr: UnsafePointer<Int32>,
+        count: Int,
+        uniqueSortedOut: UnsafeMutablePointer<Int32>
+    ) -> Int {
+        guard count > 0 else { return 0 }
+        return Int(
+            ttdd_router_union_bitset512(
+                expertIDsPtr,
+                Int32(clamping: count),
+                uniqueSortedOut
+            )
+        )
+    }
+
+    /// Deduplicates and ascending-sorts (`0..<512`) all routed expert IDs across `routings`
+    /// using the C99 8-word stack bitset (`ttdd_router_union_bitset512`, zero `Set<Int>` hashing!).
+    public static func unionSorted512(_ routings: [Mistral5NanoRouterResult]) -> [Int] {
+        if routings.isEmpty { return [] }
+        if !useC99Kernels {
+            var set = Set<Int>()
+            for r in routings {
+                for eid in r.expertIDs where eid >= 0 && eid < 512 { set.insert(eid) }
+            }
+            return set.sorted()
+        }
+        var total = 0
+        for r in routings { total += r.expertIDs.count }
+        guard total > 0 else { return [] }
+        return withUnsafeTemporaryAllocation(of: Int32.self, capacity: total + 512) { scratch in
+            guard let base = scratch.baseAddress else { return [] }
+            let flatIn = base
+            let sortedOut = base.advanced(by: total)
+            var cursor = 0
+            for r in routings {
+                for eid in r.expertIDs {
+                    flatIn[cursor] = Int32(clamping: eid)
+                    cursor += 1
+                }
+            }
+            let uniqueCount = Int(
+                ttdd_router_union_bitset512(
+                    UnsafePointer(flatIn),
+                    Int32(clamping: cursor),
+                    sortedOut
+                )
+            )
+            var out = [Int](repeating: 0, count: uniqueCount)
+            for i in 0..<uniqueCount {
+                out[i] = Int(sortedOut[i])
+            }
+            return out
+        }
+    }
+
+    /// Deduplicates and ascending-sorts (`0..<512`) an `[Int]` expert ID array via `ttdd_router_union_bitset512`.
+    public static func unionSorted512(_ expertIDs: [Int]) -> [Int] {
+        guard !expertIDs.isEmpty else { return [] }
+        if !useC99Kernels {
+            var set = Set<Int>()
+            for eid in expertIDs where eid >= 0 && eid < 512 { set.insert(eid) }
+            return set.sorted()
+        }
+        return withUnsafeTemporaryAllocation(of: Int32.self, capacity: expertIDs.count + 512) { scratch in
+            guard let base = scratch.baseAddress else { return [] }
+            let flatIn = base
+            let sortedOut = base.advanced(by: expertIDs.count)
+            for i in 0..<expertIDs.count {
+                flatIn[i] = Int32(clamping: expertIDs[i])
+            }
+            let uniqueCount = Int(
+                ttdd_router_union_bitset512(
+                    UnsafePointer(flatIn),
+                    Int32(clamping: expertIDs.count),
+                    sortedOut
+                )
+            )
+            var out = [Int](repeating: 0, count: uniqueCount)
+            for i in 0..<uniqueCount {
+                out[i] = Int(sortedOut[i])
+            }
+            return out
+        }
+    }
+
+    /// Zero-Set C99 bitset helper for `V`-position speculative verification (`V3-IDEA-69`):
+    /// Splits `routings` into ascending LBA-sorted `guaranteed` (`routings[0].expertIDs`) and
+    /// `specOnly` (`union(routings[1..<V]) \ guaranteed`) without any `Set<Int>` allocation or hashing!
+    public static func splitSpeculativeVerifySorted512(
+        _ routings: [Mistral5NanoRouterResult]
+    ) -> (guaranteed: [Int], specOnly: [Int]) {
+        guard let first = routings.first else { return ([], []) }
+        if !useC99Kernels {
+            let gSet = Set(first.expertIDs.filter { $0 >= 0 && $0 < 512 })
+            let guaranteed = gSet.sorted()
+            guard routings.count > 1 else { return (guaranteed, []) }
+            var sSet = Set<Int>()
+            for rIdx in 1..<routings.count {
+                for eid in routings[rIdx].expertIDs where eid >= 0 && eid < 512 && !gSet.contains(eid) {
+                    sSet.insert(eid)
+                }
+            }
+            return (guaranteed, sSet.sorted())
+        }
+        let guaranteed = unionSorted512(first.expertIDs)
+        guard routings.count > 1 else { return (guaranteed, []) }
+        var specMask: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutablePointer(to: &specMask) { tuplePtr in
+            let words = UnsafeMutableRawPointer(tuplePtr).assumingMemoryBound(to: UInt64.self)
+            for rIdx in 1..<routings.count {
+                for eid in routings[rIdx].expertIDs where eid >= 0 && eid < 512 {
+                    words[eid >> 6] |= (UInt64(1) << UInt64(eid & 63))
+                }
+            }
+            for eid in guaranteed where eid >= 0 && eid < 512 {
+                words[eid >> 6] &= ~(UInt64(1) << UInt64(eid & 63))
+            }
+        }
+        var specOut: [Int] = []
+        specOut.reserveCapacity(min(512, (routings.count - 1) * 10))
+        withUnsafePointer(to: &specMask) { tuplePtr in
+            let words = UnsafeRawPointer(tuplePtr).assumingMemoryBound(to: UInt64.self)
+            for w in 0..<8 {
+                var bits = words[w]
+                let base = w << 6
+                while bits != 0 {
+                    let tz = bits.trailingZeroBitCount
+                    specOut.append(base + tz)
+                    bits &= (bits &- 1)
+                }
+            }
+        }
+        return (guaranteed, specOut)
+    }
+
+    /// Zero-allocation C `getenv` check (`< 15 ns`, `0` heap dictionary allocations vs `ProcessInfo.processInfo.environment`).
+    @inline(__always)
+    public static var useC99Kernels: Bool {
+        guard let raw = Darwin.getenv("TTDD_NANO_C99_KERNELS") else { return true }
+        return !(raw[0] == 0x30 && raw[1] == 0)
+    }
+
     public static func route(
+        logits: [Float], biases: [Float]
+    ) throws -> Mistral5NanoRouterResult {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        guard logits.count == expertCount, biases.count == expertCount else {
+            throw Mistral5NanoMetalError.invalidBuffer(
+                "router expects \(expertCount) logits and biases")
+        }
+        if useC99Kernels {
+            return try logits.withUnsafeBufferPointer { lBuf in
+                guard let lPtr = lBuf.baseAddress else {
+                    throw Mistral5NanoMetalError.invalidBuffer("empty router logits")
+                }
+                return try routeFromPointer(logitsPtr: lPtr, biases: biases)
+            }
+        }
+        return try routeSwiftReference(logits: logits, biases: biases)
+    }
+
+    /// Pure Swift reference implementation retained for `TTDD_NANO_C99_KERNELS=0` ABBA toggle & 0-ULP parity tests.
+    public static func routeSwiftReference(
         logits: [Float], biases: [Float]
     ) throws -> Mistral5NanoRouterResult {
         let expertCount = Mistral5NanoModelGeometry.routedExperts
@@ -93,6 +261,75 @@ public enum Mistral5NanoRouterCPU {
     /// from `logitsPtr` + `biases`. At the `0%` lossless default (`topKLimit == 10, cumulativeMassCap >= 1.0`), executes the
     /// exact bit-identical 10-expert path with zero extra operations.
     public static func routeFromPointer(
+        logitsPtr: UnsafePointer<Float>,
+        biases: [Float],
+        topKLimit: Int = Mistral5NanoModelGeometry.topKExperts,
+        cumulativeMassCap: Float = 1.0
+    ) throws -> Mistral5NanoRouterResult {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        guard biases.count == expertCount else {
+            throw Mistral5NanoMetalError.invalidBuffer("router expects \(expertCount) biases")
+        }
+        if useC99Kernels {
+            return try biases.withUnsafeBufferPointer { bBuf in
+                guard let bPtr = bBuf.baseAddress else {
+                    throw Mistral5NanoMetalError.invalidBuffer("empty router biases")
+                }
+                let capK = min(Mistral5NanoModelGeometry.topKExperts, max(1, topKLimit))
+                // At 0% lossless default (`activeExperts == 10 && cumulativeMassCap >= 0.9999`),
+                // check `TTDD_NANO_USE_TOPK10_DIRECT` or run `ttdd_nano_router_route512` (which matches
+                // `sum > 0` division without `1e-20` floor + exact NaN->+inf tie-breaking at 0.0-ULP!):
+                var cIDs: (
+                    Int32, Int32, Int32, Int32, Int32,
+                    Int32, Int32, Int32, Int32, Int32
+                ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                var cWeights: (
+                    Float, Float, Float, Float, Float,
+                    Float, Float, Float, Float, Float
+                ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                let keptCount = withUnsafeMutablePointer(to: &cIDs) { idTup in
+                    withUnsafeMutablePointer(to: &cWeights) { wtTup in
+                        let idBase = UnsafeMutableRawPointer(idTup).assumingMemoryBound(to: Int32.self)
+                        let wtBase = UnsafeMutableRawPointer(wtTup).assumingMemoryBound(to: Float.self)
+                        return Int(
+                            ttdd_nano_router_route512(
+                                logitsPtr,
+                                bPtr,
+                                Int32(capK),
+                                cumulativeMassCap,
+                                idBase,
+                                wtBase
+                            )
+                        )
+                    }
+                }
+                guard keptCount > 0 else {
+                    throw Mistral5NanoMetalError.invalidBuffer("router could not select top-k")
+                }
+                var outIDs = [Int](repeating: 0, count: keptCount)
+                var outWts = [Float](repeating: 0, count: keptCount)
+                withUnsafePointer(to: &cIDs) { idTup in
+                    withUnsafePointer(to: &cWeights) { wtTup in
+                        let idBase = UnsafeRawPointer(idTup).assumingMemoryBound(to: Int32.self)
+                        let wtBase = UnsafeRawPointer(wtTup).assumingMemoryBound(to: Float.self)
+                        for i in 0..<keptCount {
+                            outIDs[i] = Int(idBase[i])
+                            outWts[i] = wtBase[i]
+                        }
+                    }
+                }
+                return Mistral5NanoRouterResult(expertIDs: outIDs, weights: outWts)
+            }
+        }
+        return try routeFromPointerSwiftReference(
+            logitsPtr: logitsPtr,
+            biases: biases,
+            topKLimit: topKLimit,
+            cumulativeMassCap: cumulativeMassCap
+        )
+    }
+
+    public static func routeFromPointerSwiftReference(
         logitsPtr: UnsafePointer<Float>,
         biases: [Float],
         topKLimit: Int = Mistral5NanoModelGeometry.topKExperts,
@@ -185,6 +422,40 @@ public enum Mistral5NanoRouterCPU {
     /// Selects the top-`count` (`<= 32`) candidate expert IDs in rank order from `logitsPtr` + `biases`
     /// without allocating intermediate score/selection heap arrays (used for speculative L2 + NVMe staging).
     public static func topCandidateIDsFromPointer(
+        logitsPtr: UnsafePointer<Float>,
+        biases: [Float],
+        count: Int
+    ) -> [Int] {
+        let expertCount = Mistral5NanoModelGeometry.routedExperts
+        let target = min(max(0, count), expertCount)
+        guard target > 0, biases.count == expertCount else { return [] }
+        if useC99Kernels {
+            return biases.withUnsafeBufferPointer { bBuf in
+                guard let bPtr = bBuf.baseAddress else { return [] }
+                return withUnsafeTemporaryAllocation(of: Int32.self, capacity: target) { tmp in
+                    guard let outBase = tmp.baseAddress else { return [] }
+                    let n = Int(
+                        ttdd_nano_router_top_candidates512(
+                            logitsPtr,
+                            bPtr,
+                            Int32(target),
+                            outBase
+                        )
+                    )
+                    var res = [Int](repeating: 0, count: n)
+                    for i in 0..<n { res[i] = Int(outBase[i]) }
+                    return res
+                }
+            }
+        }
+        return topCandidateIDsFromPointerSwiftReference(
+            logitsPtr: logitsPtr,
+            biases: biases,
+            count: count
+        )
+    }
+
+    public static func topCandidateIDsFromPointerSwiftReference(
         logitsPtr: UnsafePointer<Float>,
         biases: [Float],
         count: Int

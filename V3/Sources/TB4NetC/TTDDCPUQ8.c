@@ -2059,3 +2059,285 @@ float ttdd_dsa_sum_layer_page_max(const float *scores_base, int num_layers,
   }
   return sum_layer_max;
 }
+
+int32_t ttdd_router_union_bitset512(const int32_t *expert_ids, int32_t count,
+                                    int32_t *unique_sorted_out) {
+  if (unique_sorted_out == NULL || count <= 0 || expert_ids == NULL) {
+    return 0;
+  }
+  uint64_t bits[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  for (int32_t i = 0; i < count; ++i) {
+    const int32_t id = expert_ids[i];
+    if (id >= 0 && id < 512) {
+      const uint32_t uid = (uint32_t)id;
+      bits[uid >> 6u] |= ((uint64_t)1u << (uid & 63u));
+    }
+  }
+  int32_t out_count = 0;
+  for (uint32_t w = 0u; w < 8u; ++w) {
+    uint64_t word = bits[w];
+    const int32_t base = (int32_t)(w << 6u);
+    while (word != 0u) {
+      const int32_t bit = (int32_t)__builtin_ctzll(word);
+      unique_sorted_out[out_count] = base + bit;
+      out_count += 1;
+      word &= (word - 1u);
+    }
+  }
+  return out_count;
+}
+
+int32_t ttdd_nano_router_route512(const float *logits, const float *biases,
+                                  int32_t top_k_limit, float cumulative_mass_cap,
+                                  int32_t *out_ids, float *out_weights) {
+  if (logits == NULL || biases == NULL || out_ids == NULL || out_weights == NULL) {
+    return 0;
+  }
+  float scores[512];
+  float keys[512];
+  for (int32_t e = 0; e < 512; ++e) {
+    const float s = 1.0f / (1.0f + expf(-logits[e]));
+    scores[e] = s;
+    float k = s + biases[e];
+    if (isnan(k)) k = INFINITY;
+    keys[e] = k;
+  }
+  int32_t full_ids[10];
+  float full_weights[10];
+  float sum = 0.0f;
+  for (int32_t k = 0; k < 10; ++k) {
+    int32_t best_idx = -1;
+    float best_key = -INFINITY;
+    for (int32_t e = 0; e < 512; ++e) {
+      const float kv = keys[e];
+      if (best_idx < 0 || kv > best_key || (kv == best_key && e < best_idx)) {
+        best_idx = e;
+        best_key = kv;
+      }
+    }
+    if (best_idx < 0) return 0;
+    full_ids[k] = best_idx;
+    const float rw = scores[best_idx];
+    full_weights[k] = rw;
+    sum += rw;
+    keys[best_idx] = -INFINITY;
+  }
+  const float routed_scale = 3.16f;
+  for (int32_t k = 0; k < 10; ++k) {
+    full_weights[k] = (full_weights[k] / sum) * routed_scale;
+  }
+  int32_t cap_k = top_k_limit;
+  if (cap_k < 1) cap_k = 1;
+  if (cap_k > 10) cap_k = 10;
+  if (cap_k >= 10 && cumulative_mass_cap >= 0.9999f) {
+    for (int32_t k = 0; k < 10; ++k) {
+      out_ids[k] = full_ids[k];
+      out_weights[k] = full_weights[k];
+    }
+    return 10;
+  }
+  float full_total = 0.0f;
+  for (int32_t k = 0; k < 10; ++k) {
+    full_total += full_weights[k];
+  }
+  int32_t kept_count = 1;
+  if (cap_k > 1 && full_total > 0.0f) {
+    float acc = full_weights[0];
+    while (kept_count < cap_k && (acc / full_total) < cumulative_mass_cap) {
+      acc += full_weights[kept_count];
+      kept_count += 1;
+    }
+  }
+  float sub_sum = 0.0f;
+  for (int32_t k = 0; k < kept_count; ++k) {
+    out_ids[k] = full_ids[k];
+    out_weights[k] = full_weights[k];
+    sub_sum += full_weights[k];
+  }
+  if (sub_sum > 0.0f) {
+    const float scale = routed_scale / sub_sum;
+    for (int32_t k = 0; k < kept_count; ++k) {
+      out_weights[k] *= scale;
+    }
+  }
+  return kept_count;
+}
+
+int32_t ttdd_nano_router_top_candidates512(const float *logits, const float *biases,
+                                           int32_t count, int32_t *out_ids) {
+  if (logits == NULL || biases == NULL || out_ids == NULL || count <= 0) {
+    return 0;
+  }
+  const int32_t target = count > 512 ? 512 : count;
+  float keys[512];
+  for (int32_t e = 0; e < 512; ++e) {
+    const float s = 1.0f / (1.0f + expf(-logits[e]));
+    float k = s + biases[e];
+    if (isnan(k)) k = INFINITY;
+    keys[e] = k;
+  }
+  for (int32_t k = 0; k < target; ++k) {
+    int32_t best_idx = 0;
+    float best_key = keys[0];
+    for (int32_t e = 1; e < 512; ++e) {
+      const float v = keys[e];
+      if (v > best_key) {
+        best_idx = e;
+        best_key = v;
+      }
+    }
+    out_ids[k] = best_idx;
+    keys[best_idx] = -INFINITY;
+  }
+  return target;
+}
+
+void ttdd_nano_wide_mix_f32(const uint16_t *wide_bf16,
+                            const uint16_t *read_logit_bf16,
+                            float *out_f32) {
+  if (wide_bf16 == NULL || read_logit_bf16 == NULL || out_f32 == NULL) {
+    return;
+  }
+  const float l0 = ttdd_bf16_to_f32(read_logit_bf16[0]);
+  const float l1 = ttdd_bf16_to_f32(read_logit_bf16[1]);
+  const float l2 = ttdd_bf16_to_f32(read_logit_bf16[2]);
+  const float f0 = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(1.0f / (1.0f + expf(-l0))));
+  const float f1 = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(1.0f / (1.0f + expf(-l1))));
+  const float f2 = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(1.0f / (1.0f + expf(-l2))));
+  const uint16_t *s0 = wide_bf16;
+  const uint16_t *s1 = wide_bf16 + 3072u;
+  const uint16_t *s2 = wide_bf16 + 6144u;
+#if defined(__aarch64__)
+  const float32x4_t vf0 = vdupq_n_f32(f0);
+  const float32x4_t vf1 = vdupq_n_f32(f1);
+  const float32x4_t vf2 = vdupq_n_f32(f2);
+  const uint32x4_t vmask_exp = vdupq_n_u32(0x7FFFFFFFu);
+  const uint32x4_t vinf_bits = vdupq_n_u32(0x7F800000u);
+  for (int c = 0; c < 3072; c += 8) {
+    const uint16x8_t h0 = vld1q_u16(s0 + c);
+    const uint16x8_t h1 = vld1q_u16(s1 + c);
+    const uint16x8_t h2 = vld1q_u16(s2 + c);
+    const float32x4_t a0 = ttdd_bf16x4_to_f32(vget_low_u16(h0));
+    const float32x4_t a1 = ttdd_bf16x4_to_f32(vget_high_u16(h0));
+    const float32x4_t b0 = ttdd_bf16x4_to_f32(vget_low_u16(h1));
+    const float32x4_t b1 = ttdd_bf16x4_to_f32(vget_high_u16(h1));
+    const float32x4_t d0 = ttdd_bf16x4_to_f32(vget_low_u16(h2));
+    const float32x4_t d1 = ttdd_bf16x4_to_f32(vget_high_u16(h2));
+    const float32x4_t m0 = vaddq_f32(vaddq_f32(vmulq_f32(vf0, a0), vmulq_f32(vf1, b0)), vmulq_f32(vf2, d0));
+    const float32x4_t m1 = vaddq_f32(vaddq_f32(vmulq_f32(vf0, a1), vmulq_f32(vf1, b1)), vmulq_f32(vf2, d1));
+    const uint32x4_t nan0 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(m0), vmask_exp), vinf_bits);
+    const uint32x4_t nan1 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(m1), vmask_exp), vinf_bits);
+    const uint32x4_t qnan0 = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(m0), vdupq_n_u32(0xFFFF0000u)), vdupq_n_u32(0x00400000u));
+    const uint32x4_t qnan1 = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(m1), vdupq_n_u32(0xFFFF0000u)), vdupq_n_u32(0x00400000u));
+    vst1q_f32(out_f32 + c, vreinterpretq_f32_u32(vbslq_u32(nan0, qnan0, ttdd_f32x4_to_bf16_shifted(m0))));
+    vst1q_f32(out_f32 + c + 4, vreinterpretq_f32_u32(vbslq_u32(nan1, qnan1, ttdd_f32x4_to_bf16_shifted(m1))));
+  }
+#else
+  for (int c = 0; c < 3072; ++c) {
+    float mix = f0 * ttdd_bf16_to_f32(s0[c]);
+    mix += f1 * ttdd_bf16_to_f32(s1[c]);
+    mix += f2 * ttdd_bf16_to_f32(s2[c]);
+    out_f32[c] = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(mix));
+  }
+#endif
+}
+
+void ttdd_nano_rmsnorm_scale_bf16_inplace(float *inout_f32,
+                                          const uint16_t *norm_weight_bf16,
+                                          float inv_rms) {
+  if (inout_f32 == NULL || norm_weight_bf16 == NULL) {
+    return;
+  }
+#if defined(__aarch64__)
+  const float32x4_t vinv = vdupq_n_f32(inv_rms);
+  const uint32x4_t vmask_exp = vdupq_n_u32(0x7FFFFFFFu);
+  const uint32x4_t vinf_bits = vdupq_n_u32(0x7F800000u);
+  for (int c = 0; c < 3072; c += 8) {
+    const uint16x8_t hw = vld1q_u16(norm_weight_bf16 + c);
+    const float32x4_t w0 = ttdd_bf16x4_to_f32(vget_low_u16(hw));
+    const float32x4_t w1 = ttdd_bf16x4_to_f32(vget_high_u16(hw));
+    const float32x4_t x0 = vld1q_f32(inout_f32 + c);
+    const float32x4_t x1 = vld1q_f32(inout_f32 + c + 4);
+    const float32x4_t y0 = vmulq_f32(vmulq_f32(x0, vinv), w0);
+    const float32x4_t y1 = vmulq_f32(vmulq_f32(x1, vinv), w1);
+    const uint32x4_t nan0 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(y0), vmask_exp), vinf_bits);
+    const uint32x4_t nan1 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(y1), vmask_exp), vinf_bits);
+    const uint32x4_t qnan0 = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(y0), vdupq_n_u32(0xFFFF0000u)), vdupq_n_u32(0x00400000u));
+    const uint32x4_t qnan1 = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(y1), vdupq_n_u32(0xFFFF0000u)), vdupq_n_u32(0x00400000u));
+    vst1q_f32(inout_f32 + c, vreinterpretq_f32_u32(vbslq_u32(nan0, qnan0, ttdd_f32x4_to_bf16_shifted(y0))));
+    vst1q_f32(inout_f32 + c + 4, vreinterpretq_f32_u32(vbslq_u32(nan1, qnan1, ttdd_f32x4_to_bf16_shifted(y1))));
+  }
+#else
+  for (int c = 0; c < 3072; ++c) {
+    const float w = ttdd_bf16_to_f32(norm_weight_bf16[c]);
+    inout_f32[c] = ttdd_bf16_to_f32(ttdd_f32_to_bf16_rne(inout_f32[c] * inv_rms * w));
+  }
+#endif
+}
+
+void ttdd_nano_wide_read_norm_f32(const uint16_t *wide_bf16,
+                                  const uint16_t *read_logit_bf16,
+                                  const uint16_t *norm_weight_bf16,
+                                  float eps, float *out_f32) {
+  if (wide_bf16 == NULL || read_logit_bf16 == NULL ||
+      norm_weight_bf16 == NULL || out_f32 == NULL) {
+    return;
+  }
+  ttdd_nano_wide_mix_f32(wide_bf16, read_logit_bf16, out_f32);
+  float sum_sq = 0.0f;
+#if defined(__aarch64__)
+  float32x4_t vsum0 = vdupq_n_f32(0.0f);
+  float32x4_t vsum1 = vdupq_n_f32(0.0f);
+  for (int c = 0; c < 3072; c += 8) {
+    const float32x4_t r0 = vld1q_f32(out_f32 + c);
+    const float32x4_t r1 = vld1q_f32(out_f32 + c + 4);
+    vsum0 = vaddq_f32(vsum0, vmulq_f32(r0, r0));
+    vsum1 = vaddq_f32(vsum1, vmulq_f32(r1, r1));
+  }
+  sum_sq = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+#else
+  for (int c = 0; c < 3072; ++c) {
+    sum_sq += out_f32[c] * out_f32[c];
+  }
+#endif
+  const float inv = 1.0f / sqrtf(sum_sq / 3072.0f + eps);
+  ttdd_nano_rmsnorm_scale_bf16_inplace(out_f32, norm_weight_bf16, inv);
+}
+
+void ttdd_nano_bf16_gate512_f32(const uint16_t *gate_bf16,
+                                const float *x_f32,
+                                float *out_logits) {
+  if (gate_bf16 == NULL || x_f32 == NULL || out_logits == NULL) {
+    return;
+  }
+#if defined(__aarch64__)
+  for (int row = 0; row < 512; ++row) {
+    const uint16_t *wrow = gate_bf16 + (size_t)row * 3072u;
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int c = 0; c < 3072; c += 8) {
+      const uint16x8_t hw = vld1q_u16(wrow + c);
+      const float32x4_t w0 = ttdd_bf16x4_to_f32(vget_low_u16(hw));
+      const float32x4_t w1 = ttdd_bf16x4_to_f32(vget_high_u16(hw));
+      acc0 = vfmaq_f32(acc0, w0, vld1q_f32(x_f32 + c));
+      acc1 = vfmaq_f32(acc1, w1, vld1q_f32(x_f32 + c + 4));
+    }
+    const float32x4_t sum4 = vaddq_f32(acc0, acc1);
+    float lanes[4];
+    vst1q_f32(lanes, sum4);
+    out_logits[row] = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+  }
+#else
+  for (int row = 0; row < 512; ++row) {
+    const uint16_t *wrow = gate_bf16 + (size_t)row * 3072u;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int c = 0; c < 3072; c += 4) {
+      s0 = fmaf(ttdd_bf16_to_f32(wrow[c + 0]), x_f32[c + 0], s0);
+      s1 = fmaf(ttdd_bf16_to_f32(wrow[c + 1]), x_f32[c + 1], s1);
+      s2 = fmaf(ttdd_bf16_to_f32(wrow[c + 2]), x_f32[c + 2], s2);
+      s3 = fmaf(ttdd_bf16_to_f32(wrow[c + 3]), x_f32[c + 3], s3);
+    }
+    out_logits[row] = (s0 + s1) + (s2 + s3);
+  }
+#endif
+}

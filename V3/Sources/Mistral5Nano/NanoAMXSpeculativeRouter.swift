@@ -6,6 +6,15 @@ import MetalBackend
 import Package
 import Runtime
 import Synchronization
+import TB4NetC
+
+private enum NanoAMXC99SumSq {
+    static func sumSquares3072(_ ptr: UnsafePointer<Float>) -> Float {
+        var sumSq: Float = 0
+        vDSP_svesq(ptr, 1, &sumSq, vDSP_Length(3_072))
+        return sumSq
+    }
+}
 
 /// Co-scheduled Apple M2 CPU NEON/Accelerate speculative router lookahead engine (`Phase 1A Milestone S2.1` & `S3.2`).
 ///
@@ -213,12 +222,66 @@ public final class NanoAMXSpeculativeRouter: @unchecked Sendable {
         )
     }
 
+    /// Reference pure-Swift pathway preserved for `0`-ULP parity verification against C99 NEON (`V3-IDEA-69`).
+    public static func computeRouterLogitsSwiftReferenceForTest(
+        wideStreamsBF16: UnsafePointer<UInt16>,
+        readLogitBF16: UnsafePointer<UInt16>,
+        normWeightBF16: UnsafePointer<UInt16>,
+        gateWeightBF16: UnsafePointer<UInt16>,
+        eps: Float,
+        normedScratch: UnsafeMutablePointer<Float>,
+        rowScratch: UnsafeMutablePointer<Float>,
+        logitsOut: UnsafeMutablePointer<Float>
+    ) {
+        computeWideReadNormF32SwiftReference(
+            widePtr: wideStreamsBF16,
+            readLogitPtr: readLogitBF16,
+            normWeightPtr: normWeightBF16,
+            eps: eps,
+            outF32: normedScratch
+        )
+        computeBF16GateMatvecSwiftReference(
+            gateBF16: gateWeightBF16,
+            xF32: normedScratch,
+            rowScratch: rowScratch,
+            outLogits: logitsOut
+        )
+    }
+
+    @inline(__always)
+    private static var useC99Kernels: Bool {
+        Mistral5NanoRouterCPU.useC99Kernels
+    }
+
     @inline(__always)
     private static func roundBF16F32(_ value: Float) -> Float {
         BF16.toFloat(BF16.fromFloat(value))
     }
 
     private static func computeWideReadNormF32(
+        widePtr: UnsafePointer<UInt16>,
+        readLogitPtr: UnsafePointer<UInt16>,
+        normWeightPtr: UnsafePointer<UInt16>,
+        eps: Float,
+        outF32: UnsafeMutablePointer<Float>
+    ) {
+        if useC99Kernels {
+            ttdd_nano_wide_mix_f32(widePtr, readLogitPtr, outF32)
+            let sumSq = NanoAMXC99SumSq.sumSquares3072(UnsafePointer(outF32))
+            let inv = 1.0 / (sumSq / Float(hidden) + eps).squareRoot()
+            ttdd_nano_rmsnorm_scale_bf16_inplace(outF32, normWeightPtr, inv)
+            return
+        }
+        computeWideReadNormF32SwiftReference(
+            widePtr: widePtr,
+            readLogitPtr: readLogitPtr,
+            normWeightPtr: normWeightPtr,
+            eps: eps,
+            outF32: outF32
+        )
+    }
+
+    private static func computeWideReadNormF32SwiftReference(
         widePtr: UnsafePointer<UInt16>,
         readLogitPtr: UnsafePointer<UInt16>,
         normWeightPtr: UnsafePointer<UInt16>,
@@ -251,6 +314,25 @@ public final class NanoAMXSpeculativeRouter: @unchecked Sendable {
     }
 
     private static func computeBF16GateMatvec(
+        gateBF16: UnsafePointer<UInt16>,
+        xF32: UnsafePointer<Float>,
+        rowScratch: UnsafeMutablePointer<Float>,
+        outLogits: UnsafeMutablePointer<Float>
+    ) {
+        if useC99Kernels {
+            _ = rowScratch
+            ttdd_nano_bf16_gate512_f32(gateBF16, xF32, outLogits)
+            return
+        }
+        computeBF16GateMatvecSwiftReference(
+            gateBF16: gateBF16,
+            xF32: xF32,
+            rowScratch: rowScratch,
+            outLogits: outLogits
+        )
+    }
+
+    private static func computeBF16GateMatvecSwiftReference(
         gateBF16: UnsafePointer<UInt16>,
         xF32: UnsafePointer<Float>,
         rowScratch: UnsafeMutablePointer<Float>,
